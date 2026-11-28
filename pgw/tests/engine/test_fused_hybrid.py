@@ -49,21 +49,32 @@ def pack4(request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFacto
     return InMemoryPack.from_hf(d, name=f"tiny-{request.param}-4")
 
 
-def _surrogate(pack: InMemoryPack, parallel: list[int], *, down: bool = True, seed: int = 3) -> ParallelSurrogate:
-    """Random but plausible tables: G = W_gu diag(g2) + noise (+ bias), down = W_down + noise."""
-    from pgw.engine.fused_parallel import _float_linear
+def _surrogate(pack: InMemoryPack, parallel: list[int], *, down: bool = True, seed: int = 3,
+               stale: tuple[int, ...] = (), seq_down: tuple[int, ...] = ()) -> ParallelSurrogate:
+    """Random but plausible tables: G = W_gu diag(g2) + noise (+ bias), down = W_down + noise; ``stale`` layers
+    (form T) keep gate_up and refit down; ``seq_down`` sequential layers refit only down."""
     from pgw.core.types import LinearKind
+    from pgw.engine.fused_parallel import _float_linear
 
     g = torch.Generator().manual_seed(seed)
     layers = {}
+
+    def noisy_down(i: int) -> torch.Tensor:
+        wd, _ = _float_linear(pack, i, LinearKind.DOWN)
+        return (wd + 0.05 * torch.randn(wd.shape, generator=g, dtype=torch.float64) * wd.abs().mean()).float()
+
     for i in parallel:
+        D = noisy_down(i) if down else None
+        if i in stale:
+            layers[i] = LayerSurrogate(None, None, D, stale=True)
+            continue
         wg, _ = _float_linear(pack, i, LinearKind.GATE_UP)
         g2 = pack.load_plain(f"layers.{i}.post_attn_norm", dtype=torch.float32).to(torch.float64)
         G = wg * g2[None, :] + 0.05 * torch.randn(wg.shape, generator=g, dtype=torch.float64) * wg.abs().mean()
         b = 0.02 * torch.randn(wg.shape[0], generator=g, dtype=torch.float64)
-        wd, _ = _float_linear(pack, i, LinearKind.DOWN)
-        D = wd + 0.05 * torch.randn(wd.shape, generator=g, dtype=torch.float64) * wd.abs().mean() if down else None
-        layers[i] = LayerSurrogate(G.float(), b.float(), None if D is None else D.float())
+        layers[i] = LayerSurrogate(G.float(), b.float(), D)
+    for i in seq_down:
+        layers[i] = LayerSurrogate(None, None, noisy_down(i))
     return ParallelSurrogate(L4, parallel, layers, form="GD" if down else "G",
                              base_fingerprint=str(getattr(pack, "fingerprint", "")))
 
@@ -91,13 +102,22 @@ def _run(model: TransformerModel) -> list[Any]:
     return out
 
 
-PLANS = [[0, 2], [1, 2], [3], [0, 1, 2, 3], []]
+#: (parallel layers, stale-attention layers among them, sequential layers with a refit down)
+PLANS = [([0, 2], (), ()), ([1, 2], (), (0,)), ([3], (), ()), ([0, 1, 2, 3], (), ()), ([], (), ()),
+         ([1, 2, 3], (2, 3), (0,)), ([1, 3], (1,), ()), ([0, 2, 3], (3,), (1,))]
 
 
-@pytest.mark.parametrize("plan", PLANS, ids=lambda p: "par" + "".join(map(str, p)) if p else "allseq")
+def _pid(p: Any) -> str:
+    par, stale, sd = p
+    return ("par" + "".join(map(str, par)) if par else "allseq") + ("_t" + "".join(map(str, stale)) if stale else "") \
+        + ("_d" + "".join(map(str, sd)) if sd else "")
+
+
+@pytest.mark.parametrize("plan_", PLANS, ids=_pid)
 @pytest.mark.parametrize("head_fold", [True, False], ids=["head_fold", "gateway_head"])
-def test_masked_equals_plain_hybrid(pack4: InMemoryPack, plan: list[int], head_fold: bool) -> None:
-    sur = _surrogate(pack4, plan) if plan else None
+def test_masked_equals_plain_hybrid(pack4: InMemoryPack, plan_: Any, head_fold: bool) -> None:
+    plan, stale, sd = plan_
+    sur = _surrogate(pack4, plan, stale=stale, seq_down=sd) if plan or sd else None
     w = HybridWeights(pack4, parallel=plan, surrogate=sur, head=True)
     ref = _run(_model(pack4, Fused2PlainBackend(RING), w, head_fold))
     prov = Fused2Provider(w, RING.k)  # type: ignore[arg-type]
@@ -194,9 +214,11 @@ def test_tamper_detected(pack4: InMemoryPack, target: str, what: str) -> None:
         m.forward(torch.tensor([1, 2, 3]), m.new_cache(8))
 
 
-@pytest.mark.parametrize("plan", [[0, 2], [1, 2, 3], []], ids=["p02", "p123", "allseq"])
-def test_close_to_float_hybrid_reference(pack4: InMemoryPack, plan: list[int]) -> None:
-    sur = _surrogate(pack4, plan) if plan else None
+@pytest.mark.parametrize("plan_", [([0, 2], ()), ([1, 2, 3], ()), ([], ()), ([1, 2, 3], (1, 3))],
+                         ids=["p02", "p123", "allseq", "p123_t13"])
+def test_close_to_float_hybrid_reference(pack4: InMemoryPack, plan_: Any) -> None:
+    plan, stale = plan_
+    sur = _surrogate(pack4, plan, stale=stale) if plan else None
     w = HybridWeights(pack4, parallel=plan, surrogate=sur, head=True)
     ids = torch.arange(1, 9)
     m = _model(pack4, Fused2PlainBackend(RING), w, True)
@@ -265,7 +287,12 @@ def test_bad_surrogates_refused(pack4: InMemoryPack) -> None:
     with pytest.raises(ConfigError):
         ParallelSurrogate(L4, [5])
     with pytest.raises(ConfigError):
-        ParallelSurrogate(L4, [1], {2: LayerSurrogate()})
+        ParallelSurrogate(L4, [1], {2: LayerSurrogate(torch.zeros(1, 1))})  # gate_up on a sequential layer
+    ParallelSurrogate(L4, [1], {2: LayerSurrogate(down=torch.zeros(1, 1))})  # a sequential refit down is fine
+    with pytest.raises(ConfigError):
+        ParallelSurrogate(L4, [0], {0: LayerSurrogate(stale=True)})  # no stale attention before layer 0
+    with pytest.raises(ConfigError):
+        ParallelSurrogate(L4, [1], {1: LayerSurrogate(torch.zeros(1, 1), stale=True)})
 
 
 def test_from_tables_layout(pack4: InMemoryPack) -> None:
@@ -282,3 +309,56 @@ def test_defaults_unchanged(pack4: InMemoryPack) -> None:
     m = TransformerModel(pack4, PlainBackend(pack4, RingParams(32, 12, 27)))
     assert m.schedule is None and m.head_mode is None
     assert m._trip_plan() == (4 * L4, False)
+
+
+STALE = ([1, 2, 3], (2, 3), (0,))
+
+
+def test_stale_attention_is_pass_independent(pack4: InMemoryPack) -> None:
+    """A prompt in one pass or split over passes (prefill chunks, decode) gives the same logits bit for bit: the
+    stale attention reads only earlier layers' values of the same and earlier positions (stale KV cache)."""
+    plan, stale, sd = STALE
+    w = HybridWeights(pack4, surrogate=_surrogate(pack4, plan, stale=stale, seq_down=sd), head=True)
+    m = _model(pack4, Fused2PlainBackend(RING), w, True)
+    ids = torch.tensor([5, 9, 2, 7, 1, 4, 8])
+    whole = m.forward(ids, m.new_cache(16), all_logits=True)
+    c = m.new_cache(16)
+    parts = [m.forward(ids[:3], c, all_logits=True), m.forward(ids[3:5], c, all_logits=True)]
+    parts += [m.forward(ids[j : j + 1], c, all_logits=True) for j in (5, 6)]
+    assert torch.equal(whole, torch.cat([p.reshape(-1, whole.shape[-1]) for p in parts]))
+
+
+def test_stale_wire_and_provider_cost(pack4: InMemoryPack) -> None:
+    plan, stale, sd = STALE
+    w0 = HybridWeights(pack4, surrogate=_surrogate(pack4, plan, seq_down=sd), head=True)
+    w1 = HybridWeights(pack4, surrogate=_surrogate(pack4, plan, stale=stale, seq_down=sd), head=True)
+    assert w0.trips_per_pass() == w1.trips_per_pass()
+    ex = w1.extra_elements()
+    a = pack4.arch
+    nq, nk = a.num_heads * a.head_dim, a.num_kv_heads * a.head_dim
+    assert ex["up"] == 2 * (nq + a.hidden_size) and ex["down"] == 2 * (a.hidden_size + nq + 2 * nk)
+    assert w0.extra_elements() == {"up": 0, "down": 0, "provider_macs": 0}
+    up, down = [], []
+    for w in (w0, w1):
+        be = Fused2MaskedBackend(RING, Fused2Provider(w, RING.k), Fused2MaskSource(w, RING))  # type: ignore[arg-type]
+        m = _model(pack4, be, w, True)
+        c = m.new_cache(8)
+        m.forward(torch.tensor([3]), c)
+        be.f2.bytes_up = be.f2.bytes_down = 0
+        m.forward(torch.tensor([4]), c)
+        up.append(be.f2.bytes_up)
+        down.append(be.f2.bytes_down)
+    bpe = RING.k // 8
+    assert up[1] - up[0] == ex["up"] * bpe and down[1] - down[0] == ex["down"] * bpe
+
+
+@pytest.mark.parametrize("target", ["1.o+down/s+sa", "2.o+down/s+sa", "0.down/s"])
+@pytest.mark.parametrize("what", ["H", "Z", "H_consistent"])
+def test_stale_tamper_detected(pack4: InMemoryPack, target: str, what: str) -> None:
+    plan, stale, sd = STALE
+    w = HybridWeights(pack4, surrogate=_surrogate(pack4, plan, stale=stale, seq_down=sd), head=True)
+    assert any(lin.key == target for lin in w.all_linears())
+    be = Fused2MaskedBackend(RING, _Evil(w, RING.k, target, what), Fused2MaskSource(w, RING))  # type: ignore[arg-type]
+    m = _model(pack4, be, w, True)
+    with pytest.raises(IntegrityError):
+        m.forward(torch.tensor([1, 2, 3]), m.new_cache(8))

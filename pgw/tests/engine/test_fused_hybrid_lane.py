@@ -36,9 +36,10 @@ def pack4(tmp_path_factory: pytest.TempPathFactory) -> InMemoryPack:
     return InMemoryPack.from_hf(d, name="tiny-qwen2-4")
 
 
-@pytest.fixture(scope="module")
-def hw(pack4: InMemoryPack) -> HybridWeights:
-    return HybridWeights(pack4, surrogate=_surrogate(pack4, [1, 2]), head=True)
+@pytest.fixture(scope="module", params=["G", "stale"])
+def hw(request: pytest.FixtureRequest, pack4: InMemoryPack) -> HybridWeights:
+    stale = (2,) if request.param == "stale" else ()
+    return HybridWeights(pack4, surrogate=_surrogate(pack4, [1, 2], stale=stale), head=True)
 
 
 @pytest.fixture(scope="module")

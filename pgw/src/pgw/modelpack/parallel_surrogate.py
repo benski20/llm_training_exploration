@@ -15,7 +15,8 @@ On disk: ``<dir>/surrogate.json`` (the manifest) and ``<dir>/surrogate.safetenso
 
 * ``format``: ``"pgw-parallel-surrogate-v1"``;
 * ``base_fingerprint``: the pack this was fit on (checked against the pack at load, fail closed);
-* ``num_layers``, ``parallel``: the converted layers (sorted, unique, in range);
+* ``num_layers``, ``parallel``: the converted layers (sorted, unique, in range); ``stale``: the converted
+  layers of form ``T`` (stale attention);
 * ``form``: the fit (``"G"``, ``"GD"``, ...; informational), ``calibration``: free-form provenance;
 * ``tensors``: ``{name: {"shape": [...], "sha256": hex}}`` over the float32 bytes (checked at load);
 * ``fingerprint``: SHA-256 over the canonical manifest without it (enters the weight set's fingerprint, so a lane
@@ -42,12 +43,15 @@ FORMAT = "pgw-parallel-surrogate-v1"
 
 @dataclass
 class LayerSurrogate:
-    """One converted layer: ``gate_up`` float (2I, d) on ``h / rms(h)``; ``gate_up_bias`` (2I) or None; ``down``
-    float (d, I) or None (None: the checkpoint's down)."""
+    """One layer's tables: ``gate_up`` float (2I, d) on ``h / rms(h)``; ``gate_up_bias`` (2I) or None; ``down``
+    float (d, I) or None (None: the checkpoint's down). ``stale`` (form ``T``): the converted layer's MLP reads
+    ``n2(h + W_o Attn(n1(h_prev)))``, the layer's own attention evaluated on the previous layer's input, with the
+    checkpoint's gate_up (``gate_up`` must be None). A layer that is not converted may carry only ``down``."""
 
     gate_up: torch.Tensor | None = None
     gate_up_bias: torch.Tensor | None = None
     down: torch.Tensor | None = None
+    stale: bool = False
 
 
 @dataclass
@@ -64,8 +68,13 @@ class ParallelSurrogate:
         if p != sorted(int(i) for i in self.parallel) or any(i < 0 or i >= self.num_layers for i in p):
             raise ConfigError("parallel surrogate: converted layers must be unique and in range")
         self.parallel = p
-        if any(i not in p for i in self.layers):
-            raise ConfigError("parallel surrogate: tables for a layer that is not converted")
+        for i, ls in self.layers.items():
+            if not 0 <= int(i) < self.num_layers:
+                raise ConfigError("parallel surrogate: tables for a layer out of range")
+            if int(i) not in p and (ls.gate_up is not None or ls.gate_up_bias is not None or ls.stale):
+                raise ConfigError("parallel surrogate: a layer that is not converted may only refit down")
+            if ls.stale and (int(i) == 0 or ls.gate_up is not None):
+                raise ConfigError("parallel surrogate: a stale-attention layer must be >= 1 and keep its gate_up")
 
     def tensors(self) -> dict[str, torch.Tensor]:
         out: dict[str, torch.Tensor] = {}
@@ -81,7 +90,8 @@ class ParallelSurrogate:
         tens = {k: {"shape": list(v.shape), "sha256": hashlib.sha256(v.numpy().tobytes()).hexdigest()}
                 for k, v in self.tensors().items()}
         m = {"format": FORMAT, "base_fingerprint": self.base_fingerprint, "num_layers": int(self.num_layers),
-             "parallel": list(self.parallel), "form": self.form, "calibration": self.calibration, "tensors": tens}
+             "parallel": list(self.parallel), "stale": sorted(int(i) for i, ls in self.layers.items() if ls.stale),
+             "form": self.form, "calibration": self.calibration, "tensors": tens}
         m["fingerprint"] = hashlib.sha256(json.dumps(m, sort_keys=True).encode()).hexdigest()
         return m
 
@@ -137,6 +147,8 @@ def load_surrogate(path: str | Path, *, base_fingerprint: str | None = None) -> 
             raise ConfigError(f"parallel surrogate: tensor {k} does not match the manifest")
         _, i, name = k.split(".", 2)
         setattr(layers.setdefault(int(i), LayerSurrogate()), name, t)
+    for i in m.get("stale", []):
+        layers.setdefault(int(i), LayerSurrogate()).stale = True
     s = ParallelSurrogate(int(m["num_layers"]), list(m["parallel"]), layers, str(m.get("form", "")),
                           str(m.get("base_fingerprint", "")), dict(m.get("calibration", {})))
     if s.fingerprint != m["fingerprint"]:
@@ -147,12 +159,12 @@ def load_surrogate(path: str | Path, *, base_fingerprint: str | None = None) -> 
 def from_tables(num_layers: int, parallel: Sequence[int], tables: Mapping[int, Mapping[str, Any]], *,
                 form: str = "", base_fingerprint: str = "", calibration: Mapping[str, Any] | None = None
                 ) -> ParallelSurrogate:
-    """Build from ``{layer: {"G": (2I, d + 1) [h/rms; 1] weights, "down": (d, I) or None}}`` (the research
-    script's tensors): the last column of ``G`` is the bias."""
+    """Build from ``{layer: {"G": (2I, d + 1) [h/rms; 1] weights or None, "down": (d, I) or None, "stale": bool}}``
+    (the research script's tensors): the last column of ``G`` is the bias."""
     layers = {}
     for i, t in tables.items():
         G = t.get("G")
         layers[int(i)] = LayerSurrogate(None if G is None else G[:, :-1].float(),
                                         None if G is None else G[:, -1].float(),
-                                        None if t.get("down") is None else t["down"].float())
+                                        None if t.get("down") is None else t["down"].float(), bool(t.get("stale")))
     return ParallelSurrogate(int(num_layers), list(parallel), layers, form, base_fingerprint, dict(calibration or {}))

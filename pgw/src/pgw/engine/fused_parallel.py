@@ -273,7 +273,7 @@ def parallel_float_reference(pack: Any, ids: torch.Tensor) -> torch.Tensor:
 
 # ---- hybrid: sequential layers (2 trips) and converted parallel layers with closed-form surrogates (1 trip) ----
 def _migration(sw: torch.Tensor, gain: torch.Tensor | None, bits: int) -> torch.Tensor | None:
-    """Residual-grid multipliers of a trip's first linear over the next fold's gain (:class:`ParallelWeights`'s rule)."""
+    """Residual-grid multipliers of a trip's first linear over the next fold's gain (ParallelWeights' rule)."""
     if gain is None or bits <= 0:
         return None
     c = gain * sw.to(torch.float32).to(torch.float64)
@@ -281,29 +281,47 @@ def _migration(sw: torch.Tensor, gain: torch.Tensor | None, bits: int) -> torch.
     return torch.floor(c / kappa).clamp(min=1.0).to(torch.int64) if kappa > 0 else None
 
 
+def _blockdiag(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    out = torch.zeros(a.shape[0] + b.shape[0], a.shape[1] + b.shape[1], dtype=torch.float64)
+    out[: a.shape[0], : a.shape[1]] = a
+    out[a.shape[0] :, a.shape[1] :] = b
+    return out
+
+
 class HybridWeights:
     """Public tables of a model whose layers are each either **sequential** (fused2's two trips: ``o -> gate_up``,
     then ``down -> next input``) or **parallel** (one trip: ``[o | down] -> next input``), the converted layers
     optionally with closed-form surrogate tables (:class:`pgw.modelpack.parallel_surrogate.ParallelSurrogate`).
 
-    ``second[l]`` is the stage-2 matrix that starts layer ``l`` (on the previous trip's verified residual): the
-    folded ``W_qkv diag(g_in * grid)`` for a sequential layer; for a parallel layer that stacked with its gate_up,
-    ``W_gu diag(g_post * grid)`` (plain conversion) or the surrogate's ``G diag(grid)`` plus its bias (``G`` acts on
-    ``h / rms(h)``, the gain is in ``G``). ``first[l]`` closes layer ``l``: ``[W_o | W_down']`` (parallel; ``W_down'``
-    the surrogate's down if refit) or ``W_down`` (sequential). A sequential layer's middle trip is
-    ``(o[l], gu[l])`` as in fused2. Residual-grid multipliers follow :class:`ParallelWeights` (``bits``; the gain of
-    the next fold, the larger of both norms' for a parallel next layer), so with every layer parallel and no
-    surrogate the tables equal :class:`ParallelWeights`' bit for bit.
+    ``second[l]`` is the stage-2 matrix that starts layer ``l`` (on the previous trip's verified residual), in row
+    blocks (:attr:`blocks`): ``qkv`` (the folded ``W_qkv diag(g_in * grid)``); for a parallel layer ``gu``: the
+    checkpoint's ``W_gu diag(g_post * grid)`` (plain conversion), or the surrogate's ``G diag(grid)`` plus its bias
+    (``G`` acts on ``h / rms(h)``, the gain is in ``G``); and ``sqkv`` when layer ``l + 1`` is a stale-attention layer
+    (below). ``first[l]`` closes layer ``l``: ``[W_o | W_down']`` (parallel; ``W_down'`` a refit down if present) or
+    ``W_down`` (sequential, or its refit). A sequential layer's middle trip is ``(o[l], gu[l])`` as in fused2.
 
-    Trips per pass: ``1 + L + (number of sequential layers)`` with the head folded into the last trip
-    (``2L + 1`` all sequential, ``L + 1`` all parallel). The surrogates add **no** provider weights, wire elements
-    or mask products: a refit matrix has the shape of the one it replaces (only its bias row is new).
+    **Stale-attention layers** (surrogate form ``T``, extra masked inputs): the converted layer ``l``'s MLP reads
+    ``n2(h_l + W_o^l a~_l)`` with ``a~_l = Attn_l(n1_l(h_(l-1)))``, the layer's own attention on the previous layer's
+    input. The trip that starts layer ``l - 1`` also returns ``sqkv = W_qkv^l n1_l(h_(l-1))`` (extra stage-2 rows on
+    the same verified residual); the client runs that attention against a second, stale KV cache and uploads
+    ``a~_l`` (``nq`` extra masked inputs) with the trip that closes layer ``l - 1``, whose first linear is extended
+    block-diagonally by ``W_o^l``: ``H = [h_l ; W_o^l a~_l]`` (``d`` extra outputs, verified like every ``H``), and
+    ``second[l]``'s ``gu`` rows read both halves (``W_gu diag(g_post grid_h) | W_gu diag(g_post grid_e)``). The client
+    normalizes the ``gu`` rows by ``rms(h_l + W_o a~_l)`` and the others by ``rms(h_l)``. Everything the provider
+    computes stays linear in masked inputs; trips do not change.
+
+    Residual-grid multipliers follow :class:`ParallelWeights` (``bits``; the gain of the next fold, the larger of both
+    norms' for a parallel next layer), so with every layer parallel and no surrogate the tables equal
+    :class:`ParallelWeights`' bit for bit. Trips per pass: ``1 + L + (number of sequential layers)`` with the head
+    folded into the last trip (``2L + 1`` all sequential, ``L + 1`` all parallel). ``G`` / refit-down surrogates add
+    no provider weights, wire elements or mask products (same shapes); stale layers add the elements above.
     """
 
     def __init__(self, pack: Any, *, parallel: Sequence[int] | None = None, surrogate: Any = None, bits: int = 8,
                  head: bool = False, sigma: bool = True):
         a = pack.arch
         self.num_layers = nl = int(a.num_layers)
+        d = int(a.hidden_size)
         base_fp = str(getattr(pack, "fingerprint", ""))
         if surrogate is not None:
             if int(surrogate.num_layers) != nl:
@@ -313,20 +331,25 @@ class HybridWeights:
             if parallel is not None and sorted(set(parallel)) != list(surrogate.parallel):
                 raise ConfigError("hybrid weights: parallel layers differ from the surrogate's")
             parallel = surrogate.parallel
-            surrogate.check_shapes(int(a.hidden_size), int(a.intermediate_size))
+            surrogate.check_shapes(d, int(a.intermediate_size))
         par = sorted({int(i) for i in (parallel if parallel is not None else range(nl))})
         if any(i < 0 or i >= nl for i in par):
             raise ConfigError("hybrid weights: parallel layer out of range")
         self.kinds = ["par" if i in par else "seq" for i in range(nl)]
+        tabs = dict(surrogate.layers) if surrogate is not None else {}
+        self.stale = [bool(i in tabs and tabs[i].stale) for i in range(nl)]
+        if any(self.stale[i] and (i == 0 or self.kinds[i] != "par") for i in range(nl)):
+            raise ConfigError("hybrid weights: a stale-attention layer must be a converted layer >= 1")
         self.surrogate = surrogate
-        tag = "".join("p" if k == "par" else "s" for k in self.kinds)
+        tag = "".join(("t" if self.stale[i] else "p") if k == "par" else "s" for i, k in enumerate(self.kinds))
         self.fingerprint = base_fp + f"+hybrid:{tag}" + (f"+surrogate:{surrogate.fingerprint}" if surrogate else "")
         self.split_qkv = None
         load = pack.load_plain
         g_in = [load(f"layers.{i}.input_norm", dtype=torch.float32).to(torch.float64) for i in range(nl)]
         g_post = [load(f"layers.{i}.post_attn_norm", dtype=torch.float32).to(torch.float64) for i in range(nl)]
         g_fin = load("final_norm", dtype=torch.float32).to(torch.float64)
-        tabs = surrogate.layers if surrogate is not None else {}
+        self.qkv_rows = int(_float_linear(pack, 0, LinearKind.QKV)[0].shape[0])
+        self.attn_width = int(_float_linear(pack, 0, LinearKind.O)[0].shape[1])
 
         def next_gain(i: int) -> torch.Tensor | None:
             if i + 1 < nl:
@@ -338,54 +361,93 @@ class HybridWeights:
         self.gu: dict[int, F2Linear] = {}
         self.first: list[F2Linear] = []
         self.second: list[F2Linear] = []
+        #: Row blocks of ``second[l]``: ``{"qkv": (a, b), "gu": (a, b) | None, "sqkv": (a, b) | None}``.
+        self.blocks: list[dict[str, tuple[int, int] | None]] = []
         self.head: F2Linear | None = None
-        self.qkv_rows = 0
         for i in range(nl):
             wo, bo = _float_linear(pack, i, LinearKind.O)
             wd, bd = _float_linear(pack, i, LinearKind.DOWN)
             if bo is not None or bd is not None:
                 raise ConfigError("hybrid weights: o / down biases are not supported")
             ts = tabs.get(i)
+            refit = ts is not None and ts.down is not None
+            if refit:
+                wd = ts.down.to(torch.float64)
             if self.kinds[i] == "par":
-                refit = ts is not None and ts.down is not None
-                if refit:
-                    wd = ts.down.to(torch.float64)
-                w8, sw = quantize_weight_rows(torch.cat([wo, wd], dim=1))
-                key = f"{i}.o+down/" + ("s" if refit else "p")
-                self.first.append(_make_linear(key, w8, sw, None, sigma=sigma, hmul=_migration(sw, next_gain(i), bits)))
+                w1, key = torch.cat([wo, wd], dim=1), f"{i}.o+down/" + ("s" if refit else "p")
             else:
                 w8, sw = quantize_weight_rows(wo)
                 o = _make_linear(f"{i}.o/h", w8, sw, None, sigma=sigma, hmul=_migration(sw, g_post[i].abs(), bits))
                 wg, bg = _float_linear(pack, i, LinearKind.GATE_UP)
                 self.o[i] = o
                 self.gu[i] = _fold(f"{i}.gate_up/h", wg, g_post[i] * o.grid, bg)
-                w8, sw = quantize_weight_rows(wd)
-                self.first.append(_make_linear(f"{i}.down/h", w8, sw, None, sigma=sigma,
-                                               hmul=_migration(sw, next_gain(i), bits)))
+                w1, key = wd, f"{i}.down/" + ("s" if refit else "h")
+            w8, sw = quantize_weight_rows(w1)
+            hmul = _migration(sw, next_gain(i), bits)
+            if i + 1 < nl and self.stale[i + 1]:  # extended by W_o of the next layer on the stale attention output
+                wo2 = _float_linear(pack, i + 1, LinearKind.O)[0]
+                w8e, swe = quantize_weight_rows(wo2)
+                he = _migration(swe, g_post[i + 1].abs(), bits)
+                ones = torch.ones(int(w8.shape[0]), dtype=torch.int64)
+                hm = None
+                if hmul is not None or he is not None:
+                    hm = torch.cat([hmul if hmul is not None else ones,
+                                    he if he is not None else torch.ones(int(w8e.shape[0]), dtype=torch.int64)])
+                w8 = _blockdiag(w8.to(torch.float64), w8e.to(torch.float64)).to(torch.int8)
+                sw, hmul, key = torch.cat([sw, swe]), hm, key + "+sa"
+            self.first.append(_make_linear(key, w8, sw, None, sigma=sigma, hmul=hmul))
         for i in range(nl):
-            grid = self.first[i - 1].grid if i else torch.ones(int(a.hidden_size), dtype=torch.float64)
+            grid = self.first[i - 1].grid if i else torch.ones(d, dtype=torch.float64)
+            ext = i > 0 and self.stale[i]
+            gh, ge = grid[:d], (grid[d:] if ext else None)
+            zeros_e = torch.zeros(0, dtype=torch.float64) if not ext else torch.zeros(d, dtype=torch.float64)
+
+            def cols(w: torch.Tensor, scale_h: torch.Tensor, scale_e: torch.Tensor | None = None,
+                     ext: bool = ext) -> torch.Tensor:
+                """``[w diag(scale_h) | w diag(scale_e) or 0]`` (the e half only for a stale layer's input)."""
+                left = w.to(torch.float64) * scale_h[None, :]
+                if not ext:
+                    return left
+                right = w.to(torch.float64) * scale_e[None, :] if scale_e is not None else \
+                    torch.zeros(w.shape[0], d, dtype=torch.float64)
+                return torch.cat([left, right], dim=1)
+
+            ones_n = torch.ones(d + int(zeros_e.numel()), dtype=torch.float64)
+            parts: list[tuple[str, F2Linear]] = []
             wq, bq = _float_linear(pack, i, LinearKind.QKV)
-            if self.kinds[i] == "seq":
-                self.second.append(_fold(f"{i}.qkv/h", wq, g_in[i] * grid, bq))
+            parts.append(("qkv", _fold(f"{i}.qkv", cols(wq, g_in[i] * gh), ones_n, bq)))
+            if self.kinds[i] == "par":
+                ts = tabs.get(i)
+                if ts is not None and ts.gate_up is not None:
+                    fg = _fold(f"{i}.gate_up/s", cols(ts.gate_up, gh), ones_n,
+                               None if ts.gate_up_bias is None else ts.gate_up_bias.to(torch.float64))
+                else:
+                    wg, bg = _float_linear(pack, i, LinearKind.GATE_UP)
+                    fg = _fold(f"{i}.gate_up/" + ("t" if ext else "p"),
+                               cols(wg, g_post[i] * gh, g_post[i] * ge if ext else None), ones_n, bg)
+                parts.append(("gu", fg))
+            if i + 1 < nl and self.stale[i + 1]:
+                wq2, bq2 = _float_linear(pack, i + 1, LinearKind.QKV)
+                parts.append(("sqkv", _fold(f"{i + 1}.sqkv", cols(wq2, g_in[i + 1] * gh), ones_n, bq2)))
+            blocks: dict[str, tuple[int, int] | None] = {"qkv": None, "gu": None, "sqkv": None}
+            at = 0
+            for name, lin in parts:
+                blocks[name] = (at, at + lin.m)
+                at += lin.m
+            self.blocks.append(blocks)
+            if len(parts) == 1:
+                lin = parts[0][1]
+                self.second.append(F2Linear(f"{i}.qkv/h" if self.kinds[i] == "seq" else lin.key, lin.w8, lin.scale,
+                                            lin.bias, lin.wnorm, lin.sigma))
                 continue
-            ts = tabs.get(i)
-            fq = _fold(f"{i}.qkv/p", wq, g_in[i] * grid, bq)
-            if ts is not None and ts.gate_up is not None:
-                fg = _fold(f"{i}.gate_up/s", ts.gate_up.to(torch.float64), grid,
-                           None if ts.gate_up_bias is None else ts.gate_up_bias.to(torch.float64))
-            else:
-                wg, bg = _float_linear(pack, i, LinearKind.GATE_UP)
-                fg = _fold(f"{i}.gate_up/p", wg, g_post[i] * grid, bg)
-            self.qkv_rows = fq.m
             bias = None
-            if fq.bias is not None or fg.bias is not None:
-                bias = torch.cat([fq.bias if fq.bias is not None else torch.zeros(fq.m, dtype=torch.float64),
-                                  fg.bias if fg.bias is not None else torch.zeros(fg.m, dtype=torch.float64)])
-            sc = torch.cat([fq.scale, fg.scale])
-            st = _make_linear(fq.key.replace("/p", "") + "+" + fg.key.split(".", 1)[1],
-                              torch.cat([fq.w8, fg.w8], dim=0), sc.to(torch.float32), bias)
+            if any(lin.bias is not None for _, lin in parts):
+                bias = torch.cat([lin.bias if lin.bias is not None else torch.zeros(lin.m, dtype=torch.float64)
+                                  for _, lin in parts])
+            sc = torch.cat([lin.scale for _, lin in parts])
+            key = f"{i}." + "+".join(lin.key.split(".", 1)[1] for _, lin in parts)
+            st = _make_linear(key, torch.cat([lin.w8 for _, lin in parts], dim=0), sc.to(torch.float32), bias)
             self.second.append(F2Linear(st.key, st.w8, sc, bias, st.wnorm, st.sigma))
-        self.qkv_rows = int(_float_linear(pack, 0, LinearKind.QKV)[0].shape[0])
         if head:
             name = "embed_tokens" if getattr(a, "tie_word_embeddings", False) else "lm_head"
             fh = load(name, dtype=torch.float32)
@@ -414,6 +476,46 @@ class HybridWeights:
 
     def linears(self) -> list[F2Linear]:
         return self.all_linears()
+
+    def extra_elements(self) -> dict[str, int]:
+        """Per pass and row, the wire elements the stale-attention layers add (``up``: the stale outputs and the zero
+        half of the residual, masked like the rest (the mask reparametrization needs it); ``down``:
+        the echoed ``W_o a~`` and the stale q/k/v rows) and the provider MACs they add."""
+        up = down = macs = 0
+        for i in range(1, self.num_layers):
+            if self.stale[i]:
+                sq = self.blocks[i - 1]["sqkv"]
+                assert sq is not None
+                hidden = int(self.second[i].n) // 2
+                up += self.attn_width + hidden  # the stale output and the residual's (masked) zero half
+                down += hidden + (sq[1] - sq[0])
+                macs += hidden * self.attn_width + (sq[1] - sq[0]) * int(self.second[i - 1].n)
+        return {"up": up, "down": down, "provider_macs": macs}
+
+
+class _StaleView:
+    """The pass state as :meth:`TransformerModel._fused2_attention` reads it, with each sequence's stale KV cache."""
+
+    __slots__ = ("caches", "ops", "rope", "seqs", "starts")
+
+    def __init__(self, st: Any, caches: list[Any]):
+        self.caches, self.ops, self.rope, self.seqs, self.starts = caches, st.ops, st.rope, st.seqs, st.starts
+
+
+def _stale_caches(model: Any, st: Any) -> list[Any]:
+    """Per sequence, a second KV cache for the stale attention (kept on the real cache object; its write position is
+    the pass's start, so it follows the real cache through commits, rollbacks and truncations)."""
+    out = []
+    for c, start in zip(st.caches, st.starts, strict=True):
+        sc = getattr(c, "_pgw_stale_kv", None)
+        if sc is None:
+            sc = model.new_cache(c.max_len)
+            c._pgw_stale_kv = sc
+        if start > sc._hi and start > 0:
+            raise ConfigError("hybrid stale attention: the stale KV cache is missing earlier positions")
+        sc._len = int(start)
+        out.append(sc)
+    return out
 
 
 class HybridFusedSchedule(Fused2Schedule):
@@ -445,11 +547,30 @@ class HybridFusedSchedule(Fused2Schedule):
             lids.append(LinearId(layer, LinearKind.DOWN))
         return [LinearId(0, LinearKind.QKV), *lids] if layer == 0 else lids
 
+    def _outputs(self, i: int, zq: torch.Tensor, s: np.ndarray, hfull: np.ndarray, eps: float) -> torch.Tensor:
+        """Layer ``i``'s stage-2 outputs as floats: every block normalized by ``rms(h)``, a stale layer's ``gu``
+        block by ``rms(h + W_o a~)`` (``hfull = [h | W_o a~]``)."""
+        w: HybridWeights = self.w  # type: ignore[assignment]
+        lin = w.second[i]
+        d = int(lin.n) // 2 if (i > 0 and w.stale[i]) else int(lin.n)
+        h = hfull[:, :d]
+        zf = zq.numpy().astype(np.float64) * lin.scale.numpy()[None, :] * s[:, None]
+        r = rinv_rows(h, eps)
+        mult = np.repeat(r[:, None], zf.shape[1], axis=1)
+        gu = w.blocks[i]["gu"]
+        if i > 0 and w.stale[i] and gu is not None:
+            mult[:, gu[0] : gu[1]] = rinv_rows(h + hfull[:, d:], eps)[:, None]
+        z = zf * mult
+        if lin.bias is not None:
+            z = z + lin.bias.numpy()[None, :]
+        return torch.from_numpy(z.astype(np.float32))
+
     def layer(self, model: Any, layer: int, st: Any) -> Any:
         w: HybridWeights = self.w  # type: ignore[assignment]
         ring, eps = self.ring, float(model.eps)
         ex = st.extra.setdefault(FUSED2_META, {})
         kind = w.kinds[layer]
+        blk = w.blocks[layer]
         if layer == 0:
             hs = [h.detach().to(torch.float64).numpy() for h in st.hs]
             lin = w.second[0]
@@ -459,18 +580,27 @@ class HybridFusedSchedule(Fused2Schedule):
                 trips.append((Fused2Trip("single", lin, xq, ring.cap), s))
             ys = yield [LinearCall(LinearId(0, LinearKind.QKV), t.x, sess, {FUSED2_META: t})
                         for (t, _), sess in zip(trips, st.sessions, strict=True)]
-            zs = [normed_output(y, lin, s, rinv_rows(h, eps)) for y, (_, s), h in zip(ys, trips, hs, strict=True)]
+            zs = [self._outputs(0, y, s, h, eps) for y, (_, s), h in zip(ys, trips, hs, strict=True)]
         else:
             hs, zs = ex["h"], ex["z"]
-        q = w.qkv_rows
-        qkv = [z[:, :q] for z in zs] if kind == "par" else list(zs)
-        attn = model._fused2_attention(layer, st, qkv)
+        qa, qb = blk["qkv"]  # type: ignore[misc]
+        attn = model._fused2_attention(layer, st, [z[:, qa:qb] for z in zs])
+        stale_out = None
+        nxt_stale = layer + 1 < w.num_layers and w.stale[layer + 1]
+        if nxt_stale:  # the next layer's attention on this layer's input, against the stale KV cache
+            sa, sb = blk["sqkv"]  # type: ignore[misc]
+            view = _StaleView(st, _stale_caches(model, st))
+            stale_out = [x.to(torch.float32) for x in model._fused2_attention(layer + 1, view,
+                                                                             [z[:, sa:sb] for z in zs])]
+            for c, z in zip(view.caches, zs, strict=True):
+                c._hi = max(c._hi, c._len + int(z.shape[0]))
         inter = model.split_gate_up[0]
         if kind == "par":
-            acts = [st.ops.silu_mul(z[:, q : q + inter].to(model.dtype), z[:, q + inter :].to(model.dtype))
+            ga, gb = blk["gu"]  # type: ignore[misc]
+            acts = [st.ops.silu_mul(z[:, ga : ga + inter].to(model.dtype), z[:, ga + inter : gb].to(model.dtype))
                     for z in zs]
             xs = [torch.cat([a.to(torch.float32), m.to(torch.float32)], dim=1) for a, m in zip(attn, acts, strict=True)]
-            hcur = hs
+            hcur = list(hs)
             lid = LinearId(layer, LinearKind.O)
         else:  # fused2's trip A: o + residual add -> gate_up (post-attention norm folded)
             l1, l2 = w.o[layer], w.gu[layer]
@@ -494,6 +624,9 @@ class HybridFusedSchedule(Fused2Schedule):
             yield from self._last_with_head(model, st, xs, hcur, l1=l1, hd=w.head, lid=lid)
             return
         l2 = None if last else w.second[layer + 1]
+        if stale_out is not None:  # extra masked inputs: the stale attention output; the residual's e half is 0
+            xs = [torch.cat([x.to(torch.float32), a], dim=1) for x, a in zip(xs, stale_out, strict=True)]
+            hcur = [np.concatenate([h, np.zeros_like(h)], axis=1) for h in hcur]
         trips = []
         for x, h in zip(xs, hcur, strict=True):
             aq, rq, s, bits = quantize_pair(x, h, l1, l2, ring)
@@ -506,10 +639,10 @@ class HybridFusedSchedule(Fused2Schedule):
             if last:
                 hs2.append(residual_from(y + t.r, l1, s))
             else:
-                h2 = residual_from(y[:, : l1.m], l1, s)
-                hs2.append(h2)
-                assert l2 is not None
-                nz.append(normed_output(y[:, l1.m :], l2, s, rinv_rows(h2, eps)))
+                hfull = residual_from(y[:, : l1.m], l1, s)
+                d = int(hcur[0].shape[1]) // 2 if stale_out is not None else int(hcur[0].shape[1])
+                hs2.append(hfull[:, :d])
+                nz.append(self._outputs(layer + 1, y[:, l1.m :], s, hfull, eps))
         ex["h"], ex["z"] = hs2, nz
         st.hs = [torch.from_numpy(h.astype(np.float32)).to(model.dtype) for h in hs2]
 
@@ -532,8 +665,9 @@ def enable_fused_hybrid(model: Any, weights: HybridWeights, ring: RingParams, *,
 def hybrid_float_reference(pack: Any, ids: torch.Tensor, parallel: Sequence[int] = (),
                            surrogate: Any = None) -> torch.Tensor:
     """Float64 forward of the hybrid model (dequantized int8 linears; the surrogate's float tables): sequential
-    layers ``h + a + mlp(n2(h + a))``, converted layers ``h + a + down'(silu * up)`` with ``[gate | up] =
-    G [h / rms(h)] + b`` (or ``W_gu n2(h)`` without a surrogate). All rows' logits; tests check closeness."""
+    layers ``h + a + down(mlp(n2(h + a)))``, converted layers ``h + a + down'(silu * up)`` with ``[gate | up] =
+    G [h / rms(h)] + b`` (or ``W_gu n2(h)`` without a surrogate, or ``W_gu n2(h + W_o Attn(n1(h_prev)))`` for a stale
+    layer). All rows' logits; tests check closeness."""
     from pgw.engine.rope import RotaryEmbedding
     from pgw.engine.rope import apply_rope_reference as apply_rope
 
@@ -559,30 +693,35 @@ def hybrid_float_reference(pack: Any, ids: torch.Tensor, parallel: Sequence[int]
     cos, sin = rope.cos_sin(0, T, torch.float64)
     mask = torch.full((T, T), float("-inf"), dtype=dt).triu(1)
     nq, nk = nh * hd, kvh * hd
-    for i in range(a.num_layers):
+
+    def attention(i: int, x: torch.Tensor) -> torch.Tensor:
         g1 = load(f"layers.{i}.input_norm", dtype=torch.float32).to(dt)
-        g2 = load(f"layers.{i}.post_attn_norm", dtype=torch.float32).to(dt)
-        y = lin(i, LinearKind.QKV, g1 * rms(h))
+        y = lin(i, LinearKind.QKV, g1 * rms(x))
         q = apply_rope(y[:, :nq].reshape(T, nh, hd), cos, sin)
         k = apply_rope(y[:, nq : nq + nk].reshape(T, kvh, hd), cos, sin)
         v = y[:, nq + nk :].reshape(T, kvh, hd)
         rep = nh // kvh
         k, v = k.repeat_interleave(rep, 1), v.repeat_interleave(rep, 1)
         att = torch.einsum("thd,shd->hts", q, k) / hd**0.5 + mask
-        ao = lin(i, LinearKind.O, torch.einsum("hts,shd->thd", att.softmax(-1), v).reshape(T, nq))
+        return lin(i, LinearKind.O, torch.einsum("hts,shd->thd", att.softmax(-1), v).reshape(T, nq))
+
+    h_prev = h
+    for i in range(a.num_layers):
+        g2 = load(f"layers.{i}.post_attn_norm", dtype=torch.float32).to(dt)
+        ao = attention(i, h)
         ts = tabs.get(i)
         if i not in par:
             gu = lin(i, LinearKind.GATE_UP, g2 * rms(h + ao))
+        elif ts is not None and ts.stale:
+            gu = lin(i, LinearKind.GATE_UP, g2 * rms(h + attention(i, h_prev)))
         elif ts is not None and ts.gate_up is not None:
             gu = rms(h) @ ts.gate_up.to(dt).t() + (0 if ts.gate_up_bias is None else ts.gate_up_bias.to(dt))
         else:
             gu = lin(i, LinearKind.GATE_UP, g2 * rms(h))
         inter = gu.shape[1] // 2
         m = torch.nn.functional.silu(gu[:, :inter]) * gu[:, inter:]
-        if i in par and ts is not None and ts.down is not None:
-            dm = m @ ts.down.to(dt).t()
-        else:
-            dm = lin(i, LinearKind.DOWN, m)
+        dm = m @ ts.down.to(dt).t() if ts is not None and ts.down is not None else lin(i, LinearKind.DOWN, m)
+        h_prev = h
         h = h + ao + dm
     hn = load("final_norm", dtype=torch.float32).to(dt) * rms(h)
     name = "embed_tokens" if getattr(a, "tie_word_embeddings", False) else "lm_head"
