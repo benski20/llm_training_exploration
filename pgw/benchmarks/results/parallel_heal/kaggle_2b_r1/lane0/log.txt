@@ -1,0 +1,40 @@
+[   0.2m] lane Qwen/Qwen2.5-1.5B-Instruct on cuda:0 (gpu 0): c0;c50-lora64-m20;c100-lora64-m45;c25-lora64-m15;c75-lora64-m15
+[   1.4m] teacher answers for 2500 train + 150 eval prompts
+[   2.0m]   teacher answers 64/150
+[   3.2m]   teacher answers 64/2500
+[   7.2m]   teacher answers 704/2500
+[  10.3m]   teacher answers 1344/2500
+[  13.1m]   teacher answers 1984/2500
+[  15.9m] train: 2559 x 1024 tokens (0.87M chat, 1.74M FineWeb-Edu)
+[  16.2m] sensitivity (MLP-input change) per layer: 1.714 0.426 0.212 0.228 0.223 0.235 0.263 0.311 0.312 0.307 0.357 0.387 0.313 0.423 0.274 0.354 0.288 0.251 0.288 0.221 0.281 0.288 0.157 0.170 0.158 0.166 0.171 0.192
+[  16.2m] order (least sensitive first): [22, 24, 25, 23, 26, 27, 2, 19, 4, 3, 5, 17, 6, 14, 20, 16, 21, 18, 9, 7, 8, 12, 15, 10, 11, 13, 1, 0] | by output change: [25, 24, 26, 22, 23, 14, 19, 17, 18, 16, 15, 20, 12, 6, 9, 21, 8, 13, 10, 7, 4, 11, 5, 2, 3, 27, 1, 0]
+[  16.2m] variant c0 (Qwen/Qwen2.5-1.5B-Instruct): 0/28 layers parallel [] -> 57 trips
+[  18.9m]   eval c0: ppl 10.412 chat top1 1.0000 kl 0.0000 mmlu 0.5975 arc_easy 0.7975 arc_challenge 0.4425 hellaswag 0.6975
+[  19.8m]   c0 int8: ppl 10.433 top1 0.9774 kl 0.0023
+[  19.8m] variant c50-lora64-m20 (Qwen/Qwen2.5-1.5B-Instruct): 14/28 layers parallel [2, 3, 4, 5, 6, 14, 17, 19, 22, 23, 24, 25, 26, 27] -> 43 trips
+[  20.7m]   c50-lora64-m20 no heal: ppl 16.587 top1 0.6709 kl 0.5540
+[  20.9m]   heal c50-lora64-m20 step 1 (0%) kl 0.5925 hs 0.0000 lr 6.00e-06 698 tok/s
+[  30.7m]   heal c50-lora64-m20 step 51 (49%) kl 0.1068 hs 0.0000 lr 1.56e-04 700 tok/s
+[  40.4m]   heal c50-lora64-m20 step 101 (98%) kl 0.1180 hs 0.0000 lr 6.00e-06 700 tok/s
+[  40.8m]   healed in 20.1 min, 0.84M tokens, kl 0.592 -> 0.114
+[  43.4m]   eval c50-lora64-m20 (healed, merged): ppl 11.400 chat top1 0.8698 kl 0.0970 mmlu 0.5400 arc_easy 0.8050 arc_challenge 0.4425 hellaswag 0.6850
+[  44.4m]   c50-lora64-m20 merged + int8: ppl 11.424 top1 0.8673 kl 0.0991
+[  44.4m] variant c100-lora64-m45 (Qwen/Qwen2.5-1.5B-Instruct): 28/28 layers parallel [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27] -> 29 trips
+[  45.2m]   c100-lora64-m45 no heal: ppl 404073.075 top1 0.0211 kl 10.0608
+[  45.4m]   heal c100-lora64-m45 step 1 (0%) kl 12.0022 hs 0.0000 lr 6.00e-06 712 tok/s
+[  55.2m]   heal c100-lora64-m45 step 51 (22%) kl 0.8836 hs 0.0000 lr 2.67e-04 702 tok/s
+[  64.9m]   heal c100-lora64-m45 step 101 (43%) kl 0.7337 hs 0.0000 lr 1.82e-04 701 tok/s
+[  74.6m]   heal c100-lora64-m45 step 151 (65%) kl 0.6680 hs 0.0000 lr 8.24e-05 701 tok/s
+[  84.4m]   heal c100-lora64-m45 step 201 (87%) kl 0.6090 hs 0.0000 lr 1.32e-05 701 tok/s
+[  90.4m]   healed in 45.2 min, 1.90M tokens, kl 12.002 -> 0.586
+[  93.0m]   eval c100-lora64-m45 (healed, merged): ppl 18.137 chat top1 0.7164 kl 0.5041 mmlu 0.2450 arc_easy 0.5675 arc_challenge 0.2950 hellaswag 0.5050
+[  94.0m]   c100-lora64-m45 merged + int8: ppl 18.173 top1 0.7161 kl 0.5070
+[  94.0m] variant c25-lora64-m15 (Qwen/Qwen2.5-1.5B-Instruct): 7/28 layers parallel [2, 22, 23, 24, 25, 26, 27] -> 50 trips
+[  94.9m]   c25-lora64-m15 no heal: ppl 13.846 top1 0.7421 kl 0.3414
+[  95.1m]   heal c25-lora64-m15 step 1 (0%) kl 0.3540 hs 0.0000 lr 6.00e-06 711 tok/s
+[ 104.8m]   heal c25-lora64-m15 step 51 (65%) kl 0.0417 hs 0.0000 lr 8.22e-05 701 tok/s
+[ 110.1m]   healed in 15.2 min, 0.64M tokens, kl 0.354 -> 0.046
+[ 112.7m]   eval c25-lora64-m15 (healed, merged): ppl 10.791 chat top1 0.9218 kl 0.0347 mmlu 0.5950 arc_easy 0.8100 arc_challenge 0.4575 hellaswag 0.6925
+[ 113.6m]   c25-lora64-m15 merged + int8: ppl 10.816 top1 0.9196 kl 0.0368
+[ 113.6m] skip c75-lora64-m15: would pass the lane deadline
+[ 113.6m] lane done

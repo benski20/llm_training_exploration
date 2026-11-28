@@ -24,6 +24,9 @@ runbook's launch-readiness pass, followed by the 2026-11-27 web restyle (console
 runbook's launch-readiness pass. A note in *italics* marks a statement that a later section superseded.
 Since 2026-11-27: **PGW Chat** (`pgw chat`), a private chat app whose plaintext stays on the user's device (last
 section).
+Since 2026-11-28: **dynamic GPU placement near the users** (last section, docs/operations/placement.md): a placement
+controller, a signed endpoint directory the client verifies (`routing="signed"`, opt-in), per-pod certificates,
+pre-staged packs; designed, implemented and dry-run tested, not run on RunPod.
 Consumer survey (2026-11-27, last section): no known cryptography gives private 20 tok/s at 32B over the consumer
 internet; recommendation is local-first for consumers, pgw in-cloud, FHE as a gated research track.
 
@@ -4935,3 +4938,177 @@ folded head (K56A12C53) **9.452** (+1.0 % vs standard), top-1 equal to the stand
 (97.1 % vs float for standard, 96.5 % for fused2); every row kept 12 activation bits; max |H| 40.2 bits, |Z| 48.6 bits
 (cap 53). Results: `benchmarks/results/fused2/kaggle_7b/quality_qwen7b_headfold.json`. This closes the 7B quality gap
 listed by the fused SDK work; `schedule="fused"` stays opt-in.
+
+## 2026-11-28: PGW Chat defaults to `schedule="auto"`
+
+`pgw chat` now passes `schedule="auto"` unless `--schedule` or `PGW_SCHEDULE` is set: the SDK measures the link once
+at start-up and uses fused2 only when it is served and estimated faster (RTT >= 3 ms, bandwidth included), else the
+standard schedule. With `--prefix-cache on` or stream weights (which fused does not combine with yet) the chat uses
+`standard`. The client library's own default stays `standard` (enterprise clients sit next to the GPU, where fused
+does not pay, and keep answers identical to today's). `pgw.chat.cli.chat_schedule`, tests in
+`tests/chat/test_cli_schedule.py` (8); docs `docs/sdk/chat.md`.
+
+## 2026-11-28: dynamic GPU placement near the users (controller, signed endpoint directory, per-pod certificates; dry-run only)
+
+Design and operations: [docs/operations/placement.md](docs/operations/placement.md); client side in
+docs/sdk/wan.md ("Region routing"). Nothing ran on RunPod (no key here, no spend); every part is off unless enabled
+(`routing="off"` by default, the provider's routes need their settings, SDK keys stay format 1 unless a directory key
+is configured).
+
+**What is built.**
+* **Placement controller** (`pgw.placement`): `policy.Controller` turns the anticipated peak concurrent streams per
+  (metro, model) into desired pods per (RunPod data centre, model): a warm set per configured metro in its nearest
+  available data centre; a data centre opens when the modelled stream-tok/s gain per $/h of its pods is >= `gain_up`
+  and stays while >= `gain_keep` (hysteresis); capacity `POD_STREAMS` x 0.75 per pod (16 / 5 / 3 streams at 7B / 32B /
+  72B, an estimate from the H100 maskgen rates); scale-down only after a 30 min idle timeout and a 15 min minimum
+  lifetime; per-hour / per-day / total spend caps with priority admission (warm, running, capacity, gain), which also
+  drain running pods; GPU-availability fallback (a capacity refusal holds a data centre out 30 min; its metros go to
+  the next-best one; running pods stay). `forecast.Forecaster` (hour-of-week profile x trend) anticipates one cold
+  start ahead. `predict` = `round_trip_model.sdk_ms_per_token` (trips x RTT + fixed, equal within 0.2 %) plus
+  `wan_model` bytes per row; `catalog` has the data centres (approximate locations), metros with access mixes, the
+  RTT distance model and the launcher's prices (kept equal by a test).
+* **Content-free demand telemetry** (`telemetry`, `POST /pgw/v1/placement/report`, `demand_reports` off by default):
+  `{v, model, endpoint label, rtt_bucket, peak_streams}`, closed schema; coarse region from the source address via an
+  operator CIDR table, address dropped; per-hour aggregates of distinct installations (per-hour salt, discarded at
+  the hour's close) and peak streams; k < 5 suppressed; 30-day retention; exported to the controller with its own
+  token. The privacy argument (the provider already sees IP, model, timing, volume, concurrency) is in the doc.
+* **Signed endpoint directory** (`pgw.sdk.directory`, `pgw.placement.publisher`, `GET /pgw/v1/endpoints/directory`):
+  Ed25519 over a domain-separated JSON payload, version persisted before signing, 1 h validity (max 24 h). The client
+  checks the pinned key (**SDK key format 2** carries it after the CA pin; format-1 keys unchanged byte for byte; else
+  the `endpoint_directory_key` of the CA-pinned enrollment response; the key's pin wins), `key_id`, issue / expiry
+  times (5 min skew), **no rollback** (highest accepted version persisted 0600; same version only with the same
+  bytes), closed endpoint fields; anything invalid keeps the previous directory, an expired one falls back to the
+  SDK key's URL only.
+* **Client routing** (`SDKOptions.routing = "signed"`, `PGW_ROUTING`, opt-in; engine): the nearest healthy endpoint
+  serving the model's fingerprint (payload-free probes, `regions.choose` hysteresis); background refresh / probe
+  every `routing_refresh_s` (300 s); a model moves only when no request runs on it (decided at a request's start, so
+  a streamed answer keeps its endpoint); failover only before the first token (`backend_unavailable` /
+  `unavailable`: held out 2 min, refreshed, retried on the next); draining endpoints left; artifacts, masked-head and
+  schedule decisions kept across moves; the factory's maskgen follows the model's endpoint; hourly demand record;
+  `status()["routing"]`.
+* **Per-pod certificates** (`certs`): root (pinned, offline, `path_length=1`) -> pod-issuing CA (controller,
+  `path_length=0`, 90 d) -> one leaf per pod (24 h, P-256 key generated on the pod in tmpfs, SAN = the address
+  RunPod's API reports, never the pod's claim). One-time registration tokens (hash stored, bound to pod name / data
+  centre / model, 1 h). The secret-handling table is in the doc; no private key is shared or shipped.
+* **Registration** (`registry`, `server`, `pod_boot.py placement`): verify the pre-staged pack against the pinned
+  fingerprint (full hash) -> device -> keygen -> register (leaf) -> tenant credential digests (tokens file + subject
+  map only) -> service start (load, its own self-tests, `/readyz`) -> activate (the controller connects like a client:
+  pinned root only, exactly the issued leaf, `/readyz`, served fingerprints) -> listed; drain -> `draining` ->
+  removed -> terminated. Placement pods hold no CA key and no accounts database.
+* **Fast cold start** (`packs`, `pod_boot.py stage-packs`, `placement.py stage-packs`): one network volume per data
+  centre (`pgw-packs-<dc>`, 20 GB at 7B) filled by a CPU packer pod with the shard-wise packer; never trusted (full
+  verification at every boot). Estimated (`coldstart`, assumptions except SHA-256 1.5 GB/s per core measured here):
+  7B ready in **92 s** (image cached) / **167 s** (image pulled) vs 468 s packing at boot; 32B 227 s vs 1465 s;
+  "in use" adds half the 300 s refresh interval.
+* **RunPod** (`deploy/runpod/placement.py`): `plan`, `apply --dry-run` (`POST /pods` with `dataCenterIds`,
+  `networkVolumeId`, Secure Cloud, the one-time token redacted, a 12 h self-enforced TTL), `stage-packs` (network
+  volume + packer pod, cost-capped), `coldstart`, `serve` (the trial's controller: pods' API + control loop). RUNBOOK
+  section 3.9: a two-data-centre trial, <= 3 H100 pods for 2 h, cap $22 (not launched).
+* **Mask stock** (confirmed, tested): the store has no endpoint parameter (`reserve(fingerprint, ring, slots)`);
+  reservations before / after a switch and after a restart are disjoint, never re-issued, and another fingerprint or
+  ring gets nothing; the checks run on every trip on every endpoint.
+
+**Simulation** (`benchmarks/placement_sim.py`; `benchmarks/results/placement/`; 8 metros, 178 peak 7B streams,
+diurnal with a 09:00 surge, 48 h at 1-minute steps, `round_trip_model` tok/s, H100 $2.99/h):
+
+| policy | pods mean / max | $/h | $ per 1M tokens | RTT p50 / p90 / p99 ms | tok/s per user mean / p10 |
+|---|---|---|---|---|---|
+| single region (US-KS-2) | 17 / 17 | 50.8 | 961 | 49.2 / 160.9 / 170.6 | 0.20 / 0.05 |
+| static multi-region | 20 / 20 | 59.8 | 108 | 6.3 / 13.2 / 16.3 | 2.09 / 0.65 |
+| dynamic | 12.7 / 17 | **37.9** | **68** | 6.3 / 13.2 / 16.3 | 2.09 / 0.65 |
+
+Dynamic matches static multi-region latency at 37 % lower cost; one region is ~10x slower per user. Anticipation
+and pre-staging matter only around surges (32B, 6-minute surge: surge-window tok/s p10 0.29 with both, 0.24 without
+anticipation, 0.21 without pre-staged packs) because the 25 % headroom and neighbouring warm pods absorb the spill
+during a cold start; no pod was overloaded in any run. All demand, location and `POD_STREAMS` figures are
+assumptions; the ranking is the robust part.
+
+**Tests** (absolute `PYTHONPATH`, one directory at a time): new `tests/placement` (60: directory signature / tamper /
+domain / expiry / future / rollback incl. same-version-other-bytes / persisted versions / closed fields, the router's
+choice, hysteresis, failover, refresh from another endpoint, draining, expiry fallback; policy warm set, gain per $,
+capacity, idle timeout and min lifetime, keep-vs-open hysteresis, hour / day / total caps, availability fallback and
+hold, no GPU; forecaster; predictor == `round_trip_model` within 0.2 % and `wan_model` bytes; launcher prices; demand
+report schema, resolver, aggregation without identifiers, k-suppression, retention; per-pod leaves chain to the root
+only (name, root, expiry; Python `ssl` accepts leaf + intermediate), CSR / lifetime refusals, single-use bound tokens,
+registration -> activation -> signed directory -> drain -> removal, refusals (fingerprint, self-tests, token,
+binding), a staged pack with one flipped byte refused; mask reservations across endpoints disjoint and never
+re-issued; SDK key format 2), `tests/deploy/test_runpod_placement.py` (8: pod payloads, actuator dry-run create /
+drain / terminate, live calls through a fake transport with capacity fallback, caps and `--max-pods`, `tick`, the
+CLI dry runs, the placement service env without CA key or accounts, the pod's boot against the controller's API end
+to end and a tampered volume stopping it before registration), `tests/sdk/test_routing.py` (7: two real endpoints
+with per-pod leaves and shared accounts: nearest first and bit-identical, switch deferred past a streamed answer,
+draining left, failover when the endpoint dies, a foreign-key directory never used, the route closed to
+unauthenticated callers, the demand report's closed schema and export token), `tests/benchmarks/test_placement_sim.py`
+(4). Suites: tests/placement 60, tests/sdk 246 passed / 1 opt-in skip, tests/deploy 159 / 1 skip (promtool),
+tests/service 609 / 80 skips (CUDA), tests/enroll 9, tests/platform 32, tests/chat 54, tests/docs (without the
+environment-only `test_numbers`) 80; ruff clean on the changed files.
+
+**Open / needed for a live trial**: RunPod key and go-ahead (RUNBOOK 3.9, cap $22); a trial PKI (new root with
+`path_length=1`: the launcher's CA cannot sign an intermediate) and format-2 SDK keys; measure `POD_STREAMS`, the
+cold-start components, the network volume's read rate, RunPod's capacity-error texts and the catalog's availability
+fields. Not built: usage metering / quotas on placement pods (they authenticate from digests; quotas are enforced at
+the enrolled endpoint only, so quota-limited keys must not be routed to pods yet), leaf renewal (pod TTL 12 h < leaf
+24 h), controller restart reconciliation (adopt `pgw-place-` pods from `list_pods`). The routing end-to-end test uses
+`mask_scheme="plain"`; pks-v3 maskgen requests carry their own (client-key) operands and hold no per-provider
+state, but a switch with the pks-v3 factory running is not exercised by a test yet.
+
+## 2026-11-28: training-free partial parallel conversion (sensitivity map, mixed layer maps in the engine and lane; opt-in)
+
+Review: `research/reviews/parallel-conversion.md` (tables: `research/reviews/parallel_conversion_numbers.py`). Angle 1 of
+the parallel-block study: convert only the layers that tolerate it (MLP reads `n2(h)` instead of `n2(h + attn)`), no
+retraining; a pass costs `1 + 2S + P` fused trips (S sequential, P parallel layers, head folded).
+
+- **Measured** (Kaggle T4, kernel `bensliv/pgw-parconv-r2`, `benchmarks/parallel_conversion.py`, results
+  `benchmarks/results/parallel_conversion/kaggle_t4_r2/`; harness metrics of `depth_prune_heal.py`, permissive data,
+  nothing trained): converting the best 25 % of the layers costs +3.6-8.4 % FineWeb-Edu perplexity, chat top-1
+  agreement with the original 0.86-0.92, MMLU -0.005 at Qwen2.5-3B / Qwen3-4B, 0.000 at Qwen3-1.7B, -0.02 / -0.06 at
+  0.5B / 1.5B; trips 49 -> 43, 57 -> 50, 73 -> 64 (~12 % fewer). 50 %: agreement 0.74-0.81; 100 %: every model breaks
+  (ppl 10^3-10^6). Within selection KL <= 0.1: 6 / 7 / 7 / 13 / 12 layers (0.5B / 1.5B / Qwen3-1.7B / 3B / Qwen3-4B).
+- **Findings**: per-layer damage is nearly additive (sum of single-layer KLs predicts the combined KL within 10-20 % up
+  to a third of the layers), so greedy marginal search gains 0-3 % over the single-layer ranking; the MLP-output change
+  `rel_out` (one calibration pass, no eval) ranks layers at Spearman 0.61-0.94 (as good as measured on Qwen3 up to
+  L/4, worse on Qwen2.5 after 2-4 layers); layers 0-1 and the last are never convertible; Qwen3's tolerant layers are a
+  contiguous late block. Estimate for Qwen3-14B: 10-16 layers, 81 -> 65-71 trips, ~1.1-1.2x tok/s at RTT 20 ms.
+  Verdict: a small lever without healing; the map is the starting point for the healing angles.
+- **Engine** (`pgw.engine.fused_mixed`, opt-in): `MixedWeights` / `MixedFusedSchedule` / `enable_fused_mixed`, any
+  per-layer map; an all-`s` map is fused2 bit for bit, all-`p` the parallel prototype. The exact integer pipeline at 0.5B
+  matches the float conversion within 0.5 % ppl, 12 activation bits on every row, |Z| <= 47.3 bits (K56A12C53;
+  `fused2_quality.py` config `mix8=<map>`, `benchmarks/results/parallel_conversion/local_cpu/`).
+- **Protocol**: optional `ArchConfig.parallel_layers` in the pack manifest (fingerprinted; absent and fingerprint-
+  neutral when unset: existing packs unchanged), `pack_checkpoint(parallel_layers=...)`; a pack declaring a map runs
+  only under a schedule computing exactly that map (fail closed). Lane item table v4 (`mixed_items`, ticket
+  `fused2_items = 4`, the lane fingerprint binds the items). `round_trip_model.py --layer-map` / `--mixed`.
+- **Privacy / integrity unchanged** (fused2's masks and checks): tests cover masked == plain bit for bit for mixed maps
+  on Qwen2 / Llama / Qwen3 tiny packs, single-use masks (no payload row repeats), both Freivalds checks of every pair
+  trip, tamper on parallel and sequential trips, the lane v4 path.
+- **Tests**: `tests/engine/test_fused_mixed.py` (95), `tests/engine/test_fused_mixed_lane.py` (4),
+  `tests/modelpack/test_parallel_layers.py` (2), `tests/benchmarks/test_round_trip_model.py` (+2). Suites: tests/engine
+  1389 passed, 15 skipped (CUDA); tests/modelpack 131 passed, 1 skipped; tests/service -k "lane or multi or fused" 121
+  passed.
+- **Not done**: the native fused2 decode driver for mixed maps, SDK exposure / pins for a mixed pack, the shard-wise
+  packer's `parallel_layers`, the encrypted K56 factory on mixed keys. GPU used: ~3.3 T4-hours (one single-T4 session;
+  a first T4 x 2 push sat queued and was deleted unrun).
+## 2026-11-28: healing parallel-block conversions cheaply (LoRA / QLoRA distillation, partial maps; Kaggle T4)
+
+Review: `research/reviews/parallel-conversion.md`, section "Angle 3". Script `benchmarks/parallel_heal.py` (on the
+shared harness `depth_prune_heal.py`), Kaggle builder `benchmarks/kaggle/build_parallel.py`, tables
+`benchmarks/parallel_heal_report.py`, results `benchmarks/results/parallel_heal/`. Measured, one seed, research only:
+no engine, pack or protocol change.
+
+- **Partial conversion + a short LoRA heal works.** Rank-64 LoRA on all projections + trainable norm gains, distilled
+  from the original (full-vocabulary KL; UltraChat prompts answered by the model itself + FineWeb-Edu), 15-20 minutes
+  on one T4 (~0.5-0.8M tokens), merged into plain weights. Qwen2.5-1.5B-Instruct: 25 % parallel (50 trips from 57)
+  ppl +3.6 %, chat top-1 agreement 0.92, MMLU/ARC/HellaSwag unchanged; **50 % (43 trips) ppl +9.5 %, agreement 0.87,
+  MMLU -0.06, ARC/HellaSwag unchanged**; 75 % (36) +18 %, 0.82, MMLU -0.08. Qwen3-1.7B at 50 %: ppl +1.1 %,
+  agreement 0.85, MMLU -0.02. Untrained, the same 50 % map gives agreement 0.67.
+- **Full conversion (L + 1 trips) stays out of reach cheaply:** 45 minutes (1.4-1.9M tokens) leave ppl 1.4-1.7x,
+  agreement 0.70-0.72 and MMLU at chance (1.5B, Qwen3-1.7B, and 0.5B).
+- LoRA = full-weight distillation at equal time (0.5B), not faster on a T4 but small enough in memory for 1.5B-1.7B on
+  one T4 and 14B on one H100; QLoRA (NF4 base, simulated) merged into the original weights costs ~0.01 agreement;
+  the int8 pack simulation after merging costs <= 0.1 ppl (same as the original). Hidden-state matching, lr 1e-3 and a
+  3-stage progressive conversion did not help (progressive was much worse).
+- **Estimate (one-time, 50 % converted):** Qwen3-4B ~0.5-1 H100-hour (or one free Kaggle T4 x 2 session);
+  Qwen3-14B ~2-4 H100-hours (QLoRA, 10-20M tokens, 81 -> 61 trips). Full conversion of 14B: ~15-150 H100-hours with
+  unknown MMLU outcome.
+- GPU used: 9.8 Kaggle T4-hours (kernels `pgw-parheal-05b`, `pgw-parheal-2b`, `pgw-parheal-r3`). Not done: 3B/4B/14B
+  runs, healing the sibling's greedy map, keeping only layer 0 sequential (`L + 2` trips), rank sweep.

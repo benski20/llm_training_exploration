@@ -1,0 +1,46 @@
+[   0.2m] lane Qwen/Qwen2.5-0.5B-Instruct on cuda:0 (gpu 1): c50-lora64-m10;c50-full-m10;c25-lora64-m10;c75-lora64-m10;c50-lora64-lr1e-3-m10
+[   0.6m] teacher answers for 2500 train + 150 eval prompts
+[   0.9m]   teacher answers 64/150
+[   1.6m]   teacher answers 64/2500
+[   3.8m]   teacher answers 704/2500
+[   5.5m]   teacher answers 1344/2500
+[   7.2m]   teacher answers 1984/2500
+[   9.2m] train: 2613 x 1024 tokens (0.89M chat, 1.78M FineWeb-Edu)
+[   9.4m] sensitivity (MLP-input change) per layer: 0.832 0.656 0.374 0.357 0.356 0.293 0.278 0.305 0.433 0.331 0.434 0.330 0.405 0.284 0.353 0.291 0.146 0.238 0.164 0.151 0.237 0.310 0.114 0.301
+[   9.4m] order (least sensitive first): [22, 16, 19, 18, 20, 17, 6, 13, 15, 5, 23, 7, 21, 11, 9, 14, 4, 3, 2, 12, 8, 10, 1, 0] | by output change: [22, 18, 19, 16, 13, 21, 20, 17, 15, 9, 11, 14, 6, 12, 7, 10, 5, 3, 8, 4, 2, 23, 1, 0]
+[   9.5m] variant c50-lora64-m10 (Qwen/Qwen2.5-0.5B-Instruct): 12/24 layers parallel [5, 6, 7, 13, 15, 16, 17, 18, 19, 20, 22, 23] -> 37 trips
+[  10.0m]   c50-lora64-m10 no heal: ppl 46.662 top1 0.4621 kl 1.2668
+[  10.1m]   heal c50-lora64-m10 step 1 (0%) kl 1.1895 hs 0.0000 lr 6.00e-06 1190 tok/s
+[  15.5m]   heal c50-lora64-m10 step 51 (54%) kl 0.1552 hs 0.0000 lr 1.30e-04 1260 tok/s
+[  20.0m]   healed in 10.1 min, 0.76M tokens, kl 1.190 -> 0.146
+[  21.8m]   eval c50-lora64-m10 (healed, merged): ppl 16.135 chat top1 0.8298 kl 0.1436 mmlu 0.4475 arc_easy 0.6325 arc_challenge 0.3175 hellaswag 0.4975
+[  22.4m]   c50-lora64-m10 merged + int8: ppl 16.214 top1 0.8268 kl 0.1477
+[  22.4m] variant c50-full-m10 (Qwen/Qwen2.5-0.5B-Instruct): 12/24 layers parallel [5, 6, 7, 13, 15, 16, 17, 18, 19, 20, 22, 23] -> 37 trips
+[  22.8m]   c50-full-m10 no heal: ppl 46.655 top1 0.4620 kl 1.2671
+[  22.9m]   heal c50-full-m10 step 1 (0%) kl 1.1894 hs 0.0000 lr 1.00e-06 1275 tok/s
+[  28.3m]   heal c50-full-m10 step 51 (54%) kl 0.1740 hs 0.0000 lr 2.23e-05 1276 tok/s
+[  32.9m]   healed in 10.0 min, 0.77M tokens, kl 1.189 -> 0.159
+[  34.7m]   eval c50-full-m10 (healed, merged): ppl 16.237 chat top1 0.8250 kl 0.1582 mmlu 0.4425 arc_easy 0.6550 arc_challenge 0.3150 hellaswag 0.5025
+[  35.2m]   c50-full-m10 merged + int8: ppl 16.279 top1 0.8241 kl 0.1615
+[  35.2m] variant c25-lora64-m10 (Qwen/Qwen2.5-0.5B-Instruct): 6/24 layers parallel [16, 17, 18, 19, 20, 22] -> 43 trips
+[  35.7m]   c25-lora64-m10 no heal: ppl 16.407 top1 0.8288 kl 0.1497
+[  35.8m]   heal c25-lora64-m10 step 1 (0%) kl 0.1379 hs 0.0000 lr 6.00e-06 1281 tok/s
+[  41.2m]   heal c25-lora64-m10 step 51 (54%) kl 0.0540 hs 0.0000 lr 1.31e-04 1264 tok/s
+[  45.8m]   healed in 10.0 min, 0.76M tokens, kl 0.138 -> 0.049
+[  47.5m]   eval c25-lora64-m10 (healed, merged): ppl 14.906 chat top1 0.9098 kl 0.0430 mmlu 0.5050 arc_easy 0.6350 arc_challenge 0.3125 hellaswag 0.5250
+[  48.0m]   c25-lora64-m10 merged + int8: ppl 14.962 top1 0.9063 kl 0.0469
+[  48.1m] variant c75-lora64-m10 (Qwen/Qwen2.5-0.5B-Instruct): 18/24 layers parallel [3, 4, 5, 6, 7, 9, 11, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23] -> 31 trips
+[  48.6m]   c75-lora64-m10 no heal: ppl 94.969 top1 0.3032 kl 2.1932
+[  48.7m]   heal c75-lora64-m10 step 1 (0%) kl 1.9665 hs 0.0000 lr 6.00e-06 1239 tok/s
+[  54.1m]   heal c75-lora64-m10 step 51 (54%) kl 0.2707 hs 0.0000 lr 1.31e-04 1262 tok/s
+[  58.6m]   healed in 10.1 min, 0.76M tokens, kl 1.967 -> 0.258
+[  60.4m]   eval c75-lora64-m10 (healed, merged): ppl 17.986 chat top1 0.7698 kl 0.2680 mmlu 0.3900 arc_easy 0.5975 arc_challenge 0.3100 hellaswag 0.4625
+[  60.9m]   c75-lora64-m10 merged + int8: ppl 18.068 top1 0.7679 kl 0.2724
+[  60.9m] variant c50-lora64-lr1e-3-m10 (Qwen/Qwen2.5-0.5B-Instruct): 12/24 layers parallel [5, 6, 7, 13, 15, 16, 17, 18, 19, 20, 22, 23] -> 37 trips
+[  61.5m]   c50-lora64-lr1e-3-m10 no heal: ppl 46.662 top1 0.4621 kl 1.2668
+[  61.6m]   heal c50-lora64-lr1e-3-m10 step 1 (0%) kl 1.1895 hs 0.0000 lr 2.00e-05 1280 tok/s
+[  67.0m]   heal c50-lora64-lr1e-3-m10 step 51 (54%) kl 0.1657 hs 0.0000 lr 4.37e-04 1264 tok/s
+[  71.5m]   healed in 10.0 min, 0.76M tokens, kl 1.190 -> 0.151
+[  73.3m]   eval c50-lora64-lr1e-3-m10 (healed, merged): ppl 16.199 chat top1 0.8322 kl 0.1466 mmlu 0.4200 arc_easy 0.6400 arc_challenge 0.3100 hellaswag 0.5150
+[  73.8m]   c50-lora64-lr1e-3-m10 merged + int8: ppl 16.264 top1 0.8304 kl 0.1503
+[  73.8m] lane done

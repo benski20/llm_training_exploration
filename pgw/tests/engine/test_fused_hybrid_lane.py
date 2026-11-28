@@ -1,8 +1,8 @@
-"""Hybrid fused items on the service trip lane (item table v4; opt-in prototype): 1 + L + sequential layers trips.
+"""Hybrid fused items on the service trip lane (item table v5; opt-in prototype): 1 + L + sequential layers trips.
 
 A tiny 4-layer Qwen pack with layers 1 and 2 converted (closed-form surrogate tables) runs over a real
 ``LaneManager`` serving the hybrid weight set's item table: masked == plain bit for bit, exactly ``1 + L + 2`` lane
-calls per pass, the ticket's item-table version 4, no masked row sent twice, tampering caught.
+calls per pass, the ticket's item-table version 5, no masked row sent twice, tampering caught.
 """
 
 from __future__ import annotations
@@ -18,7 +18,7 @@ from pgw.engine import InMemoryPack
 from pgw.engine.fused2 import Fused2MaskedBackend, Fused2MaskSource, Fused2PlainBackend
 from pgw.engine.fused2_lane import LaneFused2Provider, items_of, single_multipliers
 from pgw.engine.fused_parallel import HybridWeights
-from pgw.service.fused2_lane import ITEMS_V4, Fused2LaneEntry, fused2_items
+from pgw.service.fused2_lane import ITEMS_V5, Fused2LaneEntry, fused2_items
 from tests.engine.test_fused2_lane import RING, _Lane, sock_dir  # noqa: F401  (fixture)
 from tests.engine.test_fused_hybrid import L4, _model, _surrogate
 from tests.engine.test_fused_parallel_lane import _gen
@@ -49,15 +49,15 @@ def entry(hw: HybridWeights) -> Fused2LaneEntry:
 
 def _provider(lane: _Lane, w: Any) -> LaneFused2Provider:
     t = lane.mgr.open_ticket(None, lane.entry.fingerprint)
-    assert t["fused2_items"] == ITEMS_V4
+    assert t["fused2_items"] == ITEMS_V5
     ch = fast.TripChannel.connect_service_uds(t["socket"], bytes.fromhex(t["ticket"]), 30.0, 8, 0)
     return LaneFused2Provider(ch, t["linears"], items_of(w), RING.k, max_rows=8, hmul=single_multipliers(w))
 
 
-def test_item_table_v4(hw: HybridWeights, entry: Fused2LaneEntry) -> None:
+def test_item_table_v5(hw: HybridWeights, entry: Fused2LaneEntry) -> None:
     items = fused2_items(hw)
     assert len(items) == hw.trips_per_pass() + 1  # + the head-fold pair item of the last trip's logit rows
-    assert entry.items_version == ITEMS_V4
+    assert entry.items_version == ITEMS_V5
     assert [it.name for it in items] == [a.key + ("+" + b.key if b is not None else "") for a, b in hw.trip_plan()]
 
 

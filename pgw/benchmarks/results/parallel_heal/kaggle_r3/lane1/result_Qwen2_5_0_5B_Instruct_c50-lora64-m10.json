@@ -1,0 +1,129 @@
+{
+ "variant": "c50-lora64-m10",
+ "spec": {
+  "name": "c50-lora64-m10",
+  "conv": 50,
+  "mode": "lora",
+  "r": 64,
+  "hs": 0.0,
+  "prog": 1,
+  "min": 10.0,
+  "lr": 0.0003,
+  "rank": "in"
+ },
+ "model": "Qwen/Qwen2.5-0.5B-Instruct",
+ "revision": "7ae557604adf67be50417f59c2c2f167def9a775",
+ "layers": 24,
+ "converted": [
+  5,
+  6,
+  7,
+  13,
+  15,
+  16,
+  17,
+  18,
+  19,
+  20,
+  22,
+  23
+ ],
+ "n_converted": 12,
+ "stops": 36,
+ "trips_fused": 37,
+ "before": {
+  "ppl_fineweb": 46.66175846461166,
+  "chat": {
+   "top1_agree": 0.46207376478775225,
+   "kl": 1.2668287147366235,
+   "answer_nll": 2.3412214252960375,
+   "tokens": 34488
+  }
+ },
+ "heal": {
+  "steps": 93,
+  "tokens": 761856,
+  "kl_first": 1.189549520611763,
+  "kl_last": 0.1464979632033242,
+  "hs_last": 0.0,
+  "minutes": 10.072605713208516,
+  "trainable_M": 35.236736,
+  "kl_curve": [
+   1.189549520611763,
+   0.9925323128700256,
+   0.4599427133798599,
+   0.40830589085817337,
+   0.29155779629945755,
+   0.2808227688074112,
+   0.24598128348588943,
+   0.22165607288479805,
+   0.2142164632678032,
+   0.21983390301465988,
+   0.20338552817702293,
+   0.19014731422066689,
+   0.1817498542368412,
+   0.19608241319656372,
+   0.19035276025533676,
+   0.17094559594988823,
+   0.15317615121603012,
+   0.17122331634163857,
+   0.15844648703932762,
+   0.16318541020154953,
+   0.1449512168765068,
+   0.15042994916439056,
+   0.15612245351076126,
+   0.16331066191196442,
+   0.14463241770863533,
+   0.15517671406269073,
+   0.16534193232655525,
+   0.1420767605304718,
+   0.1514783762395382,
+   0.14502063766121864,
+   0.15201909095048904,
+   0.14570153877139091,
+   0.14834671095013618,
+   0.1415872946381569,
+   0.14884871244430542,
+   0.15626651793718338,
+   0.1432422325015068,
+   0.15095990151166916,
+   0.14223757572472095,
+   0.1425473354756832,
+   0.15267648920416832,
+   0.13471275568008423,
+   0.13475541770458221,
+   0.22815449349582195,
+   0.1468115821480751,
+   0.13730772584676743,
+   0.1374497376382351
+  ]
+ },
+ "after": {
+  "ppl_fineweb": 16.13494175929246,
+  "chat": {
+   "top1_agree": 0.8298248666202738,
+   "kl": 0.14364662134946016,
+   "answer_nll": 0.8947054359122568,
+   "tokens": 34488
+  },
+  "mmlu": 0.4475,
+  "arc_easy": 0.6325,
+  "arc_challenge": 0.3175,
+  "hellaswag": 0.4975,
+  "samples": [
+   "Verse 1:\nI once was a little girl who had no clue what I wanted to do,\nBut one day, I decided to chase my dreams.\nAnd with every step forward, I found myself stronger than ever before.\n\nChase after my dreams, like a river,\nThrough mountains and valleys, I went.\nWith each step forward, I felt more alive,\nAnd I knew that I could conquer anything.\n\nChase after my dreams, like a rainbow,\nThrough rainbows and",
+   "Customer: Hi there! I'm really excited to check out your store. How can I get in touch with you?\n\nStore Manager: Hello! Thank you for stopping by our store. What would you like to know about us today?",
+   "Once upon a time, there was a young girl named Lily who lived in a small village nestled in the heart of the mountains. She had always been fascinated by her family's history and wanted to learn more about it. One day, while wandering through the forest, she stumbled upon an old wooden chest that lay hidden beneath a large boulder.\n\nAs she opened the chest, she was immediately struck by its size and the way it seemed to be filled with stories and memories. The"
+  ]
+ },
+ "after_int8": {
+  "ppl_fineweb": 16.21401891828161,
+  "chat": {
+   "top1_agree": 0.8267513337972628,
+   "kl": 0.14774641875420444,
+   "answer_nll": 0.9048393190225076,
+   "tokens": 34488
+  }
+ },
+ "eval_minutes": 2.3154476483662925
+}

@@ -1,0 +1,49 @@
+{
+ "variant": "c0",
+ "spec": {
+  "name": "c0",
+  "conv": 0,
+  "mode": "lora",
+  "r": 64,
+  "hs": 0.0,
+  "prog": 1,
+  "min": 20.0,
+  "lr": 0.0003,
+  "rank": "in"
+ },
+ "model": "Qwen/Qwen2.5-1.5B-Instruct",
+ "revision": "989aa7980e4cf806f80c7fef2b1adb7bc71aa306",
+ "layers": 28,
+ "converted": [],
+ "n_converted": 0,
+ "stops": 56,
+ "trips_fused": 57,
+ "after": {
+  "ppl_fineweb": 10.412337318748278,
+  "chat": {
+   "top1_agree": 1.0,
+   "kl": 0.0,
+   "answer_nll": 0.6390811002637523,
+   "tokens": 33643
+  },
+  "mmlu": 0.5975,
+  "arc_easy": 0.7975,
+  "arc_challenge": 0.4425,
+  "hellaswag": 0.6975,
+  "samples": [
+   "Verse 1:\nI was lost, I was alone,\nIn this world of chaos and pain.\nBut I didn't give up, I refused to fall,\nWith every step forward, I found my way.\n\nChorus:\nResilience is what I needed,\nDetermination kept me strong.\nStrength came from within, it's true,\nOvercoming obstacles, I'm not afraid.\n\nVerse 2:\nThe road ahead was tough, but I knew I had to keep going,\n",
+   "Customer: Hi there! I'm calling to inquire about your store's return policy.\n\nStore Manager: Hello! Thank you for reaching out. Our return policy is pretty straightforward. If you're not satisfied with an item within 30 days of purchase, we'll gladly accept it for exchange or refund.\n\nCustomer: That sounds good. What if I want to return something after the 30-day period?\n\nStore Manager: We do have a grace period of up to 6",
+   "Once upon a time, there was a young woman named Lily who lived in a small town with her parents and younger brother. She had always been fascinated by the stories her grandmother used to tell about their ancestors, but she never knew much about them beyond what she could learn from her mother.\n\nOne day, while rummaging through an old trunk in the attic, Lily stumbled upon a dusty box that had belonged to her great-grandmother. Inside were several pieces of jewelry, including"
+  ]
+ },
+ "after_int8": {
+  "ppl_fineweb": 10.432636523196994,
+  "chat": {
+   "top1_agree": 0.9773801385132123,
+   "kl": 0.0023028909713213672,
+   "answer_nll": 0.643551389731249,
+   "tokens": 33643
+  }
+ },
+ "eval_minutes": 3.587176513671875
+}
