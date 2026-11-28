@@ -338,6 +338,10 @@ class HybridWeights:
         self.kinds = ["par" if i in par else "seq" for i in range(nl)]
         tabs = dict(surrogate.layers) if surrogate is not None else {}
         self.stale = [bool(i in tabs and tabs[i].stale) for i in range(nl)]
+        #: ``"stale"`` (form T, pass-independent: a second KV cache) or ``"exact"`` (form S: earlier passes' k, v
+        #: from the real KV cache; the stale rows written there are overwritten by the layer's exact attention later
+        #: in the same pass).
+        self.stale_past = str(getattr(surrogate, "stale_past", "stale")) if surrogate is not None else "stale"
         if any(self.stale[i] and (i == 0 or self.kinds[i] != "par") for i in range(nl)):
             raise ConfigError("hybrid weights: a stale-attention layer must be a converted layer >= 1")
         self.surrogate = surrogate
@@ -589,11 +593,12 @@ class HybridFusedSchedule(Fused2Schedule):
         nxt_stale = layer + 1 < w.num_layers and w.stale[layer + 1]
         if nxt_stale:  # the next layer's attention on this layer's input, against the stale KV cache
             sa, sb = blk["sqkv"]  # type: ignore[misc]
-            view = _StaleView(st, _stale_caches(model, st))
+            view = _StaleView(st, list(st.caches) if w.stale_past == "exact" else _stale_caches(model, st))
             stale_out = [x.to(torch.float32) for x in model._fused2_attention(layer + 1, view,
                                                                              [z[:, sa:sb] for z in zs])]
-            for c, z in zip(view.caches, zs, strict=True):
-                c._hi = max(c._hi, c._len + int(z.shape[0]))
+            if w.stale_past != "exact":
+                for c, z in zip(view.caches, zs, strict=True):
+                    c._hi = max(c._hi, c._len + int(z.shape[0]))
         inter = model.split_gate_up[0]
         if kind == "par":
             ga, gb = blk["gu"]  # type: ignore[misc]

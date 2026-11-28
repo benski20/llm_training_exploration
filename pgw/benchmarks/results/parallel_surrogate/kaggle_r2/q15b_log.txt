@@ -1,0 +1,92 @@
+[   0.2m] model Qwen/Qwen2.5-1.5B-Instruct @ 989aa7980e4cf806f80c7fef2b1adb7bc71aa306 student cuda:0 teacher cuda:0
+[   1.3m]   teacher answers 64/150
+[   2.4m]   teacher answers 64/200
+[   3.2m] calibration: 48 FineWeb-Edu + 48 chat sequences x 1024 tokens; ppl eval 107 docs; chat eval 150
+[   3.3m] lockstep plumbing check: max rel logit err 1.31e-02
+[   3.5m]   score layer 0: err_zero 1.307e+00 err_G 1.704e-01 G alpha 1e-04 val err 0.187 (prior 1.814)
+[   3.6m]   score layer 1: err_zero 2.819e+00 err_G 2.770e-02 G alpha 1e-06 val err 0.006 (prior 0.219)
+[   3.8m]   score layer 2: err_zero 6.002e-02 err_G 2.392e-02 G alpha 1e-06 val err 0.006 (prior 0.015)
+[   4.0m]   score layer 3: err_zero 5.834e-02 err_G 2.214e-02 G alpha 1e-06 val err 0.007 (prior 0.017)
+[   4.2m]   score layer 4: err_zero 4.052e-02 err_G 2.070e-02 G alpha 1e-04 val err 0.009 (prior 0.017)
+[   4.4m]   score layer 5: err_zero 4.198e-02 err_G 1.818e-02 G alpha 1e-06 val err 0.007 (prior 0.017)
+[   4.5m]   score layer 6: err_zero 2.987e-02 err_G 1.134e-02 G alpha 1e-04 val err 0.016 (prior 0.041)
+[   4.7m]   score layer 7: err_zero 4.311e-02 err_G 1.576e-02 G alpha 1e-04 val err 0.028 (prior 0.068)
+[   4.9m]   score layer 8: err_zero 4.216e-02 err_G 1.721e-02 G alpha 1e-02 val err 0.026 (prior 0.064)
+[   5.1m]   score layer 9: err_zero 3.192e-02 err_G 1.443e-02 G alpha 1e-02 val err 0.031 (prior 0.062)
+[   5.2m]   score layer 10: err_zero 4.110e-02 err_G 1.708e-02 G alpha 1e-02 val err 0.041 (prior 0.087)
+[   5.4m]   score layer 11: err_zero 4.380e-02 err_G 1.707e-02 G alpha 1e-02 val err 0.039 (prior 0.087)
+[   5.6m]   score layer 12: err_zero 2.585e-02 err_G 9.242e-03 G alpha 1e-02 val err 0.025 (prior 0.057)
+[   5.8m]   score layer 13: err_zero 4.534e-02 err_G 1.317e-02 G alpha 1e-02 val err 0.045 (prior 0.121)
+[   5.9m]   score layer 14: err_zero 1.761e-02 err_G 6.664e-03 G alpha 1e-02 val err 0.024 (prior 0.057)
+[   6.1m]   score layer 15: err_zero 2.690e-02 err_G 9.475e-03 G alpha 1e-02 val err 0.042 (prior 0.095)
+[   6.3m]   score layer 16: err_zero 2.332e-02 err_G 7.252e-03 G alpha 1e-02 val err 0.028 (prior 0.061)
+[   6.5m]   score layer 17: err_zero 1.611e-02 err_G 5.482e-03 G alpha 1e-02 val err 0.018 (prior 0.045)
+[   6.6m]   score layer 18: err_zero 2.201e-02 err_G 6.839e-03 G alpha 1e-02 val err 0.022 (prior 0.058)
+[   6.8m]   score layer 19: err_zero 2.155e-02 err_G 8.345e-03 G alpha 1e-02 val err 0.017 (prior 0.040)
+[   7.0m]   score layer 20: err_zero 2.418e-02 err_G 1.086e-02 G alpha 1e-01 val err 0.033 (prior 0.056)
+[   7.2m]   score layer 21: err_zero 3.601e-02 err_G 5.944e-03 G alpha 1e-02 val err 0.015 (prior 0.099)
+[   7.3m]   score layer 22: err_zero 7.346e-03 err_G 3.825e-03 G alpha 1e-01 val err 0.008 (prior 0.014)
+[   7.5m]   score layer 23: err_zero 1.538e-02 err_G 2.104e-03 G alpha 1e-02 val err 0.006 (prior 0.041)
+[   7.7m]   score layer 24: err_zero 7.476e-03 err_G 1.508e-03 G alpha 1e-02 val err 0.006 (prior 0.026)
+[   7.9m]   score layer 25: err_zero 7.596e-03 err_G 1.478e-03 G alpha 1e-02 val err 0.006 (prior 0.025)
+[   8.1m]   score layer 26: err_zero 8.394e-03 err_G 1.481e-03 G alpha 1e-04 val err 0.006 (prior 0.029)
+[   8.2m]   score layer 27: err_zero 1.263e-01 err_G 3.307e-03 G alpha 1e-06 val err 0.004 (prior 0.065)
+[   8.2m] layer order zero [22, 24, 25, 26, 23, 17, 14, 19, 18, 16, 20, 12, 15, 6, 9, 21, 4, 10, 5, 8, 7, 11, 13, 3, 2, 27, 0, 1]; fitted [25, 26, 24, 23, 27, 22, 17, 21, 14, 18, 16, 19, 12, 15, 20, 6, 13, 9, 7, 11, 10, 8, 5, 4, 3, 2, 1, 0]
+[  10.8m]   eval original: ppl 9.793 chat top1 1.0000 kl 0.0000 mmlu 0.5883 hellaswag 0.6550
+[  11.1m]   fit layer 0 SD: D a=1e+01 val 0.000/0.000; student drift |hS - hT|^2/|hT|^2 1.020e-07
+[  11.4m]   fit layer 1 SD: D a=1e-02 val 0.018/0.168; student drift |hS - hT|^2/|hT|^2 6.382e-02
+[  11.6m]   fit layer 2 SD: D a=1e-02 val 0.034/0.068; student drift |hS - hT|^2/|hT|^2 1.007e+00
+[  11.9m]   fit layer 3 SD: D a=1e-02 val 0.846/2.236; student drift |hS - hT|^2/|hT|^2 5.218e-01
+[  12.1m]   fit layer 4 SD: D a=1e-01 val 0.788/0.862; student drift |hS - hT|^2/|hT|^2 4.745e-01
+[  12.4m]   fit layer 5 SD: D a=1e-01 val 0.777/0.876; student drift |hS - hT|^2/|hT|^2 4.931e-01
+[  12.6m]   fit layer 6 SD: D a=1e-01 val 0.774/0.865; student drift |hS - hT|^2/|hT|^2 4.315e-01
+[  12.9m]   fit layer 7 SD: D a=1e-01 val 0.829/0.884; student drift |hS - hT|^2/|hT|^2 3.540e-01
+[  13.1m]   fit layer 8 SD: D a=1e-01 val 0.844/0.871; student drift |hS - hT|^2/|hT|^2 3.237e-01
+[  13.4m]   fit layer 9 SD: D a=1e-01 val 0.849/0.884; student drift |hS - hT|^2/|hT|^2 2.830e-01
+[  13.6m]   fit layer 10 SD: D a=1e-01 val 0.861/0.905; student drift |hS - hT|^2/|hT|^2 2.701e-01
+[  13.9m]   fit layer 11 SD: D a=1e-01 val 0.858/0.895; student drift |hS - hT|^2/|hT|^2 2.447e-01
+[  14.1m]   fit layer 12 SD: D a=1e-01 val 0.866/0.890; student drift |hS - hT|^2/|hT|^2 2.301e-01
+[  14.4m]   fit layer 13 SD: D a=1e+00 val 0.881/0.900; student drift |hS - hT|^2/|hT|^2 1.993e-01
+[  14.6m]   fit layer 14 SD: D a=1e-01 val 0.875/0.898; student drift |hS - hT|^2/|hT|^2 1.978e-01
+[  14.9m]   fit layer 15 SD: D a=1e-01 val 0.879/0.905; student drift |hS - hT|^2/|hT|^2 1.759e-01
+[  15.1m]   fit layer 16 SD: D a=1e+00 val 0.865/0.884; student drift |hS - hT|^2/|hT|^2 1.694e-01
+[  15.4m]   fit layer 17 SD: D a=1e-01 val 0.823/0.833; student drift |hS - hT|^2/|hT|^2 1.573e-01
+[  15.7m]   fit layer 18 SD: D a=1e+00 val 0.792/0.808; student drift |hS - hT|^2/|hT|^2 1.355e-01
+[  15.9m]   fit layer 19 SD: D a=1e+00 val 0.690/0.702; student drift |hS - hT|^2/|hT|^2 1.133e-01
+[  16.2m]   fit layer 20 SD: D a=1e+00 val 0.714/0.727; student drift |hS - hT|^2/|hT|^2 9.780e-02
+[  16.4m]   fit layer 21 SD: D a=1e+00 val 0.611/0.615; student drift |hS - hT|^2/|hT|^2 7.178e-02
+[  16.7m]   fit layer 22 SD: D a=1e+00 val 0.574/0.580; student drift |hS - hT|^2/|hT|^2 5.088e-02
+[  16.9m]   fit layer 23 SD: D a=1e+00 val 0.586/0.591; student drift |hS - hT|^2/|hT|^2 3.791e-02
+[  17.2m]   fit layer 24 SD: D a=1e+00 val 0.577/0.603; student drift |hS - hT|^2/|hT|^2 2.784e-02
+[  17.4m]   fit layer 25 SD: D a=1e+01 val 0.609/0.612; student drift |hS - hT|^2/|hT|^2 2.396e-02
+[  17.7m]   fit layer 26 SD: D a=1e-02 val 0.031/0.033; student drift |hS - hT|^2/|hT|^2 1.156e-02
+[  17.9m]   fit layer 27 SD: D a=1e-01 val 0.129/0.131; student drift |hS - hT|^2/|hT|^2 2.125e-02
+[  17.9m]   installed model vs lockstep arithmetic: max rel logit err 2.60e-02
+[  21.7m]   eval SD@100 (28/28 converted, 29 trips): ppl 13.035 chat top1 0.8192 kl 0.2148 mmlu 0.3850 hellaswag 0.5850
+[  22.2m]   fit layer 0 GD: G a=1e-04 val 0.187/1.814 D a=1e+00 val 0.317/0.344; student drift |hS - hT|^2/|hT|^2 1.529e-01
+[  22.6m]   fit layer 1 GD: G a=1e-05 val 0.004/0.200 D a=1e+00 val 0.807/0.997; student drift |hS - hT|^2/|hT|^2 3.104e+00
+[  23.0m]   fit layer 2 GD: G a=1e-02 val 0.001/0.004 D a=1e-03 val 0.977/34.399; student drift |hS - hT|^2/|hT|^2 4.518e+00
+[  23.4m]   fit layer 3 GD: G a=1e-02 val 0.001/0.011 D a=1e-02 val 0.978/1.209; student drift |hS - hT|^2/|hT|^2 3.780e+00
+[  23.8m]   fit layer 4 GD: G a=1e-02 val 0.002/0.008 D a=1e-01 val 0.976/1.048; student drift |hS - hT|^2/|hT|^2 3.853e+00
+[  24.1m]   fit layer 5 GD: G a=1e-01 val 0.005/0.025 D a=1e-01 val 0.964/1.058; student drift |hS - hT|^2/|hT|^2 4.872e+00
+[  24.5m]   fit layer 6 GD: G a=1e-02 val 0.022/0.067 D a=1e+00 val 0.973/1.000; student drift |hS - hT|^2/|hT|^2 4.045e+00
+[  24.9m]   fit layer 7 GD: G a=1e-02 val 0.018/0.041 D a=1e+00 val 0.983/0.999; student drift |hS - hT|^2/|hT|^2 3.900e+00
+[  25.3m]   fit layer 8 GD: G a=1e-01 val 0.008/0.029 D a=1e+00 val 0.984/1.000; student drift |hS - hT|^2/|hT|^2 3.968e+00
+[  25.7m]   fit layer 9 GD: G a=1e-02 val 0.009/0.050 D a=1e+00 val 0.986/1.000; student drift |hS - hT|^2/|hT|^2 3.733e+00
+[  26.1m]   fit layer 10 GD: G a=1e-01 val 0.009/0.054 D a=1e+00 val 0.984/0.999; student drift |hS - hT|^2/|hT|^2 3.859e+00
+[  26.5m]   fit layer 11 GD: G a=1e-02 val 0.017/0.077 D a=1e+00 val 0.983/0.999; student drift |hS - hT|^2/|hT|^2 3.701e+00
+[  26.9m]   fit layer 12 GD: G a=1e-02 val 0.007/0.034 D a=1e+00 val 0.983/0.999; student drift |hS - hT|^2/|hT|^2 3.588e+00
+[  27.3m]   fit layer 13 GD: G a=1e-02 val 0.025/0.075 D a=1e+00 val 0.987/1.000; student drift |hS - hT|^2/|hT|^2 3.443e+00
+[  27.7m]   fit layer 14 GD: G a=1e-02 val 0.013/0.037 D a=1e+00 val 0.988/1.000; student drift |hS - hT|^2/|hT|^2 3.383e+00
+[  28.1m]   fit layer 15 GD: G a=1e-02 val 0.019/0.093 D a=1e+00 val 0.989/1.000; student drift |hS - hT|^2/|hT|^2 3.216e+00
+[  28.5m]   fit layer 16 GD: G a=1e-02 val 0.011/0.041 D a=1e+00 val 0.990/0.998; student drift |hS - hT|^2/|hT|^2 3.076e+00
+[  28.9m]   fit layer 17 GD: G a=1e-02 val 0.009/0.032 D a=1e+00 val 0.991/0.998; student drift |hS - hT|^2/|hT|^2 2.968e+00
+[  29.3m]   fit layer 18 GD: G a=1e-02 val 0.012/0.033 D a=1e+00 val 0.988/0.998; student drift |hS - hT|^2/|hT|^2 2.510e+00
+[  29.7m]   fit layer 19 GD: G a=1e-02 val 0.008/0.025 D a=1e+00 val 0.988/0.996; student drift |hS - hT|^2/|hT|^2 1.960e+00
+[  30.1m]   fit layer 20 GD: G a=1e-02 val 0.012/0.038 D a=1e-01 val 0.989/0.997; student drift |hS - hT|^2/|hT|^2 1.692e+00
+[  30.5m]   fit layer 21 GD: G a=1e-01 val 0.006/0.097 D a=1e-01 val 0.976/0.993; student drift |hS - hT|^2/|hT|^2 1.197e+00
+[  30.9m]   fit layer 22 GD: G a=1e-02 val 0.003/0.006 D a=1e-01 val 0.973/0.991; student drift |hS - hT|^2/|hT|^2 8.588e-01
+[  31.3m]   fit layer 23 GD: G a=1e-02 val 0.002/0.047 D a=1e-01 val 0.971/0.990; student drift |hS - hT|^2/|hT|^2 6.217e-01
+[  31.7m]   fit layer 24 GD: G a=1e-02 val 0.003/0.025 D a=1e+01 val 0.984/0.991; student drift |hS - hT|^2/|hT|^2 4.890e-01
+[  32.1m]   fit layer 25 GD: G a=1e-03 val 0.005/0.026 D a=1e-02 val 0.971/0.991; student drift |hS - hT|^2/|hT|^2 3.484e-01
+[  32.5m]   fit layer 26 GD: G a=1e-02 val 0.003/0.026 D a=1e-03 val 0.393/3.407; student drift |hS - hT|^2/|hT|^2 1.333e-01

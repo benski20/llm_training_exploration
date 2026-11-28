@@ -16,7 +16,11 @@ On disk: ``<dir>/surrogate.json`` (the manifest) and ``<dir>/surrogate.safetenso
 * ``format``: ``"pgw-parallel-surrogate-v1"``;
 * ``base_fingerprint``: the pack this was fit on (checked against the pack at load, fail closed);
 * ``num_layers``, ``parallel``: the converted layers (sorted, unique, in range); ``stale``: the converted
-  layers of form ``T`` (stale attention);
+  layers of form ``T`` (stale attention); ``stale_past``: ``"stale"`` (form ``T``: earlier positions' k, v of
+  the stale attention from ``h_(l-1)`` too; pass-independent) or ``"exact"`` (form ``S``: earlier *passes'* k, v
+  exact from the real KV cache, earlier rows of the same pass stale; a one-row decode pass is exactly ``S``; the
+  logits then depend on how tokens are split into passes, so the client must fix that split, e.g. prompt in one
+  pass and one generated token per pass);
 * ``form``: the fit (``"G"``, ``"GD"``, ...; informational), ``calibration``: free-form provenance;
 * ``tensors``: ``{name: {"shape": [...], "sha256": hex}}`` over the float32 bytes (checked at load);
 * ``fingerprint``: SHA-256 over the canonical manifest without it (enters the weight set's fingerprint, so a lane
@@ -62,12 +66,15 @@ class ParallelSurrogate:
     form: str = ""
     base_fingerprint: str = ""
     calibration: dict[str, Any] = field(default_factory=dict)
+    stale_past: str = "stale"
 
     def __post_init__(self) -> None:
         p = sorted({int(i) for i in self.parallel})
         if p != sorted(int(i) for i in self.parallel) or any(i < 0 or i >= self.num_layers for i in p):
             raise ConfigError("parallel surrogate: converted layers must be unique and in range")
         self.parallel = p
+        if self.stale_past not in ("stale", "exact"):
+            raise ConfigError("parallel surrogate: stale_past must be 'stale' or 'exact'")
         for i, ls in self.layers.items():
             if not 0 <= int(i) < self.num_layers:
                 raise ConfigError("parallel surrogate: tables for a layer out of range")
@@ -91,7 +98,7 @@ class ParallelSurrogate:
                 for k, v in self.tensors().items()}
         m = {"format": FORMAT, "base_fingerprint": self.base_fingerprint, "num_layers": int(self.num_layers),
              "parallel": list(self.parallel), "stale": sorted(int(i) for i, ls in self.layers.items() if ls.stale),
-             "form": self.form, "calibration": self.calibration, "tensors": tens}
+             "stale_past": self.stale_past, "form": self.form, "calibration": self.calibration, "tensors": tens}
         m["fingerprint"] = hashlib.sha256(json.dumps(m, sort_keys=True).encode()).hexdigest()
         return m
 
@@ -150,15 +157,16 @@ def load_surrogate(path: str | Path, *, base_fingerprint: str | None = None) -> 
     for i in m.get("stale", []):
         layers.setdefault(int(i), LayerSurrogate()).stale = True
     s = ParallelSurrogate(int(m["num_layers"]), list(m["parallel"]), layers, str(m.get("form", "")),
-                          str(m.get("base_fingerprint", "")), dict(m.get("calibration", {})))
+                          str(m.get("base_fingerprint", "")), dict(m.get("calibration", {})),
+                          str(m.get("stale_past", "stale")))
     if s.fingerprint != m["fingerprint"]:
         raise ConfigError("parallel surrogate: tensors do not reproduce the manifest fingerprint")
     return s
 
 
 def from_tables(num_layers: int, parallel: Sequence[int], tables: Mapping[int, Mapping[str, Any]], *,
-                form: str = "", base_fingerprint: str = "", calibration: Mapping[str, Any] | None = None
-                ) -> ParallelSurrogate:
+                form: str = "", base_fingerprint: str = "", calibration: Mapping[str, Any] | None = None,
+                stale_past: str = "stale") -> ParallelSurrogate:
     """Build from ``{layer: {"G": (2I, d + 1) [h/rms; 1] weights or None, "down": (d, I) or None, "stale": bool}}``
     (the research script's tensors): the last column of ``G`` is the bias."""
     layers = {}
@@ -167,4 +175,5 @@ def from_tables(num_layers: int, parallel: Sequence[int], tables: Mapping[int, M
         layers[int(i)] = LayerSurrogate(None if G is None else G[:, :-1].float(),
                                         None if G is None else G[:, -1].float(),
                                         None if t.get("down") is None else t["down"].float(), bool(t.get("stale")))
-    return ParallelSurrogate(int(num_layers), list(parallel), layers, form, base_fingerprint, dict(calibration or {}))
+    return ParallelSurrogate(int(num_layers), list(parallel), layers, form, base_fingerprint, dict(calibration or {}),
+                             stale_past)

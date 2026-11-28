@@ -375,3 +375,31 @@ def test_without_surrogate_equals_mixed_schedule(pack4: InMemoryPack, plan: list
     enable_fused_mixed(b, MixedWeights(pack4, mp, head=True), RING, head_fold=True)
     for x, y in zip(_run(a), _run(b), strict=True):
         assert torch.equal(x, y)
+
+
+def _exact_past(pack: InMemoryPack, stale_past: str) -> HybridWeights:
+    plan, stale, sd = STALE
+    s = _surrogate(pack, plan, stale=stale, seq_down=sd)
+    s.stale_past = stale_past
+    return HybridWeights(pack, surrogate=s, head=True)
+
+
+def test_exact_past_stale_attention(pack4: InMemoryPack) -> None:
+    """Form S (``stale_past="exact"``): earlier passes' k, v from the real KV cache. Masked == plain; a single prompt
+    pass equals form T bit for bit (every earlier row is in the pass); a later decode row differs from T (it reads the
+    exact cache); the logits depend on the pass split (the client must fix it)."""
+    we, wt = _exact_past(pack4, "exact"), _exact_past(pack4, "stale")
+    assert we.fingerprint != wt.fingerprint
+    ref = _run(_model(pack4, Fused2PlainBackend(RING), we, True))
+    be = Fused2MaskedBackend(RING, Fused2Provider(we, RING.k), Fused2MaskSource(we, RING))  # type: ignore[arg-type]
+    for a, b in zip(ref, _run(_model(pack4, be, we, True)), strict=True):
+        assert torch.equal(a, b)
+    me, mt = _model(pack4, Fused2PlainBackend(RING), we, True), _model(pack4, Fused2PlainBackend(RING), wt, True)
+    ids = torch.tensor([5, 9, 2, 7, 1])
+    ce, ct = me.new_cache(16), mt.new_cache(16)
+    assert torch.equal(me.forward(ids, ce, all_logits=True), mt.forward(ids, ct, all_logits=True))
+    assert not torch.equal(me.forward(torch.tensor([4]), ce), mt.forward(torch.tensor([4]), ct))
+    whole = me.forward(ids, me.new_cache(16), all_logits=True)
+    c = me.new_cache(16)
+    split = torch.cat([me.forward(ids[:2], c, all_logits=True), me.forward(ids[2:], c, all_logits=True)])
+    assert not torch.equal(whole, split)
