@@ -15,7 +15,7 @@ import dataclasses
 import os
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, cast
 
 import torch
 
@@ -144,7 +144,7 @@ def _fold(key: str, w: torch.Tensor, d: torch.Tensor, bias: torch.Tensor | None,
     if gcols is None or not len(gcols):
         w8, sw = quantize_weight_rows(wf)
         return _make_linear(key, w8, sw, bias)
-    gcols = torch.as_tensor(gcols, dtype=torch.int64).unique(sorted=True)
+    gcols = torch.as_tensor(gcols, dtype=torch.int64).unique(sorted=True)  # type: ignore[no-untyped-call]
     main = wf.clone()
     main[:, gcols] = 0.0
     w8, sw = quantize_weight_rows(main)
@@ -172,7 +172,7 @@ class _LazyFloat(Mapping[str, torch.Tensor]):
     def __getitem__(self, key: str) -> torch.Tensor:
         if key not in self._keys:
             raise KeyError(key)
-        return self._load(key)
+        return cast(torch.Tensor, self._load(key))
 
     def __iter__(self) -> Any:
         return iter(self._keys)
@@ -202,7 +202,7 @@ def hf_float_linears(state_dict: Mapping[str, torch.Tensor] | Any, arch: Any) ->
 
         def get(name: str) -> torch.Tensor:
             with safe_open(where[name], framework="pt") as f:
-                return f.get_tensor(name)
+                return cast(torch.Tensor, f.get_tensor(name))
     else:
         def get(name: str) -> torch.Tensor:
             return state_dict[name]
@@ -276,7 +276,7 @@ class Fused2Weights:
             if float_linears is not None:
                 return float_linears[f"{layer}.{kind.value}"]
             lw = lin(layer, kind)
-            return lw.w8.to(torch.float64) * lw.scale.to(torch.float64)[:, None]
+            return cast(torch.Tensor, lw.w8.to(torch.float64) * lw.scale.to(torch.float64)[:, None])
 
         for i in range(self.num_layers):
             lo, ld = lin(i, LinearKind.O), lin(i, LinearKind.DOWN)
@@ -380,11 +380,11 @@ class Fused2Weights:
 
     def gateway_cost(self) -> dict[str, int]:
         """Gateway side of the split fold: columns, public weight bytes it holds, integer MACs per token."""
-        lins = [lin for lin in self.qkv + self.gu if lin.gw is not None]
+        gws = [(lin.gw, lin.gbits) for lin in self.qkv + self.gu if lin.gw is not None]
         return {
-            "columns": sum(int(lin.gw.shape[1]) for lin in lins),  # type: ignore[union-attr]
-            "weight_bytes": sum(int(lin.gw.numel()) * ((lin.gbits + 7) // 8) for lin in lins),  # type: ignore[union-attr]
-            "macs_per_token": sum(int(lin.gw.numel()) for lin in lins),  # type: ignore[union-attr]
+            "columns": sum(int(gw.shape[1]) for gw, _ in gws),
+            "weight_bytes": sum(int(gw.numel()) * ((gbits + 7) // 8) for gw, gbits in gws),
+            "macs_per_token": sum(int(gw.numel()) for gw, _ in gws),
         }
 
 

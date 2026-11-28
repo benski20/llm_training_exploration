@@ -209,7 +209,8 @@ def verify_chain(chain_pem: bytes, root_pem: bytes, host: str, *, at: float | No
         cryptography.x509.verification.VerificationError: it does not.
     """
     from cryptography import x509
-    from cryptography.x509.verification import DNSName, IPAddress, PolicyBuilder, Store
+    from cryptography.x509 import DNSName, IPAddress
+    from cryptography.x509.verification import PolicyBuilder, Store
 
     certs = x509.load_pem_x509_certificates(chain_pem)
     root = x509.load_pem_x509_certificate(root_pem)

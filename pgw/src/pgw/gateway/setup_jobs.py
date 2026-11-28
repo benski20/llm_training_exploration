@@ -213,7 +213,7 @@ class PackBuildJob(_Job):
                             "checkpoint", self.out_dir, str(fp)[:12], str(self.model["fingerprint"])[:12])
             shutil.rmtree(self.out_dir, ignore_errors=True)
             return False
-        log.info("reusing the prepared pack in %s (full verification: fingerprint %s)", self.out_dir, fp[:12])
+        log.info("reusing the prepared pack in %s (full verification: fingerprint %s)", self.out_dir, str(fp)[:12])
         self.update(phase="done", message="Model ready", finished_at=time.time(), fingerprint=fp)
         return True
 

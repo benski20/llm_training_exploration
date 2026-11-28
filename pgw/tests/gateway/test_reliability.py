@@ -236,6 +236,46 @@ def test_cli_passes_graceful_shutdown_timeout(monkeypatch: pytest.MonkeyPatch, t
     assert seen[0].timeout_graceful_shutdown == 25 and seen[1].port == 9091
 
 
+def test_cli_servers_run_on_python_311_asyncio(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``asyncio.run`` takes ``loop_factory`` only from 3.12 (requires-python is >= 3.11): the servers run on
+    the tuned event loop through ``asyncio.Runner`` instead, which 3.11 has."""
+    import asyncio
+
+    import uvicorn
+
+    from pgw.core import proc_tuning
+    from pgw.gateway import cli
+    from pgw.gateway.config import GatewaySettings
+
+    real_run = asyncio.run
+
+    def run_311(main: Any, *, debug: bool | None = None) -> Any:  # Python 3.11's signature
+        return real_run(main, debug=debug)
+
+    loops: list[Any] = []
+    real_new = proc_tuning.new_event_loop
+
+    def new_loop() -> asyncio.AbstractEventLoop:
+        loops.append(real_new())
+        return loops[-1]
+
+    served: list[Any] = []
+
+    async def fake_serve(self: Any, sockets: Any = None) -> None:
+        served.append(asyncio.get_running_loop())
+
+    monkeypatch.setattr(asyncio, "run", run_311)
+    monkeypatch.setattr(proc_tuning, "new_event_loop", new_loop)
+    monkeypatch.setattr(uvicorn.Server, "serve", fake_serve)
+
+    class _App:
+        class state:  # noqa: N801
+            ops_app = None
+
+    cli.run_gateway_servers(_App(), GatewaySettings(), "127.0.0.1", 8080, {})
+    assert len(loops) == 1 and served == loops
+
+
 # ---- mask store housekeeping ------------------------------------------------------------------------
 async def test_gateway_runs_gc_and_owns_the_store(tiny_pack_dir: Path, tmp_path: Path, gw_pack: Any,
                                                   make_store: Any, keys: ApiKeyStore) -> None:

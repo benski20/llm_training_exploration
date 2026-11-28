@@ -36,7 +36,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from functools import cache
-from typing import ClassVar
+from typing import ClassVar, cast
 
 import numpy as np
 
@@ -229,10 +229,11 @@ def _crt3_mod2(res: list[np.ndarray], bits: int) -> np.ndarray:
     k1 = ((r1 + p1 - r0 % p1) % p1) * inv01 % p1
     base = (r0 % p2 + (p0 % p2) * k1 % p2) % p2
     k2 = ((r2 + p2 - base) % p2) * inv012 % p2
-    x = r0 + p0 * k1 + _U64((EP[0] * EP[1]) % (1 << 64)) * k2  # wraps mod 2^64
+    x: np.ndarray = r0 + p0 * k1 + _U64((EP[0] * EP[1]) % (1 << 64)) * k2  # wraps mod 2^64
     neg = k2 > (p2 // _U64(2))
     x = np.where(neg, x - _U64((EP[0] * EP[1] * EP[2]) % (1 << 64)), x)
-    return x & _U64((1 << bits) - 1)
+    out: np.ndarray = x & _U64((1 << bits) - 1)
+    return out
 
 
 # ------------------------------------------------------------------------------------------------
@@ -343,7 +344,7 @@ class PKSParams:
         return sum(self.noise_terms(max_row_l2).values())
 
     def budget(self, margin_bits: float = 0.0) -> float:
-        return self.q1 / 2.0 ** (self.k + 1 + margin_bits)
+        return cast(float, self.q1 / 2.0 ** (self.k + 1 + margin_bits))
 
     def noise_ok(self, max_row_l2: float, margin_bits: float = 1.0) -> bool:
         return self.noise_bound(max_row_l2) < self.budget(margin_bits)

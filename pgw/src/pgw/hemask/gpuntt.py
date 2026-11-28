@@ -257,8 +257,8 @@ try:  # pragma: no cover - depends on the environment
     import triton
     import triton.language as tl
 
-    @triton.jit
-    def _mac_inv_crt_kernel(t_ptr, s_ptr, x_ptr, z_ptr, zt_ptr, t_rows, c0, ncols, g, rank,
+    @triton.jit  # type: ignore[untyped-decorator, unused-ignore]
+    def _mac_inv_crt_kernel(t_ptr, s_ptr, x_ptr, z_ptr, zt_ptr, t_rows, c0, ncols, g, rank,  # type: ignore[no-untyped-def, unused-ignore]
                             P0: tl.constexpr, P1: tl.constexpr, P2: tl.constexpr,
                             INV01: tl.constexpr, INV012: tl.constexpr, P01: tl.constexpr,
                             BR: tl.constexpr):
@@ -318,8 +318,8 @@ try:  # pragma: no cover - depends on the environment
             zv = u + v2 * P01
             tl.store(z_ptr + (c[None, :].to(tl.int64) * (g * 256) + gi[None, :] * 256 + j[:, None]), zv, mask=m2)
 
-    @triton.jit
-    def _fwd_planes_kernel(h_ptr, t_ptr, zt_ptr, rows, npl, dim, FIRST: tl.constexpr, NPL: tl.constexpr,
+    @triton.jit  # type: ignore[untyped-decorator, unused-ignore]
+    def _fwd_planes_kernel(h_ptr, t_ptr, zt_ptr, rows, npl, dim, FIRST: tl.constexpr, NPL: tl.constexpr,  # type: ignore[no-untyped-def, unused-ignore]
                            P0: tl.constexpr, P1: tl.constexpr, P2: tl.constexpr, BR: tl.constexpr):
         pid = tl.program_id(0)
         li = tl.program_id(1)

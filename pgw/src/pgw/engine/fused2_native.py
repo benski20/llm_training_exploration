@@ -170,7 +170,7 @@ class Fused2NativeDecode:
 
         cap = int(self.sched.ring.cap)
         dummy = torch.empty((t, 0), dtype=torch.int64)
-        out = []
+        out: list[Any] = []
         try:
             for idx, (l1, l2) in enumerate(self.plan):
                 if idx == 0 and self.local_qkv0:

@@ -231,7 +231,8 @@ def run_gateway_servers(app: Any, settings: Any, host: str, port: int, tls: dict
         for t in done:
             t.result()
 
-    asyncio.run(_main(), loop_factory=new_event_loop)
+    with asyncio.Runner(loop_factory=new_event_loop) as runner:  # asyncio.run(loop_factory=) is 3.12+ only
+        runner.run(_main())
 
 
 @gateway_group.group("keys")

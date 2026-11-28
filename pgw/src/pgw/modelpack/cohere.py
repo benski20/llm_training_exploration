@@ -32,7 +32,7 @@ Refused (fail closed): ``use_qk_norm`` (Command R+; per-head LayerNorm of q / k)
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from typing import Any
+from typing import Any, cast
 
 import torch
 
@@ -185,7 +185,7 @@ class CohereSource:
     def dtype(self, name: str) -> torch.dtype:
         if name == "model.norm.weight":
             return torch.float32
-        return self._inner.dtype(self._plan.source_name(name))
+        return cast(torch.dtype, self._inner.dtype(self._plan.source_name(name)))
 
     def get(self, name: str) -> torch.Tensor:
         return self._plan.transform(name, self._inner.get(self._plan.source_name(name)))

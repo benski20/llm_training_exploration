@@ -23,7 +23,7 @@ import os
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, cast
 
 import torch
 
@@ -151,7 +151,7 @@ def _maskgen_fused(kern: Any) -> bool:
     return fused_enabled()
 
 
-def _maskgen_item(kern: Any, it: Any, decode_busy: Any = None) -> bytes | bytearray:
+def _maskgen_item(kern: Any, it: Any, decode_busy: Any = None) -> bytes | bytearray | memoryview:
     """``y`` bytes of one maskgen item (runs in a worker thread).
 
     CUDA kernels run the item end to end on the device (:func:`pgw.service.maskgen_gpu.run_item`:
@@ -492,7 +492,7 @@ class ServiceHandler:
         return self._pks
 
     async def _maskgen_in_slot(self, kern: Any, it: Any, fn: Any = None, *,
-                               tenant: str = "anonymous") -> bytes | bytearray:
+                               tenant: str = "anonymous") -> bytes | bytearray | memoryview:
         """Run one maskgen item in a worker thread under :attr:`_maskgen_slots`.
 
         The slot is released when the thread finishes, not when the awaiting request goes away:
@@ -530,7 +530,7 @@ class ServiceHandler:
                 prog.finish(tok, ok=False)
             raise
 
-        def _done(f: asyncio.Future[bytes | bytearray]) -> None:
+        def _done(f: asyncio.Future[bytes | bytearray | memoryview]) -> None:
             if budget is not None:
                 budget.release(charged)
             slots.release()
@@ -552,7 +552,7 @@ class ServiceHandler:
         sem = per_dev.get(key)
         if sem is None:
             sem = per_dev[key] = asyncio.Semaphore(self.maskgen_concurrency)
-        return sem
+        return cast(asyncio.Semaphore, sem)
 
     def _maskgen_extra(self, kern: Any) -> tuple[Any, ...]:
         """Extra ``_maskgen_item`` arguments: the decode-busy probe for fused CUDA items."""

@@ -224,6 +224,8 @@ def _cpu_int8_timing_ok() -> bool:
 
     # interleaved, best of many: on a loaded machine a burst of other work during one side's few runs used to
     # pick the float64 path for the whole process (plain prompt passes then ~10x slower at 128 rows)
+    i8: Callable[[], torch.Tensor]
+    f64: Callable[[], torch.Tensor]
     i8, f64 = (lambda: torch._int_mm(a, w.t())), (lambda: af @ wf)
     i8(), f64()
     t_int8 = t_f64 = float("inf")

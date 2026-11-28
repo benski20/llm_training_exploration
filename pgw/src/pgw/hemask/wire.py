@@ -323,7 +323,7 @@ def decode_maskgen_request(data: bytes | bytearray | memoryview,
     obj = _load(data, "maskgen", versions)
     v = int(obj["v"])
     items = []
-    a_seed = b""
+    a_seed: Any = b""
     if v == 3:
         a_seed = obj.get("aseed")
         if not isinstance(a_seed, bytes) or len(a_seed) != 32:

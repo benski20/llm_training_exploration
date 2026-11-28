@@ -135,8 +135,8 @@ class Aggregator:
         h.streams.clear()
         h.salt = b""
         cutoff = self.clock() - self.retention_s
-        for k in [k for k in self.closed if k[0] < cutoff]:
-            del self.closed[k]
+        for ck in [ck for ck in self.closed if ck[0] < cutoff]:
+            del self.closed[ck]
 
     def add(self, report: Any, *, tenant: str, source_ip: str | None) -> None:
         """Validate and count one report; ``source_ip`` is resolved to a metro and dropped here."""
@@ -168,8 +168,9 @@ class Aggregator:
                 key = (h, metro if n >= self.k_min else "other", model, ep, b)
                 out[key][0] += n
                 out[key][1] += s
-            rows = [{"hour": h, "metro": m, "model": md, "endpoint": ep, "rtt_bucket": b, "installations": n,
-                     "peak_streams": s} for (h, m, md, ep, b), (n, s) in sorted(out.items())]
+            rows: list[dict[str, Any]] = [
+                {"hour": h, "metro": m, "model": md, "endpoint": ep, "rtt_bucket": b, "installations": n,
+                 "peak_streams": s} for (h, m, md, ep, b), (n, s) in sorted(out.items())]
             return [r for r in rows if r["metro"] != "other" or r["installations"] >= self.k_min]
 
 

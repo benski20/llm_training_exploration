@@ -257,7 +257,8 @@ def prime_check_vectors(seed: bytes, checks: int, out_features: int, linear_key:
 
 
 def _mod_p(a: np.ndarray, p: int) -> np.ndarray:
-    return np.mod(a, p).astype(np.int64)
+    out: np.ndarray = np.mod(a, p).astype(np.int64)
+    return out
 
 
 def _matmul_mod_p(a: np.ndarray, b: np.ndarray, p: int) -> np.ndarray:

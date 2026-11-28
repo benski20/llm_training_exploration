@@ -41,7 +41,7 @@ from __future__ import annotations
 import hashlib
 import threading
 from collections.abc import Iterator
-from typing import Any
+from typing import Any, cast
 
 import torch
 
@@ -179,7 +179,7 @@ class MaskedHeadPack:
                               f"({self._spec.out_features}, {self._spec.in_features})")
         if w.dtype not in (torch.float32, torch.bfloat16, torch.float16):
             w = w.to(torch.float32)
-        return w
+        return cast(torch.Tensor, w)
 
     def _head(self) -> Any:
         from pgw.modelpack.loader import LinearWeights

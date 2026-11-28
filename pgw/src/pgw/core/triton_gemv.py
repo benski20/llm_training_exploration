@@ -301,8 +301,8 @@ def configure(*, multirow: str | None = None, table: str | os.PathLike[str] | di
         if table is not None:
             for name, rs in load_table(table).items():
                 _EXTRA_TABLES[name] = tuple(rs) + _EXTRA_TABLES.get(name, ())
-        for name, rs in (rules or {}).items():
-            _EXTRA_TABLES[name] = tuple(rs) + _EXTRA_TABLES.get(name, ())
+        for name, rules_in in (rules or {}).items():
+            _EXTRA_TABLES[name] = tuple(rules_in) + _EXTRA_TABLES.get(name, ())
 
 
 def _multirow_mode() -> str:
@@ -745,7 +745,7 @@ def _cuda_ms(fn: Callable[[], object], iters: int) -> float:  # pragma: no cover
     torch.cuda.synchronize()
     best = float("inf")
     for _ in range(3):  # best of three short batches: robust to a noisy neighbour
-        start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+        start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)  # type: ignore[no-untyped-call, unused-ignore]
         start.record()
         for _ in range(iters):
             fn()
@@ -781,9 +781,9 @@ def _timing_gate(device: torch.device) -> int:  # pragma: no cover - GPU only
             x = torch.randint(0, 1 << 32, (b, n), dtype=torch.int64, device=device, generator=gen)
             x32 = low32(x)
             p = offset_byte_rows(k, b)
-            t_digit += _cuda_ms(lambda x=x, w=wpad, r=rowsum, p=p: offset_byte_core(x, k, w, r, sh, pm, p), 10)
+            t_digit += _cuda_ms(lambda x=x, w=wpad, r=rowsum, p=p: offset_byte_core(x, k, w, r, sh, pm, p), 10)  # type: ignore[misc]
             cfg = _stream_choice(_key(device), b, m, int(wpad.shape[1]), device)
-            t_stream += _cuda_ms(lambda x32=x32, w=wpad, m=m, n=n, c=cfg: ring_gemv(x32, w, k, n=n, m=m, config=c), 10)
+            t_stream += _cuda_ms(lambda x32=x32, w=wpad, m=m, n=n, c=cfg: ring_gemv(x32, w, k, n=n, m=m, config=c), 10)  # type: ignore[misc]
         timings.append(f"{b}:{t_stream:.3f}/{t_digit:.3f}")
         if t_stream * GATE_MARGIN > t_digit:
             break
@@ -814,7 +814,8 @@ def _enable_multirow(key: str, device: torch.device | str) -> int:
     mode = _multirow_mode()
     if mode == "off" or (mode == "auto" and (key not in _NO_DOT or not _can_time(dev))):
         return 0
-    entries = [(b, c, None) for b, c in heuristic_variants(stream=True) if c.stream]
+    entries: list[tuple[int, GemvConfig, tuple[int, int] | None]] = [
+        (b, c, None) for b, c in heuristic_variants(stream=True) if c.stream]
     entries += [(r.rows, r.config, _rule_shape(r)) for r in _RULES.get(key, ()) if r.config.stream]
     try:
         bad = check_configs(dev, entries)
@@ -948,7 +949,7 @@ def graph_time_ms(fn: Callable[[], object], device: torch.device, reps: int = 20
     times between events, best round / ``reps``. Unlike back-to-back eager launches this is not bounded by
     the host's launch rate (a Triton launch from Python costs tens of microseconds)."""  # pragma: no cover - GPU
     with torch.cuda.device(device):
-        stream = torch.cuda.Stream(device)
+        stream = torch.cuda.Stream(device)  # type: ignore[no-untyped-call, unused-ignore]
         stream.wait_stream(torch.cuda.current_stream(device))
         with torch.cuda.stream(stream):
             fn()
@@ -960,8 +961,8 @@ def graph_time_ms(fn: Callable[[], object], device: torch.device, reps: int = 20
                 fn()
         best = float("inf")
         for _ in range(rounds):
-            a = torch.cuda.Event(enable_timing=True)
-            e = torch.cuda.Event(enable_timing=True)
+            a = torch.cuda.Event(enable_timing=True)  # type: ignore[no-untyped-call, unused-ignore]
+            e = torch.cuda.Event(enable_timing=True)  # type: ignore[no-untyped-call, unused-ignore]
             a.record(stream)
             g.replay()
             e.record(stream)

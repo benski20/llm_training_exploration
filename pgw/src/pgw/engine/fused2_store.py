@@ -106,8 +106,8 @@ class Fused2StoreMasks:
             hit = self._checks.get(key)
             if hit is not None and hit[0] == token:
                 return hit[1]
-            uc = np.array(u, dtype=np.uint64).astype(np.int64)
-            uwc = np.array(uw, dtype=np.uint64).astype(np.int64)
+            uc: np.ndarray = np.array(u, dtype=np.uint64).astype(np.int64)
+            uwc: np.ndarray = np.array(uw, dtype=np.uint64).astype(np.int64)
             if not uc.any() or not uc.size or int(uc.max()) >= _P61 or int(uwc.max(initial=0)) >= _P61:
                 uc.fill(0)
                 uwc.fill(0)

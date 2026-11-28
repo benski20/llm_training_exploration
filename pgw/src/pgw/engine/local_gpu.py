@@ -160,7 +160,7 @@ class LocalGpuProducts:
         with torch.cuda.device(device):
             self._stream = gateway_stream(device)  # PGW_LOCAL_GPU_STREAM_PRIORITY (default: normal priority)
             self._pool = torch.cuda.graph_pool_handle()
-            self._event = torch.cuda.Event()
+            self._event = torch.cuda.Event()  # type: ignore[no-untyped-call, unused-ignore]
             self._h_in = torch.zeros(r * max_n, dtype=torch.int32, pin_memory=True)
             self._h_out = torch.zeros(r * max_m, dtype=torch.int32, pin_memory=True)
             self._d_in = torch.zeros(r * max_n, dtype=torch.int32, device=device)
@@ -352,7 +352,7 @@ class LocalGpuProducts:
                             g.replay()
                             ev.record(self._stream)
                     if self.spin:  # a few tens of microseconds: poll instead of a blocking wait
-                        while not ev.query():
+                        while not ev.query():  # type: ignore[no-untyped-call, unused-ignore]
                             pass
                     else:
                         ev.synchronize()
@@ -388,6 +388,7 @@ class LocalGpuProducts:
         ex = lin.execs.get(1) if (lin is not None and self.native) else None
         if not ex:
             return None
+        assert lin is not None  # ex is None without a linear
         m = lin.m
         k, a, cap = self.k, self.a, self.cap
         fn = _fast.local_gpu_linear_into

@@ -45,7 +45,7 @@ import warnings
 from collections import OrderedDict
 from collections.abc import Generator, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import torch
@@ -573,7 +573,7 @@ def _reference_encrypt(r: np.ndarray, a: np.ndarray, p: HEParams, seed: bytes) -
     msg = np.zeros((a.shape[0], DEGREE), dtype=np.uint64)
     msg[:, :r.shape[0]] = r.astype(np.uint64).T
     pad = matmul_mod64(smat, a, small_left=False, fast=False)
-    return (pad + e.astype(np.uint64) + (msg << np.uint64(p.delta_bits))) & p.q_mask
+    return cast(np.ndarray, (pad + e.astype(np.uint64) + (msg << np.uint64(p.delta_bits))) & p.q_mask)
 
 
 def self_test(device: torch.device | str, k: int = 32, rank: int = 16) -> bool:

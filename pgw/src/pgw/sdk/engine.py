@@ -603,6 +603,7 @@ class Engine:
             from pgw.sdk.directory import DEMAND_REPORT_PATH
 
             try:
+                assert sess is not None  # (None: dropped like any other failure)
                 with sess.http_client(timeout_s=10.0) as c:
                     if c.post(DEMAND_REPORT_PATH, json=rec).status_code == 404:
                         self._demand_off = True  # the provider does not take demand reports
@@ -684,6 +685,7 @@ class Engine:
         rerouted = (self.router is not None and h.provisioned is not None
                     and h.provisioned.fingerprint == str(entry["fingerprint"]).lower())
         if rerouted:  # routing: a restart on another endpoint keeps the model's artifacts and head decision
+            assert h.provisioned is not None  # rerouted checked it
             await self._start_provisioned(h, session, entry, h.provisioned)
             return
         # the masked LM head is decided first: a provisioned hint store covers the head linear only when asked

@@ -35,6 +35,7 @@ import logging
 import os
 import statistics
 import time
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from typing import Any
 
@@ -104,7 +105,7 @@ def measure_link(session: Any, *, rounds: int = 5, size: int = 512 << 10, timeou
         rtt = statistics.median(rtts)
         up_s = _probe(c, size, 0) - rtt
         down_s = _probe(c, 0, size) - rtt
-    mbps = lambda s: None if s <= 1e-5 else size * 8 / s / 1e6  # noqa: E731 - small local helper
+    mbps: Callable[[float], float | None] = lambda s: None if s <= 1e-5 else size * 8 / s / 1e6  # noqa: E731 - small local helper
     return LinkMeasurement(rtt_ms=rtt * 1e3, up_mbps=mbps(up_s), down_mbps=mbps(down_s), probes=len(rtts) + 3,
                            seconds=time.perf_counter() - t0)
 

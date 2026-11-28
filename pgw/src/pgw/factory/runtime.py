@@ -6,7 +6,7 @@ import logging
 import os
 import threading
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from pgw.core.errors import ConfigError
 from pgw.factory.config import FactorySettings
@@ -63,7 +63,8 @@ def open_packs(settings: FactorySettings) -> list[Any]:
 
     packs = []
     # fused2 folds the norm gains into its weights: it needs the pack's plain tensors too
-    comps = None if getattr(settings, "schedule", "standard") == "fused2" else ("linears",)
+    comps: tuple[Literal["linears"]] | None = (
+        None if getattr(settings, "schedule", "standard") == "fused2" else ("linears",))
     stream = getattr(settings, "factory_weights", "pack") == "stream"
     for p in settings.all_pack_paths:
         if stream:  # the weight-free gateway pack: every byte checked against the pin; W8 comes per pass

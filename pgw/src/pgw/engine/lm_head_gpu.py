@@ -48,11 +48,11 @@ try:  # triton ships with CUDA builds of torch; without it the module imports bu
     import triton
     import triton.language as tl
 except Exception:  # pragma: no cover - CPU-only installs
-    triton = None  # type: ignore[assignment]
+    triton = None  # type: ignore[assignment, unused-ignore]
 
 if triton is not None:
 
-    @triton.jit
+    @triton.jit  # type: ignore[untyped-decorator, unused-ignore]
     def _mul(a, b, ASM: tl.constexpr):  # type: ignore[no-untyped-def]
         if ASM:
             return tl.inline_asm_elementwise("mul.rn.f32 $0, $1, $2;", "=r,r,r", [a, b], dtype=tl.float32,
@@ -60,7 +60,7 @@ if triton is not None:
         else:
             return a * b
 
-    @triton.jit
+    @triton.jit  # type: ignore[untyped-decorator, unused-ignore]
     def _add(a, b, ASM: tl.constexpr):  # type: ignore[no-untyped-def]
         if ASM:
             return tl.inline_asm_elementwise("add.rn.f32 $0, $1, $2;", "=r,r,r", [a, b], dtype=tl.float32,
@@ -68,7 +68,7 @@ if triton is not None:
         else:
             return a + b
 
-    @triton.jit
+    @triton.jit  # type: ignore[untyped-decorator, unused-ignore]
     def _half(acc, B: tl.constexpr, W: tl.constexpr, ASM: tl.constexpr):  # type: ignore[no-untyped-def]
         # (B, W) -> (B, W/2): acc[:, :W/2] + acc[:, W/2:]
         t = tl.reshape(acc, (B, 2, W // 2))
@@ -76,7 +76,7 @@ if triton is not None:
         lo, hi = tl.split(t)
         return _add(lo, hi, ASM)
 
-    @triton.jit
+    @triton.jit  # type: ignore[untyped-decorator, unused-ignore]
     def _lm_head_kernel(h_ptr, w_ptr, out_ptr, V, D, FULL: tl.constexpr, TAIL: tl.constexpr,  # type: ignore[no-untyped-def]
                         BLOCK_V: tl.constexpr, ASM: tl.constexpr):
         pid_v = tl.program_id(0)
@@ -272,7 +272,7 @@ def enable_gpu_lm_head(model: Any, device: str = "cuda") -> dict[str, Any]:
 
     t0 = time.perf_counter()
     policy: dict[str, Any] = {"requested": device, "device": "cpu"}
-    w = getattr(model, "_head", None)
+    w: Any = getattr(model, "_head", None)
     dev = torch.device(device)
     why = gpu_lm_head_unavailable(dev)
     if why is None and (w is None or w.device.type != "cpu" or getattr(model, "lm_head_fn", None) is not None):

@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from typing import cast
 
 import numpy as np
 import torch
@@ -115,7 +116,7 @@ def plan_linear(w8: np.ndarray | torch.Tensor, ring: RingParams, in_bits: int | 
     l1 = np.abs(w).sum(axis=1)
     bound = ring.qmax * l1  # |xq_i| <= qmax for every adaptive bit width <= A
     if ring.cap:
-        nsq = (w * w).sum(axis=1)  # exact integers (< 2^53)
+        nsq: np.ndarray = (w * w).sum(axis=1)  # exact integers (< 2^53)
         nmax = int(nsq.max()) if nsq.size else 0
         if nmax:
             rho = np.sqrt(nsq.astype(np.float64) / float(nmax))
@@ -171,7 +172,8 @@ def mask_correction(w8t: torch.Tensor, r: np.ndarray, plan: NarrowPlan) -> np.nd
     from pgw.engine.backends import exact_int_matmul
 
     wr = exact_int_matmul(torch.from_numpy(np.ascontiguousarray(r, dtype=np.int64)), w8t, plan.in_bits + 1)
-    return (wr.numpy().astype(_U64)) & _row_masks(plan)[None, :]
+    out: np.ndarray = (wr.numpy().astype(_U64)) & _row_masks(plan)[None, :]
+    return out
 
 
 def carry_budget(n: int, in_bits: int, qmax: int, fail_log2: float = -40.0) -> int:
@@ -240,7 +242,7 @@ def decode_outputs(y_hat: np.ndarray, corr: np.ndarray, carry: np.ndarray | None
     y = v.astype(np.int64) - np.where(v >= half, (msk.astype(np.int64) + 1), 0)
     if y.size and bool((np.abs(y) > plan.bound[None, :]).any()):
         raise IntegrityError("narrow output outside its row bound (tampered or wrong mask)")
-    return y
+    return cast(np.ndarray, y)
 
 
 # ---- wire ------------------------------------------------------------------------------------------------------

@@ -180,7 +180,8 @@ def connect_fused2_lane(ticket: dict[str, Any], weights: Any, ring: Any, *, clie
             if tcp_ports is not None and port not in set(tcp_ports):
                 raise ProtocolError(f"fused2 lane ticket names port {port}, which is not on the gateway's egress "
                                     "allowlist for the service host (add https://<host>:<port>)")
-            ch = _connect_tls(fast.TripChannel, client_config, SimpleNamespace(port=port, max_rows=max_rows), secret,
+            tk: Any = SimpleNamespace(port=port, max_rows=max_rows)  # the LaneTicket fields _connect_tls reads
+            ch = _connect_tls(fast.TripChannel, client_config, tk, secret,
                               float(timeout_s), spin)
         else:
             path = str(ticket["socket"] or "")

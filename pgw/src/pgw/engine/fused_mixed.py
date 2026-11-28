@@ -34,7 +34,7 @@ from __future__ import annotations
 
 import threading
 from collections.abc import Iterable, Sequence
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import torch
@@ -324,7 +324,7 @@ class MixedFusedSchedule(Fused2Schedule):
             h_in = hs
         else:
             attn = model._fused2_attention(layer, st, zs)
-            l1, l2 = w.o[layer], w.gu[layer]  # type: ignore[attr-defined]
+            l1, l2 = w.o[layer], w.gu[layer]
             trips = []
             for a, h in zip(attn, hs, strict=True):
                 aq, rq, s, bits = quantize_pair(a, h, l1, l2, ring)
@@ -348,13 +348,13 @@ class MixedFusedSchedule(Fused2Schedule):
             yield from self._last_with_head(model, st, xs, h_in, l1=l1, hd=w.head, lid=lid)
             ex["z"] = []
             return
-        l2 = None if last else w.inp[layer + 1]  # type: ignore[attr-defined]
+        l2n: F2Linear | None = None if last else w.inp[layer + 1]  # type: ignore[attr-defined]
         trips = []
         for x, h in zip(xs, h_in, strict=True):
-            aq, rq, s, bits = quantize_pair(x, h, l1, l2, ring)
+            aq, rq, s, bits = quantize_pair(x, h, l1, l2n, ring)
             self._hist(bits)
             trips.append((Fused2Trip("single", l1, aq, ring.cap, None, rq) if last
-                          else Fused2Trip("pair", l1, aq, ring.cap, l2, rq), s))
+                          else Fused2Trip("pair", l1, aq, ring.cap, l2n, rq), s))
         outs = yield [LinearCall(lid, t.x, sess, {FUSED2_META: t})
                       for (t, _), sess in zip(trips, sessions, strict=True)]
         hs2, nz = [], []
@@ -365,8 +365,8 @@ class MixedFusedSchedule(Fused2Schedule):
                 h2 = residual_from(y[:, : l1.m], l1, s)
                 self._rec(l1, y[:, : l1.m])
                 hs2.append(h2)
-                assert l2 is not None
-                nz.append(normed_output(y[:, l1.m :], l2, s, self._rinv(h2, eps), y[:, : l1.m]))
+                assert l2n is not None
+                nz.append(normed_output(y[:, l1.m :], l2n, s, self._rinv(h2, eps), y[:, : l1.m]))
         ex["h"], ex["z"] = hs2, nz
         st.hs = [torch.from_numpy(h.astype(np.float32)).to(model.dtype) for h in hs2]
 
@@ -449,4 +449,4 @@ def mixed_float_reference(pack: Any, ids: torch.Tensor, layer_map: str) -> torch
         h = h1 + lin(i, LinearKind.DOWN, torch.nn.functional.silu(gu[:, :inter]) * gu[:, inter:])
     hn = norm(h, load("final_norm", dtype=torch.float32).to(dt))
     name = "embed_tokens" if getattr(a, "tie_word_embeddings", False) else "lm_head"
-    return hn @ load(name, dtype=torch.float32).to(dt).t()
+    return cast(torch.Tensor, hn @ load(name, dtype=torch.float32).to(dt).t())

@@ -17,6 +17,7 @@ import threading
 import time
 from collections import Counter
 from pathlib import Path
+from types import FrameType
 
 __all__ = ["maybe_start"]
 
@@ -65,7 +66,7 @@ def maybe_start() -> bool:
                 samples[name] += 1
                 excl.setdefault(name, Counter())[_frame_key(frame)] += 1
                 seen: set[str] = set()
-                f = frame
+                f: FrameType | None = frame
                 depth = 0
                 while f is not None and depth < 60:
                     code = f.f_code

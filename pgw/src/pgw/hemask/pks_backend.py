@@ -577,7 +577,7 @@ class PKSMaskBackend:
 
     decrypt_mode = "pks-v3"
 
-    def __init__(self, pack: Any, ring: Any, store: PKSHintStore, remote: Callable[..., bytes], *,
+    def __init__(self, pack: Any, ring: Any, store: PKSHintStore, remote: Callable[..., bytes | memoryview], *,
                  groups_per_call: int = 4, threads: int | None = None, margin_bits: float = 1.0,
                  skip_kinds: frozenset[str] | set[str] = frozenset(), self_check_bits: float | None = None):
         if int(ring.k) != 32:
@@ -643,7 +643,7 @@ class PKSMaskBackend:
         one_pass = compact and 0 < rn.shape[0] <= step
         # the caller owns (and wipes) it
         if into:  # every pass decrypts straight into its rows of one (reused when possible) uint32 output
-            out = self._take_output(rn.shape[0], spec.out_features)
+            out: np.ndarray | None = self._take_output(rn.shape[0], spec.out_features)
         else:
             out = None if one_pass else np.empty((rn.shape[0], spec.out_features),
                                                  dtype=np.uint32 if compact else np.int64)

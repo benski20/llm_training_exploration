@@ -107,8 +107,8 @@ def _combine_kernel() -> Any:
     import triton
     import triton.language as tl
 
-    @triton.jit
-    def kernel(part_ptr, const_ptr, out_ptr, cb, row_stride, plane_stride,
+    @triton.jit  # type: ignore[untyped-decorator, unused-ignore]
+    def kernel(part_ptr, const_ptr, out_ptr, cb, row_stride, plane_stride,  # type: ignore[no-untyped-def, unused-ignore]
                NB: tl.constexpr, BLOCK: tl.constexpr):
         r = tl.program_id(0).to(tl.int64)
         c = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)

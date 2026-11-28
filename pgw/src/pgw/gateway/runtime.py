@@ -1006,7 +1006,8 @@ class ModelRuntime:
                             self.name, short_fingerprint(self.fingerprint), self.ring.name)
             yfile = os.environ.get(factory_yield.ENV_FILE)
             if yfile and getattr(self, "_factory_yield", None) is None:  # opt-in (pgw.core.factory_yield)
-                self._factory_yield = factory_yield.YieldWriter(yfile, self._available_slots).start()
+                self._factory_yield: factory_yield.YieldWriter | None = factory_yield.YieldWriter(
+                    yfile, self._available_slots).start()
             await asyncio.to_thread(self._check_mask_cache_budget)
             self._finish_engine(pack, tokenizer)
         except BaseException:
@@ -1123,13 +1124,13 @@ class ModelRuntime:
 
         backend = self.backend
         try:
-            spec = next(s for s in backend.pack.linear_specs() if s.id == LinearId(0, LinearKind.QKV))  # type: ignore[union-attr]
+            spec = next(s for s in backend.pack.linear_specs() if s.id == LinearId(0, LinearKind.QKV))
             call = LinearCall(spec.id, torch.zeros(1, spec.in_features), None, {DUMMY: True})
-            backend.forward_many([call])  # type: ignore[union-attr]
+            backend.forward_many([call])
             times = []
             for _ in range(trips):
                 t0 = time.perf_counter()
-                backend.forward_many([call])  # type: ignore[union-attr]
+                backend.forward_many([call])
                 times.append(time.perf_counter() - t0)
         except Exception as exc:  # no measurement: 'auto' then keeps every linear remote
             log.warning("model %s: round-trip measurement failed (%s); local linears stay off", self.name,
@@ -1296,10 +1297,12 @@ class ModelRuntime:
         from pgw.engine.generate import FeatureHeadDrafter
 
         path = self.config.draft_head_path
-        emb = self.model.embed_tokens
+        model = self.model
+        assert model is not None  # the draft head is loaded after the model
+        emb = model.embed_tokens
         head = FeatureHeadDrafter.from_file(
             path, emb if emb.dtype == torch.float32 else emb.to(torch.float32),
-            target_vocab=getattr(self.model.arch, "vocab_size", None), kernel="auto", ring=self.ring,
+            target_vocab=getattr(model.arch, "vocab_size", None), kernel="auto", ring=self.ring,
             lookup=int(self.config.spec_lookup), lookup_min_n=int(self.config.spec_lookup_min_n))
         log.info("model %s: strict speculation with draft head %s (%s kernel, %.1f MB per draft step int8)",
                  self.name, path, head.kernel, head.nbytes_per_step() / 1e6)
@@ -2195,6 +2198,7 @@ class InferenceRuntime:
             from pgw.maskstore.ringshm import RingBroker, child_env
 
             env = child_env(  # PGW_FACTORY_* and runtime variables only: no gateway secrets in the child
+                None,
                 PGW_FACTORY_PACK_PATH=str(defaults["pack_path"]),
                 PGW_FACTORY_EXTRA_PACK_PATHS=json.dumps([str(p) for p in defaults["extra_pack_paths"]]),
                 PGW_FACTORY_RINGS=json.dumps(list(defaults["rings"])),

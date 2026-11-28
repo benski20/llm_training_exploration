@@ -43,7 +43,7 @@ _PAR = PKSParams()
 _M56 = np.uint64((1 << 56) - 1)
 
 
-def unpack_ksk(data: bytes | bytearray, groups: int) -> np.ndarray:
+def unpack_ksk(data: bytes | bytearray | memoryview, groups: int) -> np.ndarray:
     """``(groups, 4, 16, 8192)`` uint32 reply keys from the wire (refuses residues ``>= p``)."""
     if len(data) != groups * V3_KSK_BYTES:
         raise ProtocolError("maskgen v3: reply key size mismatch")

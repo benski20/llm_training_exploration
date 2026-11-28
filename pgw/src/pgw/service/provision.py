@@ -22,7 +22,7 @@ import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 
@@ -240,8 +240,8 @@ class ProvisionService:
                 w = hp.load_linear(hp.head_id).w8.numpy()
                 with self._lock:
                     self._heads[fp] = w
-            return w
-        return pack.load_linear(key).w8.numpy()
+            return cast(np.ndarray, w)
+        return cast(np.ndarray, pack.load_linear(key).w8.numpy())
 
     def create_job(self, tenant: str, fp: str, a_seed: bytes, *, masked_head: bool,
                    linears: list[str] | None) -> dict[str, Any]:

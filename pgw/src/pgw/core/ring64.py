@@ -37,7 +37,7 @@ import functools
 import logging
 import os
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import torch
@@ -306,7 +306,7 @@ def pair_reference(k: int, w1: torch.Tensor, x: torch.Tensor, w2: torch.Tensor |
         return torch.from_numpy((v % mod).astype(np.uint64).view(np.int64))
 
     def mm(a: np.ndarray, w: torch.Tensor) -> np.ndarray:
-        return (a @ w.cpu().numpy().astype(np.int64).astype(object).T) % mod
+        return cast(np.ndarray, (a @ w.cpu().numpy().astype(np.int64).astype(object).T) % mod)
 
     y = mm(u(x), w1)
     if w2 is None:

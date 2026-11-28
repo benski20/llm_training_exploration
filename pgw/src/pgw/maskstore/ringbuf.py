@@ -1702,12 +1702,12 @@ def _as_ring_array(t: torch.Tensor, shape: tuple[int, int], ring: RingParams, wh
         raise ShapeError(f"{what} must be a tensor")
     if tuple(t.shape) != shape:
         raise ShapeError(f"{what} has shape {tuple(t.shape)}, expected {shape}")
-    a = t.detach().cpu().numpy()
+    a: np.ndarray = t.detach().cpu().numpy()
     if a.dtype == np.int64:
         if a.size and (int(a.min()) < 0 or int(a.max()) > ring.mask):
             raise ShapeError(f"{what} has values outside the canonical ring range [0, 2^{ring.k})")
     elif a.dtype in (np.int32, np.uint32) and ring.k <= 32:
-        u = a.view(np.uint32)
+        u: np.ndarray = a.view(np.uint32)
         if ring.k < 32 and u.size and int(u.max()) > ring.mask:  # copyto wraps mod 2^32, not 2^K
             raise ShapeError(f"{what} has values outside the canonical ring range [0, 2^{ring.k})")
         a = u

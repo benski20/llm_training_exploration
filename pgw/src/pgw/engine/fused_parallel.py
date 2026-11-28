@@ -34,7 +34,7 @@ from __future__ import annotations
 
 import threading
 from collections.abc import Sequence
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import torch
@@ -94,6 +94,7 @@ class ParallelWeights:
             if bo is not None or bd is not None:
                 raise ConfigError("parallel fused prototype: o / down biases are not supported")
             w8, sw = quantize_weight_rows(torch.cat([wo, wd], dim=1))
+            gain: torch.Tensor | None
             if i + 1 < nl:
                 gain = torch.maximum(g_in[i + 1].abs(), g_post[i + 1].abs())
             else:
@@ -267,4 +268,4 @@ def parallel_float_reference(pack: Any, ids: torch.Tensor) -> torch.Tensor:
         h = h + lin(i, LinearKind.O, o) + lin(i, LinearKind.DOWN, m)
     hn = norm(h, load("final_norm", dtype=torch.float32).to(dt))
     name = "embed_tokens" if getattr(a, "tie_word_embeddings", False) else "lm_head"
-    return hn @ load(name, dtype=torch.float32).to(dt).t()
+    return cast(torch.Tensor, hn @ load(name, dtype=torch.float32).to(dt).t())
