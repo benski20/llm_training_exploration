@@ -74,6 +74,7 @@ def main() -> None:
     ap.add_argument("--owner", default="bensliv")
     ap.add_argument("--lane", action="append", required=True, help="model@revision|variants (';'-separated)")
     ap.add_argument("--cap-min", type=float, default=150)
+    ap.add_argument("--machine", default="NvidiaTeslaT4x2", help="e.g. NvidiaTeslaT4 for one lane on a single T4")
     ap.add_argument("rest", nargs="*")
     a = ap.parse_args()
     srcs = {}
@@ -92,7 +93,7 @@ def main() -> None:
     (d / "run.py").write_text(run)
     meta = {"id": f"{a.owner}/{a.slug}", "title": a.slug, "code_file": "run.py", "language": "python",
             "kernel_type": "script", "is_private": True, "enable_gpu": True, "enable_internet": True,
-            "machine_shape": "NvidiaTeslaT4x2", "dataset_sources": [], "competition_sources": [],
+            "machine_shape": a.machine, "dataset_sources": [], "competition_sources": [],
             "kernel_sources": [], "model_sources": []}
     (d / "kernel-metadata.json").write_text(json.dumps(meta, indent=1))
     print(d)

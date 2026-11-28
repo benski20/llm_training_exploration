@@ -241,7 +241,8 @@ def sensitivity(teacher, batches: list[torch.Tensor]) -> dict:
 def parse_variant(v: str) -> dict:
     spec = {"name": v, "conv": 100, "mode": "lora", "r": 64, "hs": 0.0, "prog": 1, "min": 20.0, "lr": None,
             "rank": "in"}
-    for t in v.split("-"):
+    for t in re.sub(r"(lr[\d.]+e)-(\d)", r"\1M\2", v).split("-"):  # "lr1e-3": the exponent's minus is not a separator
+        t = t.replace("eM", "e-")
         if m := re.fullmatch(r"c(\d+)", t):
             spec["conv"] = int(m[1])
         elif t == "full":
@@ -555,8 +556,10 @@ def main() -> None:
     with open(os.path.join(args.out, f"sensitivity_{re.sub(r'[^A-Za-z0-9]+', '_', args.model)}.json"), "w") as f:
         json.dump(shared["sens"], f, indent=1)
     teacher = load(args, torch.float16 if dev.startswith("cuda") else torch.float32, dev).eval()
-    for v in [v for v in args.variants.split(";") if v]:
-        spec = parse_variant(v)
+    vlist = [v for v in args.variants.split(";") if v]
+    specs = {v: parse_variant(v) for v in vlist}  # every name parsed before any GPU time is spent
+    for v in vlist:
+        spec = specs[v]
         if args.deadline_min and (time.time() - T0) / 60 + spec["min"] * (spec["conv"] > 0) + 8 > args.deadline_min:
             log(f"skip {v}: would pass the lane deadline")
             continue
