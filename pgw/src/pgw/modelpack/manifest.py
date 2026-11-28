@@ -174,6 +174,10 @@ class LinearEntry(BaseModel):
         return LinearSpec(self.linear_id, self.out_features, self.in_features, self.bias is not None)
 
 
+#: Optional ArchConfig fields left out of the serialized form when unset (existing packs keep their fingerprints).
+_OPTIONAL_ARCH_FIELDS = ("parallel_layers", "sliding_window", "sliding_layers", "nope_layers")
+
+
 class ArchConfig(BaseModel):
     """Architecture hyper-parameters the engine needs (copied from the HF config)."""
 
@@ -201,21 +205,40 @@ class ArchConfig(BaseModel):
         "distinct, in [0, num_layers); covered by the fingerprint when set. Absent (None) in every sequential pack, "
         "which keeps its fingerprint (the field is left out of the serialized form when unset).",
     )
+    sliding_window: int | None = Field(
+        default=None, gt=0,
+        description="Keys a sliding-window layer attends to (the query's own position included: keys at positions "
+        "q - sliding_window < k <= q), cohere2 only. Absent (None) in every other pack (left out of the serialized "
+        "form, so existing fingerprints are unchanged).",
+    )
+    sliding_layers: tuple[int, ...] | None = Field(
+        default=None,
+        description="Layers with sliding-window attention (needs sliding_window); sorted, distinct, in range. Absent "
+        "when unset.",
+    )
+    nope_layers: tuple[int, ...] | None = Field(
+        default=None,
+        description="Layers without positional encoding (no RoPE; cohere2's full-attention layers); sorted, distinct, "
+        "in range. Absent when unset.",
+    )
 
     @model_serializer(mode="wrap")
     def _drop_unset_parallel(self, handler: SerializerFunctionWrapHandler, info: SerializationInfo) -> Any:
         d = handler(self)
-        if isinstance(d, dict) and d.get("parallel_layers", 0) is None:
-            del d["parallel_layers"]
+        if isinstance(d, dict):
+            for k in _OPTIONAL_ARCH_FIELDS:
+                if k in d and d[k] is None:
+                    del d[k]
         return d
 
     @model_validator(mode="after")
     def _check_parallel_layers(self) -> ArchConfig:
-        p = self.parallel_layers
-        if p is not None:
-            if list(p) != sorted(set(p)) or any(not 0 <= i < self.num_layers for i in p):
-                raise ValueError(f"parallel_layers must be sorted, distinct and in [0, {self.num_layers}), "
-                                 f"got {list(p)}")
+        for name in ("parallel_layers", "sliding_layers", "nope_layers"):
+            p = getattr(self, name)
+            if p is not None and (list(p) != sorted(set(p)) or any(not 0 <= i < self.num_layers for i in p)):
+                raise ValueError(f"{name} must be sorted, distinct and in [0, {self.num_layers}), got {list(p)}")
+        if self.sliding_layers and self.sliding_window is None:
+            raise ValueError("sliding_layers needs sliding_window")
         return self
 
     @model_validator(mode="after")

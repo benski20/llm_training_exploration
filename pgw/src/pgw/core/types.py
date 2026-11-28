@@ -94,6 +94,12 @@ class ModelArch(StrEnum):
     LLAMA = "llama"
     #: Qwen3 dense: Llama-style linears (no biases) plus a per-head RMSNorm of q and k before RoPE (gateway side).
     QWEN3 = "qwen3"
+    #: Cohere Command R / Aya Expanse (opt-in, parallel-native): one LayerNorm (mean-centred, no bias) per layer read by
+    #: attention and the MLP alike (parallel block), interleaved RoPE, logit scale; :mod:`pgw.modelpack.cohere`.
+    COHERE = "cohere"
+    #: Cohere Command R7B / Command A / Tiny Aya: ``cohere`` plus sliding-window layers (RoPE) interleaved with
+    #: full-attention layers without positional encoding (NoPE).
+    COHERE2 = "cohere2"
 
 
 def linear_ids(num_layers: int) -> list[LinearId]:

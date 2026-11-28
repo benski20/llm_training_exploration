@@ -27,7 +27,9 @@ __all__ = [
     "has_qk_norm",
     "hf_linear_parts",
     "hf_plain_tensor_names",
+    "is_cohere",
     "plain_tensor_shape",
+    "uses_layer_norm",
 ]
 
 log = logging.getLogger(__name__)
@@ -66,13 +68,26 @@ def has_qk_norm(arch: ModelArch | str) -> bool:
     return ModelArch(arch) == ModelArch.QWEN3
 
 
+def is_cohere(arch: ModelArch | str) -> bool:
+    """Cohere Command R / R7B / A, Aya Expanse, Tiny Aya (``cohere`` / ``cohere2``): parallel-native blocks."""
+    return ModelArch(arch) in (ModelArch.COHERE, ModelArch.COHERE2)
+
+
+def uses_layer_norm(arch: ModelArch | str) -> bool:
+    """Whether the architecture's norms are mean-centred LayerNorms without bias (Cohere) rather than RMSNorms;
+    ``ArchConfig.rms_norm_eps`` then holds the LayerNorm epsilon."""
+    return is_cohere(arch)
+
+
 def hf_linear_parts(arch: ModelArch | str, layer: int, kind: LinearKind) -> list[tuple[str, str, str | None]]:
     """``[(part_name, hf_weight_name, hf_bias_name_or_None), ...]`` for one linear group.
 
-    Qwen2 has biases on q/k/v only; Llama and Qwen3 have no linear biases.
+    Qwen2 has biases on q/k/v only; Llama, Qwen3 and Cohere have no linear biases (Cohere's tensors are read through
+    :mod:`pgw.modelpack.cohere`, which presents them in this Llama layout).
     """
     a = ModelArch(arch)
-    if a not in (ModelArch.QWEN2, ModelArch.LLAMA, ModelArch.QWEN3):  # pragma: no cover - future archs
+    if a not in (ModelArch.QWEN2, ModelArch.LLAMA, ModelArch.QWEN3, ModelArch.COHERE,
+                 ModelArch.COHERE2):  # pragma: no cover - future archs
         raise ConfigError(f"unsupported architecture {arch}")
     out: list[tuple[str, str, str | None]] = []
     for part, suffix in HF_LINEAR_PARTS[LinearKind(kind)]:
@@ -151,7 +166,8 @@ def arch_config_from_hf(
 ) -> ArchConfig:
     """Build an :class:`~pgw.modelpack.manifest.ArchConfig` from an HF ``config.json`` dict.
 
-    Only dense decoder-only ``qwen2``, ``llama`` and ``qwen3`` models with SiLU MLPs are supported. EOS ids
+    Only dense decoder-only ``qwen2``, ``llama``, ``qwen3`` and (parallel-native, opt-in) ``cohere`` / ``cohere2``
+    models with SiLU MLPs are supported. EOS ids
     are the union (in order) of ``config.eos_token_id`` and ``generation_config.eos_token_id``.
 
     Raises:
@@ -160,7 +176,10 @@ def arch_config_from_hf(
             :data:`KNOWN_ROPE_TYPES` unless ``allow_unsupported_rope``).
     """
     from pgw.modelpack.manifest import ArchConfig
+    from pgw.modelpack.mistral import is_mistral, llama_config_of_mistral
 
+    if is_mistral(config):  # Mistral (Small 3 / 3.1 / 3.2 text tower): a Llama decoder (pgw.modelpack.mistral)
+        config = llama_config_of_mistral(config)
     model_type = config.get("model_type")
     try:
         arch = ModelArch(str(model_type))
@@ -178,6 +197,10 @@ def arch_config_from_hf(
         raise ConfigError("Llama checkpoints with attention_bias/mlp_bias are not supported")
     if arch == ModelArch.QWEN3 and (config.get("use_sliding_window") or config.get("attention_bias")):
         raise ConfigError("Qwen3 checkpoints with use_sliding_window or attention_bias are not supported")
+    if is_cohere(arch):
+        from pgw.modelpack.cohere import check_cohere_config
+
+        check_cohere_config(config)
     if int(config.get("pretraining_tp", 1) or 1) != 1:
         log.info("ignoring pretraining_tp=%s (weights are stored unsplit)", config.get("pretraining_tp"))
     try:
@@ -202,7 +225,17 @@ def arch_config_from_hf(
     bos = config.get("bos_token_id")
     if bos is None and generation_config:
         bos = generation_config.get("bos_token_id")
+    extra: dict[str, Any] = {}
+    eps = float(config.get("rms_norm_eps", 1e-6))
+    tied = bool(config.get("tie_word_embeddings", False))
+    if is_cohere(arch):
+        from pgw.modelpack.cohere import cohere_arch_fields
+
+        extra = cohere_arch_fields(config, layers)
+        eps = float(config.get("layer_norm_eps", 1e-5))
+        tied = bool(config.get("tie_word_embeddings", True))  # the HF Cohere configs' default
     return ArchConfig(
+        **extra,
         arch=arch,
         hidden_size=hidden,
         intermediate_size=inter,
@@ -211,11 +244,11 @@ def arch_config_from_hf(
         num_kv_heads=kv,
         head_dim=head_dim,
         vocab_size=vocab,
-        rms_norm_eps=float(config.get("rms_norm_eps", 1e-6)),
+        rms_norm_eps=eps,
         rope_theta=theta,
         rope_scaling=scaling,
         max_position_embeddings=int(config.get("max_position_embeddings", 2048)),
-        tie_word_embeddings=bool(config.get("tie_word_embeddings", False)),
+        tie_word_embeddings=tied,
         bos_token_id=int(bos) if bos is not None else None,
         eos_token_ids=tuple(eos),
     )

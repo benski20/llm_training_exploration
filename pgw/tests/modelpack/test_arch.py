@@ -98,7 +98,7 @@ def test_eos_union_dedup_and_missing():
 @pytest.mark.parametrize(
     "patch, match",
     [
-        ({"model_type": "mistral"}, "unsupported model_type"),
+        ({"model_type": "gemma3"}, "unsupported model_type"),
         ({"model_type": None}, "unsupported model_type"),
         ({"hidden_act": "gelu"}, "hidden_act"),
         ({"use_sliding_window": True}, "sliding"),
