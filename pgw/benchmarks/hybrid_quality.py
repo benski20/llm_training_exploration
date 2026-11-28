@@ -42,11 +42,11 @@ def main() -> None:
     ap.add_argument("--json", default="")
     args = ap.parse_args()
 
+    import parallel_surrogate as ps
+    from fused2_quality import float_logits, hf_dir, load_tokens, stats, windows
     from safetensors.torch import load_file
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
-    import parallel_surrogate as ps
-    from fused2_quality import float_logits, hf_dir, load_tokens, stats, windows
     from pgw.core.ring import RingParams
     from pgw.engine.fused2 import Fused2PlainBackend
     from pgw.engine.fused_parallel import HybridWeights, enable_fused_hybrid
@@ -60,8 +60,8 @@ def main() -> None:
     raw = torch.load(args.surrogate, weights_only=False)
     conv = sorted(int(i) for i in raw["converted"])
     form = raw["form"]
-    if not (form.startswith("G") and not form.startswith("Gprev")) and form != "zero":
-        raise SystemExit(f"form {form}: only zero / G / GD / GDl are engine forms")
+    if form.startswith(("Gprev", "S", "mean", "ridge")):
+        raise SystemExit(f"form {form}: the engine forms are zero / G / GD / GDl / T / TD")
     res: dict[str, Any] = {"model": args.model, "form": form, "converted": conv, "tokens": 0}
 
     def run(name: str, logits_fn) -> list[torch.Tensor]:
@@ -81,8 +81,8 @@ def main() -> None:
     def agree(a: list[torch.Tensor], b: list[torch.Tensor]) -> float:
         return float(sum(int((x == y).sum()) for x, y in zip(a, b, strict=True)) / sum(len(x) for x in a))
 
-    fm = AutoModelForCausalLM.from_pretrained(d, dtype=torch.float32).eval()
-    top_f = run("float", lambda w: float_logits(fm, w))
+    hf = {"m": AutoModelForCausalLM.from_pretrained(d, dtype=torch.float32).eval()}
+    top_f = run("float", lambda w: float_logits(hf["m"], w))
     surr = {}
     for i in conv:
         t = raw["layers"][i]
@@ -91,14 +91,18 @@ def main() -> None:
             if t.get(k) is not None:
                 setattr(s, k, t[k].float())
         surr[i] = s
-    ps.install(fm, surr)
-    top_fc = run("float_converted", lambda w: float_logits(fm, w))
-    del fm
+    ps.install(hf["m"], surr)
+    top_fc = run("float_converted", lambda w: float_logits(hf["m"], w))
+    del hf["m"]
     pack = InMemoryPack.from_state_dict(load_file(str(d / "model.safetensors")),
                                         arch_config_from_hf(json.loads((d / "config.json").read_text())))
-    tables = {i: {"G": raw["layers"][i]["G"], "down": raw["layers"][i].get("down")} for i in conv
-              if raw["layers"][i].get("G") is not None}
-    sur = from_tables(pack.arch.num_layers, conv, tables, form=form,
+    stale = form.startswith("T")
+    tables = {i: {"G": raw["layers"][i].get("G"), "down": raw["layers"][i].get("down"), "stale": stale and i > 0}
+              for i in conv}
+    par = conv
+    if stale and 0 in conv:  # T at layer 0 is the exact layer (no earlier input): a sequential layer, refit down
+        par = [i for i in conv if i != 0]
+    sur = from_tables(pack.arch.num_layers, par, tables, form=form,
                       base_fingerprint=str(getattr(pack, "fingerprint", "")),
                       calibration={"source": Path(args.surrogate).name, "model": raw.get("model"),
                                    "revision": raw.get("revision")})
