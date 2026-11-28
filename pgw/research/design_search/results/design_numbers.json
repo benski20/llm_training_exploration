@@ -1,0 +1,1350 @@
+{
+ "candidates": [
+  {
+   "id": "C00",
+   "layer": "baseline",
+   "name": "fused2 + folded head + local qkv0",
+   "fits": "all",
+   "trips": [
+    56,
+    128
+   ],
+   "mb_per_token_7b": 16.6,
+   "client": "today's",
+   "tok_s": {
+    "7B": 0.8652182925970884,
+    "32B": 0.3734711683193928
+   },
+   "marks": {
+    "7B": "[est]",
+    "32B": "[est]"
+   },
+   "verdict": "orthogonal",
+   "reason": "reference; 2L trips is proven minimal for a weight-free client (mask-conversion-algebra.md, re-run lemma)"
+  },
+  {
+   "id": "C01",
+   "layer": "protocol",
+   "name": "send trip k+1's request before trip k's reply",
+   "fits": "all",
+   "trips": [
+    56,
+    128
+   ],
+   "mb_per_token_7b": 16.6,
+   "client": "today's",
+   "tok_s": {
+    "7B": 0.8652182925970884,
+    "32B": 0.3734711683193928
+   },
+   "marks": {
+    "7B": "[est]",
+    "32B": "[est]"
+   },
+   "verdict": "killed",
+   "reason": "every payload byte of trip k+1 except its mask is a non-affine function of reply k (round-trips sec. 5); only mask material can be sent early, which moves bytes, not RTTs: 0 trips saved"
+  },
+  {
+   "id": "C02",
+   "layer": "protocol",
+   "name": "stream replies in chunks, overlap the client step, defer checks to end of pass",
+   "fits": "all (checks still gate every release; client steps must be total on garbage)",
+   "trips": [
+    56,
+    128
+   ],
+   "mb_per_token_7b": 16.6,
+   "client": "today's",
+   "tok_s": {
+    "7B": 0.8859043149639871,
+    "32B": 0.3856517723301498
+   },
+   "marks": {
+    "7B": "[est]",
+    "32B": "[est]"
+   },
+   "verdict": "killed",
+   "reason": "upper bound +2.4 % / +3.3 %: the client step is 2-3 % of a 20 ms pass"
+  },
+  {
+   "id": "C03",
+   "layer": "transport",
+   "name": "QUIC + BBR, FEC, multipath duplicate send",
+   "fits": "all",
+   "trips": [
+    56,
+    128
+   ],
+   "mb_per_token_7b": 16.6,
+   "client": "today's",
+   "tok_s": {
+    "7B": 0.8652182925970884,
+    "32B": 0.3734711683193928
+   },
+   "marks": {
+    "7B": "[est]",
+    "32B": "[est]"
+   },
+   "verdict": "orthogonal",
+   "reason": "no gain on the lossless baseline; protects it under loss: TCP trip 49 ms at 0.1 % loss and 118 ms at 1 % vs 21 ms clean, quinn+BBR 32-36 ms at 1 % (wan.md, [measured] there)"
+  },
+  {
+   "id": "C04",
+   "layer": "protocol",
+   "name": "asynchronous mask refresh / masks in idle time",
+   "fits": "all",
+   "trips": [
+    56,
+    128
+   ],
+   "mb_per_token_7b": 16.6,
+   "client": "today's",
+   "tok_s": {
+    "7B": 0.8652182925970884,
+    "32B": 0.3734711683193928
+   },
+   "marks": {
+    "7B": "[est]",
+    "32B": "[est]"
+   },
+   "verdict": "killed",
+   "reason": "moves mask bytes off the chat window; no trip removed (it is a prerequisite of S1, not a speed-up)"
+  },
+  {
+   "id": "C05",
+   "layer": "algebra",
+   "name": "provider-held masked KV, attention on the provider",
+   "fits": "zero leakage needs FHE-class products of two secrets",
+   "trips": "~L x 45 HE rounds",
+   "mb_per_token_7b": "-",
+   "client": "today's",
+   "tok_s": {
+    "7B": 0.0,
+    "32B": 0.0
+   },
+   "marks": {
+    "7B": "[pgw]",
+    "32B": "[pgw]"
+   },
+   "verdict": "killed",
+   "reason": "q.K^T of two secrets: 600-7500 GPU-s per token under exact LUTs (consumer-he-islands.md S3)"
+  },
+  {
+   "id": "C06",
+   "layer": "algebra",
+   "name": "absorb W_o into a cached 'o.v' KV so the client skips the o trip",
+   "fits": "violates the weight-free / light-client rule",
+   "trips": [
+    56,
+    128
+   ],
+   "mb_per_token_7b": "-",
+   "client": "ctx x heads x d MACs per layer: 2.8 G per 7B token at 1k ctx (~0.4x the whole model)",
+   "tok_s": {
+    "7B": 0.8652182925970884,
+    "32B": 0.3734711683193928
+   },
+   "marks": {
+    "7B": "[est]",
+    "32B": "[est]"
+   },
+   "verdict": "killed",
+   "reason": "still two non-linear stages in series (attention, SiLU) with provider linears between: 2L; and heavy client"
+  },
+  {
+   "id": "C07",
+   "layer": "algebra",
+   "name": "RoPE / GQA / q-k norm moved to the provider (public-linear)",
+   "fits": "all",
+   "trips": [
+    56,
+    128
+   ],
+   "mb_per_token_7b": 16.6,
+   "client": "slightly less",
+   "tok_s": {
+    "7B": 0.8652182925970884,
+    "32B": 0.3734711683193928
+   },
+   "marks": {
+    "7B": "[est]",
+    "32B": "[est]"
+   },
+   "verdict": "killed",
+   "reason": "trip-neutral: the next client step (softmax) still needs q, K in the clear"
+  },
+  {
+   "id": "C08",
+   "layer": "algebra",
+   "name": "data-independent sparse attention (sliding window, sinks)",
+   "fits": "changes the model (quality) unless the model was trained so",
+   "trips": [
+    56,
+    128
+   ],
+   "mb_per_token_7b": 16.6,
+   "client": "less KV work",
+   "tok_s": {
+    "7B": 0.8652182925970884,
+    "32B": 0.3734711683193928
+   },
+   "marks": {
+    "7B": "[est]",
+    "32B": "[est]"
+   },
+   "verdict": "killed",
+   "reason": "trip-neutral; cuts client compute only"
+  },
+  {
+   "id": "C09",
+   "layer": "algebra/FHE",
+   "name": "HE islands with exact 12-bit LUT bootstrapping",
+   "fits": "all (approx. if 4-bit)",
+   "trips": [
+    28,
+    64
+   ],
+   "mb_per_token_7b": "small",
+   "client": "decrypt / re-encrypt",
+   "tok_s": {
+    "7B": 0.14,
+    "32B": 0.05
+   },
+   "marks": {
+    "7B": "[pgw]",
+    "32B": "[pgw]"
+   },
+   "verdict": "killed",
+   "reason": "4 sequential LUT rounds per layer at 55-89 ms each cost more than the trips saved (consumer-he-islands.md)"
+  },
+  {
+   "id": "C10",
+   "layer": "algebra/FHE",
+   "name": "full FHE (CKKS), one round trip per token",
+   "fits": "approximate, no integrity",
+   "trips": [
+    1,
+    1
+   ],
+   "mb_per_token_7b": 0.1,
+   "client": "keygen",
+   "tok_s": {
+    "7B": 0.09,
+    "32B": 0.023
+   },
+   "marks": {
+    "7B": "[pgw]",
+    "32B": "[pgw]"
+   },
+   "verdict": "killed",
+   "reason": "~10^5x plaintext compute; latency floor 0.5-1.9 s per 32B token (consumer-crypto-alternatives.md)"
+  },
+  {
+   "id": "C11",
+   "layer": "algebra/GC",
+   "name": "garbled MLP island from prepared material",
+   "fits": "all",
+   "trips": [
+    28,
+    64
+   ],
+   "mb_per_token_7b": "2300-7000",
+   "client": "garble 5-15 core-s per token (heavy)",
+   "tok_s": {
+    "7B": 0.05,
+    "32B": 0.016
+   },
+   "marks": {
+    "7B": "[pgw]",
+    "32B": "[pgw]"
+   },
+   "verdict": "killed",
+   "reason": "material GB per token; 1.44 / 0.60 tok/s only if pre-delivered (consumer-prepared-material.md)"
+  },
+  {
+   "id": "C12",
+   "layer": "model",
+   "name": "wide-shallow model of the same quality class (Qwen3-14B, 40 L, for 32B class)",
+   "fits": "new pinned reference; quality per model card",
+   "trips": [
+    "-",
+    80
+   ],
+   "mb_per_token_7b": 24.8,
+   "client": "today's",
+   "tok_s": {
+    "7B": 0.8652182925970884,
+    "32B": 0.6033183512302838
+   },
+   "marks": {
+    "7B": "[est]",
+    "32B": "[est]"
+   },
+   "verdict": "orthogonal",
+   "reason": "32B class 0.60 tok/s = 1.62x; 7B class: Qwen2.5-7B (28 L) is already the shallowest; owned by the model-survey sibling, a stacking multiplier"
+  },
+  {
+   "id": "C13",
+   "layer": "model",
+   "name": "natively parallel-block models (GPT-J, Pythia, Falcon, GPT-NeoX)",
+   "fits": "exact; but a much weaker model (MMLU ~0.25-0.3 vs 0.74 for Qwen2.5-7B [pub, unverified])",
+   "trips": [
+    29,
+    65
+   ],
+   "mb_per_token_7b": 16.3,
+   "client": "today's",
+   "tok_s": {
+    "7B": 1.6319172109587161,
+    "32B": 0.7088363592419537
+   },
+   "marks": {
+    "7B": "[est]",
+    "32B": "[est]"
+   },
+   "verdict": "killed",
+   "reason": "L + 1 trips gives 1.9x at equal shapes, but no competitive chat model has parallel blocks; training-free conversion fails (parallel-conversion.md)"
+  },
+  {
+   "id": "C14",
+   "layer": "model",
+   "name": "training-free layer dropping (25 %)",
+   "fits": "new reference; quality loss",
+   "trips": [
+    42,
+    96
+   ],
+   "mb_per_token_7b": "-",
+   "client": "today's",
+   "tok_s": {
+    "7B": 1.138445121838274,
+    "32B": 0.49140943199920106
+   },
+   "marks": {
+    "7B": "[est]",
+    "32B": "[est]"
+   },
+   "verdict": "killed",
+   "reason": "<= 1.33x, and MMLU collapses even after healing at 0.5B (consumer-model-depth.md)"
+  },
+  {
+   "id": "C15",
+   "layer": "model",
+   "name": "larger-vocabulary tokenizer (fewer tokens per word)",
+   "fits": "different model",
+   "trips": [
+    56,
+    128
+   ],
+   "mb_per_token_7b": "-",
+   "client": "today's",
+   "tok_s": {
+    "7B": 0.8652182925970884,
+    "32B": 0.3734711683193928
+   },
+   "marks": {
+    "7B": "[est]",
+    "32B": "[est]"
+   },
+   "verdict": "killed",
+   "reason": "~1.1x characters/s at best [est]; not a tok/s change"
+  },
+  {
+   "id": "C16",
+   "layer": "placement",
+   "name": "metro-edge GPUs (S2): provider pods within the user's metro, RTT 8 ms",
+   "fits": "all security constraints; bends the 20 ms premise (provider capex, GPU fragmentation)",
+   "trips": [
+    56,
+    128
+   ],
+   "mb_per_token_7b": 16.6,
+   "client": "today's",
+   "tok_s": {
+    "7B": 2.0670651409274936,
+    "32B": 0.8759767097813146
+   },
+   "marks": {
+    "7B": "[est]",
+    "32B": "[est]"
+   },
+   "verdict": "survives",
+   "reason": "2x needs RTT <= ~9.5 ms (7B) / ~9.8 ms (32B): reachable from fibre and good cable to an in-metro GPU"
+  },
+  {
+   "id": "C17",
+   "layer": "placement",
+   "name": "user-owned cloud VM in the provider's region acts as the client",
+   "fits": "BENDS trust: the VM's operator sees plaintext (a trusted third party); ruled out by the user",
+   "trips": [
+    56,
+    128
+   ],
+   "mb_per_token_7b": "text only on the WAN",
+   "client": "the VM's (8 vCPU)",
+   "tok_s": {
+    "7B": 22.827918379439776,
+    "32B": 9.920985369216613
+   },
+   "marks": {
+    "7B": "[est]",
+    "32B": "[est]"
+   },
+   "verdict": "killed",
+   "reason": "ruled out by the user (2026-11-28); RTT 0.5 ms in-region would give ~26x"
+  },
+  {
+   "id": "C18",
+   "layer": "placement",
+   "name": "the same relay inside a confidential VM (SEV-SNP / TDX)",
+   "fits": "violates no trusted hardware",
+   "trips": [
+    56,
+    128
+   ],
+   "mb_per_token_7b": "text only",
+   "client": "the VM's",
+   "tok_s": {
+    "7B": 22.827918379439776,
+    "32B": 9.920985369216613
+   },
+   "marks": {
+    "7B": "[est]",
+    "32B": "[est]"
+   },
+   "verdict": "excluded",
+   "reason": "trusted hardware"
+  },
+  {
+   "id": "C19",
+   "layer": "placement",
+   "name": "user's home box (NAS / router with GPU) as relay",
+   "fits": "weight-free rule: the box is a client device",
+   "trips": [
+    56,
+    128
+   ],
+   "mb_per_token_7b": 16.6,
+   "client": "today's",
+   "tok_s": {
+    "7B": 0.8652182925970884,
+    "32B": 0.3734711683193928
+   },
+   "marks": {
+    "7B": "[est]",
+    "32B": "[est]"
+   },
+   "verdict": "killed",
+   "reason": "its RTT to the GPU is the same last mile; holding weights there is the cancelled weight-split"
+  },
+  {
+   "id": "C20",
+   "layer": "placement",
+   "name": "the user's GPU co-located in the provider's data centre",
+   "fits": "trust in the DC operator; not a consumer setup",
+   "trips": [
+    56,
+    128
+   ],
+   "mb_per_token_7b": "-",
+   "client": "-",
+   "tok_s": {
+    "7B": 22.827918379439776,
+    "32B": 9.920985369216613
+   },
+   "marks": {
+    "7B": "[est]",
+    "32B": "[est]"
+   },
+   "verdict": "killed",
+   "reason": "same trust bend as C17, worse product"
+  },
+  {
+   "id": "C21",
+   "layer": "placement",
+   "name": "split rows / shares across two providers",
+   "fits": "violates no non-collusion",
+   "trips": [
+    56,
+    128
+   ],
+   "mb_per_token_7b": "-",
+   "client": "-",
+   "tok_s": {
+    "7B": 0.8652182925970884,
+    "32B": 0.3734711683193928
+   },
+   "marks": {
+    "7B": "[est]",
+    "32B": "[est]"
+   },
+   "verdict": "excluded",
+   "reason": "non-collusion"
+  },
+  {
+   "id": "C22",
+   "layer": "hybrid",
+   "name": "on-device small model + hosted big model, per-token routing",
+   "fits": "violates weight-free client; routing leaks unless padded",
+   "trips": [
+    56,
+    128
+   ],
+   "mb_per_token_7b": "-",
+   "client": "a local model",
+   "tok_s": {
+    "7B": 0.8652182925970884,
+    "32B": 0.3734711683193928
+   },
+   "marks": {
+    "7B": "[est]",
+    "32B": "[est]"
+   },
+   "verdict": "killed",
+   "reason": "padded to a public schedule it saves nothing; unpadded it leaks; and it needs client weights"
+  },
+  {
+   "id": "C23",
+   "layer": "hybrid",
+   "name": "weight-split / layer offload (client computes some linears)",
+   "fits": "violates the updated weight-free rule",
+   "trips": [
+    "L",
+    "L"
+   ],
+   "mb_per_token_7b": "-",
+   "client": "36 % of the weights per token",
+   "tok_s": {
+    "7B": 1.6,
+    "32B": 0.69
+   },
+   "marks": {
+    "7B": "[est]",
+    "32B": "[est]"
+   },
+   "verdict": "killed",
+   "reason": "cancelled by the coordinator (2026-11-28)"
+  },
+  {
+   "id": "C24",
+   "layer": "product",
+   "name": "lockstep fan-out of independent requests, P = 4 (S1)",
+   "fits": "all; exact per row; per-token client work unchanged",
+   "trips": [
+    56,
+    128
+   ],
+   "mb_per_token_7b": 16.6,
+   "client": "today's per token (x P per second, over cores)",
+   "tok_s": {
+    "7B": 3.455244068617779,
+    "32B": 1.492722221246395
+   },
+   "marks": {
+    "7B": "[est]",
+    "32B": "[est]"
+   },
+   "verdict": "survives",
+   "reason": "aggregate; per answer unchanged. 1G fibre 3.05 / 1.27; cable 1000/50 0.97 / 0.29 (upload-bound)"
+  },
+  {
+   "id": "C25",
+   "layer": "product",
+   "name": "parallel answer streams (outline-then-expand) on S1's transport",
+   "fits": "bends answer-equivalence",
+   "trips": [
+    56,
+    128
+   ],
+   "mb_per_token_7b": 16.6,
+   "client": "as S1",
+   "tok_s": {
+    "7B": "sibling",
+    "32B": "sibling"
+   },
+   "marks": {
+    "7B": "[sibling]",
+    "32B": "[sibling]"
+   },
+   "verdict": "orthogonal",
+   "reason": "covered by a sibling study; S1's staggered groups and dummy-row padding are the transport it would use"
+  },
+  {
+   "id": "C26",
+   "layer": "product",
+   "name": "streaming partial answers / reading-speed pacing",
+   "fits": "all",
+   "trips": [
+    56,
+    128
+   ],
+   "mb_per_token_7b": 16.6,
+   "client": "today's",
+   "tok_s": {
+    "7B": 0.8652182925970884,
+    "32B": 0.3734711683193928
+   },
+   "marks": {
+    "7B": "[est]",
+    "32B": "[est]"
+   },
+   "verdict": "killed",
+   "reason": "already streamed; 0.87 tok/s is below reading speed (~4-6 tok/s), so pacing hides nothing"
+  },
+  {
+   "id": "C27",
+   "layer": "product",
+   "name": "typing-ahead prefill (padded slots while composing)",
+   "fits": "all if padded to c rows per slot (section 8); unpadded it leaks keystroke cadence and edits",
+   "trips": [
+    56,
+    128
+   ],
+   "mb_per_token_7b": "c x 15.6 / s",
+   "client": "today's per row",
+   "tok_s": {
+    "7B": 0.8652182925970884,
+    "32B": 0.3734711683193928
+   },
+   "marks": {
+    "7B": "[est]",
+    "32B": "[est]"
+   },
+   "verdict": "orthogonal",
+   "reason": "TTFT, not tok/s: 100-token prompt on 1G fibre 17 s -> 1.8 s (7B), 55 s -> 4.7 s (32B); padded c = 1-2 rows/s needs 47-93 Mbit/s up at 7B: fibre only"
+  },
+  {
+   "id": "C29",
+   "layer": "transport",
+   "name": "sub-vector streaming within and across trips (cut-through at SiLU / KV groups)",
+   "fits": "all (checks deferred to the trip's last chunk, before any release)",
+   "trips": [
+    56,
+    128
+   ],
+   "mb_per_token_7b": 16.6,
+   "client": "today's, chunked",
+   "tok_s": {
+    "7B": 0.811262403329545,
+    "32B": 0.3442824923692048
+   },
+   "marks": {
+    "7B": "[est]",
+    "32B": "[est]"
+   },
+   "verdict": "orthogonal",
+   "reason": "1G fibre x1.05, 100/100 x1.23 (7B); bounded by 1.5x; within one trip a GEMV cannot overlap up and down; the lane is frame-based today"
+  },
+  {
+   "id": "C30",
+   "layer": "placement",
+   "name": "GPUs inside ISP networks (MEC / access edge)",
+   "fits": "ruled out by the user (not commercially feasible)",
+   "trips": [
+    56,
+    128
+   ],
+   "mb_per_token_7b": 16.6,
+   "client": "today's",
+   "tok_s": {
+    "7B": 4.907308535713033,
+    "32B": 1.9936885296306748
+   },
+   "marks": {
+    "7B": "[est]",
+    "32B": "[est]"
+   },
+   "verdict": "killed",
+   "reason": "ruled out by the user (2026-11-28); RTT ~3 ms"
+  },
+  {
+   "id": "C28",
+   "layer": "protocol",
+   "name": "speculation (strict, T tokens per pass)",
+   "fits": "excluded by the user",
+   "trips": [
+    56,
+    128
+   ],
+   "mb_per_token_7b": "-",
+   "client": "a draft",
+   "tok_s": {
+    "7B": "x1.5-2.8",
+    "32B": "x1.5-2.8"
+   },
+   "marks": {
+    "7B": "[pgw]",
+    "32B": "[pgw]"
+   },
+   "verdict": "excluded",
+   "reason": "known multiplier (consumer-round-trips.md sec. 9)"
+  }
+ ],
+ "survivors": {
+  "S1_fanout": {
+   "7B | unlimited | P=1": {
+    "tok_s": 0.8652182925970879,
+    "groups": 1,
+    "tok_s_one_group": 0.8652182925970879,
+    "up_util": 0.0,
+    "down_util": 0.0
+   },
+   "7B | unlimited | P=2": {
+    "tok_s": 1.7294973831592009,
+    "groups": 2,
+    "tok_s_one_group": 1.6966696884500745,
+    "up_util": 0.0,
+    "down_util": 0.0
+   },
+   "7B | unlimited | P=4": {
+    "tok_s": 3.455244068617779,
+    "groups": 4,
+    "tok_s_one_group": 3.2637840034475287,
+    "up_util": 0.0,
+    "down_util": 0.0
+   },
+   "7B | unlimited | P=8": {
+    "tok_s": 6.895534044827936,
+    "groups": 8,
+    "tok_s_one_group": 6.057716453732198,
+    "up_util": 0.0,
+    "down_util": 0.0
+   },
+   "7B | fibre 1000/1000 | P=1": {
+    "tok_s": 0.7698975750058288,
+    "groups": 1,
+    "tok_s_one_group": 0.7698975750058288,
+    "up_util": 0.03964158464864354,
+    "down_util": 0.0705279741862046
+   },
+   "7B | fibre 1000/1000 | P=2": {
+    "tok_s": 1.5370525417057976,
+    "groups": 2,
+    "tok_s_one_group": 1.3652132531363739,
+    "up_util": 0.0791419539683337,
+    "down_util": 0.14080470637077405
+   },
+   "7B | fibre 1000/1000 | P=4": {
+    "tok_s": 3.0514699069191655,
+    "groups": 4,
+    "tok_s_one_group": 2.2247475161532195,
+    "up_util": 0.15711843567894085,
+    "down_util": 0.2795358730978559
+   },
+   "7B | fibre 1000/1000 | P=8": {
+    "tok_s": 5.935045774703099,
+    "groups": 8,
+    "tok_s_one_group": 3.2449085919134366,
+    "up_util": 0.3055921035596078,
+    "down_util": 0.5436914841419318
+   },
+   "7B | cable 1000/50 | P=1": {
+    "tok_s": 0.43914095302632467,
+    "groups": 1,
+    "tok_s_one_group": 0.43914095302632467,
+    "up_util": 0.4522223170256721,
+    "down_util": 0.040228366479672865
+   },
+   "7B | cable 1000/50 | P=2": {
+    "tok_s": 0.8161049439396091,
+    "groups": 2,
+    "tok_s_one_group": 0.5845268490080257,
+    "up_util": 0.8404155115598001,
+    "down_util": 0.0747608906535015
+   },
+   "7B | cable 1000/50 | P=4": {
+    "tok_s": 0.9685500035815333,
+    "groups": 4,
+    "tok_s_one_group": 0.700383937040874,
+    "up_util": 0.9974016856237239,
+    "down_util": 0.08872591870435492
+   },
+   "7B | cable 1000/50 | P=8": {
+    "tok_s": 0.9701214549146758,
+    "groups": 8,
+    "tok_s_one_group": 0.7773183508079069,
+    "up_util": 0.9990199481840254,
+    "down_util": 0.08886987457933733
+   },
+   "7B | cable 300/30 | P=1": {
+    "tok_s": 0.31471793202348247,
+    "groups": 1,
+    "tok_s_one_group": 0.31471793202348247,
+    "up_util": 0.5401548616238757,
+    "down_util": 0.09610117374171379
+   },
+   "7B | cable 300/30 | P=2": {
+    "tok_s": 0.5231177600194222,
+    "groups": 2,
+    "tok_s_one_group": 0.3829861239887643,
+    "up_util": 0.8978344495959604,
+    "down_util": 0.1597374208065505
+   },
+   "7B | cable 300/30 | P=4": {
+    "tok_s": 0.5811232978877754,
+    "groups": 4,
+    "tok_s_one_group": 0.42954153572923887,
+    "up_util": 0.9973901790049872,
+    "down_util": 0.1774497902188292
+   },
+   "7B | cable 300/30 | P=8": {
+    "tok_s": 0.5820720321861106,
+    "groups": 8,
+    "tok_s_one_group": 0.4572997606639995,
+    "up_util": 0.9990185051710242,
+    "down_util": 0.1777394924263042
+   },
+   "7B | fibre 1000/1000 | P=4 | masks online": {
+    "tok_s": 2.62849708919
+   },
+   "32B | unlimited | P=1": {
+    "tok_s": 0.37347116831939214,
+    "groups": 1,
+    "tok_s_one_group": 0.37347116831939214,
+    "up_util": 0.0,
+    "down_util": 0.0
+   },
+   "32B | unlimited | P=2": {
+    "tok_s": 0.7467484940757678,
+    "groups": 2,
+    "tok_s_one_group": 0.7250387306500685,
+    "up_util": 0.0,
+    "down_util": 0.0
+   },
+   "32B | unlimited | P=4": {
+    "tok_s": 1.492722221246395,
+    "groups": 4,
+    "tok_s_one_group": 1.3691475488953049,
+    "up_util": 0.0,
+    "down_util": 0.0
+   },
+   "32B | unlimited | P=8": {
+    "tok_s": 2.982350192892926,
+    "groups": 8,
+    "tok_s_one_group": 2.459404048503563,
+    "up_util": 0.0,
+    "down_util": 0.0
+   },
+   "32B | fibre 1000/1000 | P=1": {
+    "tok_s": 0.31913969221701355,
+    "groups": 1,
+    "tok_s_one_group": 0.31913969221701355,
+    "up_util": 0.05427693462477435,
+    "down_util": 0.09120009469148561
+   },
+   "32B | fibre 1000/1000 | P=2": {
+    "tok_s": 0.6378029816610346,
+    "groups": 2,
+    "tok_s_one_group": 0.5449359965955888,
+    "up_util": 0.10847284616531529,
+    "down_util": 0.18226404844197425
+   },
+   "32B | fibre 1000/1000 | P=4": {
+    "tok_s": 1.271764603866538,
+    "groups": 4,
+    "tok_s_one_group": 0.8430120255032723,
+    "up_util": 0.21629238213098662,
+    "down_util": 0.363430357070845
+   },
+   "32B | fibre 1000/1000 | P=8": {
+    "tok_s": 2.351188112794975,
+    "groups": 8,
+    "tok_s_one_group": 1.1594958478585338,
+    "up_util": 0.3998728036685054,
+    "down_util": 0.6718956737558667
+   },
+   "32B | cable 1000/50 | P=1": {
+    "tok_s": 0.1571140159462071,
+    "groups": 1,
+    "tok_s_one_group": 0.1571140159462071,
+    "up_util": 0.5344159551516598,
+    "down_util": 0.04489824826273926
+   },
+   "32B | cable 1000/50 | P=2": {
+    "tok_s": 0.2666150369149341,
+    "groups": 2,
+    "tok_s_one_group": 0.19737653705440575,
+    "up_util": 0.9068785413738777,
+    "down_util": 0.076190198855872
+   },
+   "32B | cable 1000/50 | P=4": {
+    "tok_s": 0.293814256139836,
+    "groups": 4,
+    "tok_s_one_group": 0.2263670975924558,
+    "up_util": 0.9993954096743535,
+    "down_util": 0.08396288094255779
+   },
+   "32B | cable 1000/50 | P=8": {
+    "tok_s": 0.2939031016257969,
+    "groups": 8,
+    "tok_s_one_group": 0.24427037981124614,
+    "up_util": 0.9996976134271786,
+    "down_util": 0.08398827019036711
+   },
+   "32B | cable 300/30 | P=1": {
+    "tok_s": 0.10753574752137146,
+    "groups": 1,
+    "tok_s_one_group": 0.10753574752137146,
+    "up_util": 0.6096296679673403,
+    "down_util": 0.10243445734310672
+   },
+   "32B | cable 300/30 | P=2": {
+    "tok_s": 0.16662084552602585,
+    "groups": 2,
+    "tok_s_one_group": 0.12498614120505681,
+    "up_util": 0.9445883166830878,
+    "down_util": 0.15871667131077793
+   },
+   "32B | cable 300/30 | P=4": {
+    "tok_s": 0.1762887567327127,
+    "groups": 4,
+    "tok_s_one_group": 0.13601682065258072,
+    "up_util": 0.999396560776063,
+    "down_util": 0.16792595530167728
+   },
+   "32B | cable 300/30 | P=8": {
+    "tok_s": 0.17634196256122917,
+    "groups": 8,
+    "tok_s_one_group": 0.14228286958794978,
+    "up_util": 0.9996981893258322,
+    "down_util": 0.16797663714746341
+   },
+   "32B | fibre 1000/1000 | P=4 | masks online": {
+    "tok_s": 1.0680415083974832
+   },
+   "14B-q3 | unlimited | P=1": {
+    "tok_s": 0.603318351230279,
+    "groups": 1,
+    "tok_s_one_group": 0.603318351230279,
+    "up_util": 0.0,
+    "down_util": 0.0
+   },
+   "14B-q3 | unlimited | P=2": {
+    "tok_s": 1.2061485303075454,
+    "groups": 2,
+    "tok_s_one_group": 1.1803629172438204,
+    "up_util": 0.0,
+    "down_util": 0.0
+   },
+   "14B-q3 | unlimited | P=4": {
+    "tok_s": 2.410346740099858,
+    "groups": 4,
+    "tok_s_one_group": 2.25991214624896,
+    "up_util": 0.0,
+    "down_util": 0.0
+   },
+   "14B-q3 | unlimited | P=8": {
+    "tok_s": 4.81291108939148,
+    "groups": 8,
+    "tok_s_one_group": 4.157487136944827,
+    "up_util": 0.0,
+    "down_util": 0.0
+   },
+   "14B-q3 | fibre 1000/1000 | P=1": {
+    "tok_s": 0.5343411607595697,
+    "groups": 1,
+    "tok_s_one_group": 0.5343411607595697,
+    "up_util": 0.04323984236457245,
+    "down_util": 0.07108983172880191
+   },
+   "14B-q3 | fibre 1000/1000 | P=2": {
+    "tok_s": 1.0673485605387392,
+    "groups": 2,
+    "tok_s_one_group": 0.9423641755849648,
+    "up_util": 0.08637175440526192,
+    "down_util": 0.14200221719176165
+   },
+   "14B-q3 | fibre 1000/1000 | P=4": {
+    "tok_s": 2.1237661093393996,
+    "groups": 4,
+    "tok_s_one_group": 1.5233246274390142,
+    "up_util": 0.1718589517912464,
+    "down_util": 0.28255015041261866
+   },
+   "14B-q3 | fibre 1000/1000 | P=8": {
+    "tok_s": 4.164792665173773,
+    "groups": 8,
+    "tok_s_one_group": 2.2002504000217047,
+    "up_util": 0.3370224709383294,
+    "down_util": 0.5540924628222275
+   },
+   "14B-q3 | cable 1000/50 | P=1": {
+    "tok_s": 0.293343090177419,
+    "groups": 1,
+    "tok_s_one_group": 0.293343090177419,
+    "up_util": 0.4747569496603108,
+    "down_util": 0.039026959648543226
+   },
+   "14B-q3 | cable 1000/50 | P=2": {
+    "tok_s": 0.5487309850118358,
+    "groups": 2,
+    "tok_s_one_group": 0.38481151081653736,
+    "up_util": 0.8880858535674075,
+    "down_util": 0.07300428313143528
+   },
+   "14B-q3 | cable 1000/50 | P=4": {
+    "tok_s": 0.6171030542160664,
+    "groups": 4,
+    "tok_s_one_group": 0.45579414939234014,
+    "up_util": 0.9987416559513292,
+    "down_util": 0.08210064188427588
+   },
+   "14B-q3 | cable 1000/50 | P=8": {
+    "tok_s": 0.6174915626325209,
+    "groups": 8,
+    "tok_s_one_group": 0.5020060903304029,
+    "up_util": 0.9993704318690092,
+    "down_util": 0.08215232983193975
+   },
+   "14B-q3 | cable 300/30 | P=1": {
+    "tok_s": 0.20840427337186287,
+    "groups": 1,
+    "tok_s_one_group": 0.20840427337186287,
+    "up_util": 0.5621482173107591,
+    "down_util": 0.09242175731891798
+   },
+   "14B-q3 | cable 300/30 | P=2": {
+    "tok_s": 0.35150274623242195,
+    "groups": 2,
+    "tok_s_one_group": 0.25074826789272137,
+    "up_util": 0.9481410288637167,
+    "down_util": 0.15588212748046315
+   },
+   "14B-q3 | cable 300/30 | P=4": {
+    "tok_s": 0.37026117935065295,
+    "groups": 4,
+    "tok_s_one_group": 0.27906757755428013,
+    "up_util": 0.9987398940709709,
+    "down_util": 0.16420099410102798
+   },
+   "14B-q3 | cable 300/30 | P=8": {
+    "tok_s": 0.3704946105783923,
+    "groups": 8,
+    "tok_s_one_group": 0.2957358192353111,
+    "up_util": 0.9993695498184796,
+    "down_util": 0.1643045146475626
+   }
+  },
+  "S2_metro_rtt": {
+   "7B | 2 ms": 6.76692128958671,
+   "7B | 5 ms": 3.1667848301846724,
+   "7B | 8 ms": 2.0670651409274936,
+   "7B | 10 ms": 1.6784784256581011,
+   "7B | 12 ms": 1.4128730156603049,
+   "7B | 15 ms": 1.1418422858249393,
+   "7B | 20 ms": 0.8652182925970884,
+   "32B | 2 ms": 2.6767823149202394,
+   "32B | 5 ms": 1.3199876201688712,
+   "32B | 8 ms": 0.8759767097813146,
+   "32B | 10 ms": 0.7155210805009565,
+   "32B | 12 ms": 0.6047474381625818,
+   "32B | 15 ms": 0.4907775866748723,
+   "32B | 20 ms": 0.3734711683193928,
+   "14B-q3 | 2 ms": 4.597707006472942,
+   "14B-q3 | 5 ms": 2.1857936735036603,
+   "14B-q3 | 8 ms": 1.43369232579174,
+   "14B-q3 | 10 ms": 1.1661811348328635,
+   "14B-q3 | 12 ms": 0.9828012504268018,
+   "14B-q3 | 15 ms": 0.7952288034494701,
+   "14B-q3 | 20 ms": 0.6033183512302838,
+   "7B | RTT for 2x": 9.680556334782374,
+   "32B | RTT for 2x": 9.540691942625747
+  },
+  "stacks": {
+   "S1 P=4 x S2 8 ms, fibre | 7B": 6.17432909954065,
+   "S1 P=4 x S2 8 ms, fibre | 32B": 2.37066802654353,
+   "S1 P=4 x S2 8 ms, fibre | 14B-q3": 4.289790017800237
+  },
+  "C29_streaming": {
+   "7B | unlimited": {
+    "frame": 0.8652182925970887,
+    "intra": 0.8652182925970887,
+    "cut": 0.8652182925970887,
+    "ideal": 0.8652182925970884
+   },
+   "7B | unlimited | P=4 one group": {
+    "frame": 3.2637840034475385,
+    "cut": 3.2637840034475385
+   },
+   "7B | 1000/1000": {
+    "frame": 0.7698975750058263,
+    "intra": 0.7863657654473178,
+    "cut": 0.811262403329545,
+    "ideal": 0.7869544820821338
+   },
+   "7B | 1000/1000 | P=4 one group": {
+    "frame": 2.2247475161532275,
+    "cut": 2.5837458986608253
+   },
+   "7B | 100/100": {
+    "frame": 0.3865867498572693,
+    "intra": 0.39087632574352027,
+    "cut": 0.4737535661275212,
+    "ideal": 0.4337988207115732
+   },
+   "7B | 100/100 | P=4 one group": {
+    "frame": 0.5755870523362571,
+    "cut": 0.7896545376094298
+   },
+   "7B | 1000/50": {
+    "frame": 0.4391409530263253,
+    "intra": 0.444449982844715,
+    "cut": 0.45862493084929273,
+    "ideal": 0.45754733489633226
+   },
+   "7B | 1000/50 | P=4 one group": {
+    "frame": 0.7003839370408704,
+    "cut": 0.7484999267866925
+   },
+   "7B | 100/10": {
+    "frame": 0.13848900345872392,
+    "intra": 0.1390356030953058,
+    "cut": 0.15500116272385367,
+    "ideal": 0.15861131739495318
+   },
+   "7B | 100/10 | P=4 one group": {
+    "frame": 0.15695125199673104,
+    "cut": 0.1783440711526103
+   },
+   "32B | unlimited": {
+    "frame": 0.3734711683193934,
+    "intra": 0.3734711683193934,
+    "cut": 0.3734711683193934,
+    "ideal": 0.3734711683193928
+   },
+   "32B | unlimited | P=4 one group": {
+    "frame": 1.369147548895299,
+    "cut": 1.369147548895299
+   },
+   "32B | 1000/1000": {
+    "frame": 0.31913969221701377,
+    "intra": 0.3298576876049369,
+    "cut": 0.3442824923692048,
+    "ideal": 0.32881885433710994
+   },
+   "32B | 1000/1000 | P=4 one group": {
+    "frame": 0.8430120255032648,
+    "cut": 1.0312928164760964
+   },
+   "32B | 100/100": {
+    "frame": 0.13819799209280845,
+    "intra": 0.14022401558288453,
+    "cut": 0.17858463104403927,
+    "ideal": 0.15838734728637996
+   },
+   "32B | 100/100 | P=4 one group": {
+    "frame": 0.1890790313484581,
+    "cut": 0.2726737311055516
+   },
+   "32B | 1000/50": {
+    "frame": 0.1571140159462044,
+    "intra": 0.1596681241170375,
+    "cut": 0.16575280132807424,
+    "ideal": 0.16449976733937005
+   },
+   "32B | 1000/50 | P=4 one group": {
+    "frame": 0.2263670975924617,
+    "cut": 0.24385003009542958
+   },
+   "32B | 100/10": {
+    "frame": 0.04436058508613499,
+    "intra": 0.04456728188784586,
+    "cut": 0.05023973074124603,
+    "ideal": 0.05080049304452643
+   },
+   "32B | 100/10 | P=4 one group": {
+    "frame": 0.048554690345607124,
+    "cut": 0.05564097706561662
+   }
+  },
+  "C27_typeahead": {
+   "typing_tok_s": 0.8866666666666667,
+   "7B | 1000/1000 | N=30": {
+    "today_s": 5.881821016173111,
+    "typing_ahead_s": 1.7729720337557784,
+    "speedup": 3.3174922695838274
+   },
+   "7B | 1000/1000 | N=100": {
+    "today_s": 16.944106738065933,
+    "typing_ahead_s": 1.7729720337557784,
+    "speedup": 9.556894533847979
+   },
+   "7B | 1000/1000 | N=300": {
+    "today_s": 48.55445272367174,
+    "typing_ahead_s": 1.7729720337557784,
+    "speedup": 27.38591009854585
+   },
+   "7B | 1000/1000 | pad c=1/1s": {
+    "rows_per_s": 1.0,
+    "up_mbit": 46.563328,
+    "down_mbit": 77.615104,
+    "mask_slots_per_s": 1.0,
+    "mask_cores_7digit": 0.21,
+    "keeps_up": true
+   },
+   "7B | 1000/1000 | pad c=2/1s": {
+    "rows_per_s": 2.0,
+    "up_mbit": 93.126656,
+    "down_mbit": 155.230208,
+    "mask_slots_per_s": 2.0,
+    "mask_cores_7digit": 0.42,
+    "keeps_up": true
+   },
+   "7B | 1000/50 | N=30": {
+    "today_s": 35.12371765288202,
+    "typing_ahead_s": 5.675091572784439,
+    "speedup": 6.189101480110364
+   },
+   "7B | 1000/50 | N=100": {
+    "today_s": 114.40848017622167,
+    "typing_ahead_s": 5.675091572784439,
+    "speedup": 20.159759311176728
+   },
+   "7B | 1000/50 | N=300": {
+    "today_s": 340.9401884516755,
+    "typing_ahead_s": 5.675091572784439,
+    "speedup": 60.076596840603216
+   },
+   "7B | 1000/50 | pad c=1/1s": {
+    "rows_per_s": 1.0,
+    "up_mbit": 46.563328,
+    "down_mbit": 77.615104,
+    "mask_slots_per_s": 1.0,
+    "mask_cores_7digit": 0.21,
+    "keeps_up": false
+   },
+   "7B | 1000/50 | pad c=2/1s": {
+    "rows_per_s": 2.0,
+    "up_mbit": 93.126656,
+    "down_mbit": 155.230208,
+    "mask_slots_per_s": 2.0,
+    "mask_cores_7digit": 0.42,
+    "keeps_up": false
+   },
+   "7B | 100/100 | N=30": {
+    "today_s": 42.103243851177595,
+    "typing_ahead_s": 6.674655561361787,
+    "speedup": 6.307927572308697
+   },
+   "7B | 100/100 | N=100": {
+    "today_s": 137.48790463145096,
+    "typing_ahead_s": 6.674655561361787,
+    "speedup": 20.598501805447498
+   },
+   "7B | 100/100 | N=300": {
+    "today_s": 410.01932221242964,
+    "typing_ahead_s": 6.674655561361787,
+    "speedup": 61.42928551788462
+   },
+   "7B | 100/100 | pad c=1/1s": {
+    "rows_per_s": 1.0,
+    "up_mbit": 46.563328,
+    "down_mbit": 77.615104,
+    "mask_slots_per_s": 1.0,
+    "mask_cores_7digit": 0.21,
+    "keeps_up": true
+   },
+   "7B | 100/100 | pad c=2/1s": {
+    "rows_per_s": 2.0,
+    "up_mbit": 93.126656,
+    "down_mbit": 155.230208,
+    "mask_slots_per_s": 2.0,
+    "mask_cores_7digit": 0.42,
+    "keeps_up": false
+   },
+   "32B | 1000/1000 | N=30": {
+    "today_s": 18.351461202235804,
+    "typing_ahead_s": 4.707703792198512,
+    "speedup": 3.8981766934120587
+   },
+   "32B | 1000/1000 | N=100": {
+    "today_s": 55.084654229259286,
+    "typing_ahead_s": 4.707703792198512,
+    "speedup": 11.700960098752217
+   },
+   "32B | 1000/1000 | N=300": {
+    "today_s": 160.0535977439414,
+    "typing_ahead_s": 4.707703792198512,
+    "speedup": 33.99823030692334
+   },
+   "32B | 1000/1000 | pad c=1/1s": {
+    "rows_per_s": 1.0,
+    "up_mbit": 154.140672,
+    "down_mbit": 260.169728,
+    "mask_slots_per_s": 1.0,
+    "mask_cores_7digit": 0.672,
+    "keeps_up": true
+   },
+   "32B | 1000/1000 | pad c=2/1s": {
+    "rows_per_s": 2.0,
+    "up_mbit": 308.281344,
+    "down_mbit": 520.339456,
+    "mask_slots_per_s": 2.0,
+    "mask_cores_7digit": 1.344,
+    "keeps_up": true
+   },
+   "32B | 1000/50 | N=30": {
+    "today_s": 115.1857977869385,
+    "typing_ahead_s": 17.62214865762634,
+    "speedup": 6.536421864599894
+   },
+   "32B | 1000/50 | N=100": {
+    "today_s": 377.8571608273943,
+    "typing_ahead_s": 17.62214865762634,
+    "speedup": 21.442173038522686
+   },
+   "32B | 1000/50 | N=300": {
+    "today_s": 1128.363732951883,
+    "typing_ahead_s": 17.62214865762634,
+    "speedup": 64.03099615571344
+   },
+   "32B | 1000/50 | pad c=1/1s": {
+    "rows_per_s": 1.0,
+    "up_mbit": 154.140672,
+    "down_mbit": 260.169728,
+    "mask_slots_per_s": 1.0,
+    "mask_cores_7digit": 0.672,
+    "keeps_up": false
+   },
+   "32B | 1000/50 | pad c=2/1s": {
+    "rows_per_s": 2.0,
+    "up_mbit": 308.281344,
+    "down_mbit": 520.339456,
+    "mask_slots_per_s": 2.0,
+    "mask_cores_7digit": 1.344,
+    "keeps_up": false
+   },
+   "32B | 100/100 | N=30": {
+    "today_s": 139.01399208216776,
+    "typing_ahead_s": 20.868201725794854,
+    "speedup": 6.6615223443203915
+   },
+   "32B | 100/100 | N=100": {
+    "today_s": 457.09881227240254,
+    "typing_ahead_s": 20.868201725794854,
+    "speedup": 21.90408250210606
+   },
+   "32B | 100/100 | N=300": {
+    "today_s": 1365.9295476819743,
+    "typing_ahead_s": 20.868201725794854,
+    "speedup": 65.45506726598154
+   },
+   "32B | 100/100 | pad c=1/1s": {
+    "rows_per_s": 1.0,
+    "up_mbit": 154.140672,
+    "down_mbit": 260.169728,
+    "mask_slots_per_s": 1.0,
+    "mask_cores_7digit": 0.672,
+    "keeps_up": false
+   },
+   "32B | 100/100 | pad c=2/1s": {
+    "rows_per_s": 2.0,
+    "up_mbit": 308.281344,
+    "down_mbit": 520.339456,
+    "mask_slots_per_s": 2.0,
+    "mask_cores_7digit": 1.344,
+    "keeps_up": false
+   }
+  }
+ }
+}
