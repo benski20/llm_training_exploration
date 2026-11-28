@@ -1,0 +1,37 @@
+{
+ "bench": "bfv_ps_lut",
+ "scheme": "bgv",
+ "bits": 8,
+ "t": 65537,
+ "N": 32768,
+ "slots": 32768,
+ "depth": 10,
+ "log2_q": 430.6,
+ "k_baby": 16,
+ "m_giant": 16,
+ "ops": {
+  "ct_ct": 33,
+  "ct_pt": 240,
+  "add": 254
+ },
+ "op_seconds": {
+  "ct_ct": 2.502,
+  "ct_pt": 6.631,
+  "add": 1.754,
+  "encode": 2.54
+ },
+ "per_op_ms": {
+  "ct_ct": 75.818,
+  "ct_pt": 27.629,
+  "add": 6.904
+ },
+ "total_s": 13.452,
+ "amortised_us_per_slot": 410.538,
+ "total_minus_encode_s": 10.912,
+ "exact_slots": 32768,
+ "all_exact": true,
+ "interp_s": 0.04,
+ "threads": "1",
+ "cpu": "x86_64",
+ "function": "rint(silu(x/2^4)*2^4) on [-2^7, 2^7)"
+}

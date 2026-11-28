@@ -1,0 +1,995 @@
+{
+ "measured": {
+  "bgv_ps_8bit_us_per_slot": 410.5,
+  "bgv_ps_12bit_us_per_slot": 7348.4,
+  "bgv_ps_12bit_ideal_scalar_s": 31.8,
+  "fbt_4bit_ms_per_value": 0.359,
+  "fbt_4bit_over_boot": 0.91,
+  "fbt_8bit_ms_per_value": 1.204,
+  "fbt_8bit_over_boot": 3.05,
+  "fbt_12bit_ms_per_value": 5.443,
+  "fbt_12bit_over_boot": 13.81,
+  "fbt_8bit_vs_akp_published": 1.67,
+  "fbt_4bit_cpu_s_secure_ring": 23.5,
+  "fbt_8bit_cpu_s_secure_ring": 78.9,
+  "fbt_12bit_cpu_s_secure_ring": 713.5
+ },
+ "loaded_results": [
+  "bgv_ps_12bit_1t",
+  "bgv_ps_8bit_1t",
+  "ckks_boot_n12_insecure_1t",
+  "fbt_ckks_12bit_n12_q53_insecure_1t",
+  "fbt_ckks_4bit_n12_insecure_1t",
+  "fbt_ckks_8bit_n12_insecure_1t",
+  "fbt_ckks_8bit_n13_insecure_1t",
+  "numbers_out",
+  "ops_bgv_n15_d10_1t"
+ ],
+ "gpu_fbt": {
+  "4": {
+   "values_per_ct": 65536,
+   "ms_lo": 6.8,
+   "ms_mid": 13.9,
+   "ms_hi": 28.4,
+   "us_per_value_lo": 0.1,
+   "us_per_value_hi": 0.43
+  },
+  "8": {
+   "values_per_ct": 65536,
+   "ms_lo": 22.9,
+   "ms_mid": 46.7,
+   "ms_hi": 95.3,
+   "us_per_value_lo": 0.35,
+   "us_per_value_hi": 1.45
+  },
+  "12": {
+   "values_per_ct": 131072,
+   "ms_lo": 207.1,
+   "ms_mid": 422.4,
+   "ms_hi": 861.5,
+   "us_per_value_lo": 1.58,
+   "us_per_value_hi": 6.57
+  }
+ },
+ "gpu_bgv_ps": {
+  "8": {
+   "ms_lo": 7.7,
+   "ms_hi": 12.9,
+   "us_per_slot_lo": 0.23,
+   "us_per_slot_hi": 0.39,
+   "depth": 10,
+   "fresh_input_B_per_value_seeded": 54.0
+  },
+  "12": {
+   "ms_lo": 81.4,
+   "ms_hi": 134.3,
+   "us_per_slot_lo": 2.48,
+   "us_per_slot_hi": 4.1,
+   "depth": 14,
+   "fresh_input_B_per_value_seeded": 73.0
+  }
+ },
+ "published_8bit_gpu_us_per_slot_chung": 29.0,
+ "tfhe_pbs_us_h100": 20.9,
+ "qwen2.5-7b": {
+  "ctx1024": {
+   "elements": {
+    "wide_per_layer": 129594,
+    "lut12_per_layer": 47646,
+    "wide_per_token": 3628632,
+    "lut12_per_token": 1334088,
+    "max_values_per_stage": 37888
+   },
+   "amortised_full_slots": {
+    "gpu_s_lo": 2.3,
+    "gpu_s_hi": 16.57,
+    "tfhe_pbs_equiv_gpu_s": 407.0
+   },
+   "schedules_opt": {
+    "S0 pgw fused2: client does every non-linear": {
+     "trips": 56,
+     "he_chain_s": 0.0,
+     "he_attn_products_s": 0.0,
+     "he_latency_s": 0.0,
+     "gpu_s_per_token": 0.0,
+     "tok_s@5ms": 3.247,
+     "tok_s@20ms": 0.871,
+     "tok_s@50ms": 0.354
+    },
+    "S1 MLP island: norm2 + SiLU + product on GPU, attention on client": {
+     "trips": 28,
+     "he_chain_s": 5.15,
+     "he_attn_products_s": 0.0,
+     "he_latency_s": 5.17,
+     "gpu_s_per_token": 5.2,
+     "tok_s@5ms": 0.188,
+     "tok_s@20ms": 0.174,
+     "tok_s@50ms": 0.152
+    },
+    "S2 attention island: KV encrypted on GPU, SiLU on client": {
+     "trips": 28,
+     "he_chain_s": 8.68,
+     "he_attn_products_s": 3.18,
+     "he_latency_s": 11.87,
+     "gpu_s_per_token": 11.9,
+     "tok_s@5ms": 0.083,
+     "tok_s@20ms": 0.08,
+     "tok_s@50ms": 0.075
+    },
+    "S3 full packed HE: 1 trip per token": {
+     "trips": 1,
+     "he_chain_s": 13.83,
+     "he_attn_products_s": 3.18,
+     "he_latency_s": 17.04,
+     "gpu_s_per_token": 17.0,
+     "tok_s@5ms": 0.059,
+     "tok_s@20ms": 0.059,
+     "tok_s@50ms": 0.059
+    }
+   },
+   "schedules_mid": {
+    "S0 pgw fused2: client does every non-linear": {
+     "trips": 56,
+     "he_chain_s": 0.0,
+     "he_attn_products_s": 0.0,
+     "he_latency_s": 0.0,
+     "gpu_s_per_token": 0.0,
+     "tok_s@5ms": 3.247,
+     "tok_s@20ms": 0.871,
+     "tok_s@50ms": 0.354
+    },
+    "S1 MLP island: norm2 + SiLU + product on GPU, attention on client": {
+     "trips": 28,
+     "he_chain_s": 31.44,
+     "he_attn_products_s": 0.0,
+     "he_latency_s": 31.47,
+     "gpu_s_per_token": 31.5,
+     "tok_s@5ms": 0.032,
+     "tok_s@20ms": 0.031,
+     "tok_s@50ms": 0.03
+    },
+    "S2 attention island: KV encrypted on GPU, SiLU on client": {
+     "trips": 28,
+     "he_chain_s": 49.1,
+     "he_attn_products_s": 17.56,
+     "he_latency_s": 66.7,
+     "gpu_s_per_token": 66.7,
+     "tok_s@5ms": 0.015,
+     "tok_s@20ms": 0.015,
+     "tok_s@50ms": 0.015
+    },
+    "S3 full packed HE: 1 trip per token": {
+     "trips": 1,
+     "he_chain_s": 80.54,
+     "he_attn_products_s": 17.56,
+     "he_latency_s": 98.17,
+     "gpu_s_per_token": 98.2,
+     "tok_s@5ms": 0.01,
+     "tok_s@20ms": 0.01,
+     "tok_s@50ms": 0.01
+    }
+   },
+   "schedules_pess": {
+    "S0 pgw fused2: client does every non-linear": {
+     "trips": 56,
+     "he_chain_s": 0.0,
+     "he_attn_products_s": 0.0,
+     "he_latency_s": 0.0,
+     "gpu_s_per_token": 0.0,
+     "tok_s@5ms": 3.247,
+     "tok_s@20ms": 0.871,
+     "tok_s@50ms": 0.354
+    },
+    "S1 MLP island: norm2 + SiLU + product on GPU, attention on client": {
+     "trips": 28,
+     "he_chain_s": 64.15,
+     "he_attn_products_s": 0.0,
+     "he_latency_s": 64.2,
+     "gpu_s_per_token": 64.2,
+     "tok_s@5ms": 0.016,
+     "tok_s@20ms": 0.015,
+     "tok_s@50ms": 0.015
+    },
+    "S2 attention island: KV encrypted on GPU, SiLU on client": {
+     "trips": 28,
+     "he_chain_s": 100.2,
+     "he_attn_products_s": 26.59,
+     "he_latency_s": 126.84,
+     "gpu_s_per_token": 126.8,
+     "tok_s@5ms": 0.008,
+     "tok_s@20ms": 0.008,
+     "tok_s@50ms": 0.008
+    },
+    "S3 full packed HE: 1 trip per token": {
+     "trips": 1,
+     "he_chain_s": 164.35,
+     "he_attn_products_s": 26.59,
+     "he_latency_s": 191.04,
+     "gpu_s_per_token": 191.0,
+     "tok_s@5ms": 0.005,
+     "tok_s@20ms": 0.005,
+     "tok_s@50ms": 0.005
+    }
+   }
+  },
+  "ctx4096": {
+   "elements": {
+    "wide_per_layer": 301626,
+    "lut12_per_layer": 133662,
+    "wide_per_token": 8445528,
+    "lut12_per_token": 3742536,
+    "max_values_per_stage": 114688
+   },
+   "amortised_full_slots": {
+    "gpu_s_lo": 5.59,
+    "gpu_s_hi": 42.75,
+    "tfhe_pbs_equiv_gpu_s": 960.0
+   },
+   "schedules_opt": {
+    "S0 pgw fused2: client does every non-linear": {
+     "trips": 56,
+     "he_chain_s": 0.0,
+     "he_attn_products_s": 0.0,
+     "he_latency_s": 0.0,
+     "gpu_s_per_token": 0.0,
+     "tok_s@5ms": 3.247,
+     "tok_s@20ms": 0.871,
+     "tok_s@50ms": 0.354
+    },
+    "S1 MLP island: norm2 + SiLU + product on GPU, attention on client": {
+     "trips": 28,
+     "he_chain_s": 5.15,
+     "he_attn_products_s": 0.0,
+     "he_latency_s": 5.17,
+     "gpu_s_per_token": 5.2,
+     "tok_s@5ms": 0.188,
+     "tok_s@20ms": 0.174,
+     "tok_s@50ms": 0.152
+    },
+    "S2 attention island: KV encrypted on GPU, SiLU on client": {
+     "trips": 28,
+     "he_chain_s": 8.68,
+     "he_attn_products_s": 12.71,
+     "he_latency_s": 21.41,
+     "gpu_s_per_token": 30.1,
+     "tok_s@5ms": 0.046,
+     "tok_s@20ms": 0.045,
+     "tok_s@50ms": 0.044
+    },
+    "S3 full packed HE: 1 trip per token": {
+     "trips": 1,
+     "he_chain_s": 13.83,
+     "he_attn_products_s": 12.71,
+     "he_latency_s": 26.57,
+     "gpu_s_per_token": 40.4,
+     "tok_s@5ms": 0.038,
+     "tok_s@20ms": 0.038,
+     "tok_s@50ms": 0.038
+    }
+   },
+   "schedules_mid": {
+    "S0 pgw fused2: client does every non-linear": {
+     "trips": 56,
+     "he_chain_s": 0.0,
+     "he_attn_products_s": 0.0,
+     "he_latency_s": 0.0,
+     "gpu_s_per_token": 0.0,
+     "tok_s@5ms": 3.247,
+     "tok_s@20ms": 0.871,
+     "tok_s@50ms": 0.354
+    },
+    "S1 MLP island: norm2 + SiLU + product on GPU, attention on client": {
+     "trips": 28,
+     "he_chain_s": 31.44,
+     "he_attn_products_s": 0.0,
+     "he_latency_s": 31.47,
+     "gpu_s_per_token": 31.5,
+     "tok_s@5ms": 0.032,
+     "tok_s@20ms": 0.031,
+     "tok_s@50ms": 0.03
+    },
+    "S2 attention island: KV encrypted on GPU, SiLU on client": {
+     "trips": 28,
+     "he_chain_s": 49.1,
+     "he_attn_products_s": 70.25,
+     "he_latency_s": 119.38,
+     "gpu_s_per_token": 168.5,
+     "tok_s@5ms": 0.008,
+     "tok_s@20ms": 0.008,
+     "tok_s@50ms": 0.008
+    },
+    "S3 full packed HE: 1 trip per token": {
+     "trips": 1,
+     "he_chain_s": 80.54,
+     "he_attn_products_s": 70.25,
+     "he_latency_s": 150.85,
+     "gpu_s_per_token": 231.4,
+     "tok_s@5ms": 0.007,
+     "tok_s@20ms": 0.007,
+     "tok_s@50ms": 0.007
+    }
+   },
+   "schedules_pess": {
+    "S0 pgw fused2: client does every non-linear": {
+     "trips": 56,
+     "he_chain_s": 0.0,
+     "he_attn_products_s": 0.0,
+     "he_latency_s": 0.0,
+     "gpu_s_per_token": 0.0,
+     "tok_s@5ms": 3.247,
+     "tok_s@20ms": 0.871,
+     "tok_s@50ms": 0.354
+    },
+    "S1 MLP island: norm2 + SiLU + product on GPU, attention on client": {
+     "trips": 28,
+     "he_chain_s": 64.15,
+     "he_attn_products_s": 0.0,
+     "he_latency_s": 64.2,
+     "gpu_s_per_token": 64.2,
+     "tok_s@5ms": 0.016,
+     "tok_s@20ms": 0.015,
+     "tok_s@50ms": 0.015
+    },
+    "S2 attention island: KV encrypted on GPU, SiLU on client": {
+     "trips": 28,
+     "he_chain_s": 100.2,
+     "he_attn_products_s": 106.37,
+     "he_latency_s": 206.62,
+     "gpu_s_per_token": 306.8,
+     "tok_s@5ms": 0.005,
+     "tok_s@20ms": 0.005,
+     "tok_s@50ms": 0.005
+    },
+    "S3 full packed HE: 1 trip per token": {
+     "trips": 1,
+     "he_chain_s": 164.35,
+     "he_attn_products_s": 106.37,
+     "he_latency_s": 270.82,
+     "gpu_s_per_token": 435.2,
+     "tok_s@5ms": 0.004,
+     "tok_s@20ms": 0.004,
+     "tok_s@50ms": 0.004
+    }
+   }
+  },
+  "he_linear_ms_per_token_est": [
+   28.0,
+   96.0
+  ],
+  "he_linear_published_ckks_s_per_token": 12.7,
+  "bytes": {
+   "up_kB": [
+    22.0,
+    32.0
+   ],
+   "down_kB": 29.0,
+   "kv_MB_per_cached_token": 0.46,
+   "island_entry_B_per_value_seeded_offline": "6-9 (Enc(r), RLWE mod 2^K matches pgw's ring)",
+   "island_exit_B_per_value": "8-16 (RLWE ciphertext to the client, decrypted there: one trip)"
+  },
+  "target_3toks_S3": {
+   "S3_ctx1024_speedup_needed": 54.0,
+   "S3_ctx1024_orders": 1.74,
+   "S3_ctx1024_t_boot_needed_ms": 0.138,
+   "S3_ctx4096_speedup_needed": 85.0,
+   "S3_ctx4096_orders": 1.93,
+   "S3_ctx4096_t_boot_needed_ms": 0.088,
+   "S1_chain_per_layer_ms_opt": 184.0,
+   "S1_breakeven_speedup_at_rtt": 9.2
+  }
+ },
+ "qwen2.5-14b": {
+  "ctx1024": {
+   "elements": {
+    "wide_per_layer": 146002,
+    "lut12_per_layer": 54826,
+    "wide_per_token": 7008096,
+    "lut12_per_token": 2631648,
+    "max_values_per_stage": 40960
+   },
+   "amortised_full_slots": {
+    "gpu_s_lo": 4.47,
+    "gpu_s_hi": 32.36,
+    "tfhe_pbs_equiv_gpu_s": 786.0
+   },
+   "schedules_opt": {
+    "S0 pgw fused2: client does every non-linear": {
+     "trips": 96,
+     "he_chain_s": 0.0,
+     "he_attn_products_s": 0.0,
+     "he_latency_s": 0.0,
+     "gpu_s_per_token": 0.0,
+     "tok_s@5ms": 1.894,
+     "tok_s@20ms": 0.508,
+     "tok_s@50ms": 0.206
+    },
+    "S1 MLP island: norm2 + SiLU + product on GPU, attention on client": {
+     "trips": 48,
+     "he_chain_s": 8.83,
+     "he_attn_products_s": 0.0,
+     "he_latency_s": 8.85,
+     "gpu_s_per_token": 8.9,
+     "tok_s@5ms": 0.11,
+     "tok_s@20ms": 0.102,
+     "tok_s@50ms": 0.089
+    },
+    "S2 attention island: KV encrypted on GPU, SiLU on client": {
+     "trips": 48,
+     "he_chain_s": 14.88,
+     "he_attn_products_s": 7.78,
+     "he_latency_s": 22.68,
+     "gpu_s_per_token": 22.7,
+     "tok_s@5ms": 0.044,
+     "tok_s@20ms": 0.042,
+     "tok_s@50ms": 0.04
+    },
+    "S3 full packed HE: 1 trip per token": {
+     "trips": 1,
+     "he_chain_s": 23.71,
+     "he_attn_products_s": 7.78,
+     "he_latency_s": 31.54,
+     "gpu_s_per_token": 31.5,
+     "tok_s@5ms": 0.032,
+     "tok_s@20ms": 0.032,
+     "tok_s@50ms": 0.032
+    }
+   },
+   "schedules_mid": {
+    "S0 pgw fused2: client does every non-linear": {
+     "trips": 96,
+     "he_chain_s": 0.0,
+     "he_attn_products_s": 0.0,
+     "he_latency_s": 0.0,
+     "gpu_s_per_token": 0.0,
+     "tok_s@5ms": 1.894,
+     "tok_s@20ms": 0.508,
+     "tok_s@50ms": 0.206
+    },
+    "S1 MLP island: norm2 + SiLU + product on GPU, attention on client": {
+     "trips": 48,
+     "he_chain_s": 53.89,
+     "he_attn_products_s": 0.0,
+     "he_latency_s": 53.94,
+     "gpu_s_per_token": 53.9,
+     "tok_s@5ms": 0.018,
+     "tok_s@20ms": 0.018,
+     "tok_s@50ms": 0.018
+    },
+    "S2 attention island: KV encrypted on GPU, SiLU on client": {
+     "trips": 48,
+     "he_chain_s": 84.18,
+     "he_attn_products_s": 43.01,
+     "he_latency_s": 127.23,
+     "gpu_s_per_token": 127.2,
+     "tok_s@5ms": 0.008,
+     "tok_s@20ms": 0.008,
+     "tok_s@50ms": 0.008
+    },
+    "S3 full packed HE: 1 trip per token": {
+     "trips": 1,
+     "he_chain_s": 138.07,
+     "he_attn_products_s": 43.01,
+     "he_latency_s": 181.17,
+     "gpu_s_per_token": 181.2,
+     "tok_s@5ms": 0.006,
+     "tok_s@20ms": 0.006,
+     "tok_s@50ms": 0.006
+    }
+   },
+   "schedules_pess": {
+    "S0 pgw fused2: client does every non-linear": {
+     "trips": 96,
+     "he_chain_s": 0.0,
+     "he_attn_products_s": 0.0,
+     "he_latency_s": 0.0,
+     "gpu_s_per_token": 0.0,
+     "tok_s@5ms": 1.894,
+     "tok_s@20ms": 0.508,
+     "tok_s@50ms": 0.206
+    },
+    "S1 MLP island: norm2 + SiLU + product on GPU, attention on client": {
+     "trips": 48,
+     "he_chain_s": 109.97,
+     "he_attn_products_s": 0.0,
+     "he_latency_s": 110.03,
+     "gpu_s_per_token": 110.0,
+     "tok_s@5ms": 0.009,
+     "tok_s@20ms": 0.009,
+     "tok_s@50ms": 0.009
+    },
+    "S2 attention island: KV encrypted on GPU, SiLU on client": {
+     "trips": 48,
+     "he_chain_s": 171.77,
+     "he_attn_products_s": 65.13,
+     "he_latency_s": 236.96,
+     "gpu_s_per_token": 237.0,
+     "tok_s@5ms": 0.004,
+     "tok_s@20ms": 0.004,
+     "tok_s@50ms": 0.004
+    },
+    "S3 full packed HE: 1 trip per token": {
+     "trips": 1,
+     "he_chain_s": 281.74,
+     "he_attn_products_s": 65.13,
+     "he_latency_s": 346.99,
+     "gpu_s_per_token": 347.0,
+     "tok_s@5ms": 0.003,
+     "tok_s@20ms": 0.003,
+     "tok_s@50ms": 0.003
+    }
+   }
+  },
+  "ctx4096": {
+   "elements": {
+    "wide_per_layer": 391762,
+    "lut12_per_layer": 177706,
+    "wide_per_token": 18804576,
+    "lut12_per_token": 8529888,
+    "max_values_per_stage": 163840
+   },
+   "amortised_full_slots": {
+    "gpu_s_lo": 12.53,
+    "gpu_s_hi": 96.47,
+    "tfhe_pbs_equiv_gpu_s": 2141.0
+   },
+   "schedules_opt": {
+    "S0 pgw fused2: client does every non-linear": {
+     "trips": 96,
+     "he_chain_s": 0.0,
+     "he_attn_products_s": 0.0,
+     "he_latency_s": 0.0,
+     "gpu_s_per_token": 0.0,
+     "tok_s@5ms": 1.894,
+     "tok_s@20ms": 0.508,
+     "tok_s@50ms": 0.206
+    },
+    "S1 MLP island: norm2 + SiLU + product on GPU, attention on client": {
+     "trips": 48,
+     "he_chain_s": 8.83,
+     "he_attn_products_s": 0.0,
+     "he_latency_s": 8.85,
+     "gpu_s_per_token": 8.9,
+     "tok_s@5ms": 0.11,
+     "tok_s@20ms": 0.102,
+     "tok_s@50ms": 0.089
+    },
+    "S2 attention island: KV encrypted on GPU, SiLU on client": {
+     "trips": 48,
+     "he_chain_s": 14.88,
+     "he_attn_products_s": 31.13,
+     "he_latency_s": 46.03,
+     "gpu_s_per_token": 75.8,
+     "tok_s@5ms": 0.022,
+     "tok_s@20ms": 0.021,
+     "tok_s@50ms": 0.021
+    },
+    "S3 full packed HE: 1 trip per token": {
+     "trips": 1,
+     "he_chain_s": 23.71,
+     "he_attn_products_s": 31.13,
+     "he_latency_s": 54.89,
+     "gpu_s_per_token": 102.3,
+     "tok_s@5ms": 0.018,
+     "tok_s@20ms": 0.018,
+     "tok_s@50ms": 0.018
+    }
+   },
+   "schedules_mid": {
+    "S0 pgw fused2: client does every non-linear": {
+     "trips": 96,
+     "he_chain_s": 0.0,
+     "he_attn_products_s": 0.0,
+     "he_latency_s": 0.0,
+     "gpu_s_per_token": 0.0,
+     "tok_s@5ms": 1.894,
+     "tok_s@20ms": 0.508,
+     "tok_s@50ms": 0.206
+    },
+    "S1 MLP island: norm2 + SiLU + product on GPU, attention on client": {
+     "trips": 48,
+     "he_chain_s": 53.89,
+     "he_attn_products_s": 0.0,
+     "he_latency_s": 53.94,
+     "gpu_s_per_token": 53.9,
+     "tok_s@5ms": 0.018,
+     "tok_s@20ms": 0.018,
+     "tok_s@50ms": 0.018
+    },
+    "S2 attention island: KV encrypted on GPU, SiLU on client": {
+     "trips": 48,
+     "he_chain_s": 84.18,
+     "he_attn_products_s": 172.03,
+     "he_latency_s": 256.25,
+     "gpu_s_per_token": 424.6,
+     "tok_s@5ms": 0.004,
+     "tok_s@20ms": 0.004,
+     "tok_s@50ms": 0.004
+    },
+    "S3 full packed HE: 1 trip per token": {
+     "trips": 1,
+     "he_chain_s": 138.07,
+     "he_attn_products_s": 172.03,
+     "he_latency_s": 310.19,
+     "gpu_s_per_token": 586.3,
+     "tok_s@5ms": 0.003,
+     "tok_s@20ms": 0.003,
+     "tok_s@50ms": 0.003
+    }
+   },
+   "schedules_pess": {
+    "S0 pgw fused2: client does every non-linear": {
+     "trips": 96,
+     "he_chain_s": 0.0,
+     "he_attn_products_s": 0.0,
+     "he_latency_s": 0.0,
+     "gpu_s_per_token": 0.0,
+     "tok_s@5ms": 1.894,
+     "tok_s@20ms": 0.508,
+     "tok_s@50ms": 0.206
+    },
+    "S1 MLP island: norm2 + SiLU + product on GPU, attention on client": {
+     "trips": 48,
+     "he_chain_s": 109.97,
+     "he_attn_products_s": 0.0,
+     "he_latency_s": 110.03,
+     "gpu_s_per_token": 110.0,
+     "tok_s@5ms": 0.009,
+     "tok_s@20ms": 0.009,
+     "tok_s@50ms": 0.009
+    },
+    "S2 attention island: KV encrypted on GPU, SiLU on client": {
+     "trips": 48,
+     "he_chain_s": 171.77,
+     "he_attn_products_s": 260.51,
+     "he_latency_s": 432.34,
+     "gpu_s_per_token": 775.9,
+     "tok_s@5ms": 0.002,
+     "tok_s@20ms": 0.002,
+     "tok_s@50ms": 0.002
+    },
+    "S3 full packed HE: 1 trip per token": {
+     "trips": 1,
+     "he_chain_s": 281.74,
+     "he_attn_products_s": 260.51,
+     "he_latency_s": 542.37,
+     "gpu_s_per_token": 1105.8,
+     "tok_s@5ms": 0.002,
+     "tok_s@20ms": 0.002,
+     "tok_s@50ms": 0.002
+    }
+   }
+  },
+  "he_linear_ms_per_token_est": [
+   45.0,
+   130.0
+  ],
+  "he_linear_published_ckks_s_per_token": 24.5,
+  "bytes": {
+   "up_kB": [
+    31.0,
+    46.0
+   ],
+   "down_kB": 41.0,
+   "kv_MB_per_cached_token": 1.57,
+   "island_entry_B_per_value_seeded_offline": "6-9 (Enc(r), RLWE mod 2^K matches pgw's ring)",
+   "island_exit_B_per_value": "8-16 (RLWE ciphertext to the client, decrypted there: one trip)"
+  },
+  "target_3toks_S3": {
+   "S3_ctx1024_speedup_needed": 101.0,
+   "S3_ctx1024_orders": 2.0,
+   "S3_ctx1024_t_boot_needed_ms": 0.074,
+   "S3_ctx4096_speedup_needed": 175.0,
+   "S3_ctx4096_orders": 2.24,
+   "S3_ctx4096_t_boot_needed_ms": 0.043,
+   "S1_chain_per_layer_ms_opt": 184.0,
+   "S1_breakeven_speedup_at_rtt": 9.2
+  }
+ },
+ "qwen2.5-32b": {
+  "ctx1024": {
+   "elements": {
+    "wide_per_layer": 187474,
+    "lut12_per_layer": 68650,
+    "wide_per_token": 11998336,
+    "lut12_per_token": 4393600,
+    "max_values_per_stage": 55296
+   },
+   "amortised_full_slots": {
+    "gpu_s_lo": 7.61,
+    "gpu_s_hi": 54.66,
+    "tfhe_pbs_equiv_gpu_s": 1344.0
+   },
+   "schedules_opt": {
+    "S0 pgw fused2: client does every non-linear": {
+     "trips": 128,
+     "he_chain_s": 0.0,
+     "he_attn_products_s": 0.0,
+     "he_latency_s": 0.0,
+     "gpu_s_per_token": 0.0,
+     "tok_s@5ms": 1.42,
+     "tok_s@20ms": 0.381,
+     "tok_s@50ms": 0.155
+    },
+    "S1 MLP island: norm2 + SiLU + product on GPU, attention on client": {
+     "trips": 64,
+     "he_chain_s": 11.78,
+     "he_attn_products_s": 0.0,
+     "he_latency_s": 11.82,
+     "gpu_s_per_token": 11.8,
+     "tok_s@5ms": 0.082,
+     "tok_s@20ms": 0.076,
+     "tok_s@50ms": 0.066
+    },
+    "S2 attention island: KV encrypted on GPU, SiLU on client": {
+     "trips": 64,
+     "he_chain_s": 19.84,
+     "he_attn_products_s": 10.38,
+     "he_latency_s": 30.26,
+     "gpu_s_per_token": 30.3,
+     "tok_s@5ms": 0.033,
+     "tok_s@20ms": 0.032,
+     "tok_s@50ms": 0.03
+    },
+    "S3 full packed HE: 1 trip per token": {
+     "trips": 1,
+     "he_chain_s": 31.62,
+     "he_attn_products_s": 10.38,
+     "he_latency_s": 42.08,
+     "gpu_s_per_token": 42.1,
+     "tok_s@5ms": 0.024,
+     "tok_s@20ms": 0.024,
+     "tok_s@50ms": 0.024
+    }
+   },
+   "schedules_mid": {
+    "S0 pgw fused2: client does every non-linear": {
+     "trips": 128,
+     "he_chain_s": 0.0,
+     "he_attn_products_s": 0.0,
+     "he_latency_s": 0.0,
+     "gpu_s_per_token": 0.0,
+     "tok_s@5ms": 1.42,
+     "tok_s@20ms": 0.381,
+     "tok_s@50ms": 0.155
+    },
+    "S1 MLP island: norm2 + SiLU + product on GPU, attention on client": {
+     "trips": 64,
+     "he_chain_s": 71.86,
+     "he_attn_products_s": 0.0,
+     "he_latency_s": 71.94,
+     "gpu_s_per_token": 71.9,
+     "tok_s@5ms": 0.014,
+     "tok_s@20ms": 0.014,
+     "tok_s@50ms": 0.013
+    },
+    "S2 attention island: KV encrypted on GPU, SiLU on client": {
+     "trips": 64,
+     "he_chain_s": 112.24,
+     "he_attn_products_s": 57.34,
+     "he_latency_s": 169.66,
+     "gpu_s_per_token": 169.7,
+     "tok_s@5ms": 0.006,
+     "tok_s@20ms": 0.006,
+     "tok_s@50ms": 0.006
+    },
+    "S3 full packed HE: 1 trip per token": {
+     "trips": 1,
+     "he_chain_s": 184.1,
+     "he_attn_products_s": 57.34,
+     "he_latency_s": 241.59,
+     "gpu_s_per_token": 241.6,
+     "tok_s@5ms": 0.004,
+     "tok_s@20ms": 0.004,
+     "tok_s@50ms": 0.004
+    }
+   },
+   "schedules_pess": {
+    "S0 pgw fused2: client does every non-linear": {
+     "trips": 128,
+     "he_chain_s": 0.0,
+     "he_attn_products_s": 0.0,
+     "he_latency_s": 0.0,
+     "gpu_s_per_token": 0.0,
+     "tok_s@5ms": 1.42,
+     "tok_s@20ms": 0.381,
+     "tok_s@50ms": 0.155
+    },
+    "S1 MLP island: norm2 + SiLU + product on GPU, attention on client": {
+     "trips": 64,
+     "he_chain_s": 146.62,
+     "he_attn_products_s": 0.0,
+     "he_latency_s": 146.73,
+     "gpu_s_per_token": 146.7,
+     "tok_s@5ms": 0.007,
+     "tok_s@20ms": 0.007,
+     "tok_s@50ms": 0.007
+    },
+    "S2 attention island: KV encrypted on GPU, SiLU on client": {
+     "trips": 64,
+     "he_chain_s": 229.02,
+     "he_attn_products_s": 86.84,
+     "he_latency_s": 315.97,
+     "gpu_s_per_token": 316.0,
+     "tok_s@5ms": 0.003,
+     "tok_s@20ms": 0.003,
+     "tok_s@50ms": 0.003
+    },
+    "S3 full packed HE: 1 trip per token": {
+     "trips": 1,
+     "he_chain_s": 375.65,
+     "he_attn_products_s": 86.84,
+     "he_latency_s": 462.7,
+     "gpu_s_per_token": 462.7,
+     "tok_s@5ms": 0.002,
+     "tok_s@20ms": 0.002,
+     "tok_s@50ms": 0.002
+    }
+   }
+  },
+  "ctx4096": {
+   "elements": {
+    "wide_per_layer": 433234,
+    "lut12_per_layer": 191530,
+    "wide_per_token": 27726976,
+    "lut12_per_token": 12257920,
+    "max_values_per_stage": 163840
+   },
+   "amortised_full_slots": {
+    "gpu_s_lo": 18.35,
+    "gpu_s_hi": 140.15,
+    "tfhe_pbs_equiv_gpu_s": 3150.0
+   },
+   "schedules_opt": {
+    "S0 pgw fused2: client does every non-linear": {
+     "trips": 128,
+     "he_chain_s": 0.0,
+     "he_attn_products_s": 0.0,
+     "he_latency_s": 0.0,
+     "gpu_s_per_token": 0.0,
+     "tok_s@5ms": 1.42,
+     "tok_s@20ms": 0.381,
+     "tok_s@50ms": 0.155
+    },
+    "S1 MLP island: norm2 + SiLU + product on GPU, attention on client": {
+     "trips": 64,
+     "he_chain_s": 11.78,
+     "he_attn_products_s": 0.0,
+     "he_latency_s": 11.82,
+     "gpu_s_per_token": 11.8,
+     "tok_s@5ms": 0.082,
+     "tok_s@20ms": 0.076,
+     "tok_s@50ms": 0.066
+    },
+    "S2 attention island: KV encrypted on GPU, SiLU on client": {
+     "trips": 64,
+     "he_chain_s": 19.84,
+     "he_attn_products_s": 41.51,
+     "he_latency_s": 61.39,
+     "gpu_s_per_token": 101.1,
+     "tok_s@5ms": 0.016,
+     "tok_s@20ms": 0.016,
+     "tok_s@50ms": 0.015
+    },
+    "S3 full packed HE: 1 trip per token": {
+     "trips": 1,
+     "he_chain_s": 31.62,
+     "he_attn_products_s": 41.51,
+     "he_latency_s": 73.21,
+     "gpu_s_per_token": 136.4,
+     "tok_s@5ms": 0.014,
+     "tok_s@20ms": 0.014,
+     "tok_s@50ms": 0.014
+    }
+   },
+   "schedules_mid": {
+    "S0 pgw fused2: client does every non-linear": {
+     "trips": 128,
+     "he_chain_s": 0.0,
+     "he_attn_products_s": 0.0,
+     "he_latency_s": 0.0,
+     "gpu_s_per_token": 0.0,
+     "tok_s@5ms": 1.42,
+     "tok_s@20ms": 0.381,
+     "tok_s@50ms": 0.155
+    },
+    "S1 MLP island: norm2 + SiLU + product on GPU, attention on client": {
+     "trips": 64,
+     "he_chain_s": 71.86,
+     "he_attn_products_s": 0.0,
+     "he_latency_s": 71.94,
+     "gpu_s_per_token": 71.9,
+     "tok_s@5ms": 0.014,
+     "tok_s@20ms": 0.014,
+     "tok_s@50ms": 0.013
+    },
+    "S2 attention island: KV encrypted on GPU, SiLU on client": {
+     "trips": 64,
+     "he_chain_s": 112.24,
+     "he_attn_products_s": 229.38,
+     "he_latency_s": 341.69,
+     "gpu_s_per_token": 566.2,
+     "tok_s@5ms": 0.003,
+     "tok_s@20ms": 0.003,
+     "tok_s@50ms": 0.003
+    },
+    "S3 full packed HE: 1 trip per token": {
+     "trips": 1,
+     "he_chain_s": 184.1,
+     "he_attn_products_s": 229.38,
+     "he_latency_s": 413.62,
+     "gpu_s_per_token": 781.8,
+     "tok_s@5ms": 0.002,
+     "tok_s@20ms": 0.002,
+     "tok_s@50ms": 0.002
+    }
+   },
+   "schedules_pess": {
+    "S0 pgw fused2: client does every non-linear": {
+     "trips": 128,
+     "he_chain_s": 0.0,
+     "he_attn_products_s": 0.0,
+     "he_latency_s": 0.0,
+     "gpu_s_per_token": 0.0,
+     "tok_s@5ms": 1.42,
+     "tok_s@20ms": 0.381,
+     "tok_s@50ms": 0.155
+    },
+    "S1 MLP island: norm2 + SiLU + product on GPU, attention on client": {
+     "trips": 64,
+     "he_chain_s": 146.62,
+     "he_attn_products_s": 0.0,
+     "he_latency_s": 146.73,
+     "gpu_s_per_token": 146.7,
+     "tok_s@5ms": 0.007,
+     "tok_s@20ms": 0.007,
+     "tok_s@50ms": 0.007
+    },
+    "S2 attention island: KV encrypted on GPU, SiLU on client": {
+     "trips": 64,
+     "he_chain_s": 229.02,
+     "he_attn_products_s": 347.34,
+     "he_latency_s": 576.47,
+     "gpu_s_per_token": 1034.5,
+     "tok_s@5ms": 0.002,
+     "tok_s@20ms": 0.002,
+     "tok_s@50ms": 0.002
+    },
+    "S3 full packed HE: 1 trip per token": {
+     "trips": 1,
+     "he_chain_s": 375.65,
+     "he_attn_products_s": 347.34,
+     "he_latency_s": 723.21,
+     "gpu_s_per_token": 1474.5,
+     "tok_s@5ms": 0.001,
+     "tok_s@20ms": 0.001,
+     "tok_s@50ms": 0.001
+    }
+   }
+  },
+  "he_linear_ms_per_token_est": [
+   88.0,
+   217.0
+  ],
+  "he_linear_published_ckks_s_per_token": 54.8,
+  "bytes": {
+   "up_kB": [
+    31.0,
+    46.0
+   ],
+   "down_kB": 41.0,
+   "kv_MB_per_cached_token": 2.1,
+   "island_entry_B_per_value_seeded_offline": "6-9 (Enc(r), RLWE mod 2^K matches pgw's ring)",
+   "island_exit_B_per_value": "8-16 (RLWE ciphertext to the client, decrypted there: one trip)"
+  },
+  "target_3toks_S3": {
+   "S3_ctx1024_speedup_needed": 135.0,
+   "S3_ctx1024_orders": 2.13,
+   "S3_ctx1024_t_boot_needed_ms": 0.056,
+   "S3_ctx4096_speedup_needed": 234.0,
+   "S3_ctx4096_orders": 2.37,
+   "S3_ctx4096_t_boot_needed_ms": 0.032,
+   "S1_chain_per_layer_ms_opt": 184.0,
+   "S1_breakeven_speedup_at_rtt": 9.2
+  }
+ }
+}

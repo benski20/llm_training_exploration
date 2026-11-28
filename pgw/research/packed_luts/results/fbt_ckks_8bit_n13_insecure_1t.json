@@ -1,0 +1,30 @@
+{
+ "bench": "fbt_ckks_lut",
+ "func": "silu",
+ "pin_bits": 8,
+ "pout_bits": 8,
+ "N": 8192,
+ "values": 8192,
+ "secure": false,
+ "depth": 24,
+ "log2_Qckks": Infinity,
+ "q_bits": 47,
+ "bigq_bits": 47,
+ "scaleTHI": 32,
+ "order": 1,
+ "lvlb": [
+  3,
+  3
+ ],
+ "s_setup_keys": 4.88,
+ "s_encrypt": 0.04,
+ "s_convert_in": 0.02,
+ "s_fbt": 9.979,
+ "s_convert_out": 0.013,
+ "s_lut_total": 10.013,
+ "amortised_ms_per_value": 1.2223,
+ "exact_values": 8192,
+ "all_exact": true,
+ "s_coeffs": 0.097,
+ "threads": "1"
+}
