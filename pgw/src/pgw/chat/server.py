@@ -385,6 +385,16 @@ class _Handler(BaseHTTPRequestHandler):
             model = (q.get("model") or [app.default_model])[0]
             if self._model_ok(model):
                 self._json(200, app.backend.status(model))
+        elif parts == ["linecheck"] and m == "POST":
+            # local line check (pgw.sdk.netcheck): probe traffic to the provider only, the result stays here
+            fn = getattr(app.backend, "line_check", None)
+            if fn is None:
+                self._error(404, "not_found", "this backend has no line check")
+            else:
+                try:
+                    self._json(200, fn())
+                except Exception as exc:
+                    self._error(502, "linecheck_failed", type(exc).__name__)
         elif parts == ["warmup"] and m == "POST":
             body = self._body()
             if body is not None and self._model_ok(body.get("model")):
