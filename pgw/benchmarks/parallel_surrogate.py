@@ -21,6 +21,13 @@ calibration activations, prior = the plain parallel layer, ridge strength picked
 * ``Gprev``  as ``G`` with the *previous position's* attention output of the same layer as extra features
   (``G [h; a_{t-1}] / rms(h)``): plaintext on the client before the trip, so it can be uploaded masked (+d elements
   up per layer and row, +2I x d provider weights);
+* ``S``      ``mlp(n2(h + a_stale))``: the layer's attention with the current token's q, k, v from the previous
+  layer's input ``h_(l-1)`` and the earlier tokens' k, v exact (needs those earlier tokens' layer-l k, v before the
+  trip: one row per pass, i.e. token-serial prefill and verify);
+* ``T``      ``mlp(n2(h + Attn_l(n1(h_(l-1)))))``: the layer's attention evaluated entirely on the previous layer's
+  input (all positions): pass-independent, so prefill and multi-row passes stay parallel; the provider adds the
+  next-but-one layer's qkv rows to a trip and ``W_o`` on the stale output, the client a second attention and KV
+  cache per layer;
 * suffix ``D``  the down projection refit as well (``W_down'``, prior ``W_down``) to the teacher's next residual
   (``h_teacher(l+1) - h(l) - a(l)``: absorbs this layer's error and the drift of the layers before it);
   suffix ``Dl``: refit to the local sequential MLP output instead (no drift term).
@@ -176,6 +183,10 @@ class Surrogate:
         if self.base == "S":  # the stale attention (layer 0: h_prev = h, exact; needs the local layer-0 qkv)
             assert ctx is not None
             v = v + stale_attn(ctx["layer"], h, ctx["h_prev"], ctx["pe"])
+        elif self.base == "T":  # fully stale: this layer's attention on the previous layer's input (all positions)
+            assert ctx is not None
+            hp = ctx["h_prev"]
+            v = v + attn_out(ctx["layer"], hp, ctx["pe"], causal_mask(hp.shape[1], ctx["layer"].input_layernorm.weight.dtype, hp.device))
         elif self.base == "ridge":
             v = v + F.linear(v, self.P) + self.c
         elif self.base == "mean":
@@ -205,7 +216,7 @@ class _SurrogateNorm(nn.Module):
         assert h is not None
         a = u.float() - h.float()
         ctx = None
-        if self.s.base == "S":
+        if self.s.base in ("S", "T"):
             ctx = {"layer": self.layer[0], "pe": self.shared["pe"],
                    "h_prev": self.shared["in"].get(self.idx - 1, h)}
         return self.s.gate_up(self.norm, self.wgu, h, a, self.eps, ctx).to(u.dtype)
@@ -226,7 +237,7 @@ def install(model, surr: dict[int, Surrogate]) -> None:
     """Patch an HF model in place: every layer in ``surr`` becomes its converted form."""
     layers = model.model.layers
     shared: dict = {"in": {}, "pe": None}
-    if any(s.base == "S" for s in surr.values()):  # every layer's input (the stale attention reads h_(l-1))
+    if any(s.base in ("S", "T") for s in surr.values()):  # every layer's input (the stale attention reads h_(l-1))
         for j, layer in enumerate(layers):
             def pre_all(mod, args, kwargs, j=j):
                 shared["in"][j] = args[0] if args else kwargs["hidden_states"]
@@ -340,7 +351,7 @@ def calibrate(model, data: torch.Tensor, plan: dict[int, str], args, *, score_on
     hS = hT if score_only else hT.clone()
     pe = model.model.rotary_emb(hT[:1], pid)
     aS = torch.empty_like(hS)
-    stale = any(f.startswith("S") for f in plan.values())
+    stale = any(f.startswith(("S", "T")) for f in plan.values())
     hP = hS.clone() if stale else None  # the student's input of the previous layer (the stale attention's h_prev)
     out: dict[int, Surrogate] = {}
     scores: dict[int, dict] = {}
@@ -644,7 +655,7 @@ def main() -> None:
             install(student, surr)
             inst_err = rel_err(student(input_ids=cal[:2].to(dev)).logits, ref)
         log(f"  installed model vs lockstep arithmetic: max rel logit err {inst_err:.2e}")
-        no_cache = form.startswith(("Gprev", "S"))  # these read a_(t-1) / h_(l-1): no HF KV-cache generation
+        no_cache = form.startswith(("Gprev", "S", "T"))  # these read a_(t-1) / h_(l-1): no HF KV-cache generation
         if no_cache:
             ev["sample_prompts"], keep = [], ev["sample_prompts"]
         r = evaluate(student, f"{c} ({n}/{L} converted, {2 * L + 1 - n} trips)")
