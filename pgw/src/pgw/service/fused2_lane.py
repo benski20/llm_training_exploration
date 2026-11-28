@@ -121,10 +121,20 @@ def parallel_items(w: Any) -> list[Fused2Item]:
     return out
 
 
+def plan_items(w: Any) -> list[Fused2Item]:
+    """Item table v4 of a weight set with its own trip plan (:class:`pgw.engine.fused_parallel.HybridWeights`, opt-in
+    prototype: sequential and converted parallel layers): one item per ``(l1, l2)`` of ``w.trip_plan()``, in order."""
+    return [Fused2Item(l1.key + ("+" + l2.key if l2 is not None else ""), l1.key, None if l2 is None else l2.key,
+                       l1.n, l1.m, 0 if l2 is None else l2.m) for l1, l2 in w.trip_plan()]
+
+
 def fused2_items(weights: Any) -> list[Fused2Item]:
     """The trip items of a :class:`pgw.modelpack.fused2_weights.Fused2Weights` in pass order (gateway and service
-    agree); a parallel-block weight set (``first`` / ``second``) gives :func:`parallel_items`."""
+    agree); a parallel-block weight set (``first`` / ``second``) gives :func:`parallel_items`, a hybrid one (its own
+    ``trip_plan``) :func:`plan_items`."""
     w = weights
+    if callable(getattr(w, "trip_plan", None)):
+        return plan_items(w)
     if hasattr(w, "first") and hasattr(w, "second"):
         return parallel_items(w)
     out = [Fused2Item(w.qkv[0].key, w.qkv[0].key, None, w.qkv[0].n, w.qkv[0].m, 0)]
@@ -153,9 +163,14 @@ ITEMS_V1, ITEMS_V2 = 1, 2
 #: Item table v3: parallel-block weights (one pair item per layer; :func:`parallel_items`; opt-in prototype).
 ITEMS_V3 = 3
 
+#: Item table v4: hybrid weights (sequential and converted parallel layers; :func:`plan_items`; opt-in prototype).
+ITEMS_V4 = 4
+
 
 def items_version(weights: Any) -> int:
-    """The item-table version of a fused2 weight set (2 with the folded head, 3 for parallel blocks)."""
+    """The item-table version of a fused2 weight set (2 with the folded head, 3 for parallel blocks, 4 hybrid)."""
+    if callable(getattr(weights, "trip_plan", None)):
+        return ITEMS_V4
     if hasattr(weights, "first") and hasattr(weights, "second"):
         return ITEMS_V3
     return ITEMS_V2 if getattr(weights, "head", None) is not None else ITEMS_V1
