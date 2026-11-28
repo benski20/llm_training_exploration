@@ -33,7 +33,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from functools import cache
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 
@@ -91,7 +91,7 @@ class K56Params:
         return sum(self.noise_terms(max_row_l2).values())
 
     def budget(self, margin_bits: float = 0.0) -> float:
-        return self.q1 / 2.0 ** (self.k + 1 + margin_bits)
+        return cast(float, self.q1 / 2.0 ** (self.k + 1 + margin_bits))
 
 
 def security() -> dict[str, Any]:
@@ -160,7 +160,7 @@ def public_ring_rows(seed: bytes, n: int, linear: str) -> np.ndarray:
     raw = SeedExpander(seed).random_bytes((n // RANK) * NU * 16, A_LABEL, linear)
     lo = np.frombuffer(raw, dtype="<u8")[0::2]
     hi = np.frombuffer(raw, dtype="<u8")[1::2]
-    return (_obj(lo) + _obj(hi & _U64(0xFFFF)) * (1 << 64)).reshape(n // RANK, NU)
+    return cast(np.ndarray, (_obj(lo) + _obj(hi & _U64(0xFFFF)) * (1 << 64)).reshape(n // RANK, NU))
 
 
 @cache

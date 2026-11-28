@@ -34,7 +34,8 @@ class Signer:
     def public_key(self) -> bytes:
         from cryptography.hazmat.primitives import serialization
 
-        return self._key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+        raw: bytes = self._key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+        return raw
 
     def sign(self, data: bytes) -> bytes:
         return bytes(self._key.sign(data))

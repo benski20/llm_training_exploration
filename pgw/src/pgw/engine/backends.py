@@ -38,7 +38,7 @@ import weakref
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import torch
@@ -648,7 +648,7 @@ class NativeInt8DraftBackend(LinearBackend):
         x = call.x
         if x.ndim != 2 or x.shape[1] != n:
             raise ShapeError(f"{call.id}: x must be (T, {n}), got {tuple(x.shape)}")
-        y = fn(x)
+        y: torch.Tensor = fn(x)
         self.stats.add(calls=1, rows=int(x.shape[0]))
         return y.to(x.device)
 
@@ -1048,7 +1048,7 @@ class MaskedBackend(LinearBackend):
         if min_soundness_bits < 0:
             raise ConfigError("min_soundness_bits must be >= 0")
         self.min_soundness_bits = float(min_soundness_bits)
-        self._soundness_memo: dict[tuple[int, int], float] = {}
+        self._soundness_memo: dict[tuple[int, int, bool], float] = {}
         #: Check-vector tokens (segment, linear) already found sound enough.
         self._sound_ok: set[Any] = set()
         #: Reservations whose ring and fingerprint were validated (weak: never keeps one alive).
@@ -1434,12 +1434,12 @@ class MaskedBackend(LinearBackend):
 
     def _soundness_bits(self, n: int, checks: int, prime: bool = False) -> float:
         key = (n, checks, prime)
-        hit = self._soundness_memo.get(key)  # type: ignore[call-overload]
+        hit = self._soundness_memo.get(key)
         if hit is None:
             from pgw.core.freivalds import prime_soundness_bits, soundness_bits
 
             bits = prime_soundness_bits(self.ring, n, checks) if prime else soundness_bits(self.ring, n, checks)
-            hit = self._soundness_memo[key] = float(bits)  # type: ignore[index]
+            hit = self._soundness_memo[key] = float(bits)
         return hit
 
     def _should_check(self) -> bool:
@@ -1813,8 +1813,8 @@ class MaskedBackend(LinearBackend):
                 raise MaskExhaustedError("session mask reservation exhausted",
                                          details={"linear": lid.key, "needed": t, "remaining": left})
         if want_soundness and not verify_ok:  # reservations without the hook: the batch path's pre-check
-            token, u, _uw = self._current_checks(res, lid)
-            self._check_soundness(lid, n, u, token)
+            token0, u0, _uw = self._current_checks(res, lid)
+            self._check_soundness(lid, n, u0, token0)
         verify = self._sound_verifier(lid, n) if want_soundness and verify_ok else None
         ring = self.ring
         kbits, abits, cap = ring.k, ring.a, int(ring.cap or 0)
@@ -2075,7 +2075,7 @@ class MaskedBackend(LinearBackend):
             if noise is not None:
                 if guard_packed is not None and (not sampled or noise_async):
                     if keys is not None:
-                        noise.guard_packed_keys(keys, t)  # every-call checks (duplicate rows)
+                        cast(Any, noise).guard_packed_keys(keys, t)  # every-call checks (duplicate rows)
                     else:
                         guard_packed(payload, t, n)  # every-call checks (duplicate rows)
                     if sampled and xh is not None:
@@ -2493,7 +2493,7 @@ class MaskedBackend(LinearBackend):
             split = (self.trip_split if self.trip_split >= 2
                      and rows * meta.out_features >= self.trip_split_min_elems else 0)
             try:
-                got = self.client.trip_ticket(req, tk, scale, bias, bound, prep.defer, threads, split)
+                got = cast(Any, self.client).trip_ticket(req, tk, scale, bias, bound, prep.defer, threads, split)
             except ValueError as exc:
                 prep.wipe()
                 raise ProtocolError(f"compute response item is malformed: {exc}") from exc
@@ -3085,7 +3085,7 @@ class MaskedBackend(LinearBackend):
 
     def _zero_row(self, n: int) -> torch.Tensor:
         """A cached ``(1, n)`` float32 zero row: a dummy call's activations (read only)."""
-        cache = self.__dict__.setdefault("_zero_rows", {})
+        cache: dict[int, torch.Tensor] = self.__dict__.setdefault("_zero_rows", {})
         z = cache.get(n)
         if z is None:
             z = cache[n] = torch.zeros((1, n), dtype=torch.float32)
@@ -4104,10 +4104,10 @@ class MaskedBackend(LinearBackend):
         rows, n = int(x.shape[0]), int(x.shape[1])
         if n != meta.in_features or not 0 < rows <= int(self.local_native_block_rows):
             return None
-        xn = x.detach()
-        if xn.dtype != torch.float32:
-            xn = xn.to(torch.float32)
-        xn = xn.numpy()
+        xt = x.detach()
+        if xt.dtype != torch.float32:
+            xt = xt.to(torch.float32)
+        xn = xt.numpy()
         if not xn.flags.c_contiguous:
             xn = np.ascontiguousarray(xn)
         if not np.isfinite(xn).all():
@@ -4538,7 +4538,9 @@ class MaskedBackend(LinearBackend):
 
     def _finish(self, prep: _Prepared, response: Any, remote_s: float) -> list[torch.Tensor]:
         if prep.ticket is not None:
-            return self._finish_lease(prep, response, remote_s)
+            done = self._finish_lease(prep, response, remote_s)
+            assert done is not None  # None only when drive=True
+            return done
         if prep.tickets is not None:
             return self._finish_leases(prep, response, remote_s)
         if prep.one:
@@ -4805,9 +4807,9 @@ class MaskedBackend(LinearBackend):
             if drive and not getattr(self.client, "lane_eligible_for_driver", True):
                 # the lane's channel cannot take the driver (e.g. the Python UDS channel): use the ordinary
                 # lane path, which still serves the call on the lane (same request bytes and id)
-                response = self.client.compute_sync(prep.request)
+                response = cast(Any, self.client).compute_sync(prep.request)
             elif drive:
-                response = self.client.fallback_sync(prep.request)
+                response = cast(Any, self.client).fallback_sync(prep.request)
             elif hasattr(self.client, "compute_sync"):
                 response = self.client.compute_sync(prep.request)
             else:

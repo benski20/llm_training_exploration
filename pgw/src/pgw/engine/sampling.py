@@ -25,7 +25,7 @@ def fast_argmax(x: torch.Tensor) -> int:
     """
     if x.ndim == 1 and x.numel() > 0 and x.dtype == torch.float32 and x.device.type == "cpu":
         a = x.detach().numpy()
-        i = int(a.argmax())
+        i = int(a.argmax())  # type: ignore[call-overload, unused-ignore]  # numpy 2.5 stubs
         if not math.isnan(float(a[i])):
             return i
     return int(torch.argmax(x))

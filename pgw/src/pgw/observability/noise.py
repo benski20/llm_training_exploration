@@ -652,7 +652,7 @@ class OutboundNoiseMonitor:
             # Position-dependent multiply + bijective mix per value, XOR-fold per group, final mix
             # salted with the row width and group index: a 64-bit fingerprint of >= 80 key bits.
             v = _mix64(top * self._dup_mult[: groups * per] + np.uint64(n))
-            folded = np.bitwise_xor.reduce(v.reshape(top.shape[0], groups, per), axis=2)
+            folded = np.bitwise_xor.reduce(v.reshape(top.shape[0], groups, per), axis=2)  # type: ignore[call-overload, unused-ignore]
             salts = np.array([(n * 0x9E3779B1 + (gi + 1) * 0x85EBCA77) & _M64 for gi in range(groups)], dtype=np.uint64)
             keys = _mix64(folded ^ salts)
         self._dup_record(keys, t, groups, reasons)

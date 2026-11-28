@@ -32,7 +32,7 @@ import threading
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import torch
@@ -240,7 +240,7 @@ class Fused2MaskGenerator:
     def products(self, key: str, r: torch.Tensor) -> torch.Tensor:
         """``W r mod 2^K`` (int64 ``(t, m)`` on the CPU) on the generator's device (or the encrypted factory)."""
         if self.he is not None:
-            return self.he.matmul(key, r)
+            return cast(torch.Tensor, self.he.matmul(key, r))
         pw = self._prepared(key)
         x = r.to(self.device, non_blocking=True) if self.device.type != "cpu" else r
         y = pw.matmul(x, self.ring.k)

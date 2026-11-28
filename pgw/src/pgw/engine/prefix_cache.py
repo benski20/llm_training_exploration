@@ -42,7 +42,7 @@ __all__ = ["ConversationPrefixCache", "PrefixHit", "PrefixSink"]
 log = logging.getLogger(__name__)
 
 
-def _common_prefix(a: np.ndarray, b: Sequence[int]) -> int:
+def _common_prefix(a: np.ndarray, b: Sequence[int] | np.ndarray) -> int:
     n = min(int(a.shape[0]), len(b))
     if n == 0:
         return 0

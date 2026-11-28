@@ -64,9 +64,9 @@ def gateway_objects(man: Manifest) -> list[PackObject]:
     for n in man.plain_tensor_names():
         out.append(_tensor_obj(man, n, man.tensors[n].file))
     for e in man.linears:
-        for n in (e.scale, e.bias):
-            if n is not None:
-                out.append(_tensor_obj(man, n, LINEAR_META_FILE))
+        for mn in (e.scale, e.bias):
+            if mn is not None:
+                out.append(_tensor_obj(man, mn, LINEAR_META_FILE))
     for t in man.tokenizer:
         out.append(PackObject(f"tokenizer/{t.file}", "tokenizer", t.file, -1, t.sha256,
                               file=f"{TOKENIZER_DIR}/{t.file}"))

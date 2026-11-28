@@ -585,6 +585,7 @@ class BuiltinDrafter:
         self.stats["steps"] += 1
         for inf, lg in zip(info, outs, strict=True):
             st = inf["job"].state
+            assert st.cache is not None
             st.cache.truncate(len(st.fed))  # drop the filler rows
             inf["base"] = st.cache.length
             self._tree_children(inf, 0, lg[inf["new"] - 1], tv)  # the root: the last unseen token
@@ -949,7 +950,7 @@ def topo_parent_feat(inf: dict[str, Any], node: int) -> int:
     predicted feature after the node's parent."""
     if node == 0:
         return 0
-    return inf["topo"].parents[node] + 1_000_000
+    return int(inf["topo"].parents[node]) + 1_000_000
 
 
 @dataclass
@@ -1148,6 +1149,7 @@ class PipelinedDrafter:
             for p in plan:
                 job = p["job"]
                 st = job.state
+                assert st.cache is not None
                 if p["stopped"] or len(job.out) >= job.k:  # dummy step on a filler token, rolled back
                     p["base"] = st.cache.length
                     feeds.append(SequenceInput(self._din([self._filler()]), st.cache))
@@ -1168,6 +1170,7 @@ class PipelinedDrafter:
                 st = p["job"].state
                 tok = int(torch.argmax(lg))
                 if kind == "dummy":
+                    assert st.cache is not None
                     st.cache.truncate(p["base"])
                     continue
                 if not self._ok_token(tok):
@@ -1191,7 +1194,7 @@ class PipelinedDrafter:
 
     def _block(self, blocks: list[tuple[_PipeState, list[int], list[int], int]]) -> None:
         steps = max(k for *_, k in blocks) + 1
-        plan = []
+        plan: list[dict[str, Any]] = []
         for st, ctx, out, k in blocks:
             plan.append({"st": st, "ctx": ctx, "out": out, "k": k, "hyp": [], "stopped": False, "base": 0,
                          "first": True})
@@ -1200,6 +1203,7 @@ class PipelinedDrafter:
             kinds: list[tuple[dict[str, Any], str]] = []
             for p in plan:
                 st = p["st"]
+                assert st.cache is not None
                 if t > p["k"]:
                     continue
                 if p["stopped"]:

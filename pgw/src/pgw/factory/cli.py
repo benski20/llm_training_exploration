@@ -18,7 +18,7 @@ import threading
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, TypeVar
+from typing import Any, TypeVar, cast
 
 import click
 from pydantic import ValidationError
@@ -301,7 +301,7 @@ def mask_service_cmd(packs: tuple[Path, ...], once: bool, check_only: bool, allo
         from pgw.factory.runtime import build_generators, open_packs
 
         gens = build_generators(s, open_packs(s))  # runs the start-up check; raises on a mismatch
-        reports = [g.mask_service_check.to_dict() for g in gens.values()]
+        reports = [cast(Any, g).mask_service_check.to_dict() for g in gens.values()]  # set by the start-up check
         if as_json:
             click.echo(json.dumps(reports, indent=1, default=str))
         else:
@@ -456,7 +456,7 @@ def status_cmd(packs: tuple[Path, ...], as_json: bool, low_water: int | None, ta
     sink = build_sink(s, store)
     plan_only: dict[tuple[str, str], Any] = {}
     for p in pack_paths:
-        pack = ModelPack.open(p, verify="fingerprint", components=("linears",))
+        pack: Any = ModelPack.open(p, verify="fingerprint", components=("linears",))
         if s.masked_head:  # segments are made for the derived masked-head fingerprint
             from pgw.engine.masked_head import MaskedHeadPack
 

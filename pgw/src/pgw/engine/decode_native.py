@@ -208,7 +208,7 @@ class NativeDecode:
         here after a hand-back, or run on the ordinary path for want of a lease) or ``None``."""
         be = self.backend
         drv = self.drv
-        from pgw.engine.backends import _note_activity
+        from pgw.core.factory_yield import note_activity as _note_activity
 
         _note_activity()
         # as MaskedBackend._prepare: the session's deferred checks and sampled statistics first

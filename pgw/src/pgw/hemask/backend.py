@@ -24,7 +24,7 @@ from collections import deque
 from collections.abc import Callable
 from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import torch
@@ -574,7 +574,7 @@ class HEMaskBackend:
         once per pass; capped so that one chunk of the widest linear's output stays within ``max_bytes``."""
         m_max = max(s.out_features for s in self.specs.values())
         groups = max(1, min(self.groups_per_pass, max_bytes // (8 * DEGREE * m_max)))
-        return DEGREE * groups
+        return cast(int, DEGREE * groups)
 
     def _encrypt(self, rn: np.ndarray, n: int) -> list[MaskCiphertext]:
         """The 256-slot groups of ``rn``, encrypted (on the device: one GEMM for all of them)."""
@@ -594,7 +594,7 @@ class HEMaskBackend:
                 cts, b = self._dev.encrypt(rn, n)
             for gi, ct in enumerate(cts):
                 ct.b = np.ascontiguousarray(b[:, gi * DEGREE:(gi + 1) * DEGREE])
-            return cts
+            return cast(list[MaskCiphertext], cts)
         a = self._a[:n]
         if self._planes:
             return [encrypt_masks(rn[g0:g0 + DEGREE], None, self.params, a_planes=a)
@@ -914,7 +914,7 @@ class HEMaskBackend:
         """Gateway memory of one outstanding job of ``rows`` masks (``r``, output, ciphertexts and
         replies; an estimate used against :attr:`pipeline_bytes`)."""
         spec = self.specs[linear]
-        return 8 * rows * (2 * spec.in_features + 2 * spec.out_features)
+        return cast(int, 8 * rows * (2 * spec.in_features + 2 * spec.out_features))
 
     def _job_started(self) -> None:
         with self._stats_lock:
@@ -1019,7 +1019,7 @@ class HEMaskBackend:
         if err is not None:
             job.future.set_exception(err)
         else:
-            job.future.set_result(res)
+            job.future.set_result(cast(torch.Tensor, res))  # res is set when err is None
 
     def _decrypt_job(self, job: HEJob) -> torch.Tensor:
         """Collect the job's replies in order and decrypt them in passes; wipes every secret it got."""

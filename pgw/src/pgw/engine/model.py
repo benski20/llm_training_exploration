@@ -36,7 +36,7 @@ from collections.abc import Callable, Iterator, Sequence
 from collections.abc import Generator as PyGenerator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from typing import Any, TypeVar
+from typing import Any, TypeVar, cast
 
 import numpy as np
 import torch
@@ -1229,7 +1229,7 @@ class TransformerModel:
             if self.schedule is not None:
                 raise ConfigError("tree attention needs the standard layer schedule")
             base = starts[si] if s.tree_base < 0 else int(s.tree_base)
-            tr = _tree_plan(s.tree_parents, base, starts[si], int(ids[si].numel()))
+            tr = _tree_plan(cast(Sequence[int], s.tree_parents), base, starts[si], int(ids[si].numel()))
             trees[si] = tr
             dep = tr.depths[tr.n_old:]
             cos, sin = self.rope.cos_sin(base, max(dep) + 1, self.dtype)
@@ -1262,7 +1262,7 @@ class TransformerModel:
                 first_layer = self.num_layers
         elif (pads is None and not capture and getattr(sched, "native_decode", None) is not None
               and getattr(_decode_native.sync_pass, "on", False)):
-            nd2 = sched.native_decode  # the native fused2 driver (pgw.engine.fused2_native; opt-in)
+            nd2 = cast(Any, sched).native_decode  # the native fused2 driver (pgw.engine.fused2_native; opt-in)
             if nd2.eligible(st):
                 nd2.run(st)
                 first_layer = self.num_layers
@@ -1285,9 +1285,11 @@ class TransformerModel:
         if self.head_mode is None:
             return self._logits(seqs, st.hs)
         if getattr(self.head_mode, "from_pass_state", False):  # logits computed by the schedule's last trip
-            return self.head_mode.logits_from(self, seqs, st)  # (fused2 head_fold, opt-in)
+            # (fused2 head_fold, opt-in)
+            return cast(list[torch.Tensor], cast(Any, self.head_mode).logits_from(self, seqs, st))
         if pads is not None:  # the head's calls take the pass's padding too (supports_pad_rows checked it)
-            return (yield from self._padded(self.head_mode.steps(self, seqs, st.hs), pads))
+            padded: list[torch.Tensor] = yield from self._padded(self.head_mode.steps(self, seqs, st.hs), pads)
+            return padded
         return (yield from self.head_mode.steps(self, seqs, st.hs))
 
     #: Chunked prefill (``PGW_PREFILL_CHUNK_ROWS``, gateway ``prefill_chunk_rows``; 0 = off, the default): a pass
@@ -1325,7 +1327,8 @@ class TransformerModel:
                             [st.caches[si] for si in act], [st.starts[si] + c0 for si in act],
                             [(st.rope[si][0][c0:c1], st.rope[si][1][c0:c1]) for si in act],
                             [st.hs[si][c0:c1] for si in act], st.ops)
-            subcap = {j: (capture[si][0], {}) for j, si in enumerate(act) if si in capture}
+            subcap: dict[int, tuple[frozenset[int], dict[int, torch.Tensor]]] = {
+                j: (capture[si][0], {}) for j, si in enumerate(act) if si in capture}
             for layer in range(self.num_layers):
                 yield from self._layer_standard(layer, sub)
                 if subcap:
@@ -1344,7 +1347,7 @@ class TransformerModel:
     def _embed(self, t: torch.Tensor) -> torch.Tensor:
         """Embedding rows of token ids ``t`` in the compute dtype (a compacted bfloat16 table is widened
         exactly: same values as the float32 table)."""
-        rows = self.embed_tokens[t]
+        rows: torch.Tensor = self.embed_tokens[t]
         return rows if rows.dtype == self.dtype else rows.to(self.dtype)
 
     def _pad_plan(self, seqs: Sequence[SequenceInput], ids: Sequence[torch.Tensor]) -> list[tuple[int, bool]] | None:
@@ -1843,7 +1846,7 @@ class TransformerModel:
                 plan = self._prompt_prefetch_plan(backend, rows, new_rows)
                 if plan and None in plan:  # the pass's first remote linear, staged during embedding + local work
                     src = getattr(backend, "mask_source", None)
-                    backend.prefetch_prompt([(s.session if s.session is not None else src, plan[None],
+                    cast(Any, backend).prefetch_prompt([(s.session if s.session is not None else src, plan[None],
                                               len(s.input_ids)) for s in seqs])
                 if not self._inline_safe(seqs, backend):
                     new_rows = -1  # no inline hops in this pass
@@ -1946,7 +1949,7 @@ class TransformerModel:
         order: list[Any] = []
         for layer in range(self.num_layers):
             lids = self.schedule.linears(self, layer) if self.schedule is not None else self._lids[layer]
-            order.extend(lid for lid in lids if not (local_ok and is_local(lid)))
+            order.extend(lid for lid in lids if not (local_ok and cast(Any, is_local)(lid)))
         nxt: dict[Any, Any] = {None: order[0]} if order else {}
         for a, b in itertools.pairwise(order):
             nxt[a] = b

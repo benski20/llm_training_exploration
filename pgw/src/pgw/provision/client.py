@@ -36,7 +36,7 @@ from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 import numpy as np
 
@@ -168,7 +168,7 @@ class _Remote:
         if hashlib.sha256(data).hexdigest() != want:
             raise IntegrityError(f"{oid}: chunk {i} does not match its SHA-256 (tampered or corrupted)")
         self.bytes += len(data)
-        return data
+        return cast(bytes, data)
 
     def object_bytes(self, obj: PackObject) -> bytes:
         """A whole object in memory (manifest, weights), checked chunk by chunk and as a whole."""
@@ -222,8 +222,8 @@ def _install_from_provider(remote: _Remote, man: Manifest, raw_manifest: bytes, 
             if o.kind == "tensor":
                 by_file.setdefault(str(o.file), []).append(o)
         for file, fobjs in by_file.items():
-            for k, (b, e) in write_safetensors_layout(part / file, fobjs).items():
-                offsets[k] = [b, e]
+            for k, (b, end) in write_safetensors_layout(part / file, fobjs).items():
+                offsets[k] = [b, end]
         (part / TOKENIZER_DIR).mkdir(exist_ok=True)
         state = {"fingerprint": man.fingerprint, "chunk_bytes": remote.chunk_bytes, "offsets": offsets, "done": {}}
         _write_json_atomic(state_p, state)
@@ -356,7 +356,7 @@ class _Weights:
             hp = MaskedHeadPack(self.gpack)
             w8 = hp.load_linear(hp.head_id).w8.numpy()
             hp.release_head()
-            return w8
+            return cast(np.ndarray, w8)
         o = self.objs.get(f"weight/{key}")
         if o is None or o.shape is None:
             raise ConfigError(f"unknown linear {key!r}")
@@ -375,7 +375,7 @@ class _Weights:
             from pgw.modelpack.loader import row_norm_sq_max
 
             self.norms[key] = row_norm_sq_max(torch.from_numpy(np.array(w)))
-        return w
+        return cast(np.ndarray, w)
 
 
 def stream_weights(pm: ProvisionedModel, session: Any, *, linears: list[str] | None = None) -> Iterator[Any]:
@@ -696,7 +696,7 @@ class _ProviderH:
         jid = self.job["job"]
 
         def fetch(i: int) -> bytes:
-            return self.session.get_bytes(f"/hint/{jid}/h", linear=key, chunk=i)
+            return cast(bytes, self.session.get_bytes(f"/hint/{jid}/h", linear=key, chunk=i))
 
         futs = {i: self.pool.submit(fetch, i) for i in range(min(2, n_chunks))}
         for i in range(n_chunks):

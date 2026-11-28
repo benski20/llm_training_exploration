@@ -292,10 +292,10 @@ class Controller:
                            1 if d in sv else 0) for d in sv)
 
         if not serving and any(v > 0 for v in streams.values()):  # demand and nothing serving: the best one
-            best = max(sorted(avail), key=lambda d: value({d})) if avail else None
-            if best is not None:
-                serving.add(best)
-                reasons.append(f"{model}: opened {best} (demand, nothing serving)")
+            first = max(sorted(avail), key=lambda d: value({d})) if avail else None
+            if first is not None:
+                serving.add(first)
+                reasons.append(f"{model}: opened {first} (demand, nothing serving)")
         # drop serving data centres whose gain per $ fell below gain_keep (never a warm one)
         changed = True
         while changed:
@@ -326,7 +326,7 @@ class Controller:
             serving.add(best_d)
             reasons.append(f"{model}: open {best_d} ({best_r:.2f} stream-tok/s per $/h >= {cfg.gain_up})")
         a = assign(serving)
-        load = defaultdict(float)
+        load: dict[str, float] = defaultdict(float)
         for me, d in a.items():
             load[d] += streams[me]
             assignment[(me, model)] = d

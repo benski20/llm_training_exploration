@@ -33,7 +33,7 @@ from __future__ import annotations
 import os
 from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 
@@ -108,7 +108,7 @@ def _mm_u64_small(big: np.ndarray, small: np.ndarray) -> np.ndarray:
     r_lo = np.rint(lo @ small).astype(np.int64).astype(_U64)
     del lo
     r_hi = np.rint(hi @ small).astype(np.int64).astype(_U64)
-    return (r_hi << _U64(28)) + r_lo
+    return cast(np.ndarray, (r_hi << _U64(28)) + r_lo)
 
 
 def _x_cat(x: np.ndarray) -> np.ndarray:

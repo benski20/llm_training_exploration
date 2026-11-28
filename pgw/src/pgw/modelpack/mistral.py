@@ -19,7 +19,7 @@ text tower, quantized (FP8) checkpoints (Ministral 3 Instruct ships FP8; its BF1
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import Any
+from typing import Any, cast
 
 import torch
 
@@ -51,7 +51,7 @@ def llama_config_of_mistral(config: Mapping[str, Any]) -> dict[str, Any]:
         # original context, so the pack serves that context (yarn's frequencies use its own factor, not the cap)
         rope = dict(c.get("rope_parameters") or c.get("rope_scaling") or {})
         beta = rope.pop("llama_4_scaling_beta", None)
-        orig = rope.get("original_max_position_embeddings")
+        orig: Any = rope.get("original_max_position_embeddings")
         if beta:
             if not orig:
                 raise ConfigError("ministral3 llama_4_scaling_beta without original_max_position_embeddings")
@@ -107,10 +107,10 @@ class TextTowerSource:
         return tuple(self._inner.shape(self._n.map[name]))
 
     def dtype(self, name: str) -> torch.dtype:
-        return self._inner.dtype(self._n.map[name])
+        return cast(torch.dtype, self._inner.dtype(self._n.map[name]))
 
     def get(self, name: str) -> torch.Tensor:
-        return self._inner.get(self._n.map[name])
+        return cast(torch.Tensor, self._inner.get(self._n.map[name]))
 
     def close(self) -> None:
         close = getattr(self._inner, "close", None)

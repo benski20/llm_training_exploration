@@ -170,7 +170,8 @@ def exact(big_bits: int, secrets: np.ndarray) -> bool:
     t = secrets.astype(np.int64)
     try:
         np.abs(t, out=t)
-        l1 = int(t.reshape(secrets.shape[0], -1).sum(1).max())
+        sums: np.ndarray = t.reshape(secrets.shape[0], -1).sum(1)
+        l1 = int(sums.max())
     finally:
         t.fill(0)
     return bool(native.exact_for(int(big_bits), l1))

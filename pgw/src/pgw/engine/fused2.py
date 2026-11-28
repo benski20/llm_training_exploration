@@ -57,7 +57,7 @@ import os
 import threading
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import torch
@@ -209,12 +209,14 @@ def quantize_pair(a: torch.Tensor, h: np.ndarray, l1: F2Linear, l2: F2Linear | N
 
 def residual_from(hq: torch.Tensor, lin: F2Linear, s: np.ndarray) -> np.ndarray:
     """``h = (H * grid) * s`` in float64 (the fixed-point residual as floats; ``grid = sw / hmul``)."""
-    return (hq.numpy().astype(np.float64) * lin.grid.numpy()[None, :]) * s[:, None]
+    out: np.ndarray = (hq.numpy().astype(np.float64) * lin.grid.numpy()[None, :]) * s[:, None]
+    return out
 
 
 def rinv_rows(h: np.ndarray, eps: float) -> np.ndarray:
     """``1 / sqrt(mean(h^2) + eps)`` per row, float64."""
-    return 1.0 / np.sqrt((h * h).mean(axis=1) + eps)
+    out: np.ndarray = 1.0 / np.sqrt((h * h).mean(axis=1) + eps)
+    return out
 
 
 def ln_rinv_rows(h: np.ndarray, eps: float) -> np.ndarray:
@@ -365,13 +367,13 @@ class Fused2Schedule:
         if last and self.head_fold:
             yield from self._last_with_head(model, st, acts, hs1)
             return
-        l2 = None if last else w.qkv[layer + 1]
+        l2n: F2Linear | None = None if last else w.qkv[layer + 1]
         trips = []
         for a, h in zip(acts, hs1, strict=True):
-            aq, rq, s, bits = quantize_pair(a, h, l1, l2, ring)
+            aq, rq, s, bits = quantize_pair(a, h, l1, l2n, ring)
             self._hist(bits)
             trip = (Fused2Trip("single", l1, aq, ring.cap, None, rq) if last
-                    else Fused2Trip("pair", l1, aq, ring.cap, l2, rq))
+                    else Fused2Trip("pair", l1, aq, ring.cap, l2n, rq))
             trips.append((trip, s))
         outs = yield [LinearCall(LinearId(layer, LinearKind.DOWN), t.x, sess, {FUSED2_META: t})
                       for (t, _), sess in zip(trips, sessions, strict=True)]
@@ -384,9 +386,9 @@ class Fused2Schedule:
                 h2 = residual_from(y[:, : l1.m], l1, s)
                 self._rec(l1, y[:, : l1.m])
                 hs2.append(h2)
-                assert l2 is not None
-                nxt.append(normed_output(y[:, l1.m :], l2, s, rinv_rows(h2, eps), y[:, : l1.m]))
-                self._gw(l2, [(None, s)])
+                assert l2n is not None
+                nxt.append(normed_output(y[:, l1.m :], l2n, s, rinv_rows(h2, eps), y[:, : l1.m]))
+                self._gw(l2n, [(None, s)])
         ex["h"], ex["qkv"] = hs2, nxt
         st.hs = [torch.from_numpy(h.astype(np.float32)).to(model.dtype) for h in hs2]
 
@@ -540,7 +542,7 @@ def calibrate_fused2(pack: Any, float_linears: Mapping[str, torch.Tensor] | None
         if float_linears is not None:
             return float_linears[f"{layer}.{kind.value}"].to(torch.float64)
         lw = pack.load_linear(LinearId(layer, kind), device="cpu")
-        return lw.w8.to(torch.float64) * lw.scale.to(torch.float64)[:, None]
+        return cast(torch.Tensor, lw.w8.to(torch.float64) * lw.scale.to(torch.float64)[:, None])
 
     mults: dict[str, torch.Tensor] = {}
     gcols: dict[str, torch.Tensor] = {}
@@ -791,7 +793,7 @@ class Fused2MaskSource:
         """The ``(l1, l2)`` of every trip of one pass, in order (``l2`` None: a single trip)."""
         w = self.w
         if callable(getattr(w, "trip_plan", None)):  # a mixed sequential / parallel weight set (fused_mixed)
-            return list(w.trip_plan())
+            return list(cast(Any, w).trip_plan())
         plan: list[tuple[F2Linear, F2Linear | None]] = [(w.qkv[0], None)]
         for i in range(w.num_layers):
             plan.append((w.o[i], w.gu[i]))
@@ -846,12 +848,13 @@ class Fused2MaskSource:
             s0, tm = st[0]
             n = int(tm.r_x.shape[0])
             take = min(need, n)
-            parts.append(TripMasks(*(None if t is None else t[:take].clone() for t in (tm.r_x, tm.wr_x, tm.v, tm.wv))))
+            fields = (tm.r_x, tm.wr_x, tm.v, tm.wv)
+            parts.append(TripMasks(*cast(Any, (None if t is None else t[:take].clone() for t in fields))))
             if take == n:
                 st.pop(0)
                 tm.wipe()
             else:
-                rest = TripMasks(*(None if t is None else t[take:].clone() for t in (tm.r_x, tm.wr_x, tm.v, tm.wv)))
+                rest = TripMasks(*cast(Any, (None if t is None else t[take:].clone() for t in fields)))
                 tm.wipe()
                 st[0] = (s0 + take, rest)
             need -= take
@@ -862,7 +865,7 @@ class Fused2MaskSource:
             return None
         if len(parts) == 1:
             return parts[0]
-        cat = [None if parts[0].v is None and i >= 2 else torch.cat([getattr(p, f) for p in parts])
+        cat: list[Any] = [None if parts[0].v is None and i >= 2 else torch.cat([getattr(p, f) for p in parts])
                for i, f in enumerate(("r_x", "wr_x", "v", "wv"))]
         for p in parts:
             p.wipe()

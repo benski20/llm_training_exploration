@@ -136,8 +136,8 @@ class Customer:
                 key.wipe()
             return np.concatenate(parts, axis=1), beta, secrets
         except BaseException:
-            for s in secrets:
-                s.wipe()
+            for gs in secrets:
+                gs.wipe()
             if ts is not None:
                 ts.fill(0)
             raise
@@ -189,8 +189,8 @@ class Customer:
                                            list(V3_KSK_BITS), self.threads)
             return req, body, secrets
         except BaseException:
-            for s in secrets:
-                s.wipe()
+            for gs in secrets:
+                gs.wipe()
             raise
         finally:
             ts.fill(0)

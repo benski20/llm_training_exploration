@@ -166,7 +166,7 @@ class OutboxServer:
 
     @property
     def url(self) -> str:
-        host = self.httpd.server_address[0]
+        host = str(self.httpd.server_address[0])
         return f"{'https' if self.tls else 'http'}://{host}:{self.port}"
 
     def start(self) -> OutboxServer:

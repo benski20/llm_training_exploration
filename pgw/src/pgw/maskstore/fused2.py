@@ -60,7 +60,7 @@ def unpack_p61(buf: bytes | bytearray | memoryview, shape: tuple[int, int], what
     n = int(shape[0]) * int(shape[1])
     if len(buf) != n * P61_WORD_BYTES:
         raise MaskStoreError(f"{what}: {len(buf)} bytes, expected {n * P61_WORD_BYTES}")
-    a = np.frombuffer(buf, dtype="<i8").astype(np.int64).reshape(shape)
+    a: np.ndarray = np.frombuffer(buf, dtype="<i8").astype(np.int64).reshape(shape)
     if a.size and (int(a.min()) < 0 or int(a.max()) >= P61):
         a.fill(0)
         raise MaskStoreError(f"{what} carries check words outside F_p")
