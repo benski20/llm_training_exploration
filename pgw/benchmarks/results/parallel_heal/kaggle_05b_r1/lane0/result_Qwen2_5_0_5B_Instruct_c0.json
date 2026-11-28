@@ -1,0 +1,49 @@
+{
+ "variant": "c0",
+ "spec": {
+  "name": "c0",
+  "conv": 0,
+  "mode": "lora",
+  "r": 64,
+  "hs": 0.0,
+  "prog": 1,
+  "min": 20.0,
+  "lr": 0.0003,
+  "rank": "in"
+ },
+ "model": "Qwen/Qwen2.5-0.5B-Instruct",
+ "revision": "7ae557604adf67be50417f59c2c2f167def9a775",
+ "layers": 24,
+ "converted": [],
+ "n_converted": 0,
+ "stops": 48,
+ "trips_fused": 49,
+ "after": {
+  "ppl_fineweb": 14.338387196760442,
+  "chat": {
+   "top1_agree": 1.0,
+   "kl": 0.0,
+   "answer_nll": 0.6975084527673702,
+   "tokens": 34488
+  },
+  "mmlu": 0.5025,
+  "arc_easy": 0.625,
+  "arc_challenge": 0.32,
+  "hellaswag": 0.535,
+  "samples": [
+   "Verse 1:\nI used to feel like I couldn't do anything,\nBut then I started taking action.\nI faced my fears head-on,\nAnd I proved them wrong.\n\nChorus:\nResilience is what we need,\nTo keep going when it's tough.\nDetermination is our key,\nTo make us stronger than before.\n\nVerse 2:\nI once lost my job,\nAnd everything felt like it was falling apart.\nBut I didn't give up,\nI kept pushing",
+   "Customer: Hi there! I'm looking for some new clothes to wear on vacation.\n\nStore Manager: Hello! How can I assist you today? \n\nCustomer: Well, I was wondering if you could give me some information about the return/exchange policy for my clothes. Also, do you have any sales discounts available?\n\nStore Manager: Of course, we do offer returns and exchanges within 30 days of purchase. We also have a limited-time sale discount of 20",
+   "Once upon a time, there was a young girl named Lily who lived in a small village nestled in the heart of the mountains. She had always been fascinated by the stories and artifacts that were passed down through generations, but she never knew where they came from or how they were discovered.\n\nOne day, while exploring the woods near her home, Lily stumbled upon an old wooden chest that seemed to be missing its lid. As she opened it, she realized that it contained a collection of"
+  ]
+ },
+ "after_int8": {
+  "ppl_fineweb": 14.382005173437607,
+  "chat": {
+   "top1_agree": 0.9685977731384829,
+   "kl": 0.004203560055784209,
+   "answer_nll": 0.7024541387727216,
+   "tokens": 34488
+  }
+ },
+ "eval_minutes": 2.203234867254893
+}

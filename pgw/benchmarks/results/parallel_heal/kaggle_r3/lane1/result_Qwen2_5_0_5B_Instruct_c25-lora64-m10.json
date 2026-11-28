@@ -1,0 +1,123 @@
+{
+ "variant": "c25-lora64-m10",
+ "spec": {
+  "name": "c25-lora64-m10",
+  "conv": 25,
+  "mode": "lora",
+  "r": 64,
+  "hs": 0.0,
+  "prog": 1,
+  "min": 10.0,
+  "lr": 0.0003,
+  "rank": "in"
+ },
+ "model": "Qwen/Qwen2.5-0.5B-Instruct",
+ "revision": "7ae557604adf67be50417f59c2c2f167def9a775",
+ "layers": 24,
+ "converted": [
+  16,
+  17,
+  18,
+  19,
+  20,
+  22
+ ],
+ "n_converted": 6,
+ "stops": 42,
+ "trips_fused": 43,
+ "before": {
+  "ppl_fineweb": 16.40703120981644,
+  "chat": {
+   "top1_agree": 0.8287520296914869,
+   "kl": 0.14972235716929488,
+   "answer_nll": 0.8624125516586086,
+   "tokens": 34488
+  }
+ },
+ "heal": {
+  "steps": 93,
+  "tokens": 761856,
+  "kl_first": 0.13788391649723053,
+  "kl_last": 0.04870578108562364,
+  "hs_last": 0.0,
+  "minutes": 10.037317272027334,
+  "trainable_M": 35.236736,
+  "kl_curve": [
+   0.13788391649723053,
+   0.13912663608789444,
+   0.1248842217028141,
+   0.105513421818614,
+   0.07940742000937462,
+   0.08310044929385185,
+   0.0777751449495554,
+   0.06988130509853363,
+   0.07187201082706451,
+   0.07613889407366514,
+   0.06360449641942978,
+   0.056181575171649456,
+   0.055500488728284836,
+   0.06736132688820362,
+   0.06783850491046906,
+   0.05259525869041681,
+   0.04909016937017441,
+   0.055071642622351646,
+   0.05136573873460293,
+   0.05348620191216469,
+   0.04356587212532759,
+   0.04657499212771654,
+   0.05186866410076618,
+   0.05195218697190285,
+   0.04433304537087679,
+   0.05395389907062054,
+   0.05514180660247803,
+   0.04515466280281544,
+   0.047223104164004326,
+   0.045362464152276516,
+   0.048092170618474483,
+   0.04593327455222607,
+   0.0469300439581275,
+   0.04497210681438446,
+   0.04651189874857664,
+   0.056793409399688244,
+   0.04541695024818182,
+   0.050499165430665016,
+   0.043177747167646885,
+   0.04601697903126478,
+   0.05424502398818731,
+   0.04197338782250881,
+   0.04131058882921934,
+   0.12689600139856339,
+   0.042562494054436684,
+   0.04264757689088583,
+   0.04106184281408787
+  ]
+ },
+ "after": {
+  "ppl_fineweb": 14.906327713570448,
+  "chat": {
+   "top1_agree": 0.909794711203897,
+   "kl": 0.04299678669465139,
+   "answer_nll": 0.758821839987333,
+   "tokens": 34488
+  },
+  "mmlu": 0.505,
+  "arc_easy": 0.635,
+  "arc_challenge": 0.3125,
+  "hellaswag": 0.525,
+  "samples": [
+   "Verse 1:\nI used to feel like I was stuck,\nIn a world that didn't care.\nBut then I woke up one day,\nAnd realized there was more to life.\n\nChorus:\nResilience is what we need,\nTo keep going through tough times.\nDetermination's the key,\nTo push through any obstacle.\n\nVerse 2:\nI had a job that wasn't fair,\nAnd it made me feel like I couldn't cope.\nBut I refused to give",
+   "Customer: Hi there! I'm looking for some new clothes to wear on vacation.\n\nStore Manager: Hello! Thank you for stopping by. How can I assist you today?\n\nCustomer: Well, I was wondering if you could give me some information about the return/exchange policy? And also, do you have any sales discount codes available?\n\nStore Manager: Sure, we do offer returns and exchanges within 30 days of purchase. We also have a limited-time sale discount code",
+   "Once upon a time, there was a young woman named Lily who lived in a small town in the countryside. She had always been fascinated by her family's history and decided to uncover it one day.\n\nOne day, while wandering through the woods near her home, she stumbled upon an old wooden chest that seemed to be missing its lid. Curiosity piqued, she opened the chest and found a collection of rare and valuable items - a gold watch, a silver vase, and"
+  ]
+ },
+ "after_int8": {
+  "ppl_fineweb": 14.961658091700302,
+  "chat": {
+   "top1_agree": 0.9063442356761772,
+   "kl": 0.04689624233374848,
+   "answer_nll": 0.7634876381560064,
+   "tokens": 34488
+  }
+ },
+ "eval_minutes": 2.276267691453298
+}

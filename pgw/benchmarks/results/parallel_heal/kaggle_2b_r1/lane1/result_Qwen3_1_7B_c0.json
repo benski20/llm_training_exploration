@@ -1,0 +1,49 @@
+{
+ "variant": "c0",
+ "spec": {
+  "name": "c0",
+  "conv": 0,
+  "mode": "lora",
+  "r": 64,
+  "hs": 0.0,
+  "prog": 1,
+  "min": 20.0,
+  "lr": 0.0003,
+  "rank": "in"
+ },
+ "model": "Qwen/Qwen3-1.7B",
+ "revision": "70d244cc86ccca08cf5af4e1e306ecf908b1ad5e",
+ "layers": 28,
+ "converted": [],
+ "n_converted": 0,
+ "stops": 56,
+ "trips_fused": 57,
+ "after": {
+  "ppl_fineweb": 15.676888492874175,
+  "chat": {
+   "top1_agree": 1.0,
+   "kl": 0.0,
+   "answer_nll": 0.21953170454308235,
+   "tokens": 35479
+  },
+  "mmlu": 0.5575,
+  "arc_easy": 0.7375,
+  "arc_challenge": 0.4075,
+  "hellaswag": 0.6225,
+  "samples": [
+   "**Title: \"Rise Up\"**\n\n*(Upbeat, driving beat starts with a strong bass and snare, building energy)*\n\n**[Verse 1]**  \nI was just a shadow in the dark,  \nNo light, no hope, just a broken heart.  \nThe world said, \"You can't rise, you can't stand,\"  \nBut I heard the truth in my soul, I\u2019d stand.\n\nI faced the storm, I didn\u2019t run,",
+   "**Customer:** Good afternoon, I'm looking for information about the store's return and exchange policies. I want to make sure I understand them before I make a purchase.\n\n**Store Manager:** Good afternoon. Thank you for your question. We do have a clear return and exchange policy. If you're not satisfied with your purchase, you may return it within 30 days of receipt, provided the item is in new condition and unused. Please note that we do not accept returns",
+   "Lila had always believed the old house on Willow Lane was a relic of the past \u2014 a place where time had forgotten its own rules. But when she found the faded envelope tucked beneath the floorboard of her grandmother\u2019s study, she knew something was different.\n\nThe envelope was sealed with a name she didn\u2019t recognize, and inside was a small, ornate box. The box was made of dark mahogany, with a silver lock that clicked open with a soft *click*."
+  ]
+ },
+ "after_int8": {
+  "ppl_fineweb": 15.33373510386169,
+  "chat": {
+   "top1_agree": 0.966064432481186,
+   "kl": 0.009037595821336156,
+   "answer_nll": 0.23618672121814,
+   "tokens": 35479
+  }
+ },
+ "eval_minutes": 4.554351381460825
+}

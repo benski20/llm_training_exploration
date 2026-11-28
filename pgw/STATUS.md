@@ -5088,3 +5088,27 @@ retraining; a pass costs `1 + 2S + P` fused trips (S sequential, P parallel laye
 - **Not done**: the native fused2 decode driver for mixed maps, SDK exposure / pins for a mixed pack, the shard-wise
   packer's `parallel_layers`, the encrypted K56 factory on mixed keys. GPU used: ~3.3 T4-hours (one single-T4 session;
   a first T4 x 2 push sat queued and was deleted unrun).
+## 2026-11-28: healing parallel-block conversions cheaply (LoRA / QLoRA distillation, partial maps; Kaggle T4)
+
+Review: `research/reviews/parallel-conversion.md`, section "Angle 3". Script `benchmarks/parallel_heal.py` (on the
+shared harness `depth_prune_heal.py`), Kaggle builder `benchmarks/kaggle/build_parallel.py`, tables
+`benchmarks/parallel_heal_report.py`, results `benchmarks/results/parallel_heal/`. Measured, one seed, research only:
+no engine, pack or protocol change.
+
+- **Partial conversion + a short LoRA heal works.** Rank-64 LoRA on all projections + trainable norm gains, distilled
+  from the original (full-vocabulary KL; UltraChat prompts answered by the model itself + FineWeb-Edu), 15-20 minutes
+  on one T4 (~0.5-0.8M tokens), merged into plain weights. Qwen2.5-1.5B-Instruct: 25 % parallel (50 trips from 57)
+  ppl +3.6 %, chat top-1 agreement 0.92, MMLU/ARC/HellaSwag unchanged; **50 % (43 trips) ppl +9.5 %, agreement 0.87,
+  MMLU -0.06, ARC/HellaSwag unchanged**; 75 % (36) +18 %, 0.82, MMLU -0.08. Qwen3-1.7B at 50 %: ppl +1.1 %,
+  agreement 0.85, MMLU -0.02. Untrained, the same 50 % map gives agreement 0.67.
+- **Full conversion (L + 1 trips) stays out of reach cheaply:** 45 minutes (1.4-1.9M tokens) leave ppl 1.4-1.7x,
+  agreement 0.70-0.72 and MMLU at chance (1.5B, Qwen3-1.7B, and 0.5B).
+- LoRA = full-weight distillation at equal time (0.5B), not faster on a T4 but small enough in memory for 1.5B-1.7B on
+  one T4 and 14B on one H100; QLoRA (NF4 base, simulated) merged into the original weights costs ~0.01 agreement;
+  the int8 pack simulation after merging costs <= 0.1 ppl (same as the original). Hidden-state matching, lr 1e-3 and a
+  3-stage progressive conversion did not help (progressive was much worse).
+- **Estimate (one-time, 50 % converted):** Qwen3-4B ~0.5-1 H100-hour (or one free Kaggle T4 x 2 session);
+  Qwen3-14B ~2-4 H100-hours (QLoRA, 10-20M tokens, 81 -> 61 trips). Full conversion of 14B: ~15-150 H100-hours with
+  unknown MMLU outcome.
+- GPU used: 9.8 Kaggle T4-hours (kernels `pgw-parheal-05b`, `pgw-parheal-2b`, `pgw-parheal-r3`). Not done: 3B/4B/14B
+  runs, healing the sibling's greedy map, keeping only layer 0 sequential (`L + 2` trips), rank sweep.
