@@ -577,3 +577,46 @@ def test_tcp_without_tls_is_refused(pki: dict[str, Path], native: bool) -> None:
     # and the reference server itself refuses to listen on plaintext TCP
     with pytest.raises(ValueError, match="TLS"):
         L.LaneStubServer(lambda *a: b"", fingerprint=FP, rings=(RING.name,), linears=LINEARS, transport="tcp")
+
+
+_PACE_ENV = ("PGW_LANE_PACE_UP_MBIT", "PGW_LANE_PACE_USERSPACE", "PGW_LANE_CC", "PGW_LANE_NOTSENT_LOWAT",
+             "PGW_LANE_PACE_DOWN_MBIT", "PGW_LANE_RTT_MS")
+
+
+@pytest.mark.parametrize("native", CHANNELS)
+@pytest.mark.parametrize("mode", ["userspace", "kernel"])
+def test_tls_tcp_lane_paced_is_bit_identical(pki: dict[str, Path], native: bool, mode: str,
+                                             monkeypatch: pytest.MonkeyPatch) -> None:
+    """Opt-in pacing (pgw.wire.pacing) sends the same bytes and gets the same replies as the unpaced lane."""
+    results: dict[bool, tuple[list[bytes], list[bytes]]] = {}
+    for paced in (False, True):
+        for k in _PACE_ENV:
+            monkeypatch.delenv(k, raising=False)
+        if paced:
+            monkeypatch.setenv("PGW_LANE_PACE_UP_MBIT", "400")
+            monkeypatch.setenv("PGW_LANE_PACE_DOWN_MBIT", "1000")
+            monkeypatch.setenv("PGW_LANE_RTT_MS", "5")
+            monkeypatch.setenv("PGW_LANE_CC", "auto")
+            monkeypatch.setenv("PGW_LANE_NOTSENT_LOWAT", "1")
+            if mode == "userspace":
+                monkeypatch.setenv("PGW_LANE_PACE_USERSPACE", "1")
+        stub, _h = _tcp_stub(ssl_context=_server_ctx(pki))
+        try:
+            cfg = ClientConfig(base_url="https://127.0.0.1:1", ca_file=pki["ca"])
+            ticket = stub.issue_ticket(LaneOpenRequest("r", FP, RING.name))
+            ch = L.open_channel(ticket, bytearray(ticket.ticket), cfg, L.LaneConfig(native=native))
+            if not native:
+                assert (ch._pacer is not None) is (paced and mode == "userspace")
+            outs = []
+            for rows in (1, 5):
+                req = _request("0.gate_up", rows, seed=rows)
+                m, _n = DIMS["0.gate_up"]
+                out = bytearray(rows * m * RING.k // 8)
+                st, _ = ch.trip(0, 2, rows, bytes.fromhex(req.request_id), 0, req.items[0].x_hat, out, 5.0)
+                assert st == L.Status.OK
+                outs.append(bytes(out))
+            ch.close()
+            results[paced] = (outs, [bytes(body) for _hdr, body in stub.trips])
+        finally:
+            stub.close()
+    assert results[True] == results[False]

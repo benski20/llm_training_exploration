@@ -163,6 +163,16 @@ class SDKBackend:
                     "error": error_view(exc)}
         return summarize(st, model, warming=warming, warm_error=werr)
 
+    def line_check(self) -> dict[str, Any]:
+        """The line check (pgw.sdk.netcheck) against this client's service URL, for the chat app to display.
+        Probe traffic only; the result is returned to the local page and sent nowhere."""
+        from pgw.sdk.netcheck import env_base_url, line_check
+
+        url = self.settings().get("service_url") or env_base_url()
+        if not url:
+            raise ValueError("no service URL")
+        return line_check(str(url), seconds=3.0).as_dict()
+
     def warmup(self, model: str) -> None:
         """Start enrolling / downloading / connecting ``model`` in the background (idempotent)."""
         with self._mu:

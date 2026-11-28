@@ -69,6 +69,94 @@ pub fn tune_wan_socket(tcp: &TcpStream) {
     }
 }
 
+fn env_f64(name: &str, lo: f64, hi: f64) -> Option<f64> {
+    let v = std::env::var(name).ok()?.trim().parse::<f64>().ok()?;
+    if v.is_nan() || v <= 0.0 {
+        return None;
+    }
+    Some(v.clamp(lo, hi))
+}
+
+/// Opt-in pacing of a client lane socket (= `pgw.wire.pacing.apply_pacing`, the same environment variables):
+/// `PGW_LANE_PACE_UP_MBIT` x `PGW_LANE_PACE_FRACTION` (default 0.95) as `SO_MAX_PACING_RATE` (kernel pacing),
+/// `PGW_LANE_PACE_DOWN_MBIT` + `PGW_LANE_RTT_MS` as `TCP_WINDOW_CLAMP` = 2 x BDP (at least 256 KiB),
+/// `PGW_LANE_CC` as `TCP_CONGESTION` (`auto` = prague, else bbr, when the kernel lists them) and
+/// `PGW_LANE_NOTSENT_LOWAT` (1 = 128 KiB). Linux only; nothing is set unless configured. The rates come from link
+/// settings only, never from data, and no byte of the stream changes. Refused options are skipped.
+pub fn tune_pacing(tcp: &TcpStream) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let fd = tcp.as_raw_fd();
+        let set = |level: libc::c_int, opt: libc::c_int, v: libc::c_int| {
+            // SAFETY: valid socket fd, a c_int option value of the right size.
+            unsafe {
+                libc::setsockopt(
+                    fd,
+                    level,
+                    opt,
+                    (&v as *const libc::c_int).cast(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                );
+            }
+        };
+        if let Ok(cc) = std::env::var("PGW_LANE_CC") {
+            let mut cc = cc.trim().to_ascii_lowercase();
+            if cc == "auto" {
+                let have = std::fs::read_to_string("/proc/sys/net/ipv4/tcp_available_congestion_control")
+                    .unwrap_or_default();
+                let names: Vec<&str> = have.split_whitespace().collect();
+                cc = if names.contains(&"prague") {
+                    "prague".into()
+                } else if names.contains(&"bbr") {
+                    "bbr".into()
+                } else {
+                    String::new()
+                };
+            }
+            if !cc.is_empty() && cc.len() <= 15 && cc.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                // SAFETY: valid fd; the option value is the name's bytes and its length.
+                unsafe {
+                    libc::setsockopt(
+                        fd,
+                        libc::IPPROTO_TCP,
+                        libc::TCP_CONGESTION,
+                        cc.as_ptr().cast(),
+                        cc.len() as libc::socklen_t,
+                    );
+                }
+            }
+        }
+        if let Some(l) = env_f64("PGW_LANE_NOTSENT_LOWAT", 1.0, (1u64 << 30) as f64) {
+            let l = if l as i64 == 1 { 128 << 10 } else { l as libc::c_int };
+            set(libc::IPPROTO_TCP, libc::TCP_NOTSENT_LOWAT, l);
+        }
+        if let (Some(down), Some(rtt)) =
+            (env_f64("PGW_LANE_PACE_DOWN_MBIT", 0.1, 400_000.0), env_f64("PGW_LANE_RTT_MS", 0.05, 2000.0))
+        {
+            let bdp = down * 1e6 / 8.0 * rtt / 1e3;
+            let clamp = (2.0 * bdp).clamp((256u32 << 10) as f64, (1u32 << 30) as f64);
+            set(libc::IPPROTO_TCP, libc::TCP_WINDOW_CLAMP, clamp as libc::c_int);
+        }
+        if let Some(up) = env_f64("PGW_LANE_PACE_UP_MBIT", 0.1, 400_000.0) {
+            let frac = env_f64("PGW_LANE_PACE_FRACTION", 0.5, 1.0).unwrap_or(0.95);
+            let rate = ((up * frac * 1e6 / 8.0) as u64).clamp(1, 0xFFFF_FFFE) as u32;
+            // SAFETY: valid fd, a u32 option value (bytes per second).
+            unsafe {
+                libc::setsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    libc::SO_MAX_PACING_RATE,
+                    (&rate as *const u32).cast(),
+                    std::mem::size_of::<u32>() as libc::socklen_t,
+                );
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = tcp;
+}
+
 /// SHA-256 of a DER certificate (the ticket binding).
 pub fn cert_digest(der: &[u8]) -> [u8; 32] {
     let d = ring::digest::digest(&ring::digest::SHA256, der);

@@ -44,6 +44,17 @@ the client picks the nearest GPU.
   until the trip timeout. Lane sockets (native and Python client, the provider's listener) now use keep-alive (idle
   15 s, 5 s x 3 probes) and `TCP_USER_TIMEOUT`, so idle lanes survive NATs and a dead path fails over in seconds
   (`PGW_LANE_KEEPALIVE_S`, 0 = off). Probes are empty ACKs: no payload, nothing new for the provider.
+* **Pacing and queue-friendly sockets** (opt-in, off by default; `pgw.wire.pacing`, the native client reads the
+  same variables): `PGW_LANE_PACE_UP_MBIT` paces uploads at 0.95x the given uplink (`SO_MAX_PACING_RATE`, else a
+  user-space token bucket). `PGW_LANE_PACE_DOWN_MBIT` + `PGW_LANE_RTT_MS` clamp the receive window to 2x BDP.
+  `PGW_LANE_CC` (`bbr`, `auto` = prague > bbr) and `PGW_LANE_NOTSENT_LOWAT` (1 = 128 KiB) are also available. The
+  bytes are identical. The rates come from these settings only, never from data. Measured with
+  `benchmarks/pacing_bench.py`: on a deep-buffer 20/100 Mbit line, pacing lowers the RTT that other traffic sees
+  under the lane's load (p50 14.7 -> 10.6 ms) but makes our own trips ~10% slower. BBR got most of the RTT gain at
+  no trip cost. Hence opt-in. Details are in research/plans/latency-peering-sites.md.
+* **Line check**: `pgw sdk netcheck --url <service>` measures idle and loaded RTT (bufferbloat grade), up/down
+  throughput (needs the provider's `/v1/netprobe`) and Wi-Fi vs wired, and gives advice with modelled tok/s. The
+  chat app calls it through `POST /api/linecheck`. Results stay local; only probe traffic leaves.
 
 ## The harness
 

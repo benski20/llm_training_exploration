@@ -348,8 +348,10 @@ class PyTripChannel:
     One trip at a time per channel (a lock); any error closes the channel.
     """
 
-    def __init__(self, sock: socket.socket, ticket: bytes | bytearray, timeout_s: float):
+    def __init__(self, sock: socket.socket, ticket: bytes | bytearray, timeout_s: float, *, pacer: Any = None):
         self._sock: socket.socket | None = sock
+        #: user-space upload pacer (pgw.wire.pacing; None = send at once, the default)
+        self._pacer = pacer
         self._lock = threading.Lock()
         self._tls = isinstance(sock, ssl.SSLSocket)
         self._hdr = bytearray(REPLY.size)
@@ -394,6 +396,9 @@ class PyTripChannel:
         try:
             raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             tune_wan_socket(raw)
+            from pgw.wire.pacing import pacer_for
+
+            pacer = pacer_for(raw)  # opt-in PGW_LANE_PACE_* / PGW_LANE_CC: same bytes, link-derived rates only
             sock = context.wrap_socket(raw, server_hostname=host)
         except BaseException:
             raw.close()
@@ -401,7 +406,7 @@ class PyTripChannel:
         if sock.selected_alpn_protocol() not in (None, LANE_ALPN):
             sock.close()
             raise LaneProtocolError("the server did not select the lane ALPN protocol")
-        return cls(sock, ticket, timeout_s)
+        return cls(sock, ticket, timeout_s, pacer=pacer)
 
     @property
     def closed(self) -> bool:
@@ -426,7 +431,9 @@ class PyTripChannel:
             try:
                 hdr = pack_request(ring, linear, rows, request_id, deadline_ms, len(bview))
                 sock.settimeout(max(timeout_s, 1e-3))
-                if self._tls:
+                if self._pacer is not None:  # opt-in pacing: the same bytes, spread at the configured rate
+                    self._pacer.sendall(sock, hdr + bview.tobytes())
+                elif self._tls:
                     sock.sendall(hdr + bview.tobytes())  # SSLSocket has no sendmsg
                 else:
                     sent = sock.sendmsg([hdr, bview])

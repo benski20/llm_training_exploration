@@ -251,6 +251,27 @@ def doctor_report(cache_dir: Path | None = None, state_dir: Path | None = None, 
     return {"ok": all(c["status"] != "fail" for c in checks), "checks": checks}
 
 
+@sdk_group.command("netcheck")
+@click.option("--url", "url", default=None, help="Provider service URL (default: PGW_SERVICE_URL / PGW_BASE_URL)")
+@click.option("--seconds", type=float, default=4.0, show_default=True, help="Length of each loaded test")
+@click.option("--ca-file", type=click.Path(path_type=Path, exists=True, dir_okay=False), default=None,
+              help="CA bundle for an https:// URL (default: the system's)")
+@click.option("--json", "as_json", is_flag=True, help="Machine-readable output")
+def netcheck_cmd(url: str | None, seconds: float, ca_file: Path | None, as_json: bool) -> None:
+    """Line check: idle and loaded RTT (bufferbloat grade), throughput, Wi-Fi vs wired and advice with the modelled
+    tok/s. Local only: nothing is sent anywhere except the probe traffic to the provider endpoint itself."""
+    import ssl
+
+    from pgw.sdk.netcheck import env_base_url, format_report, line_check
+
+    base = url or env_base_url()
+    if not base:
+        raise click.UsageError("pass --url or set PGW_SERVICE_URL")
+    ctx = ssl.create_default_context(cafile=str(ca_file)) if ca_file else None
+    rep = line_check(base, seconds=seconds, ssl_context=ctx)
+    click.echo(json.dumps(rep.as_dict(), indent=2) if as_json else format_report(rep))
+
+
 @sdk_group.command("doctor")
 @click.option("--cache-dir", type=click.Path(path_type=Path), default=None)
 @click.option("--state-dir", type=click.Path(path_type=Path), default=None)
