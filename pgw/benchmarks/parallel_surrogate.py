@@ -39,6 +39,7 @@ configs (``surrogate_<cfg>.pt``, for the engine).
 from __future__ import annotations
 
 import argparse
+import gc
 import json
 import math
 import os
@@ -536,7 +537,7 @@ def main() -> None:
     ap.add_argument("--n-cal-chat", type=int, default=48)
     ap.add_argument("--n-chat-train", type=int, default=200)
     ap.add_argument("--n-chat-eval", type=int, default=150)
-    ap.add_argument("--n-ppl-docs", type=int, default=200)
+    ap.add_argument("--n-ppl-docs", type=int, default=400)
     ap.add_argument("--n-mc", type=int, default=600)
     ap.add_argument("--mc", default="mmlu,hellaswag")
     ap.add_argument("--answer-tokens", type=int, default=256)
@@ -602,7 +603,7 @@ def main() -> None:
             mc = {k: v for k, v in sets.items() if k in args.mc.split(",")}
         except Exception as exc:
             log(f"multiple-choice sets failed to load: {type(exc).__name__}: {exc}")
-    ev = {"ppl": ppl_data, "bs": 4, "chat": chat_eval, "mc": mc, "sample_prompts": chat_eval_p[: args.samples],
+    ev = {"ppl": ppl_data, "bs": 1, "chat": chat_eval, "mc": mc, "sample_prompts": chat_eval_p[: args.samples],
           "sample_tokens": 64}
     L = teacher.config.num_hidden_layers
     results = {"model": args.model, "revision": rev_sha, "layers": L, "args": vars(args), "configs": []}
@@ -660,7 +661,8 @@ def main() -> None:
                        os.path.join(args.out, f"surrogate_{c.replace('@', '_')}.pt"))
         with open(os.path.join(args.out, "results.json"), "w") as f:
             json.dump(results, f, indent=1)
-        del student, surr
+        del student, surr, ref
+        gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
     with open(os.path.join(args.out, "results.json"), "w") as f:
