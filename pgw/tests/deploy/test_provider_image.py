@@ -66,9 +66,9 @@ def test_provider_entrypoint_drops_root() -> None:
     sh = (DOCKER / "provider-entrypoint.sh").read_text()
     assert "setpriv --reuid=10001 --regid=10001 --clear-groups --inh-caps=-all --no-new-privs" in sh
     assert sh.count("exec ") >= 3
-    if subprocess.run(["sh", "-n", str(DOCKER / "provider-entrypoint.sh")], check=False).returncode != 0:
+    if subprocess.run(["sh", "-n", str(DOCKER / "provider-entrypoint.sh")], check=False).returncode != 0:  # noqa: S603, S607
         pytest.fail("provider-entrypoint.sh: shell syntax error")
-    assert subprocess.run(["bash", "-n", str(DOCKER / "provider-smoke.sh")], check=False).returncode == 0
+    assert subprocess.run(["bash", "-n", str(DOCKER / "provider-smoke.sh")], check=False).returncode == 0  # noqa: S603, S607
 
 
 def test_ghcr_workflow() -> None:

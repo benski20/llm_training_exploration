@@ -4573,7 +4573,7 @@ class MaskedBackend(LinearBackend):
                 bytes_down += len(res.y_hat)
                 if ch.u is None:
                     skipped += 1
-                elif not (prep.trip and ch.rhs is not None) or is_prime_token(ch.token):  # deferred: counted when it passed
+                elif not (prep.trip and ch.rhs is not None) or is_prime_token(ch.token):  # deferred: counted on pass
                     checked += 1
             if prep.trip:
                 self._finish_trip(prep, results, outs)

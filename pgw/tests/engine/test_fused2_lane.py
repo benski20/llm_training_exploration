@@ -174,7 +174,7 @@ def test_item_table_and_fingerprint(weights: Fused2Weights, provider_weights: Fu
     w2.__dict__.update(provider_weights.__dict__)
     import dataclasses
 
-    w2.o = [dataclasses.replace(w2.o[0], hmul=w2.o[0].hmul + 1)] + w2.o[1:]  # type: ignore[operator]
+    w2.o = [dataclasses.replace(w2.o[0], hmul=w2.o[0].hmul + 1), *w2.o[1:]]  # type: ignore[operator]
     assert fused2_fingerprint(w2, RING) != entry.fingerprint
     assert fused2_fingerprint(weights, RingParams(48, 12, 45)) != entry.fingerprint
 
@@ -250,7 +250,7 @@ def test_refusal_raises_and_unknown_item(weights: Fused2Weights, entry: Fused2La
     lane = _Lane(entry, sock_dir, shm=False)
     try:
         prov = lane.provider(weights)
-        with pytest.raises(Exception):  # noqa: B017 - a key not in the table
+        with pytest.raises(Exception):
             prov.single("nope", torch.zeros((1, 4), dtype=torch.int64))
         prov.close()
     finally:
@@ -277,7 +277,7 @@ def test_segments_equal_in_process_masks(weights: Fused2Weights) -> None:
                 assert (x is None and y is None) or torch.equal(x, y)
     for lin in (w.o[0], w.gu[0]):
         assert (gw.check_vectors(lin).uw == ref.check_vectors(lin).uw).all()
-    with pytest.raises(Exception):  # noqa: B017 - exhausted: no reuse
+    with pytest.raises(Exception):
         gw.take(Fused2Trip("single", w.qkv[0], torch.zeros((1, w.qkv[0].n), dtype=torch.int64), RING.cap))
     bad = bytearray(fac.segment(1))
     bad[100] ^= 1

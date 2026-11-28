@@ -174,7 +174,8 @@ def _planes_config(rows: int, m: int, n: int, device: torch.device) -> PairConfi
 
 
 def _per_split(n: int, cfg: PairConfig) -> tuple[int, int]:
-    per = -(-(-(-n // cfg.split)) // cfg.block_n) * cfg.block_n
+    per_split = -(-n // cfg.split)
+    per = -(-per_split // cfg.block_n) * cfg.block_n
     if cfg.variant == "planes" and per > PLANES_MAX_SPLIT_N:  # keep the int32 accumulator exact
         per = (PLANES_MAX_SPLIT_N // cfg.block_n) * cfg.block_n
     return per, -(-n // per)
@@ -505,7 +506,7 @@ class PairOp:
         return pack_ring(h, k) + pack_ring(int8_ring_matmul(h, self.w2.cpu(), k) & mask, k)
 
     def capture(self, rows: int, h_in: torch.Tensor, h_out: torch.Tensor, *, stream: Any, pool: Any) -> Any:
-        """CUDA graph of one call reading pinned uint8 ``h_in[:in_bytes(rows)]`` and writing ``h_out``."""  # pragma: no cover
+        """CUDA graph of one call reading pinned uint8 ``h_in[:in_bytes(rows)]`` and writing ``h_out``."""
         nin, nout = self.in_bytes(rows), self.out_bytes(rows)
 
         def body() -> None:

@@ -52,17 +52,18 @@ def _run(cmd: str, timeout_min: float) -> dict:
     t = time.time()
     env = {**os.environ, "PYTHONPATH": "/opt/pgw-src/src:/opt/pgw-src", "PGW_OFFLINE": "1"}
     try:
-        p = subprocess.run(["bash", "-lc", cmd], cwd="/opt/pgw-src", env=env, capture_output=True, text=True,
-                           timeout=timeout_min * 60)
+        p = subprocess.run(["bash", "-lc", cmd], cwd="/opt/pgw-src", env=env,  # noqa: S603, S607
+                           capture_output=True, text=True, timeout=timeout_min * 60)
         rc, out, err = p.returncode, p.stdout, p.stderr
     except subprocess.TimeoutExpired as exc:
-        rc, out, err = -9, (exc.stdout or b"").decode() if isinstance(exc.stdout, bytes) else (exc.stdout or ""), "TIMEOUT"
+        so = exc.stdout
+        rc, out, err = -9, so.decode() if isinstance(so, bytes) else (so or ""), "TIMEOUT"
     files = {}
     for tok in shlex.split(cmd):
         if tok.endswith(".json") and Path(tok).is_file():
             files[tok] = json.loads(Path(tok).read_text())
     try:
-        gpu = subprocess.run(["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader"],
+        gpu = subprocess.run(["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader"],  # noqa: S607
                              capture_output=True, text=True).stdout.strip()
     except FileNotFoundError:  # CPU-only targets
         gpu = "none"

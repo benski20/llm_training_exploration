@@ -33,7 +33,7 @@ from pgw.core.errors import ConfigError, IntegrityError
 
 log = logging.getLogger(__name__)
 
-__all__ = ["DraftHeadPin", "PINNED_DRAFT_HEADS", "PACKAGE_DIR", "resolve_draft_head", "verify_draft_head"]
+__all__ = ["PACKAGE_DIR", "PINNED_DRAFT_HEADS", "DraftHeadPin", "resolve_draft_head", "verify_draft_head"]
 
 #: Where the shipped head files live (package data).
 PACKAGE_DIR = Path(__file__).resolve().parent / "draft_heads"

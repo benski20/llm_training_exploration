@@ -1085,7 +1085,7 @@ def uds_dir(path: Path, owner: str | None, client_user: str | None) -> Path:
     import pwd
 
     os.chown(path, pwd.getpwnam(owner).pw_uid, pwd.getpwnam(client_user).pw_gid)
-    os.chmod(path, 0o710)
+    os.chmod(path, 0o710)  # noqa: S103 (owner rwx, group traverse only)
     return path
 
 

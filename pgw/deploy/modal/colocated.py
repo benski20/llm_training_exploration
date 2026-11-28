@@ -62,7 +62,8 @@ if MODEL_NAME not in MODELS:
 MODEL_REPO, MODEL_REVISION = MODELS[MODEL_NAME]
 #: Targets whose provider pack lives in a provider-side Volume instead of the image
 #: (= pgw_modal_boot.VOLUME_PACK_MODELS, a test checks it): the 32B's 37.5 GB pack (65.5 GB download) is not baked
-#: into the image (it would be rebuilt on every source change); ``prepare_provider_pack`` fills the Volume once and ``pair`` copies the pack into the
+#: into the image (it would be rebuilt on every source change); ``prepare_provider_pack`` fills the Volume once
+#: and ``pair`` copies the pack into the
 #: provider's own directory (its user's) before the service starts.
 VOLUME_PACK_MODELS = ("qwen2.5-32b-instruct",)
 VOLUME_PACK = MODEL_NAME in VOLUME_PACK_MODELS

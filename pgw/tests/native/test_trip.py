@@ -75,7 +75,7 @@ class Buffers:
         self.rhs = np.full((rows, c), 7, dtype=np.uint64)
 
 
-def _trip_prepare(x, r, ring, wnorm, buf, uw=None, threads=1):  # noqa: ANN001, ANN202
+def _trip_prepare(x, r, ring, wnorm, buf, uw=None, threads=1):
     native.fast.trip_prepare_into(
         x, r, ring.k, ring.a, ring.cap, float(wnorm), buf.payload, buf.sx, buf.xhat,
         uw, None if uw is None else buf.rhs, threads,
@@ -178,7 +178,7 @@ def test_prepare_into_error_zeroes_every_output() -> None:
     buf = Buffers(3, 64, ring, 2)
     _trip_prepare(x, r, ring, 100.0, buf, uw)  # a successful trip leaves scales in the reused buffers
     assert buf.sx.all() and buf.payload.any()
-    with pytest.raises(ValueError, match="^ring_overflow:"):
+    with pytest.raises(ValueError, match=r"^ring_overflow:"):
         _trip_prepare(x, r, ring, 1e30, buf, uw)
     for a in (buf.payload, buf.sx, buf.xhat, buf.rhs):
         assert not a.any()
@@ -204,10 +204,10 @@ def test_prepare_into_errors() -> None:
     r = np.zeros((2, 8), dtype=np.int64)
     buf = Buffers(2, 8, ring, 1)
     x[1, 3] = np.nan
-    with pytest.raises(ValueError, match="^ring_overflow: non-finite"):
+    with pytest.raises(ValueError, match=r"^ring_overflow: non-finite"):
         _trip_prepare(x, r, ring, 100.0, buf)
     x[1, 3] = 1.0
-    with pytest.raises(ValueError, match="^ring_overflow: K32A12C27"):
+    with pytest.raises(ValueError, match=r"^ring_overflow: K32A12C27"):
         _trip_prepare(x, r, ring, 1e30, buf)
     assert not buf.payload.any()
     with pytest.raises(ValueError, match="payload has"):
@@ -280,13 +280,13 @@ class Call:
         self.bias = rng.normal(0, 1, size=m).astype(np.float32)
         self.bound = ring.output_bound(n)
 
-    def old(self, y_hat: bytes, u: np.ndarray, bound: int | None = None):  # noqa: ANN201
+    def old(self, y_hat: bytes, u: np.ndarray, bound: int | None = None):
         return native.fast.finish_group(
             [(y_hat, self.wr.copy(), self.payload, self.sx)], u, self.uw, self.scale, self.bias, self.ring.k,
             self.bound if bound is None else bound, True,
         )
 
-    def new(self, y_hat, u, mode: str, out: np.ndarray, bound: int | None = None, threads: int = 1):  # noqa: ANN001, ANN201
+    def new(self, y_hat, u, mode: str, out: np.ndarray, bound: int | None = None, threads: int = 1):
         wr = self.wr.copy()
         kw = {}
         if mode == "full":

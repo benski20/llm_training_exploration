@@ -1,3 +1,4 @@
+# ruff: noqa: F811  (pytest fixtures imported from test_trip_native)
 """Trip leases prepared ahead (``PGW_TRIP_LEASE_AHEAD``; ``MaskReservation.lease_ahead``).
 
 The next native trip lease of a linear is built on the lease-ahead thread (the ``W r`` chunks decrypted ahead, the
@@ -192,7 +193,7 @@ def test_prepared_lease_closed_when_another_path_takes_the_rows(qwen_pack: InMem
         be.forward_many([LinearCall(spec.id, _x(spec), res)])
         _drain(be)
         nxt = res._next[key][0]
-        r, _wr = res.take(spec.id, 1)  # the ordinary path: settles the cursor, closes the prepared lease
+        _r, _wr = res.take(spec.id, 1)  # the ordinary path: settles the cursor, closes the prepared lease
         assert key not in res._next and nxt.closed and not nxt.ready(1)
         assert res.taken(spec.id) == 2
         # the trip path continues from the cursor with a new lease (rows in order, each once)

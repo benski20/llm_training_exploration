@@ -350,8 +350,9 @@ class PKSParams:
 
     def check_noise(self, max_row_l2: float, label: str = "", margin_bits: float = 1.0) -> None:
         if not self.noise_ok(max_row_l2, margin_bits):
+            bound, budget = math.log2(self.noise_bound(max_row_l2)), math.log2(self.budget(margin_bits))
             raise ConfigError(f"pks-v3 noise budget exceeded{(' for ' + label) if label else ''}: bound "
-                              f"2^{math.log2(self.noise_bound(max_row_l2)):.2f} >= 2^{math.log2(self.budget(margin_bits)):.2f}")
+                              f"2^{bound:.2f} >= 2^{budget:.2f}")
 
 
 # ------------------------------------------------------------------------------------------------

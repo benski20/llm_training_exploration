@@ -143,7 +143,7 @@ def test_split_nonfinite_and_ticket_wipe() -> None:
     with pytest.raises(ValueError, match="nonfinite"):
         lease.prepare(bad, True, False, 1, None, 4)
     assert lease.pos == 0  # nothing taken
-    payload, tk, _, _, _ = lease.prepare(np.ascontiguousarray(s["x"][:1]), True, False, 1, None, 4)
+    _payload, tk, _, _, _ = lease.prepare(np.ascontiguousarray(s["x"][:1]), True, False, 1, None, 4)
     tk.wipe()
     with pytest.raises(ValueError, match="single use"):
         tk.finish(bytes(4 * m), np.ones(m, np.float32), None, 1 << 30, False, 1, 4)

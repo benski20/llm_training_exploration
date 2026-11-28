@@ -209,7 +209,8 @@ def fused2_fingerprint(weights: Any, ring: RingParams | str) -> str:
             h.update(np.asarray(lin.w8.shape, dtype="<i8").tobytes())
             h.update(hashlib.sha256(lin.w8.contiguous().numpy().tobytes()).digest())
             hm = lin.hmul if it.k2 is not None and key == it.k1 else None
-            h.update(b"\0" if hm is None else hashlib.sha256(hm.to(torch.int64).numpy().astype("<i8").tobytes()).digest())
+            h.update(b"\0" if hm is None
+                     else hashlib.sha256(hm.to(torch.int64).numpy().astype("<i8").tobytes()).digest())
     return h.hexdigest()
 
 
@@ -445,7 +446,8 @@ def capture_fused2_graphs(mgr: Any, entry: Fused2LaneEntry, slot: int, rows_list
                     with mgr._f2_lock(entry):
                         want = entry.run(li, rows, body)
                     if got != want:
-                        rep.disabled = f"fused2 graph replay differs from the eager op ({entry.items[li].name}, rows={rows})"
+                        rep.disabled = ("fused2 graph replay differs from the eager op "
+                                        f"({entry.items[li].name}, rows={rows})")
                         return
                 rep.checked += 1
 

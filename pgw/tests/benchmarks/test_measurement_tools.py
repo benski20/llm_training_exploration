@@ -71,7 +71,7 @@ def test_probe_snapshot_over_signal(tmp_path: Path) -> None:
         "time.sleep(60)\n"
     )
     env = {**os.environ, "PYTHONPATH": os.pathsep.join([str(BENCH.parent / "src"), os.environ.get("PYTHONPATH", "")])}
-    p = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True, env=env)
+    p = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True, env=env)  # noqa: S603
     try:
         assert p.stdout is not None and p.stdout.readline().strip() == "ready"
         probe = load("gateway_probe")

@@ -105,7 +105,7 @@ def test_export_v2_matches_the_float_head(case: dict, tmp_path: Path) -> None:
 def test_the_old_exports_lose_the_feature(case: dict, tmp_path: Path) -> None:
     """The bug, reproduced: the first export drafts from the token alone, the folded per-half export still
     loses the outlier dimensions; v2 is several times closer to the float head than either."""
-    _, ref_fp = case["head"].step(case["feats"], case["embed"][case["toks"]], case["hv"])
+    _, _ref_fp = case["head"].step(case["feats"], case["embed"][case["toks"]], case["hv"])
     errs = {}
     agree = {}
     for name, blob in (("one_scale", _old_blob(case, True)), ("folded", _old_blob(case, False)),

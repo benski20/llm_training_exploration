@@ -6,7 +6,8 @@
     pgw-healthcheck --live service   # /healthz instead of /readyz
 
 TLS is detected from ``PGW_<ROLE>_TLS__CERT_FILE`` (or forced with ``PGW_HEALTHCHECK_SCHEME=https``, for
-servers whose TLS settings are not in the container's environment, e.g. the RunPod provider boot). The probe talks to 127.0.0.1 only, so the
+servers whose TLS settings are not in the container's environment, e.g. the RunPod provider boot).
+The probe talks to 127.0.0.1 only, so the
 server certificate is not verified. When the server requires client certificates, set
 ``PGW_HEALTHCHECK_CERT_FILE`` / ``PGW_HEALTHCHECK_KEY_FILE`` to a probe certificate.
 Exit code 0 = healthy, 1 = unhealthy.
