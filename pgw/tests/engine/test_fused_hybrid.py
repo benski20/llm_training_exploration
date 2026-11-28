@@ -362,3 +362,16 @@ def test_stale_tamper_detected(pack4: InMemoryPack, target: str, what: str) -> N
     m = _model(pack4, be, w, True)
     with pytest.raises(IntegrityError):
         m.forward(torch.tensor([1, 2, 3]), m.new_cache(8))
+
+
+@pytest.mark.parametrize("plan", [[1, 2], [0, 3], [2], []], ids=["spps", "pssp", "ssps", "ssss"])
+def test_without_surrogate_equals_mixed_schedule(pack4: InMemoryPack, plan: list[int]) -> None:
+    """With no surrogate tables the hybrid weights compute angle 1's mixed layer map (fused_mixed) bit for bit."""
+    from pgw.engine.fused_mixed import MixedWeights, enable_fused_mixed
+
+    mp = "".join("p" if i in plan else "s" for i in range(L4))
+    a = _model(pack4, Fused2PlainBackend(RING), HybridWeights(pack4, parallel=plan, head=True), True)
+    b = TransformerModel(pack4, Fused2PlainBackend(RING))
+    enable_fused_mixed(b, MixedWeights(pack4, mp, head=True), RING, head_fold=True)
+    for x, y in zip(_run(a), _run(b), strict=True):
+        assert torch.equal(x, y)
