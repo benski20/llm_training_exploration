@@ -5,6 +5,7 @@ Routes (SPEC.md section 6.2):
     POST /pgw/v1/lane/open JSON {fingerprint} -> trip-lane ticket and tables (when ``lane`` is on;
                            see :mod:`pgw.service.lane`)
     GET  /pgw/v1/models    ModelsResponse
+    GET/POST /v1/netprobe  the client line check's speed test (zeros; :mod:`pgw.service.netprobe`)
     GET  /healthz          liveness;  GET /readyz  readiness (packs loaded, device OK, not draining)
     GET  /metrics          Prometheus (optionally only on a separate port, see :mod:`pgw.service.server`)
     GET/POST/DELETE /pgw/v1/provision/...   client provisioning (when ``provision`` is set; see
@@ -385,6 +386,9 @@ def create_app(
                 add_admin_routes(app, acc)
     _mount_platform(app, state)
 
+    from pgw.service.netprobe import add_netprobe_route
+
+    add_netprobe_route(app)  # the client line check's speed test (zeros only; bounded per address)
     app.add_route("/healthz", healthz, methods=["GET"], include_in_schema=False)
     app.add_route("/readyz", readyz, methods=["GET"], include_in_schema=False)
     if s.metrics_on_main_port and s.metrics_enabled:
