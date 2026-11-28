@@ -377,6 +377,27 @@ class OpenAI(_Base):
         self._check_open()
         self._engine.call(self._engine.ensure_model(model), timeout_s=self.options.ready_timeout_s)
 
+    def parallel_answer(self, model: str, messages: list[dict[str, Any]], *, width: int = 4, suffix_rows: int = 24,
+                        outline_tokens: int = 64, branch_tokens: int = 128, pad_to_budget: bool = False,
+                        timeout: float | None = None) -> dict[str, Any]:
+        """Opt-in: an outline, then every point expanded in its own branch, all branches decoded together
+        (Skeleton-of-Thought on fixed-width parallel branches; ``research/reviews/consumer-parallel-streams.md``).
+        Faster over a high-RTT link for lists, how-tos and multi-part questions; do not use it for reasoning or
+        code. The provider sees a fixed shape (``width`` rows per pass, ``suffix_rows`` in the first branch pass,
+        ``outline_tokens`` outline passes) and the longest point's length. Returns ``text``, ``outline``,
+        ``points``, ``branches``, ``fallback`` (fewer than two points: one full answer), ``passes`` and ``shape``."""
+        self._check_open()
+        try:
+            return self._engine.call(  # type: ignore[no-any-return]
+                self._engine.parallel_answer(model, messages, timeout_s=timeout, width=width, suffix_rows=suffix_rows,
+                                             outline_tokens=outline_tokens, branch_tokens=branch_tokens,
+                                             pad_to_budget=pad_to_budget),
+                timeout_s=None if timeout is None else timeout + 1.0)
+        except PGWAPIError:
+            raise
+        except Exception as exc:
+            raise from_pgw_error(exc) from exc
+
     def reset_integrity_breaker(self, model: str) -> None:
         """Re-open ``model`` after an integrity failure blocked it (do this only after investigating)."""
         self._engine.call(self._engine.reset_breaker(model), timeout_s=30)
