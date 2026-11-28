@@ -61,7 +61,7 @@ class _ChannelClosedError(ConnectionError):
 def _frame_head(b: bytes | bytearray | memoryview) -> tuple[int, int, int, int] | None:
     from pgw.wire.client import _frame_head as fh
 
-    return fh(b)
+    return fh(b)  # type: ignore[arg-type]  # reads only the head; a bytearray works the same
 
 
 class BlockingStreamChannel:

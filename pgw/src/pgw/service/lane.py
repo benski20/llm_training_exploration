@@ -58,7 +58,7 @@ import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import torch
@@ -615,7 +615,7 @@ class LaneManager:
         if f2 is not None:  # fused2 pair item without a graph: the eager op, under the device's lane lock
             try:
                 with self._f2_lock(f2):
-                    return f2.run(linear, rows, body)
+                    return cast("bytes | int", f2.run(linear, rows, body))
             except Exception as exc:
                 log.warning("fused2 lane call failed: %s", type(exc).__name__)
                 return int(LaneStatus.INTERNAL)
@@ -646,7 +646,7 @@ class LaneManager:
                 if f.cancelled():
                     fut.set_exception(TimeoutError())
                 elif f.exception() is not None:
-                    fut.set_exception(f.exception())  # type: ignore[arg-type]
+                    fut.set_exception(f.exception())
                 else:
                     fut.set_result(f.result())
 
@@ -983,12 +983,12 @@ def _capture_device(mgr: LaneManager, device: torch.device, entries: list[tuple[
                         x = torch.from_numpy(rng.integers(0, 1 << 32, size=(rows, n), dtype=np.int64))
                     else:
                         x = torch.full((rows, n), 0 if case == 2 else (1 << 32) - 1, dtype=torch.int64)
-                    got = bytes(mgr.svc.run_graph(slot, li, ri, rows, pack_ring(x, ring)))
+                    replay = bytes(mgr.svc.run_graph(slot, li, ri, rows, pack_ring(x, ring)))
                     ref = ex.run(x, 32, w, kern._pw._rowsum(), m, graphs=None)
                     want = pack_ring(ref, ring)
                     if inject_mismatch:
                         want = bytes([want[0] ^ 1]) + want[1:]
-                    if got != want:
+                    if replay != want:
                         rep.disabled = (f"graph replay differs from the digit-GEMM path ({kern.linear}, rows={rows}, "
                                         f"case {case})")
                         return

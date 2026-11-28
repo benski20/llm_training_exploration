@@ -17,7 +17,7 @@ import secrets
 import threading
 import time
 from collections.abc import Sequence
-from typing import Any
+from typing import Any, cast
 
 import torch
 
@@ -118,7 +118,8 @@ class LaneFused2Provider:
             grp = chunks[g : g + per]
             reqs = [(k1, k2, x_hat[a:b], None if r_hat is None else r_hat[a:b]) for a, b in grp]
             outs.extend(self.many(reqs) if len(reqs) > 1 else
-                        [self.single(k1, reqs[0][2]) if k2 is None else self.pair(k1, k2, reqs[0][3], reqs[0][2])])
+                        [self.single(k1, reqs[0][2]) if k2 is None
+                         else self.pair(k1, k2, cast(torch.Tensor, reqs[0][3]), reqs[0][2])])
         if k2 is None:
             return torch.cat(outs)
         return torch.cat([h for h, _ in outs]), torch.cat([z for _, z in outs])
@@ -128,7 +129,7 @@ class LaneFused2Provider:
         rows = int(x_hat.shape[0])
         got = self._multi_chunks(k1, None, x_hat, None)
         if got is not None:
-            return got  # multipliers applied per item by many()
+            return cast(torch.Tensor, got)  # multipliers applied per item by many()
         outs = []
         for a, b in self._chunks(rows):
             r = b - a
@@ -165,8 +166,8 @@ class LaneFused2Provider:
             got = self.many(sub) if len(sub) > 1 else [
                 self.single(sub[0][0], sub[0][2]) if sub[0][1] is None else
                 self.pair(sub[0][0], sub[0][1], sub[0][3], sub[0][2])]  # type: ignore[arg-type]
-            for j, a in zip(g, got, strict=True):
-                answers[j] = a
+            for j, ans in zip(g, got, strict=True):
+                answers[j] = ans
         out: list[Any] = []
         for i, (_, k2, _, _) in enumerate(reqs):
             mine = [answers[j] for j, (pi, _) in enumerate(pieces) if pi == i]
@@ -189,7 +190,7 @@ class LaneFused2Provider:
             name = k1 if k2 is None else f"{k1}+{k2}"
             _, m1, m2 = self._items[name]
             r = int(x_hat.shape[0])
-            body = pack_ring(x_hat, self.k) + (b"" if k2 is None else pack_ring(r_hat, self.k))
+            body = pack_ring(x_hat, self.k) + (b"" if k2 is None else pack_ring(cast(torch.Tensor, r_hat), self.k))
             names.append(name)
             rows.append(r)
             bodies.append(body)
@@ -221,10 +222,10 @@ class LaneFused2Provider:
                 res.append(self._post_single(k1, unpack_ring(mv[at : at + a], (r, m1), self.k)))
                 at += a
             else:
-                b = r * m2 * self.bpe
+                nb = r * m2 * self.bpe
                 res.append((unpack_ring(mv[at : at + a], (r, m1), self.k),
-                            unpack_ring(mv[at + a : at + a + b], (r, m2), self.k)))
-                at += a + b
+                            unpack_ring(mv[at + a : at + a + nb], (r, m2), self.k)))
+                at += a + nb
         return res
 
     def pair(self, k1: str, k2: str, r_hat: torch.Tensor, x_hat: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -233,7 +234,7 @@ class LaneFused2Provider:
         rows = int(x_hat.shape[0])
         got = self._multi_chunks(k1, k2, x_hat, r_hat)
         if got is not None:
-            return got
+            return cast(tuple[torch.Tensor, torch.Tensor], got)
         hs, zs = [], []
         for a, b in self._chunks(rows):
             r = b - a

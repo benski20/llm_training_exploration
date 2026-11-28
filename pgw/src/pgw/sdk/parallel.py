@@ -38,7 +38,7 @@ async def _reserve(rt: Any, rows: int, rid: str) -> Any:
 
 async def run_parallel(h: Any, rt: Any, messages: Sequence[dict[str, Any]], *, width: int = 4, suffix_rows: int = 24,
                        outline_tokens: int = 64, branch_tokens: int = 128, pad_to_budget: bool = False,
-                       rid: str = "parallel", wait_s: float = 600.0, prompts: dict[str, str] | None = None
+                       rid: str = "parallel", wait_s: float = 600.0, prompts: dict[str, Any] | None = None
                        ) -> dict[str, Any]:
     """Run one outline-then-expand answer on ``rt`` (the model handle ``h`` is held exclusively). ``prompts``:
     ``skeleton_prompt`` / ``expand_prompt`` / ``fallback_prompt`` overrides of :class:`SkeletonOrchestrator`."""

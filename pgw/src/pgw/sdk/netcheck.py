@@ -1,4 +1,4 @@
-# ruff: noqa: S607, S110, E731
+# ruff: noqa: S607, S110
 """Line check (``pgw sdk netcheck``): idle and loaded RTT (bufferbloat grade), throughput up and down, Wi-Fi vs
 wired, and concrete advice with the modelled decode tok/s (benchmarks/wan_model.py).
 
@@ -39,7 +39,7 @@ def model_tok_s(rtt_ms: float, down_mbit: float, up_mbit: float) -> float:
         root = Path(__file__).resolve().parents[3] / "benchmarks"
         if (root / "wan_model.py").exists() and str(root) not in sys.path:
             sys.path.insert(0, str(root))
-        import wan_model  # type: ignore[import-not-found]
+        import wan_model  # type: ignore[import-not-found,unused-ignore]
 
         p = wan_model.pass_ms("7B", rtt_ms, down_mbit, up_mbit, fused=True, bpe=7.0)
         return 1e3 / float(p["pass_ms"])
@@ -276,7 +276,9 @@ def line_check(base_url: str, *, seconds: float = 4.0, probe_bytes: int = 4 << 2
 
 
 def format_report(r: LineReport) -> str:
-    f = (lambda v, u: "-" if v is None else f"{v:.1f} {u}")
+    def f(v: float | None, u: str) -> str:
+        return "-" if v is None else f"{v:.1f} {u}"
+
     lines = [f"line check to {r.host}:{r.port} ({r.interface})",
              f"  idle RTT      {f(r.idle_rtt_ms, 'ms')}",
              f"  loaded RTT    down {f(r.loaded_down_rtt_ms, 'ms')}, up {f(r.loaded_up_rtt_ms, 'ms')}  "
