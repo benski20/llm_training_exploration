@@ -1,0 +1,15 @@
+{
+ "bench": "ckks_boot",
+ "N": 4096,
+ "slots": 2048,
+ "depth": 26,
+ "lvlb": [
+  3,
+  3
+ ],
+ "s_boot": 1.615,
+ "max_abs_err": 0.0001758832195948301,
+ "bits": 12.5,
+ "levels_after": 15,
+ "threads": "1"
+}

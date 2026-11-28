@@ -1,0 +1,37 @@
+{
+ "bench": "bfv_ps_lut",
+ "scheme": "bgv",
+ "bits": 12,
+ "t": 65537,
+ "N": 32768,
+ "slots": 32768,
+ "depth": 14,
+ "log2_q": 582.6,
+ "k_baby": 64,
+ "m_giant": 64,
+ "ops": {
+  "ct_ct": 131,
+  "ct_pt": 4032,
+  "add": 4094
+ },
+ "op_seconds": {
+  "ct_ct": 13.053,
+  "ct_pt": 152.215,
+  "add": 21.246,
+  "encode": 53.689
+ },
+ "per_op_ms": {
+  "ct_ct": 99.64,
+  "ct_pt": 37.752,
+  "add": 5.19
+ },
+ "total_s": 240.794,
+ "amortised_us_per_slot": 7348.443,
+ "total_minus_encode_s": 187.105,
+ "exact_slots": 32768,
+ "all_exact": true,
+ "interp_s": 1.52,
+ "threads": "1",
+ "cpu": "x86_64",
+ "function": "rint(silu(x/2^8)*2^8) on [-2^11, 2^11)"
+}
