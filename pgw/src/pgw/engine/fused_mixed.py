@@ -50,12 +50,14 @@ from pgw.engine.fused2 import (
     Fused2Schedule,
     Fused2Trip,
     _exact,
+    ln_rinv_rows,
     normed_output,
     quantize_pair,
     quantize_single,
     residual_from,
     rinv_rows,
 )
+from pgw.modelpack.arch import uses_layer_norm
 from pgw.modelpack.fused2_weights import _fold, _make_linear
 
 __all__ = [
@@ -108,6 +110,18 @@ def _float_linear(pack: Any, layer: int, kind: LinearKind) -> tuple[torch.Tensor
     return lw.w8.to(torch.float64) * lw.scale.to(torch.float64)[:, None], lw.bias
 
 
+def _fold_norm(key: str, w: torch.Tensor, g: torch.Tensor, grid: torch.Tensor, bias: torch.Tensor | None,
+               center: bool) -> F2Linear:
+    """The folded input linear of a norm: ``int8(W diag(g) diag(grid))`` (RMSNorm, fused2's rule, bit for bit), or for
+    a mean-centred LayerNorm ``int8(W diag(g) C diag(grid))`` with ``C = I - 11^T / d``: ``W diag(g) C`` is ``W
+    diag(g)`` minus its row means, so ``Z = W' H`` is the product with the centred residual and the client only scales
+    it by ``1 / sqrt(var(h) + eps)`` (:func:`pgw.engine.fused2.ln_rinv_rows`). Public weights only."""
+    if not center:
+        return _fold(key, w, g * grid, bias)
+    wg = w.to(torch.float64) * g.to(torch.float64)[None, :]
+    return _fold(key, wg - wg.mean(dim=1, keepdim=True), grid, bias)
+
+
 def _multipliers(gain: torch.Tensor | None, sw: torch.Tensor, bits: int) -> torch.Tensor | None:
     """fused2's pack-time migration rule (:func:`pgw.modelpack.fused2_weights.migration_multipliers`)."""
     if gain is None or bits <= 0:
@@ -140,6 +154,8 @@ class MixedWeights:
         self.pinned = lm == declared
         self.fingerprint = str(getattr(pack, "fingerprint", ""))
         self.bits = int(bits)
+        #: Mean-centred LayerNorm (Cohere): centring folded into every norm's following linear (:func:`_fold_norm`).
+        self.center = uses_layer_norm(a.arch)
         self.split_qkv = None
         load = pack.load_plain
         g_in = [load(f"layers.{i}.input_norm", dtype=torch.float32).to(torch.float64) for i in range(nl)]
@@ -180,12 +196,12 @@ class MixedWeights:
             if lm[i] == SEQ:
                 o = self.o[i]
                 assert o is not None
-                fq = _fold(f"{i}.qkv/f2", wq, g_in[i] * grid, bq)
+                fq = _fold_norm(f"{i}.qkv/f2", wq, g_in[i], grid, bq, self.center)
                 self.inp.append(fq)
-                self.gu.append(_fold(f"{i}.gate_up/f2", wg, g_post[i] * o.grid, bg))
+                self.gu.append(_fold_norm(f"{i}.gate_up/f2", wg, g_post[i], o.grid, bg, self.center))
             else:
-                fq = _fold(f"{i}.qkv/p", wq, g_in[i] * grid, bq)
-                fg = _fold(f"{i}.gate_up/p", wg, g_post[i] * grid, bg)
+                fq = _fold_norm(f"{i}.qkv/p", wq, g_in[i], grid, bq, self.center)
+                fg = _fold_norm(f"{i}.gate_up/p", wg, g_post[i], grid, bg, self.center)
                 bias = None
                 if fq.bias is not None or fg.bias is not None:
                     bias = torch.cat([fq.bias if fq.bias is not None else torch.zeros(fq.m, dtype=torch.float64),
@@ -199,7 +215,7 @@ class MixedWeights:
             name = "embed_tokens" if getattr(a, "tie_word_embeddings", False) else "lm_head"
             fh = load(name, dtype=torch.float32)
             suffix = "f2" if lm[-1] == SEQ else "p"
-            self.head = _fold(f"{nl}.lm_head/{suffix}", fh, g_fin * self.end[-1].grid, None)
+            self.head = _fold_norm(f"{nl}.lm_head/{suffix}", fh, g_fin, self.end[-1].grid, None, self.center)
 
     @property
     def parallel_layers(self) -> list[int]:
@@ -241,6 +257,9 @@ class MixedFusedSchedule(Fused2Schedule):
     (parallel), plus layer 0's input trip; the layer map is :attr:`layer_map`."""
 
     name = "fused_mixed"
+    #: Runs Cohere packs (LayerNorm, cohere2's sliding-window / NoPE layers; :class:`pgw.engine.model.TransformerModel`
+    #: refuses them under any schedule without this flag).
+    cohere_features = True
 
     def __init__(self, weights: MixedWeights, ring: RingParams, *, head_fold: bool = False,
                  local_qkv0: bool = False):
@@ -261,6 +280,9 @@ class MixedFusedSchedule(Fused2Schedule):
         self.bits_hist: dict[int, int] = {}
         self.native_decode = None
         self._lock = threading.Lock()
+
+    def _rinv(self, h: np.ndarray, eps: float) -> np.ndarray:
+        return ln_rinv_rows(h, eps) if self.w.center else rinv_rows(h, eps)  # type: ignore[attr-defined]
 
     def runs_layer_map(self) -> str:
         """The layer map this schedule computes (checked against a pack's declared map)."""
@@ -288,7 +310,7 @@ class MixedFusedSchedule(Fused2Schedule):
             else:
                 ys = yield [LinearCall(LinearId(0, LinearKind.QKV), t.x, sess, {FUSED2_META: t})
                             for (t, _), sess in zip(trips, sessions, strict=True)]
-            zs = [normed_output(y, lin, s, rinv_rows(h, eps), t.x) for y, (t, s), h in zip(ys, trips, hs, strict=True)]
+            zs = [normed_output(y, lin, s, self._rinv(h, eps), t.x) for y, (t, s), h in zip(ys, trips, hs, strict=True)]
         else:
             hs, zs = ex["h"], ex["z"]
         if par:
@@ -315,7 +337,7 @@ class MixedFusedSchedule(Fused2Schedule):
             for y, (_, s) in zip(outs, trips, strict=True):
                 h1 = residual_from(y[:, : l1.m], l1, s)
                 self._rec(l1, y[:, : l1.m])
-                gu = normed_output(y[:, l1.m :], l2, s, rinv_rows(h1, eps), y[:, : l1.m])
+                gu = normed_output(y[:, l1.m :], l2, s, self._rinv(h1, eps), y[:, : l1.m])
                 h_in.append(h1)
                 xs.append(st.ops.silu_mul(gu[:, :inter].to(model.dtype), gu[:, inter:].to(model.dtype)))
         # the trip that ends the layer: down (sequential) or [o | down] (parallel) + residual -> next input stage
@@ -344,7 +366,7 @@ class MixedFusedSchedule(Fused2Schedule):
                 self._rec(l1, y[:, : l1.m])
                 hs2.append(h2)
                 assert l2 is not None
-                nz.append(normed_output(y[:, l1.m :], l2, s, rinv_rows(h2, eps), y[:, : l1.m]))
+                nz.append(normed_output(y[:, l1.m :], l2, s, self._rinv(h2, eps), y[:, : l1.m]))
         ex["h"], ex["z"] = hs2, nz
         st.hs = [torch.from_numpy(h.astype(np.float32)).to(model.dtype) for h in hs2]
 
@@ -358,6 +380,8 @@ def enable_fused_mixed(model: Any, weights: MixedWeights, ring: RingParams, *, h
         raise ConfigError("the mixed fused schedule runs on the torch float ops")
     if int(model.num_layers) != weights.num_layers:
         raise ConfigError("mixed fused weights of another depth")
+    if weights.center and not head_fold:
+        raise ConfigError("LayerNorm packs (Cohere) need head_fold=True (the gateway float head applies RMSNorm)")
     sched = MixedFusedSchedule(weights, ring, head_fold=head_fold, local_qkv0=local_qkv0)
     if head_fold:
         if getattr(model, "lm_head_fn", None) is not None:
@@ -380,7 +404,11 @@ def mixed_float_reference(pack: Any, ids: torch.Tensor, layer_map: str) -> torch
     nh, kvh, hd = a.num_heads, a.num_kv_heads, a.head_dim
     eps = a.rms_norm_eps
 
+    center = uses_layer_norm(a.arch)
+
     def norm(x: torch.Tensor, g: torch.Tensor) -> torch.Tensor:
+        if center:  # Cohere's LayerNorm: mean-centred, no bias
+            x = x - x.mean(-1, keepdim=True)
         return g * x / torch.sqrt((x * x).mean(-1, keepdim=True) + eps)
 
     def lin(i: int, k: LinearKind, x: torch.Tensor) -> torch.Tensor:
@@ -393,6 +421,10 @@ def mixed_float_reference(pack: Any, ids: torch.Tensor, layer_map: str) -> torch
     rope = RotaryEmbedding(hd, a.rope_theta, a.rope_scaling, a.max_position_embeddings, "cpu")
     cos, sin = rope.cos_sin(0, T, torch.float64)
     mask = torch.full((T, T), float("-inf"), dtype=dt).triu(1)
+    sliding, nope = set(getattr(a, "sliding_layers", None) or ()), set(getattr(a, "nope_layers", None) or ())
+    win = int(getattr(a, "sliding_window", None) or 0)
+    pos = torch.arange(T)
+    wmask = mask.masked_fill((pos[:, None] - pos[None, :]) >= max(win, 1), float("-inf"))
     nq, nk = nh * hd, kvh * hd
     qk = getattr(a.arch, "value", a.arch) == "qwen3"
     for i in range(a.num_layers):
@@ -404,11 +436,12 @@ def mixed_float_reference(pack: Any, ids: torch.Tensor, layer_map: str) -> torch
         if qk:
             q = norm(q, load(f"layers.{i}.q_norm", dtype=torch.float32).to(dt))
             k = norm(k, load(f"layers.{i}.k_norm", dtype=torch.float32).to(dt))
-        q, k = apply_rope_reference(q, cos, sin), apply_rope_reference(k, cos, sin)
+        if i not in nope:
+            q, k = apply_rope_reference(q, cos, sin), apply_rope_reference(k, cos, sin)
         v = y[:, nq + nk :].reshape(T, kvh, hd)
         rep = nh // kvh
         k, v = k.repeat_interleave(rep, 1), v.repeat_interleave(rep, 1)
-        att = torch.einsum("thd,shd->hts", q, k) / hd**0.5 + mask
+        att = torch.einsum("thd,shd->hts", q, k) / hd**0.5 + (wmask if i in sliding else mask)
         o = lin(i, LinearKind.O, torch.einsum("hts,shd->thd", att.softmax(-1), v).reshape(T, nq))
         h1 = h + o
         gu = lin(i, LinearKind.GATE_UP, norm(h if lm[i] == PAR else h1, g2))

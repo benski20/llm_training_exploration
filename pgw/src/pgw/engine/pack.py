@@ -99,11 +99,19 @@ def arch_config_from_hf(
     (``rope_parameters``) layouts. ``rope_scaling`` is ``None`` for plain RoPE.
     """
     cfg: dict[str, Any] = dict(config.to_dict() if hasattr(config, "to_dict") else config)
+    from pgw.modelpack.mistral import is_mistral, llama_config_of_mistral
+
+    if is_mistral(cfg):  # a Llama decoder (pgw.modelpack.mistral)
+        cfg = llama_config_of_mistral(cfg)
     arch_name = str(cfg.get("model_type"))
     try:
         arch = ModelArch(arch_name)
     except ValueError as exc:
         raise ConfigError(f"unsupported architecture {arch_name!r}; supported: qwen2, llama, qwen3") from exc
+    if arch in (ModelArch.COHERE, ModelArch.COHERE2):  # parallel-native Cohere: the pack builder's rules
+        from pgw.modelpack.arch import arch_config_from_hf as _modelpack_arch
+
+        return _modelpack_arch(cfg, generation_config)
     act = cfg.get("hidden_act", "silu")
     if act != "silu":
         raise ConfigError(f"unsupported activation {act!r}; only silu is supported")
@@ -232,7 +240,16 @@ class InMemoryPack:
         """Build from an HF checkpoint directory or a loaded ``PreTrainedModel``."""
         if hasattr(source, "state_dict") and hasattr(source, "config"):
             arch = arch_config_from_hf(source.config)
-            return cls.from_state_dict(source.state_dict(), arch, name=name or str(source.config.model_type))
+            sd0 = source.state_dict()
+            if str(getattr(source.config, "model_type", "")) == "mistral3":
+                from pgw.modelpack.mistral import adapt_mistral_state_dict
+
+                sd0 = adapt_mistral_state_dict(sd0, source.config.to_dict())
+            if arch.arch in (ModelArch.COHERE, ModelArch.COHERE2):
+                from pgw.modelpack.cohere import adapt_cohere_state_dict
+
+                sd0 = adapt_cohere_state_dict(sd0, source.config)
+            return cls.from_state_dict(sd0, arch, name=name or str(source.config.model_type))
         path = Path(source)
         cfg_file = path / "config.json"
         if not cfg_file.is_file():
@@ -249,6 +266,14 @@ class InMemoryPack:
         sd: dict[str, torch.Tensor] = {}
         for f in files:
             sd.update(load_file(str(f)))
+        if arch.arch in (ModelArch.COHERE, ModelArch.COHERE2):
+            from pgw.modelpack.cohere import adapt_cohere_state_dict
+
+            sd = adapt_cohere_state_dict(sd, cfg)
+        if cfg.get("model_type") == "mistral3":
+            from pgw.modelpack.mistral import adapt_mistral_state_dict
+
+            sd = adapt_mistral_state_dict(sd, cfg)
         tok = path if (path / "tokenizer_config.json").is_file() or (path / "tokenizer.json").is_file() else None
         log.info("built in-memory pack from %s (%d tensors)", path.name, len(sd))
         return cls.from_state_dict(sd, arch, name=name or path.name, tokenizer_dir=tok)

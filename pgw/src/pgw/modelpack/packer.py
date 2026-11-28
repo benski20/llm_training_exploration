@@ -36,6 +36,7 @@ from pgw.modelpack.arch import (
     expected_linear_shape,
     hf_linear_parts,
     hf_plain_tensor_names,
+    is_cohere,
     plain_tensor_shape,
 )
 from pgw.modelpack.loader import row_norm_sq_max
@@ -626,17 +627,30 @@ def pack_checkpoint(
         raise ConfigError(f"checkpoint {ckpt.name} has no config.json")
     arch = arch_config_from_hf(cfg, _read_json(ckpt / "generation_config.json"),
                                allow_unsupported_rope=allow_unsupported_rope)
+    if parallel_layers is not None and is_cohere(arch.arch):
+        if sorted(int(i) for i in parallel_layers) != list(range(arch.num_layers)):
+            raise ConfigError("a Cohere checkpoint is parallel in every layer; parallel_layers cannot change that")
+        parallel_layers = None
     if parallel_layers is not None:
         arch = ArchConfig.model_validate({**arch.model_dump(),
                                           "parallel_layers": sorted(int(i) for i in parallel_layers)})
     model_name = name or _default_name(info.repo)
     log.info("packing %s (%s, %d layers) -> %s", info.repo, arch.arch.value, arch.num_layers, Path(out_dir).name)
     with CheckpointReader(ckpt) as reader:
+        src: TensorSource = reader
+        if cfg.get("model_type") == "mistral3":  # the text tower of a Mistral Small 3.x (pgw.modelpack.mistral)
+            from pgw.modelpack.mistral import TextTowerSource
+
+            src = TextTowerSource(reader)
+        if is_cohere(arch.arch):  # parallel-native Cohere: served in the Llama layout (pgw.modelpack.cohere)
+            from pgw.modelpack.cohere import CohereSource
+
+            src = CohereSource(reader, cfg)
         return _write_atomic(
             out_dir,
             overwrite,
             lambda tmp: _write_pack(
-                reader, arch, tmp, name=model_name, source=info, tokenizer_dir=ckpt,
+                src, arch, tmp, name=model_name, source=info, tokenizer_dir=ckpt,
                 plain_dtype=plain_dtype, shard_bytes=shard_bytes, progress=progress,
             ),
         )

@@ -217,6 +217,13 @@ def rinv_rows(h: np.ndarray, eps: float) -> np.ndarray:
     return 1.0 / np.sqrt((h * h).mean(axis=1) + eps)
 
 
+def ln_rinv_rows(h: np.ndarray, eps: float) -> np.ndarray:
+    """``1 / sqrt(var(h) + eps)`` per row, float64: the mean-centred LayerNorm's scalar (Cohere; the centring itself is
+    folded into the following linear, :mod:`pgw.engine.fused_mixed`)."""
+    c = h - h.mean(axis=1, keepdims=True)
+    return 1.0 / np.sqrt((c * c).mean(axis=1) + eps)
+
+
 def gateway_product(xin: torch.Tensor, lin: F2Linear) -> torch.Tensor:
     """Exact int64 ``xin[:, gcols] @ gw^T`` (the gateway columns of a split fold; ``xin`` is the verified
     ``H`` of the trip, or layer 0's quantized embedding). :class:`Fused2Schedule` checks the bound
@@ -384,6 +391,11 @@ class Fused2Schedule:
         st.hs = [torch.from_numpy(h.astype(np.float32)).to(model.dtype) for h in hs2]
 
 
+    def _rinv(self, h: np.ndarray, eps: float) -> np.ndarray:
+        """The norm's per-row scalar of the folded head (RMSNorm here; LayerNorm in the mixed schedule's Cohere
+        packs)."""
+        return rinv_rows(h, eps)
+
     def _last_with_head(self, model: Any, st: Any, acts: list[torch.Tensor], hs1: list[np.ndarray],
                         l1: F2Linear | None = None, hd: F2Linear | None = None, lid: LinearId | None = None) -> Any:
         """The last layer's trip B with the folded head: per sequence a pair call ``(down, head)`` for the rows
@@ -425,7 +437,7 @@ class Fused2Schedule:
             at += 1
             h2 = residual_from(y[:, : l1.m], l1, hi[1])
             parts.append(h2)
-            logits.append(normed_output(y[:, l1.m :], hd, hi[1], rinv_rows(h2, eps)))
+            logits.append(normed_output(y[:, l1.m :], hd, hi[1], self._rinv(h2, eps)))
             self.head_rows += nh
             hs2.append(np.concatenate(parts, axis=0) if len(parts) > 1 else parts[0])
         ex["h"], ex["qkv"] = hs2, []

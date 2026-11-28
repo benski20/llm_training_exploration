@@ -5112,3 +5112,59 @@ no engine, pack or protocol change.
   unknown MMLU outcome.
 - GPU used: 9.8 Kaggle T4-hours (kernels `pgw-parheal-05b`, `pgw-parheal-2b`, `pgw-parheal-r3`). Not done: 3B/4B/14B
   runs, healing the sibling's greedy map, keeping only layer 0 sequential (`L + 2` trips), rank sweep.
+
+## 2026-11-28: quality per round trip from existing open weights (Cohere parallel-native packs, Mistral / Ministral 3 as Llama; opt-in)
+
+Review: `research/reviews/consumer-native-architectures.md` (tables: `research/reviews/consumer_native_numbers.py`).
+No training, no GPU (both Kaggle slots were held); shapes from each checkpoint's `config.json`, semantics from the HF
+modeling code, quality from published numbers.
+
+- **Findings.**
+  * Best quality per trip: **Command R7B**, natively parallel, 32 layers. It costs 33 trips, about 1.4 tok/s at RTT
+    20 ms [est], 2.4x any 40-layer model, at Llama-3.1-8B-class quality (OLB v2 avg 31.6). It is **CC-BY-NC-4.0**, as
+    is every Cohere model.
+  * No commercially licensed parallel-native model is worth serving: Falcon2-11B, Phi-2, GPT-J, NeoX and Pythia are
+    weak, and StableLM-2-12B is non-commercial.
+  * Commercial 10-30B: the 40-layer class (81 trips, 0.60 tok/s [est]) is Qwen3-14B (default, supported),
+    Ministral-3-14B-2512 (co-equal on published chat evals, 4 % less wire), Mistral-Small-3.2 / Magistral (1.5x the
+    wire) and Phi-4. Gemma-3-27B (62 layers) and the 64-layer 32B models lose per trip.
+  * MoE: routed experts leak the routing (rejected). Hidden routing keeps `2L + 1` trips (router folded into trip A,
+    combine weights applied by the client before the down trip: no extra trip, no secure multiplication), but costs
+    `E / k` on the expert wire. gpt-oss-20b is 51 MB per token at 49 trips: viable only on symmetric fibre. Not
+    recommended.
+  * Gemma-style sandwich norms need no third trip if the trip returns the residual's product separately (design,
+    not built).
+- **Engine: Cohere** (`cohere`, `cohere2`; `pgw.modelpack.cohere`, `pgw.engine.fused_mixed`). Every layer runs as a
+  parallel block on the mixed engine, `L + 1` trips per pass. The pack declares every layer parallel (fingerprinted;
+  every other schedule refuses it).
+  * LayerNorm centring is folded into the following linear (`W diag(g) C`, `C = I - 11^T / d`), and the client
+    scales by `1 / std`.
+  * Interleaved RoPE: the q/k head rows are permuted at pack time.
+  * `logit_scale` is folded into the final norm.
+  * cohere2's sliding-window and NoPE layers run in the client's attention (new optional `ArchConfig` fields
+    `sliding_window`, `sliding_layers`, `nope_layers`, left out of the manifest when unset).
+  * Refused: QK-norm (Command R+), biases, partial rotary, the gateway float head, the native float ops.
+- **Engine: Mistral as Llama** (`pgw.modelpack.mistral`). `mistral` (Mistral Small 3) maps to a llama pack, and the
+  text tower of `mistral3` (Mistral Small 3.1 / 3.2, Magistral) is read under the Llama names. `ministral3`
+  (Ministral 3) adds a Llama-4 query scale that is exactly 1 below its original context, so the pack serves 16384
+  positions. FP8 checkpoints and short sliding windows are refused.
+- **Tests** (CPU, tiny random HF checkpoints):
+  * `tests/engine/test_cohere.py` (58). The pack's float reference equals HF `CohereForCausalLM` /
+    `Cohere2ForCausalLM` within 1e-4 relative. Fixed point within 3 %. Masked == plain bit for bit (prefill, decode
+    across a 4-key window, local qkv0, prefilled masks). `L + 1` trips per pass, both checks on every pair, no row
+    repeats. Tampering with H, Z or a consistent H on each of the `L + 2` calls of a pass raises `IntegrityError`.
+    The on-disk pack gives the same outputs, the map is pinned, and existing manifests are unchanged.
+  * `tests/engine/test_fused_mixed_lane.py` (+2: both Cohere archs over a real `LaneManager`: `4 x (L + 1)` calls,
+    masked == plain, tamper caught).
+  * `tests/engine/test_mistral.py` (6: HF-equivalent llama pack, fused2 masked == plain, both `mistral3` layouts give
+    the same fingerprint, Ministral 3 with yarn matches HF, refusals).
+  * Suites (this box): tests/engine + tests/modelpack + tests/benchmarks 1617 passed, 38 skipped. The 2 failures
+    in `test_trip_native_multi.py` predate this work: the installed `pgw_fast` lacks `trip_prepare_many`.
+    `tests/service -k "lane or multi or fused"`: 113 passed, 12 skipped. `test_arch.py` now uses `gemma3` as its
+    unsupported example (`mistral` is supported).
+- **Not done.**
+  * GPU quality runs: Command R7B through the exact pipeline; Ministral-3-14B against Qwen3-14B on our chat set.
+  * Pinned packs and SDK sizing.
+  * The shard-wise packer for Cohere / `mistral3`.
+  * The Phi-4 adapter (fused `qkv_proj` / `gate_up_proj`).
+  * The native decode driver for parallel maps, and the K56 encrypted factory on the stacked items.

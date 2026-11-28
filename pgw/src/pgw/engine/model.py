@@ -51,6 +51,7 @@ from pgw.engine.kv_cache import ContextOverflowError, KVCache
 from pgw.engine.lm_head import compact_head, lm_head_logits, native_lm_head
 from pgw.engine.pack import linear_split_sizes
 from pgw.engine.rope import RotaryEmbedding, apply_rope
+from pgw.modelpack.arch import uses_layer_norm
 
 __all__ = [
     "FLOAT_OPS_NAMES", "FloatOps", "GatewayHead", "HeadMode", "NativeFloatOps", "PassState", "Schedule",
@@ -824,8 +825,17 @@ class TransformerModel:
         self.dtype = dtype
         a = self.pack.arch
         self.arch = a
-        if ModelArch(a.arch) not in (ModelArch.QWEN2, ModelArch.LLAMA, ModelArch.QWEN3):  # pragma: no cover
+        if ModelArch(a.arch) not in (ModelArch.QWEN2, ModelArch.LLAMA, ModelArch.QWEN3, ModelArch.COHERE,
+                                     ModelArch.COHERE2):  # pragma: no cover
             raise ConfigError(f"unsupported architecture {a.arch}")
+        #: Cohere (opt-in, parallel-native): LayerNorm instead of RMSNorm, and for cohere2 sliding-window / NoPE
+        #: layers. Only a schedule that declares ``cohere_features`` (:mod:`pgw.engine.fused_mixed`) runs such a
+        #: pack; every other path refuses it (:meth:`_steps`).
+        self.layer_norm = uses_layer_norm(a.arch)
+        self.sliding_window = int(getattr(a, "sliding_window", None) or 0)
+        self.sliding_layers = frozenset(getattr(a, "sliding_layers", None) or ())
+        self.nope_layers = frozenset(getattr(a, "nope_layers", None) or ())
+        self.cohere_features = bool(self.layer_norm or self.sliding_layers or self.nope_layers)
         if a.num_heads % a.num_kv_heads:
             raise ConfigError("num_heads must be a multiple of num_kv_heads")
         self.num_layers = a.num_layers
@@ -949,6 +959,9 @@ class TransformerModel:
             raise ConfigError("float_ops='native' needs a CPU float32 model")
         if self.qk_norms is not None:
             raise ConfigError(f"float_ops={name!r} has no per-head q/k norm ({self.arch.arch.value}); use 'torch'")
+        if self.cohere_features:
+            raise ConfigError(f"float_ops={name!r} has no LayerNorm / sliding-window / NoPE layers "
+                              f"({self.arch.arch.value}); use 'torch'")
         self.float_ops = NativeFloatOps(attn_block=NATIVE_ATTN_BLOCK if "-blocked" in name else 0,
                                         kv_bf16=name.endswith("-bf16kv"))
         log.info("float ops: %s pinned formulation (RMSNorm, RoPE, attention, SiLU in pgw_fast)", name)
@@ -1233,6 +1246,9 @@ class TransformerModel:
         sched = self.schedule
         if getattr(self.arch, "parallel_layers", None):
             self._check_layer_map(sched)
+        if self.cohere_features and not getattr(sched, "cohere_features", False):
+            raise ConfigError(f"{self.arch.arch.value} packs (LayerNorm, sliding-window / NoPE layers) run only under "
+                              "pgw.engine.fused_mixed")
         pads = self._pad_plan(seqs, ids)
         first_layer = 0
         if (pads is None and sched is None and not capture and getattr(self.backend, "decode_native", False)
@@ -1466,13 +1482,17 @@ class TransformerModel:
             rows = int(y.shape[0])
             v = y[:, nq + nk :].reshape(rows, kvh, hd)
             cos, sin = st.rope[si]
-            qk = ops.rope(self._qk_heads(ops, y[:, : nq + nk].reshape(rows, nh + kvh, hd), layer), cos, sin)
+            qk = self._qk_heads(ops, y[:, : nq + nk].reshape(rows, nh + kvh, hd), layer)
+            if layer not in self.nope_layers:  # NoPE layers (cohere2's full-attention layers): no RoPE at all
+                qk = ops.rope(qk, cos, sin)
             q, k = qk[:, :nh], qk[:, nh:]
             if not q.is_contiguous():
                 q = q.contiguous()
             k_all, v_all = caches[si].append(layer, k, v)
             tail = min(int(seqs[si].serial_tail), rows)
-            if tail <= 0:
+            if layer in self.sliding_layers and starts[si] + rows > self.sliding_window:
+                attn_out.append(self._window_attention(ops, q, k_all, v_all, starts[si]))
+            elif tail <= 0:
                 attn_out.append(ops.attention(self, q, k_all, v_all, starts[si]))
             else:
                 st0, head = starts[si], rows - tail
@@ -1482,6 +1502,21 @@ class TransformerModel:
                                                st0 + j))
                 attn_out.append(torch.cat(parts, dim=0))
         return attn_out
+
+    def _window_attention(self, ops: FloatOps, q: torch.Tensor, k_all: torch.Tensor, v_all: torch.Tensor,
+                          start: int) -> torch.Tensor:
+        """Sliding-window causal attention (cohere2): the query at position ``p`` attends to the keys at positions
+        ``p - W < k <= p`` (``W`` = :attr:`sliding_window`, HF's ``sliding_window_overlay``). The rows whose window
+        still starts at 0 run as one causal block; every later row on its own window."""
+        w = self.sliding_window
+        rows = int(q.shape[0])
+        head = max(0, min(rows, w - start))  # positions start .. w - 1 see every key from 0
+        parts = [ops.attention(self, q[:head], k_all[: start + head], v_all[: start + head], start)] if head else []
+        for j in range(head, rows):
+            p = start + j
+            lo = p - w + 1
+            parts.append(ops.attention(self, q[j : j + 1], k_all[lo : p + 1], v_all[lo : p + 1], p - lo))
+        return torch.cat(parts, dim=0)
 
     def _layer_native(self, layer: int, st: PassState,
                       ops: NativeFloatOps) -> PyGenerator[list[LinearCall], list[torch.Tensor], None]:

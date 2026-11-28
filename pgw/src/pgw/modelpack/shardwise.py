@@ -51,7 +51,7 @@ import torch
 from pgw.core.errors import ConfigError, ShapeError
 from pgw.core.fingerprint import sha256_file
 from pgw.core.ring import quantize_weight_rows
-from pgw.modelpack.arch import arch_config_from_hf
+from pgw.modelpack.arch import arch_config_from_hf, is_cohere
 from pgw.modelpack.loader import row_norm_sq_max
 from pgw.modelpack.manifest import (
     MANIFEST_FILE,
@@ -666,6 +666,9 @@ def _prepare(src: ShardSource, *, name: str | None, revision: str | None, plain_
         raise ConfigError(f"checkpoint {info.repo} has no config.json")
     arch: ArchConfig = arch_config_from_hf(cfg, _read_json(meta / "generation_config.json"),
                                            allow_unsupported_rope=allow_unsupported_rope)
+    if is_cohere(arch.arch):
+        raise ConfigError("the shard-wise packer does not take Cohere checkpoints yet (q / k head permutation and "
+                          "logit-scale fold); use pack_checkpoint")
     model_name = name or _default_name(info.repo)
     tensors = src.tensors()
     for t in tensors.values():

@@ -109,3 +109,37 @@ def test_mixed_tamper_detected(pack4: InMemoryPack, mw: MixedWeights, entry: Fus
         prov.close()
     finally:
         lane.close()
+
+
+@pytest.mark.parametrize("kind", ["cohere", "cohere2"])
+def test_cohere_parallel_native_over_the_lane(tmp_path: Path, sock_dir: Path, kind: str) -> None:  # noqa: F811
+    """A parallel-native Cohere pack (every layer declared parallel; cohere2 with a 4-key window) over the lane:
+    L + 1 lane calls per pass, masked == plain bit for bit, tampering caught."""
+    from tests.engine.test_cohere import _save_cohere
+
+    pack = InMemoryPack.from_hf(_save_cohere(tmp_path / kind, kind, seed=23), name=f"tiny-{kind}")
+    w = MixedWeights(pack, bits=8, head=True)
+    assert w.layer_map == "pppp"
+    ent = Fused2LaneEntry.from_weights(w, RING, device="cpu", max_rows=8)
+    assert [it.name for it in fused2_items(w)][-1] == "3.o+down/p+4.lm_head/p"
+    ref = _gen(_model(pack, Fused2PlainBackend(RING), w))
+    lane = _Lane(ent, sock_dir, shm=False)
+    try:
+        prov = _provider(lane, w)
+        be = Fused2MaskedBackend(RING, prov, Fused2MaskSource(w, RING))  # type: ignore[arg-type]
+        got = _gen(_model(pack, be, w))
+        assert prov.calls == 4 * trips_per_pass("pppp") == 4 * 5
+        prov.close()
+    finally:
+        lane.close()
+    for a, b in zip(ref, got, strict=True):
+        assert torch.equal(a, b)
+    lane = _Lane(ent, sock_dir, shm=False, evil="Z")
+    try:
+        prov = _provider(lane, w)
+        be = Fused2MaskedBackend(RING, prov, Fused2MaskSource(w, RING))  # type: ignore[arg-type]
+        with pytest.raises(IntegrityError):
+            _gen(_model(pack, be, w), steps=1)
+        prov.close()
+    finally:
+        lane.close()
