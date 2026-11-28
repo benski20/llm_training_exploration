@@ -1,0 +1,28 @@
+[   0.2m] lane Qwen/Qwen2.5-1.5B-Instruct on cuda:0 (gpu 0): c75-lora64-m20;c50-qlora64-m20
+[   1.1m] teacher answers for 2500 train + 150 eval prompts
+[   1.6m]   teacher answers 64/150
+[   2.9m]   teacher answers 64/2500
+[   6.8m]   teacher answers 704/2500
+[   9.9m]   teacher answers 1344/2500
+[  12.7m]   teacher answers 1984/2500
+[  15.5m] train: 2559 x 1024 tokens (0.87M chat, 1.74M FineWeb-Edu)
+[  15.7m] sensitivity (MLP-input change) per layer: 1.714 0.426 0.212 0.228 0.223 0.235 0.263 0.311 0.312 0.307 0.357 0.387 0.313 0.423 0.274 0.354 0.288 0.251 0.288 0.221 0.281 0.288 0.157 0.170 0.158 0.166 0.171 0.192
+[  15.7m] order (least sensitive first): [22, 24, 25, 23, 26, 27, 2, 19, 4, 3, 5, 17, 6, 14, 20, 16, 21, 18, 9, 7, 8, 12, 15, 10, 11, 13, 1, 0] | by output change: [25, 24, 26, 22, 23, 14, 19, 17, 18, 16, 15, 20, 12, 6, 9, 21, 8, 13, 10, 7, 4, 11, 5, 2, 3, 27, 1, 0]
+[  15.7m] variant c75-lora64-m20 (Qwen/Qwen2.5-1.5B-Instruct): 21/28 layers parallel [2, 3, 4, 5, 6, 7, 8, 9, 14, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27] -> 36 trips
+[  16.6m]   c75-lora64-m20 no heal: ppl 23.232 top1 0.5927 kl 0.8827
+[  16.8m]   heal c75-lora64-m20 step 1 (0%) kl 0.9877 hs 0.0000 lr 6.00e-06 699 tok/s
+[  26.7m]   heal c75-lora64-m20 step 51 (50%) kl 0.1859 hs 0.0000 lr 1.52e-04 689 tok/s
+[  36.6m]   heal c75-lora64-m20 step 101 (99%) kl 0.1966 hs 0.0000 lr 6.00e-06 689 tok/s
+[  36.6m]   healed in 20.0 min, 0.83M tokens, kl 0.988 -> 0.199
+[  39.3m]   eval c75-lora64-m20 (healed, merged): ppl 12.284 chat top1 0.8166 kl 0.1956 mmlu 0.5175 arc_easy 0.7400 arc_challenge 0.4075 hellaswag 0.6575
+[  40.2m]   c75-lora64-m20 merged + int8: ppl 12.305 top1 0.8150 kl 0.1979
+[  40.2m] variant c50-qlora64-m20 (Qwen/Qwen2.5-1.5B-Instruct): 14/28 layers parallel [2, 3, 4, 5, 6, 14, 17, 19, 22, 23, 24, 25, 26, 27] -> 43 trips
+[  41.2m]   c50-qlora64-m20 no heal: ppl 18.345 top1 0.6468 kl 0.6526
+[  41.4m]   heal c50-qlora64-m20 step 1 (0%) kl 0.7074 hs 0.0000 lr 6.00e-06 695 tok/s
+[  51.3m]   heal c50-qlora64-m20 step 51 (50%) kl 0.1519 hs 0.0000 lr 1.51e-04 685 tok/s
+[  61.3m]   heal c50-qlora64-m20 step 101 (100%) kl 0.1659 hs 0.0000 lr 6.00e-06 685 tok/s
+[  61.3m]   healed in 20.1 min, 0.83M tokens, kl 0.707 -> 0.162
+[  62.2m]   c50-qlora64-m20 as trained (NF4 base + adapter): ppl 11.877 top1 0.8428 kl 0.1420
+[  64.8m]   eval c50-qlora64-m20 (healed, merged): ppl 11.571 chat top1 0.8574 kl 0.1132 mmlu 0.5375 arc_easy 0.8000 arc_challenge 0.4475 hellaswag 0.6800
+[  65.7m]   c50-qlora64-m20 merged + int8: ppl 11.591 top1 0.8564 kl 0.1145
+[  65.7m] lane done
