@@ -196,6 +196,8 @@ class ModelHandle:
     session: Any = None
     active: int = 0
     peak_active: int = 0
+    #: an opt-in parallel answer (pgw.sdk.parallel) holds the model: new requests wait until it ends
+    parallel: bool = False
     demand_reported_at: float = -1e18
 
     def public(self) -> dict[str, Any]:
@@ -1498,6 +1500,10 @@ class Engine:
         meta["t0"] = t0
         h, rt = await self._ready_runtime(
             req.model, deadline if timeout_s is not None else deadline + self.options.ready_timeout_s)
+        while h.parallel:  # an opt-in parallel answer holds the model (pgw.sdk.parallel)
+            if time.monotonic() > deadline:
+                raise NotReadyError(f"model {h.name!r} is busy with a parallel answer")
+            await asyncio.sleep(0.02)
         h.active += 1  # no await since ensure_model returned: a switch never starts under this request
         h.peak_active = max(h.peak_active, h.active)
         try:
@@ -1587,6 +1593,17 @@ class Engine:
             finally:
                 if sess is not None:
                     await sess.close()
+
+    async def parallel_answer(self, model: str, messages: list[dict[str, Any]], *, timeout_s: float | None = None,
+                              **kw: Any) -> dict[str, Any]:
+        """Opt-in outline-then-expand answer on parallel branches (:mod:`pgw.sdk.parallel`)."""
+        from pgw.sdk.parallel import run_parallel
+
+        budget = float(timeout_s) if timeout_s is not None else self.options.timeout_s
+        h, rt = await self._ready_runtime(canonical_model(model), time.monotonic() + budget
+                                          + self.options.ready_timeout_s)
+        async with asyncio.timeout(budget):
+            return await run_parallel(h, rt, messages, rid="par-" + uuid.uuid4().hex[:16], wait_s=budget, **kw)
 
     async def chat(self, req: Any, *, conversation: str | None = None,
                    timeout_s: float | None = None) -> T.ChatCompletion:

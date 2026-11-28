@@ -5168,3 +5168,41 @@ modeling code, quality from published numbers.
   * The shard-wise packer for Cohere / `mistral3`.
   * The Phi-4 adapter (fused `qkv_proj` / `gate_up_proj`).
   * The native decode driver for parallel maps, and the K56 encrypted factory on the stacked items.
+
+
+## 2026-11-28 — Several answer streams of one user in one pass: quality, speed, zero-leak padding (opt-in)
+
+Review: [research/reviews/consumer-parallel-streams.md](research/reviews/consumer-parallel-streams.md) (numbers:
+`research/reviews/consumer_parallel_streams_numbers.py`). The lever left inside the consumer constraints: K
+independent token streams of one user in one pass (every row a real token, no speculation), which costs about the
+trips of one row. Builds on the design-search sibling's lockstep fan-out (`research/design_search/fanout_engine.py`).
+
+- **Quality** (prompting only, Qwen2.5-0.5B / 1.5B, Qwen3-1.7B, 42 tasks, judge-free metrics + a Qwen2.5-7B pairwise
+  judge; Kaggle T4, measured). Outline-then-expand (Skeleton-of-Thought) is at best neutral on lists (Qwen2.5-1.5B with
+  the shared-system-prompt variant: reference-point coverage 0.89 vs 0.85, judge 0 wins / 7 ties / 1 loss), neutral
+  to worse on how-tos, worse on multi-part questions, and fails on reasoning (7/12 vs 10/12 at best) and code (0/10 vs
+  5/10). 0.5B and Qwen3-1.7B (non-thinking) are worse everywhere. The 7B judge never preferred a SoT answer (120
+  pairs). K alternatives, independent sub-tasks and self-consistency use the same lever with unchanged quality.
+- **Speed** (est from the measured pass model, fused2 folded, K56 wire, 16.6 MB per 7B row per pass). 7B at RTT 20 ms:
+  K streams give 0.87 / 1.70 / 3.26 / 6.06 tok/s at K = 1 / 2 / 4 / 8 without a link term, 0.77 / 1.37 / 2.22 / 3.24
+  on symmetric 1 Gbit/s, 0.39 -> 0.63 on 100 Mbit/s, ~no gain on cable (100/10, 1000/50). One list answer: K = 8 on
+  gigabit fibre 356 s vs 569 s sequential (1.6x, 1.50 answer tok/s); on 100 Mbit/s and cable the best K is 1.
+  K alternative replies decoded together: 1.8x / 2.9x / 4.3x at K = 2 / 4 / 8 on fibre, 1.3-1.9x on cable.
+- **Leakage fix (implemented).** Fixed width K, fixed first-pass rows S, ended branches and unused slots send filler
+  rows that are ordinary masked rows (random token, fresh one-time mask, verified, output discarded), outline padded
+  to its budget: the provider sees K, S, the budgets and the longest branch's length only (`pad_to_budget` hides that
+  too). Cost: 32-38 % filler rows (1.5-1.6x the rows), +21 % time at 7B / 20 ms / 1G.
+- **Code (opt-in):** `KVCache.fork`; `pgw.engine.branches.BranchDecoder` (capture a clean request's KV, fork per slot,
+  fixed-width lockstep with filler rows; refuses speculation); `pgw.engine.skeleton.SkeletonOrchestrator`;
+  `pgw.sdk.parallel` + `OpenAI.parallel_answer(...)` (reservations through the runtime's admission path, holds the
+  model while it runs). Benchmarks: `benchmarks/parallel_streams_quality.py` (+ Kaggle builder
+  `benchmarks/kaggle/build_parallel_streams.py`), `benchmarks/parallel_streams_e2e.py`.
+- **Tests:** `tests/engine/test_branches.py` (10), `tests/engine/test_skeleton.py` (4), `tests/sdk/test_parallel.py`
+  (1): masked == plain bit for bit for every branch (greedy, seeded, per-branch budgets), identical provider transcript
+  whatever the branch count / suffix / branch lengths, integrity failure on a tampered live, ended or unused-slot row,
+  filler masks one per row and uniform payloads, no repeated masked payload (also for two identical branches),
+  refusals, reservations closed. `test_padding_rows`, `test_prefix_cache`, `test_rope_kv`, `test_generate` and
+  `tests/sdk/test_unit.py` pass unchanged. End to end on Qwen2.5-0.5B (masked, in-process CPU provider, K = 4): every
+  branch exact vs its prompt alone, 32,544 payload rows, none repeated.
+- **Not done:** fused2 padding rows (mask-free fillers), a router that picks SoT per question, the SDK path's async
+  integration with the batching loop (the parallel answer holds the model), GPU quality at 7B+.

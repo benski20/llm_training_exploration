@@ -190,6 +190,20 @@ class KVCache:
         self.truncate(length)
         self.max_len = int(max_len)
 
+    def fork(self, max_len: int | None = None) -> KVCache:
+        """A new cache holding a copy of this cache's committed positions (parallel answer branches,
+        :mod:`pgw.engine.branches`): each branch continues from the shared prefix in its own storage, so no
+        branch's rows ever change another's. ``max_len``: the copy's context limit (default: this one's)."""
+        cap = int(self.max_len if max_len is None else max_len)
+        if cap < self._len or cap <= 0:
+            raise ConfigError(f"fork max_len {cap} below the committed length {self._len}")
+        out = KVCache(self.num_layers, self.num_kv_heads, self.head_dim, cap, self.dtype, self.device,
+                      initial_len=max(self._len, 1))
+        out._k[:, : self._len] = self._k[:, : self._len]
+        out._v[:, : self._len] = self._v[:, : self._len]
+        out._len = out._hi = self._len
+        return out
+
     def compact(self) -> None:
         """Shrink the storage to the committed positions (plus none): the old storage is zeroed first, so a
         cache kept between requests holds exactly its committed positions."""
