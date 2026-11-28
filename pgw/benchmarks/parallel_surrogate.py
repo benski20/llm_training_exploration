@@ -505,6 +505,38 @@ def rel_err(a: torch.Tensor, b: torch.Tensor) -> float:
     return float((a.float() - b.float().to(a.device)).abs().max() / b.float().abs().max())
 
 
+class _Rows:
+    def __init__(self, t: torch.Tensor):
+        self.t = t
+
+    def __getitem__(self, idx) -> torch.Tensor:  # chat_agreement reads logits[0, plen - 1:-1]: the cached rows
+        return self.t
+
+
+class CachedTeacher(nn.Module):
+    """Stands in for the teacher in ``depth_prune_heal.chat_agreement``: the teacher's fp16 logits of each chat item's
+    answer rows, computed once (the teacher runs in fp16, so the values are the same)."""
+
+    def __init__(self, teacher, items):
+        super().__init__()
+        self._p = nn.Parameter(torch.zeros(1), requires_grad=False)
+        self.cache = {}
+        dev = next(teacher.parameters()).device
+        with torch.no_grad():
+            for ids, plen in items:
+                with torch.autocast("cuda", dtype=torch.float16, enabled=dev.type == "cuda"):
+                    lg = teacher(input_ids=torch.tensor([ids], device=dev)).logits[0, plen - 1:-1]
+                self.cache[tuple(ids)] = lg.half().cpu()
+
+    def forward(self, input_ids):
+        class _Out:
+            pass
+
+        o = _Out()
+        o.logits = _Rows(self.cache[tuple(input_ids[0].tolist())])
+        return o
+
+
 # ---- driver ------------------------------------------------------------------------------------------------------
 def load(args, dev):
     if args.smoke:
@@ -555,6 +587,8 @@ def main() -> None:
     ap.add_argument("--gen-batch", type=int, default=64)
     ap.add_argument("--calib-batch", type=int, default=4)
     ap.add_argument("--samples", type=int, default=2)
+    ap.add_argument("--cache-teacher", action="store_true",
+                    help="keep the teacher's chat-eval logits in host memory (fp16) and free the teacher: one GPU")
     ap.add_argument("--smoke", action="store_true")
     ap.add_argument("--smoke-vocab", type=int, default=151936)
     args = ap.parse_args()
@@ -631,13 +665,21 @@ def main() -> None:
             "fit": sorted(range(L), key=lambda i: scores[i]["err_G"])}
     log(f"layer order zero {rank['zero']}; fitted {rank['fit']}")
 
+    ref_model = {"m": teacher}
+
     def evaluate(model, label):
         ev2 = dict(ev)
-        r = dph.evaluate(model, teacher, tok, ev2, label)
+        r = dph.evaluate(model, ref_model["m"], tok, ev2, label)
         return r
 
     base = evaluate(teacher, "original")
     results["configs"].append({"config": "original", "converted": [], "trips": 2 * L + 1, "eval": base})
+    if args.cache_teacher:  # the teacher's chat logits (the only thing evaluation needs it for), then free it
+        ref_model["m"] = CachedTeacher(teacher, chat_eval)
+        del teacher
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
     saves = set(c for c in args.save.split(",") if c)
     for c in [c for c in args.configs.split(",") if c]:
         form, n = parse_cfg(c, L)

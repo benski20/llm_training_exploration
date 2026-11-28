@@ -74,6 +74,7 @@ def main() -> None:
     ap.add_argument("--slug", default="pgw-surrogate-r1")
     ap.add_argument("--owner", default="bensliv")
     ap.add_argument("--lanes", required=True)
+    ap.add_argument("--machine", default="NvidiaTeslaT4x2", help="Kaggle machine shape (NvidiaTeslaT4: one T4)")
     a = ap.parse_args()
     srcs = {p.name: base64.b64encode(p.read_bytes()).decode() for p in SCRIPTS}
     lanes = json.loads(Path(a.lanes).read_text())
@@ -83,7 +84,7 @@ def main() -> None:
                               .replace("__LANES__", repr(json.dumps(lanes))))
     meta = {"id": f"{a.owner}/{a.slug}", "title": a.slug, "code_file": "run.py", "language": "python",
             "kernel_type": "script", "is_private": True, "enable_gpu": True, "enable_internet": True,
-            "machine_shape": "NvidiaTeslaT4x2", "dataset_sources": [], "competition_sources": [],
+            "machine_shape": a.machine, "dataset_sources": [], "competition_sources": [],
             "kernel_sources": [], "model_sources": []}
     (d / "kernel-metadata.json").write_text(json.dumps(meta, indent=1))
     print(d)
