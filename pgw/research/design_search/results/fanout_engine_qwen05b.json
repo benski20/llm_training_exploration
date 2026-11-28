@@ -1,0 +1,68 @@
+{
+ "model": "Qwen2.5-0.5B-Instruct",
+ "ring": "K56A12C53",
+ "schedule": "fused2 + migration 8 + folded head + local qkv0",
+ "note": "in-process CPU provider: cpu_s / wall_s are not speed measurements; the P=8 run was SIGKILLed (exit 137, shared-box memory) and is not reported",
+ "runs": [
+  {
+   "width": 1,
+   "layers": 24,
+   "decode_passes": 3,
+   "trips_per_pass": [
+    48
+   ],
+   "provider_items_per_pass": [
+    48
+   ],
+   "bytes_up_per_pass": 1268736.0,
+   "bytes_down_per_pass": 3184384.0,
+   "bytes_per_row_token": 4453120.0,
+   "checks_per_pass": 96.0,
+   "cpu_s_per_pass": 13.560597269333329,
+   "live_row_tokens": 3,
+   "exact_vs_solo": true,
+   "repeated_payload_rows": 0,
+   "wall_s": 87.93055009841919
+  },
+  {
+   "width": 2,
+   "layers": 24,
+   "decode_passes": 3,
+   "trips_per_pass": [
+    48
+   ],
+   "provider_items_per_pass": [
+    96
+   ],
+   "bytes_up_per_pass": 2537472.0,
+   "bytes_down_per_pass": 6368768.0,
+   "bytes_per_row_token": 4453120.0,
+   "checks_per_pass": 192.0,
+   "cpu_s_per_pass": 28.224236556666654,
+   "live_row_tokens": 6,
+   "exact_vs_solo": true,
+   "repeated_payload_rows": 0,
+   "wall_s": 157.26357412338257
+  },
+  {
+   "width": 4,
+   "layers": 24,
+   "decode_passes": 3,
+   "trips_per_pass": [
+    48
+   ],
+   "provider_items_per_pass": [
+    192
+   ],
+   "bytes_up_per_pass": 5074944.0,
+   "bytes_down_per_pass": 12737536.0,
+   "bytes_per_row_token": 4453120.0,
+   "checks_per_pass": 384.0,
+   "cpu_s_per_pass": 55.302858096999955,
+   "live_row_tokens": 12,
+   "exact_vs_solo": true,
+   "repeated_payload_rows": 0,
+   "wall_s": 279.42081809043884
+  }
+ ]
+}
