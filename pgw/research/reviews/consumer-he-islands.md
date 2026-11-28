@@ -282,7 +282,7 @@ Concrete picks the parameters. Every output was decrypted and matched the table.
 | 4 | N = 1024, k = 2, n = 822 | **68.9** | 121 MB | 40 MB | 1.1 s | 16 KB |
 | 6 | N = 4096, k = 1, n = 899 | **22.5** | 118 MB | 118 MB | 3.4 s | 33 KB |
 | 8 | N = 16384, k = 1, n = 1031 | **4.44** | 541 MB | 676 MB | 31 s | 131 KB |
-| 10 | N = 2^16 (Concrete's choice) | did not finish: key generation alone took > 4.9 GB of RAM and > 40 min of CPU on 4 vCPUs | - | - | - | - |
+| 10 | N = 2^16 (Concrete's choice) | did not finish. Run 1 (8 values) hit its 40-min timeout. Run 2 (4 values) was killed (SIGKILL, exit 137) while compiling or generating keys, at ~4.9 GB of RAM. | - | - | - | - |
 
 * Each 2 bits of precision costs ~3-5x on the CPU, in line with TFHE's N ∝ 2^p.
 * At 4 bits the measured rate is 69 / 4 = 17 PBS/s per vCPU. Zama's 2021 CPU figure for 4-bit messages is
