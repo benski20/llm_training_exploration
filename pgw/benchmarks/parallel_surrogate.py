@@ -345,6 +345,16 @@ def ridge_fit_chol(g: Gram, w0t: torch.Tensor | None) -> tuple[torch.Tensor, dic
     place: about three ``f x f`` matrices of memory. Same objective, prior and selection rule."""
     dev = g.xx[0].device
     f = g.xx[0].shape[0]
+    home = dev
+    if dev.type == "cuda":
+        # the factor, its normalized Gram and the held-out Gram stay resident, plus the right-hand sides: solve on
+        # the host when that does not fit next to the weights (an OOM retry leaks the failed frame's tensors)
+        need = 2 * f * f * 4 + 4 * f * int(g.xy[0].shape[1]) * 4
+        if torch.cuda.mem_get_info(dev)[0] < need + (512 << 20):
+            log(f"  ridge fit f={f}: solving on the host (GPU memory)")
+            g.xx, g.xy = [x.cpu() for x in g.xx], [x.cpu() for x in g.xy]
+            torch.cuda.empty_cache()
+            dev = torch.device("cpu")
     A = g.xx[0]  # normalized in place (not used afterwards)
     md = float(torch.diagonal(A).mean())
     A.div_(md)
@@ -380,18 +390,12 @@ def ridge_fit_chol(g: Gram, w0t: torch.Tensor | None) -> tuple[torch.Tensor, dic
                 torch.cuda.empty_cache()
         return e0, best, best_w
 
-    try:
-        e0, best, best_w = core(A, b, w0, xx_v, xy_v, [a for a in ALPHAS if a >= 1e-5])
-    except torch.OutOfMemoryError:
-        # not enough GPU memory next to the layer's weights: the same solve on the host (fp32, fewer alphas)
-        log(f"  ridge fit f={f}: GPU out of memory, solving on the host")
-        A, b, w0, xx_v, xy_v = (t.cpu() for t in (A, b, w0, xx_v, xy_v))
-        torch.cuda.empty_cache()
-        e0, best, best_w = core(A, b, w0, xx_v, xy_v, [1e-3, 1e-2, 1e-1, 1.0])
-        best_w = None if best_w is None else best_w.to(dev)
-        w0 = w0.to(dev)
+    alphas = [a for a in ALPHAS if a >= 1e-5] if dev.type == "cuda" else [1e-3, 1e-2, 1e-1, 1.0]
+    e0, best, best_w = core(A, b, w0, xx_v, xy_v, alphas)
+    del A, b, xx_v, xy_v
     if best is None or best_w is None or best[1] >= e0:
         best, best_w = (float("inf"), e0), w0
+    best_w = best_w.to(home)
     yy = max(g.yy[1], 1e-30)
     return best_w.float(), {"alpha": best[0], "val_err_prior": e0 / yy, "val_err": best[1] / yy, "n": list(g.n),
                             "solver": "cholesky"}
@@ -694,6 +698,8 @@ def main() -> None:
     ap.add_argument("--samples", type=int, default=2)
     ap.add_argument("--cache-teacher", action="store_true",
                     help="keep the teacher's chat-eval logits in host memory (fp16) and free the teacher: one GPU")
+    ap.add_argument("--order", default="", help="comma-separated layer order (skips the scoring pass)")
+    ap.add_argument("--original-eval", default="", help="JSON eval of the original from an earlier run (skips it)")
     ap.add_argument("--device-map", action="store_true",
                     help="dispatch the model over every visible GPU (device_map, --gpu-mem each; states on the host)")
     ap.add_argument("--gpu-mem", default="8GiB")
@@ -767,11 +773,18 @@ def main() -> None:
                                                   teacher(input_ids=cal[:2].to(tdev)).logits)
         log(f"lockstep plumbing check: max rel logit err {results['lockstep_rel_err']:.2e}")
     t1 = time.time()
-    scores = calibrate(teacher, cal, {}, args, score_only=True)
-    results["scores"] = scores
-    results["score_minutes"] = (time.time() - t1) / 60
-    rank = {"zero": sorted(range(L), key=lambda i: scores[i]["err_zero"]),
-            "fit": sorted(range(L), key=lambda i: scores[i]["err_G"])}
+    if args.order:  # the layer order of an earlier run's scoring pass (the same data selection and seeds)
+        order = [int(x) for x in args.order.split(",")]
+        if sorted(order) != list(range(L)):
+            raise SystemExit("--order must list every layer once")
+        rank = {"zero": order, "fit": order}
+        results["order_given"] = order
+    else:
+        scores = calibrate(teacher, cal, {}, args, score_only=True)
+        results["scores"] = scores
+        results["score_minutes"] = (time.time() - t1) / 60
+        rank = {"zero": sorted(range(L), key=lambda i: scores[i]["err_zero"]),
+                "fit": sorted(range(L), key=lambda i: scores[i]["err_G"])}
     log(f"layer order zero {rank['zero']}; fitted {rank['fit']}")
 
     ref_model = {"m": teacher}
@@ -781,7 +794,11 @@ def main() -> None:
         r = dph.evaluate(model, ref_model["m"], tok, ev2, label)
         return r
 
-    base = evaluate(teacher, "original")
+    if args.original_eval:  # an earlier run's numbers of the original (same harness, data and seeds)
+        base = json.loads(args.original_eval)
+        log(f"  original (given): {base}")
+    else:
+        base = evaluate(teacher, "original")
     results["configs"].append({"config": "original", "converted": [], "trips": 2 * L + 1, "eval": base})
     if args.cache_teacher:  # the teacher's chat logits (the only thing evaluation needs it for), then free it
         ref_model["m"] = CachedTeacher(teacher, chat_eval)
