@@ -39,7 +39,6 @@ Future: fused CUDA/Triton kernel doing digit split + K/8 GEMMs + shift-accumulat
 from __future__ import annotations
 
 import logging
-import os
 import sys
 import threading
 import time
@@ -49,6 +48,7 @@ from typing import Literal
 import numpy as np
 import torch
 
+from pgw.core.cpus import available_cpus
 from pgw.core.errors import BackendUnavailableError, ConfigError, ShapeError
 from pgw.core.ring import RingParams
 from pgw.core.ringmm import (
@@ -171,7 +171,7 @@ def _combine_rows_np(part: np.ndarray, nb: int, const: np.ndarray, out: np.ndarr
     global _combine_pool
     with _combine_pool_lock:
         if _combine_pool is None:
-            _combine_pool = ThreadPoolExecutor(max(2, os.cpu_count() or 2), thread_name_prefix="pgw-maskgen")
+            _combine_pool = ThreadPoolExecutor(max(2, available_cpus() or 2), thread_name_prefix="pgw-maskgen")
         pool = _combine_pool
     per = -(-m // workers)
     for f in [pool.submit(rows, r0, min(m, r0 + per)) for r0 in range(0, m, per)]:

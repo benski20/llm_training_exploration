@@ -17,6 +17,7 @@ from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 from typing import Any, Literal
 
+from pgw.core.cpus import available_cpus
 from pgw.sdk.errors import UnsupportedModelError
 
 __all__ = ["MODEL_VARIANTS", "PREVIEW_ENV", "SUPPORTED_MODELS", "SDKOptions", "canonical_model",
@@ -147,7 +148,7 @@ def canonical_model(name: str) -> str:
 
 def default_mask_workers(cpus: int | None = None) -> int:
     """Background mask workers: a quarter of the CPUs, at least 1, at most 8 (each at low priority)."""
-    n = cpus if cpus is not None else (os.cpu_count() or 2)
+    n = cpus if cpus is not None else (available_cpus() or 2)
     return max(1, min(8, n // 4))
 
 

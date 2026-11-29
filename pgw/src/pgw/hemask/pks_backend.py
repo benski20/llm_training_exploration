@@ -45,6 +45,7 @@ from typing import Any
 import numpy as np
 import torch
 
+from pgw.core.cpus import available_cpus
 from pgw.core.errors import ConfigError, ErrorCode, IntegrityError, PGWError
 from pgw.core.prng import new_seed
 from pgw.hemask import pks
@@ -102,7 +103,7 @@ def switch_hint_fast(h: np.ndarray, threads: int | None = None) -> np.ndarray:
 
     h = np.asarray(h, dtype=np.uint64)
     par = PKSParams()
-    nt = max(1, int(threads or os.cpu_count() or 1))
+    nt = max(1, int(threads or available_cpus() or 1))
     from pgw.hemask.pks_native import native
 
     nat = native()

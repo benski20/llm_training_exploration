@@ -18,6 +18,8 @@ from typing import Any
 
 import click
 
+from pgw.core.cpus import available_cpus
+
 __all__ = ["doctor_report", "sdk_group", "status_report"]
 
 
@@ -207,7 +209,7 @@ def doctor_report(cache_dir: Path | None = None, state_dir: Path | None = None, 
         checks.append(_check("pks-v3 kernels", True, "pgw_ntt present"))
     except ImportError:
         checks.append(_check("pks-v3 kernels", None, "pgw_ntt not installed (mask factory uses slower kernels)"))
-    cpus = os.cpu_count() or 1
+    cpus = available_cpus() or 1
     from pgw.sdk.options import default_mask_workers
 
     checks.append(_check("cpus", cpus >= 2, f"{cpus} CPU(s); default mask workers {default_mask_workers(cpus)}"))

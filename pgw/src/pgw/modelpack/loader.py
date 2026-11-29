@@ -27,6 +27,7 @@ from typing import Any, Literal
 
 import torch
 
+from pgw.core.cpus import available_cpus
 from pgw.core.errors import ConfigError, FingerprintMismatchError, ShapeError
 from pgw.core.fingerprint import require_same_fingerprint, sha256_file, short_fingerprint, validate_fingerprint
 from pgw.core.ring import RingParams
@@ -544,7 +545,7 @@ class ModelPack:
             return [n for n in by_file[file] if digests[n] != self.manifest.tensors[n].sha256]
 
         bad: list[str] = []
-        nw = workers or min(4, os.cpu_count() or 1)
+        nw = workers or min(4, available_cpus() or 1)
         files = sorted(by_file)
         if nw > 1 and len(files) > 1:
             with ThreadPoolExecutor(max_workers=nw, thread_name_prefix="pgw-pack-verify") as ex:

@@ -30,13 +30,13 @@ Arithmetic: everything mod ``2^64`` (uint64 wrap, a ring map onto mod ``2^56``);
 
 from __future__ import annotations
 
-import os
 from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, cast
 
 import numpy as np
 
+from pgw.core.cpus import available_cpus
 from pgw.core.errors import ConfigError
 from pgw.core.prng import SeedExpander, new_seed
 from pgw.hemask import pks
@@ -82,7 +82,7 @@ _POOL: ThreadPoolExecutor | None = None
 def _row_parallel(fn: Any, rows: int, min_rows: int = 64) -> list[Any]:
     """``fn(b0, b1)`` over row ranges in a shared thread pool (numpy and BLAS release the GIL)."""
     global _POOL
-    nt = max(1, os.cpu_count() or 1)
+    nt = max(1, available_cpus() or 1)
     if nt == 1 or rows < 2 * min_rows:
         return [fn(0, rows)]
     if _POOL is None:

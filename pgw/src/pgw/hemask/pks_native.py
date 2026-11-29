@@ -16,6 +16,7 @@ from typing import Any
 
 import numpy as np
 
+from pgw.core.cpus import available_cpus
 from pgw.core.errors import ConfigError
 from pgw.core.prng import SeedExpander, new_seed
 from pgw.hemask import pks
@@ -46,7 +47,7 @@ def _threads(threads: int | None) -> int:
     if threads is not None:
         return max(1, int(threads))
     raw = os.environ.get("PGW_PKS_THREADS", "").strip()
-    return max(1, int(raw)) if raw.isdigit() else max(1, os.cpu_count() or 1)
+    return max(1, int(raw)) if raw.isdigit() else max(1, available_cpus() or 1)
 
 
 @dataclass

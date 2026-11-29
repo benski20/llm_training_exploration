@@ -168,7 +168,20 @@ def stage_setup(args: argparse.Namespace) -> None:
     a = _cpu_snapshot()
     c = make_client(args)
     t0 = time.perf_counter()
-    c.warmup(args.model)
+    done = threading.Event()
+
+    def heartbeat() -> None:  # setup can take many minutes: say where it is (state, progress, stock) every minute
+        while not done.wait(60.0):
+            with contextlib.suppress(Exception):
+                st = c.status()["models"].get(args.model, {})
+                keep = {k: st.get(k) for k in ("state", "progress", "phase", "masks_available", "error") if k in st}
+                log(f"setup {time.perf_counter() - t0:.0f}s: {json.dumps(keep, default=str)[:300]}")
+
+    threading.Thread(target=heartbeat, daemon=True).start()
+    try:
+        c.warmup(args.model)
+    finally:
+        done.set()
     t_warm = time.perf_counter() - t0
     times, _ = _stream(c, args.model, PROMPTS["chat"], 8)
     b = _cpu_snapshot()

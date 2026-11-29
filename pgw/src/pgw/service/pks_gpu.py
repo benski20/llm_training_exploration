@@ -40,6 +40,7 @@ from typing import Any
 import numpy as np
 import torch
 
+from pgw.core.cpus import available_cpus
 from pgw.hemask import pks
 from pgw.hemask.pks import NR, NU, PACK, RANK, D, PKSParams
 
@@ -594,7 +595,7 @@ _RING_ROWS_PER_TASK = 64  # ring rows (512 KiB of keystream each 64) per host ta
 
 def _host_threads() -> int:
     raw = (os.environ.get("PGW_SERVICE_PKS_HOST_THREADS") or "").strip()
-    return max(1, int(raw)) if raw else max(1, min(8, os.cpu_count() or 1))
+    return max(1, int(raw)) if raw else max(1, min(8, available_cpus() or 1))
 
 
 _host_pool_obj: Any = None

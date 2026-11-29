@@ -28,6 +28,7 @@ from typing import Any
 import numpy as np
 import torch
 
+from pgw.core.cpus import available_cpus
 from pgw.core.errors import ConfigError
 from pgw.hemask import pks
 from pgw.hemask.pks import NU, RANK
@@ -50,7 +51,7 @@ def threads(n: int | None = None) -> int:
     if n is not None:
         return max(1, int(n))
     raw = os.environ.get("PGW_PKS_THREADS", "").strip()
-    return max(1, int(raw)) if raw.isdigit() else max(1, os.cpu_count() or 1)
+    return max(1, int(raw)) if raw.isdigit() else max(1, available_cpus() or 1)
 
 
 def _native() -> Any:

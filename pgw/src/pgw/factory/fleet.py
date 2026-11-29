@@ -51,6 +51,7 @@ from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 from typing import Any
 
+from pgw.core.cpus import available_cpus
 from pgw.core.errors import ConfigError
 from pgw.core.fingerprint import short_fingerprint
 from pgw.factory.governor import FactoryStopped
@@ -427,7 +428,7 @@ def worker_settings(settings: Any, k: int, root: Path) -> Any:
 
         upd["check_stock_dir"] = check_stock_root(settings)
     if not settings.cpu_threads and n > 1:
-        upd["cpu_threads"] = max(1, (os.cpu_count() or 1) // n)
+        upd["cpu_threads"] = max(1, (available_cpus() or 1) // n)
     return settings.model_copy(update=upd)
 
 

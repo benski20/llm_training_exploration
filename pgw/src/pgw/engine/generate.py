@@ -19,6 +19,7 @@ from typing import Any, Protocol, runtime_checkable
 import numpy as np
 import torch
 
+from pgw.core.cpus import available_cpus
 from pgw.core.errors import ConfigError, MaskExhaustedError, PGWError
 from pgw.engine.kv_cache import ContextOverflowError, KVCache
 from pgw.engine.model import NativeFloatOps, SequenceInput, TransformerModel, rms_norm
@@ -2792,7 +2793,7 @@ class Generator:
         if n is None:
             raw = os.environ.get("PGW_SAMPLE_THREADS", "0").strip().lower()
             if raw in ("auto", "on", "true", "yes"):
-                n = min(8, os.cpu_count() or 1)
+                n = min(8, available_cpus() or 1)
             else:
                 try:
                     n = max(0, int(raw or 0))

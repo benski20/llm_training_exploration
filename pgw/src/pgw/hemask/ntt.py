@@ -102,10 +102,9 @@ def info() -> dict[str, Any]:
 
 
 def _cores() -> int:
-    try:
-        return len(os.sched_getaffinity(0))
-    except (AttributeError, OSError):
-        return os.cpu_count() or 1
+    from pgw.core.cpus import available_cpus
+
+    return available_cpus()
 
 
 _inflight = 0

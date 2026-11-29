@@ -34,6 +34,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, TypeVar
 
+from pgw.core.cpus import available_cpus
 from pgw.core.errors import (
     AuthError,
     ConfigError,
@@ -113,7 +114,7 @@ NATIVE_ENV: dict[str, str] = {
     # the gate/up and output-layer scaling, SiLU) in fixed element ranges on the native pool (the same bits;
     # 32B widths on 4 vCPUs: 0.95-1.10 -> 0.75 ms per pair trip, benchmarks/results/fused2/
     # driver_cpu_32b_split_2026-11-27.json). Read by the fused2 driver only: the standard schedule is unaffected
-    "PGW_FUSED2_SPLIT": "4" if (os.cpu_count() or 1) >= 4 else "2",
+    "PGW_FUSED2_SPLIT": "4" if (available_cpus() or 1) >= 4 else "2",
 }
 
 #: The ring of the proven stack (K32: p31 checks and pks-v3 need it).
@@ -137,11 +138,22 @@ def _accepts(fn: Any, name: str) -> bool:
     return name in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
 
 
+def _cap_torch_threads() -> None:
+    """torch sizes its intra-op pool from the host's cores; in a CPU-quota container (8 vCPUs on a 384-core host)
+    that oversubscribes the quota many times over. Cap it at the CPUs this process may use."""
+    import torch
+
+    n = available_cpus()
+    if torch.get_num_threads() > n:
+        torch.set_num_threads(n)
+
+
 def apply_native_env(on: bool = True) -> None:
     """Choose the native trip / decode stack for runtimes built from now on (``setdefault``: process-wide, so the
     first client's choice, or an explicit environment value, applies to every client of the process)."""
     for k, v in NATIVE_ENV.items():
         os.environ.setdefault(k, v if on else "0")
+    _cap_torch_threads()
     if not on:
         return
     for name in ("PGW_TRIP_DECRYPT_AHEAD", "PGW_TRIP_LEASE_AHEAD"):

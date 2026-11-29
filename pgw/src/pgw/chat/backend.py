@@ -15,6 +15,7 @@ from collections.abc import Iterator
 from typing import Any, Protocol
 
 from pgw.chat.status import error_view, summarize
+from pgw.core.cpus import available_cpus
 
 __all__ = ["MODEL_INFO", "Backend", "ChatStream", "SDKBackend", "device_profile", "recommended_model"]
 
@@ -46,7 +47,7 @@ MODEL_INFO: dict[str, dict[str, Any]] = {
 
 def device_profile() -> dict[str, Any]:
     """CPUs, memory and free disk of this machine (what the model picker recommends from; never sent anywhere)."""
-    cpus = os.cpu_count() or 1
+    cpus = available_cpus() or 1
     mem_gb = None
     with contextlib.suppress(Exception):
         mem_gb = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 2**30
