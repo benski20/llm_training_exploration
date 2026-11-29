@@ -219,6 +219,11 @@ def build_fused2_generators(settings: FactorySettings, packs: list[Any], *, work
                               sigma=False, head=head)
         for ring in settings.ring_names:
             fp = fused2_fingerprint(w, ring)
+            want = getattr(settings, "fused2_expect_fingerprint", None)
+            if want and fp != str(want).lower():
+                raise ConfigError(f"fused2 factory: the tables derived here give lane fingerprint {fp[:12]}, but the "
+                                  f"gateway reserves masks under {str(want)[:12]} (another model, variant or "
+                                  "migration setting): refusing to make masks nobody can use")
             he = None
             if settings.he_urls:
                 from pgw.core.ring import RingParams

@@ -310,14 +310,18 @@ class ProviderProvisioner:
                 for name in VARIANT_FILES:
                     if progress is not None:
                         progress(f"model variant tables: {name}")
-                    r = c.get(f"/pgw/v1/provision/variants/{expected}/{name}")
-                    if r.status_code != 200:
-                        raise ConfigError(f"the provider did not hand out {model!r}'s tables (HTTP {r.status_code})")
-                    data = r.content
-                    got = r.headers.get("PGW-Sha256")
-                    if got is not None and got != hashlib.sha256(data).hexdigest():
+                    with c.stream("GET", f"/pgw/v1/provision/variants/{expected}/{name}") as r:
+                        if r.status_code != 200:
+                            raise ConfigError(f"the provider did not hand out {model!r}'s tables "
+                                              f"(HTTP {r.status_code})")
+                        hs = hashlib.sha256()
+                        with (tmp / name).open("wb") as out:  # streamed: GBs at 7B
+                            for chunk in r.iter_bytes(4 << 20):
+                                hs.update(chunk)
+                                out.write(chunk)
+                        got = r.headers.get("PGW-Sha256")
+                    if got is not None and got != hs.hexdigest():
                         raise IntegrityError(f"model variant {model!r}: {name} was damaged in transit")
-                    (tmp / name).write_bytes(data)
             v, _s = load_variant(tmp, base_fingerprint=base.fingerprint, expected_fingerprint=expected)
             tmp.rename(vdir)
         if v.name != model.lower():

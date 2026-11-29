@@ -178,6 +178,10 @@ class FactorySettings(PGWSettings):
         None, description="schedule = 'fused2': a Fused2Weights.save() file (provider-only is enough) instead of "
         "deriving the weights from the pack (one pack only)",
     )
+    fused2_expect_fingerprint: str | None = Field(
+        None, description="schedule = 'fused2': the fused2 lane fingerprint the gateway reserves masks under; a "
+        "factory whose derived tables give another one refuses to start (fail fast, no masks nobody uses)",
+    )
     fused2_variant_path: Path | None = Field(
         None, description="schedule = 'fused2': a model variant directory (pgw.modelpack.variant) on top of the "
         "pack: masks for the variant's hybrid tables under its own lane fingerprint (one pack only; the same "

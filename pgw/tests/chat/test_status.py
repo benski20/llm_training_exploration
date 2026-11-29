@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 from pgw.chat.backend import recommended_model
 from pgw.chat.status import error_view, summarize
 from pgw.sdk import errors as E
@@ -62,3 +64,16 @@ def test_recommended_model_by_device() -> None:
     assert recommended_model({"cpus": 4, "memory_gb": 8}) == "qwen2.5-1.5b-instruct"
     assert recommended_model({"cpus": 64, "memory_gb": 256}) == "qwen2.5-3b-instruct"  # 7B is opt-in
     assert recommended_model({"cpus": 8, "memory_gb": 16}, free_disk_gb=10) == "qwen2.5-0.5b-instruct"
+
+
+def test_recommended_variant_only_when_served(monkeypatch: Any) -> None:
+    from pgw.sdk import options
+
+    v = "qwen2.5-7b-instruct-fast"
+    monkeypatch.setattr(options, "SUPPORTED_MODELS", (*options.SUPPORTED_MODELS, v) if v not in
+                        options.SUPPORTED_MODELS else options.SUPPORTED_MODELS)
+    big = {"cpus": 64, "memory_gb": 256}
+    assert recommended_model(big) == "qwen2.5-3b-instruct"  # the provider's list unknown: never a variant
+    assert recommended_model(big, served={"qwen2.5-3b-instruct"}) == "qwen2.5-3b-instruct"  # not served
+    assert recommended_model(big, served={v}) == v
+    assert recommended_model({"cpus": 8, "memory_gb": 16}, served={v}) == "qwen2.5-3b-instruct"  # too small

@@ -89,6 +89,40 @@ def test_scheduler_refills_fused2_inventory(tiny_pack_dir: Path, tmp_path: Path,
         store.close()
 
 
+def test_variant_masks_under_their_own_lane_and_mismatch_refused(tiny_pack_dir: Path, tmp_path: Path, pack: Any,
+                                                                  f2w: Any) -> None:
+    """A model variant's factory makes pair masks for the variant's hybrid tables under the variant's lane
+    fingerprint (never the base's); a factory whose tables would give another fingerprint than the gateway
+    expects refuses to start (fail fast)."""
+    from pgw.core.types import LinearKind
+    from pgw.engine.fused_parallel import _float_linear
+    from pgw.factory.runtime import build_scheduler
+    from pgw.maskstore import MaskStore, StaticKeyProvider
+    from pgw.modelpack.parallel_surrogate import LayerSurrogate, ParallelSurrogate
+    from pgw.modelpack.variant import hybrid_weights, write_variant
+    from pgw.service.fused2_lane import fused2_fingerprint
+
+    L = int(pack.arch.num_layers)
+    layers = {i: LayerSurrogate(None, None, _float_linear(pack, i, LinearKind.DOWN)[0].float() * 1.01, stale=True)
+              for i in range(1, L)}
+    s = ParallelSurrogate(L, list(range(1, L)), layers, form="TD", base_fingerprint=str(pack.fingerprint))
+    write_variant(tmp_path / "v", s, name="tiny-fast", base_model="tiny")
+    vfp = fused2_fingerprint(hybrid_weights(pack, s, head=True, sigma=False), RING)
+    assert vfp != fused2_fingerprint(f2w, RING)
+    store = MaskStore.open(tmp_path / "store", StaticKeyProvider(os.urandom(32)), low_water_slots=0)
+    try:
+        st = _settings(tiny_pack_dir, tmp_path, fused2_variant_path=tmp_path / "v", fused2_head=True,
+                       fused2_expect_fingerprint=vfp)
+        with build_scheduler(st, store) as sched:
+            assert list(sched.generators) == [(vfp, RING.name)]
+            assert sched.run_once() and store.available_slots(vfp, RING) >= 96
+        bad = _settings(tiny_pack_dir, tmp_path, fused2_head=True, fused2_expect_fingerprint=vfp)  # base tables
+        with pytest.raises(ConfigError, match="lane fingerprint"), build_scheduler(bad, store):
+            pass
+    finally:
+        store.close()
+
+
 def test_scheduler_throttle_and_stop(tiny_pack_dir: Path, tmp_path: Path, f2w: Any) -> None:
     from pgw.factory.governor import FactoryStopped, Throttle
     from pgw.maskstore import MaskStore, StaticKeyProvider

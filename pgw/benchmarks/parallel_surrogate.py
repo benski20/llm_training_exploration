@@ -351,31 +351,45 @@ def ridge_fit_chol(g: Gram, w0t: torch.Tensor | None) -> tuple[torch.Tensor, dic
     w0 = torch.zeros(f, g.xy[0].shape[1], device=dev) if w0t is None else w0t.to(dev, torch.float32)
     b = g.xy[0].div_(md)
     xx_v, xy_v = g.xx[1], g.xy[1]
+    g.xx, g.xy = [], []  # the caller's Gram is consumed (references dropped so a host fallback frees the GPU)
 
-    def err(w):
-        return float((w * (xx_v @ w)).sum() - 2 * (w * xy_v).sum()) + g.yy[1]
+    def core(A, b, w0, xx_v, xy_v, alphas):
+        def err(w):
+            return float((w * (xx_v @ w)).sum() - 2 * (w * xy_v).sum()) + g.yy[1]
 
-    e0 = err(w0)
-    best: tuple[float, float] | None = None
-    best_w = None
-    for al in ALPHAS:
-        if al < 1e-5:
-            continue
-        A.diagonal().add_(al)
-        Lc, info = torch.linalg.cholesky_ex(A)
-        A.diagonal().sub_(al)
-        if int(info) != 0:
+        e0 = err(w0)
+        best: tuple[float, float] | None = None
+        best_w = None
+        for al in alphas:
+            A.diagonal().add_(al)
+            try:
+                Lc, info = torch.linalg.cholesky_ex(A)
+            finally:
+                A.diagonal().sub_(al)
+            if int(info) != 0:
+                del Lc
+                continue
+            w = torch.cholesky_solve(b + al * w0, Lc)
             del Lc
-            continue
-        w = torch.cholesky_solve(b + al * w0, Lc)
-        del Lc
-        e = err(w)
-        if math.isfinite(e) and (best is None or e < best[1]):
-            best, best_w = (al, e), w
-        else:
-            del w
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+            e = err(w)
+            if math.isfinite(e) and (best is None or e < best[1]):
+                best, best_w = (al, e), w
+            else:
+                del w
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        return e0, best, best_w
+
+    try:
+        e0, best, best_w = core(A, b, w0, xx_v, xy_v, [a for a in ALPHAS if a >= 1e-5])
+    except torch.OutOfMemoryError:
+        # not enough GPU memory next to the layer's weights: the same solve on the host (fp32, fewer alphas)
+        log(f"  ridge fit f={f}: GPU out of memory, solving on the host")
+        A, b, w0, xx_v, xy_v = (t.cpu() for t in (A, b, w0, xx_v, xy_v))
+        torch.cuda.empty_cache()
+        e0, best, best_w = core(A, b, w0, xx_v, xy_v, [1e-3, 1e-2, 1e-1, 1.0])
+        best_w = None if best_w is None else best_w.to(dev)
+        w0 = w0.to(dev)
     if best is None or best_w is None or best[1] >= e0:
         best, best_w = (float("inf"), e0), w0
     yy = max(g.yy[1], 1e-30)
@@ -779,6 +793,8 @@ def main() -> None:
     for c in [c for c in args.configs.split(",") if c]:
         form, n = parse_cfg(c, L)
         order = rank["zero"] if form == "zero" else rank["fit"]
+        if form.startswith(("S", "T")):  # the stale forms need an earlier layer (the engine refuses layer 0)
+            order = [i for i in order if i != 0]
         conv = sorted(order[:n])
         t1 = time.time()
         student = load(args, dev)
