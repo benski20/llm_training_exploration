@@ -1117,7 +1117,8 @@ code {
   align-items: start;
 }
 .linecheck-grade {
-  width: 64px;
+  min-width: 64px;
+  padding: 0 10px;
   height: 64px;
   border-radius: 12px;
   display: flex;
