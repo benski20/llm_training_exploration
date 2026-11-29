@@ -3,7 +3,8 @@
 Used by ``pgw chat --demo`` (the page then shows a "demo: canned answers" banner) and by the tests. Special
 messages drive the states the UI must show: ``/error <kind>`` raises the library's typed error of that kind
 (``integrity``, ``stalled``, ``connection``, ``not_ready``, ``auth``), ``/slow`` streams slowly (for the stop button
-and slow-link behaviour), ``/long`` streams a long markdown answer.
+and slow-link behaviour), ``/long`` streams a long markdown answer. Alternatives (``n``) stream canned variants
+interleaved; the line check returns a canned report (no probe traffic).
 """
 
 from __future__ import annotations
@@ -51,6 +52,52 @@ class _Stream:
         self.closed.set()
 
 
+VARIANTS = (
+    "Here is one way to put it: every linear layer runs on **masked** numbers, and every result is checked here.",
+    "Another take: the GPU only ever sees one-time-padded rows; this computer removes the pads and verifies.",
+    "In short: plaintext stays on this computer, the provider computes on noise, and Freivalds' test checks it.",
+    "Put simply: masks hide the inputs, a cheap random check catches a wrong answer, nothing leaves in clear.",
+)
+
+LINE_REPORT: dict[str, Any] = {
+    "host": "gpu.example.com", "port": 443, "interface": "wifi", "idle_rtt_ms": 18.4, "loaded_down_rtt_ms": 61.0,
+    "loaded_up_rtt_ms": 95.2, "down_mbit": 412.0, "up_mbit": 38.5, "grade": "D", "probe_endpoint": True,
+    "advice": ["Bufferbloat: your RTT rises by 77 ms under load. Enable SQM / smart queue management on your router "
+               "(fq_codel or cake), or avoid big uploads while chatting.",
+               "You are on Wi-Fi: a cable to the router usually cuts a few ms of RTT and most of the jitter.",
+               "Upload is 38 Mbit/s: answers stream faster with a faster uplink (each token sends a few MB up)."],
+    "model_tok_s": 0.31,
+}
+
+
+class _AltStream:
+    def __init__(self, texts: list[str], delay: float, exc: BaseException | None):
+        self._texts, self._delay, self._exc = texts, delay, exc
+        self.finish_reasons: list[str | None] = [None] * len(texts)
+        self.finish_reason: str | None = None
+        self.usage: dict[str, Any] | None = None
+        self.closed = threading.Event()
+
+    def __iter__(self) -> Iterator[tuple[int, str]]:
+        if self._exc is not None:
+            time.sleep(self._delay)
+            raise self._exc
+        words = [t.split(" ") for t in self._texts]
+        for step in range(max(len(w) for w in words)):  # one pass: one word of every variant still running
+            if self.closed.wait(self._delay):
+                return
+            for i, w in enumerate(words):
+                if step < len(w):
+                    yield i, w[step] + (" " if step < len(w) - 1 else "")
+                    if step == len(w) - 1:
+                        self.finish_reasons[i] = "stop"
+        self.finish_reason = self.finish_reasons[0]
+        self.usage = {"prompt_tokens": 20, "completion_tokens": sum(len(w) for w in words), "cached_tokens": 0}
+
+    def close(self) -> None:
+        self.closed.set()
+
+
 def _error(kind: str) -> BaseException:
     from pgw.sdk import errors as E
 
@@ -68,8 +115,9 @@ class FakeBackend:
         self.phase = phase
         self.requests: list[dict[str, Any]] = []
         self.verified = 0
-        self.streams: list[_Stream] = []
+        self.streams: list[Any] = []
         self.warmed: list[str] = []
+        self.line_checks = 0
 
     def settings(self) -> dict[str, Any]:
         return {"mask_scheme": "pks-v3", "masked_head": "auto", "prefix_cache": "auto", "speculation": "off",
@@ -112,6 +160,25 @@ class FakeBackend:
         if exc is None:
             self.verified += 1
         return st
+
+    def stream_alternatives(self, model: str, messages: list[dict[str, str]], params: dict[str, Any],
+                            n: int) -> _AltStream:
+        self.requests.append({"model": model, "n_messages": len(messages), "params": dict(params),
+                              "conversation_id": None, "n": n})
+        last = messages[-1]["content"].strip()
+        exc = _error(last.split(" ", 1)[1].strip() if " " in last else "") if last.startswith("/error") else None
+        delay = max(self.delay, 0.4) if last.startswith("/slow") else self.delay
+        st = _AltStream([VARIANTS[i % len(VARIANTS)] for i in range(n)], delay, exc)
+        self.streams.append(st)
+        if exc is None:
+            self.verified += 1
+        return st
+
+    def line_check(self) -> dict[str, Any]:
+        """A canned report (demo mode sends no probe traffic)."""
+        self.line_checks += 1
+        time.sleep(min(self.delay * 10, 0.5))
+        return dict(LINE_REPORT, advice=list(LINE_REPORT["advice"]))
 
     def close(self) -> None:
         return None

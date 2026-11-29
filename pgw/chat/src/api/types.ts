@@ -34,7 +34,30 @@ export interface Info {
   device: { cpus: number; memory_gb: number | null; free_disk_gb: number | null };
   settings: Settings;
   history: { persistent: boolean; location: string | null };
-  limits: { max_message_chars: number; max_tokens: number };
+  limits: { max_message_chars: number; max_tokens: number; max_alternatives?: number };
+  /** What this server offers (absent: an older server, neither). */
+  features?: { line_check: boolean; alternatives: boolean };
+}
+
+/** The line check (`pgw sdk netcheck`, POST /api/linecheck): measured on this machine, kept on this machine. */
+export interface LineReport {
+  host: string;
+  port: number;
+  interface: "wifi" | "wired" | "unknown" | string;
+  idle_rtt_ms: number | null;
+  loaded_down_rtt_ms: number | null;
+  loaded_up_rtt_ms: number | null;
+  down_mbit: number | null;
+  up_mbit: number | null;
+  grade: string; // A-F, "?" when unmeasured
+  probe_endpoint: boolean;
+  advice: string[];
+  model_tok_s: number | null;
+}
+
+export interface Alternative {
+  content: string;
+  finish_reason?: string | null;
 }
 
 export type Phase =
@@ -97,6 +120,9 @@ export interface Message {
   elapsed_s?: number;
   ttft_s?: number | null;
   tokens_per_s?: number | null;
+  /** Answers generated as alternatives (n > 1): every variant, and the one the conversation continues from. */
+  alternatives?: Alternative[];
+  selected?: number;
 }
 
 export interface ConversationSummary {
@@ -125,7 +151,8 @@ export type ChatEvent =
       model: string;
       title: string;
       user_message: Message | null;
+      alternatives?: number;
     }
-  | { type: "delta"; text: string }
+  | { type: "delta"; text: string; index?: number }
   | { type: "done"; message: Message; error: null }
   | { type: "error"; message: Message; error: ErrorView };

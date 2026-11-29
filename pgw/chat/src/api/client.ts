@@ -2,7 +2,7 @@
 // other origin (the CSP's connect-src 'self' enforces it).
 
 import { readSSE } from "./sse";
-import type { ChatEvent, Conversation, ConversationSummary, Info, Status } from "./types";
+import type { ChatEvent, Conversation, ConversationSummary, Info, LineReport, Message, Status } from "./types";
 
 export class ApiError extends Error {
   constructor(
@@ -66,6 +66,13 @@ export const api = {
   deleteConversation: (id: string) => send<{ deleted: boolean }>("DELETE", `/api/conversations/${encodeURIComponent(id)}`),
   deleteAll: () => send<{ deleted: number }>("DELETE", "/api/conversations"),
   stop: (generation: string) => send<{ stopped: boolean }>("POST", `/api/chat/${encodeURIComponent(generation)}/stop`),
+  /** Probe traffic to the provider for a few seconds: call only when the user asks. */
+  lineCheck: () => send<LineReport>("POST", "/api/linecheck"),
+  select: (conversation: string, messageId: string, index: number) =>
+    send<{ message: Message }>("POST", `/api/conversations/${encodeURIComponent(conversation)}/select`, {
+      message_id: messageId,
+      index,
+    }),
 };
 
 export interface ChatRequest {
@@ -74,6 +81,8 @@ export interface ChatRequest {
   message?: string;
   regenerate?: boolean;
   temperature?: number;
+  /** 2-4: that many alternative answers, decoded together. */
+  alternatives?: number;
 }
 
 /** POST /api/chat and hand every event to `onEvent` until the stream ends (or `signal` aborts it). */

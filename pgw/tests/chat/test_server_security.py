@@ -92,10 +92,11 @@ def test_localhost_name_is_accepted(running: Running) -> None:
 
 @pytest.mark.parametrize("origin", ["https://evil.example", "http://127.0.0.1:1", "null", "http://localhost"])
 def test_foreign_origin_is_refused(running: Running, origin: str) -> None:
-    for method, path in (("GET", "/api/info"), ("POST", "/api/chat"), ("DELETE", "/api/conversations")):
+    for method, path in (("GET", "/api/info"), ("POST", "/api/chat"), ("DELETE", "/api/conversations"),
+                         ("POST", "/api/linecheck"), ("POST", f"/api/conversations/c_{'0' * 24}/select")):
         r = running.http.request(method, path, headers=running.h(Origin=origin), json={"model": MODEL, "message": "x"})
         assert r.status_code == 403, (origin, method, path)
-    assert running.backend.requests == []
+    assert running.backend.requests == [] and running.backend.line_checks == 0
 
 
 def test_state_changing_calls_need_origin_and_json(running: Running) -> None:
@@ -103,11 +104,13 @@ def test_state_changing_calls_need_origin_and_json(running: Running) -> None:
     del h["Origin"]
     assert running.http.post("/api/chat", headers=h, json={"model": MODEL, "message": "x"}).status_code == 403
     assert running.http.delete("/api/conversations", headers=h).status_code == 403
+    assert running.http.post("/api/linecheck", headers=h, json={}).status_code == 403
     h = running.h(**{"Content-Type": "text/plain"})
     assert running.http.post("/api/chat", headers=h, content=b'{"model":"x","message":"y"}').status_code == 415
     h = running.h(**{"Content-Type": "application/x-www-form-urlencoded"})
     assert running.http.post("/api/chat", headers=h, content=b"message=y").status_code == 415
-    assert running.backend.requests == []
+    assert running.http.post("/api/linecheck", headers=h, content=b"x=y").status_code == 415
+    assert running.backend.requests == [] and running.backend.line_checks == 0
 
 
 def test_cross_site_fetch_metadata_is_refused(running: Running) -> None:
@@ -259,3 +262,67 @@ def test_disk_store_refuses_bad_ids_and_symlinks(tmp_path: Path) -> None:
     os.symlink(tmp_path / "outside.json", tmp_path / "h" / ("c_" + "1" * 24 + ".json"))
     assert [s["id"] for s in st.summaries()] == [c["id"]]
     assert st.delete_all() == 1
+
+
+def test_line_check_only_on_request_and_behind_the_guard(running: Running) -> None:
+    """The line check sends probe traffic: it runs only when the page asks (POST, token, Origin, JSON), never as a
+    side effect of another call, one at a time, and the report stays on this machine."""
+    for path in ("/api/info", "/api/conversations", f"/api/status?model={MODEL}"):
+        assert running.http.get(path, headers=running.h()).status_code == 200
+    h = running.h()
+    del h["Authorization"]
+    assert running.http.post("/api/linecheck", headers=h, json={}).status_code == 401
+    assert running.http.get("/api/linecheck", headers=running.h()).status_code == 404  # no GET (no prefetching)
+    assert running.backend.line_checks == 0
+    r = running.http.post("/api/linecheck", headers=running.h(), json={})
+    assert r.status_code == 200 and r.headers["cache-control"] == "no-store"
+    rep = r.json()
+    assert rep["grade"] == "D" and rep["interface"] == "wifi" and rep["advice"] and rep["model_tok_s"] > 0
+    assert {"idle_rtt_ms", "loaded_down_rtt_ms", "loaded_up_rtt_ms", "down_mbit", "up_mbit"} <= set(rep)
+    assert running.backend.line_checks == 1
+    info = running.http.get("/api/info", headers=running.h()).json()
+    assert info["features"] == {"line_check": True, "alternatives": True} and info["limits"]["max_alternatives"] == 4
+    with running.server._linecheck:  # one at a time
+        assert running.http.post("/api/linecheck", headers=running.h(), json={}).json()["error"]["code"] == "busy"
+
+    def boom() -> dict:
+        raise OSError("unreachable")
+
+    running.backend.line_check = boom  # type: ignore[method-assign]
+    r = running.http.post("/api/linecheck", headers=running.h(), json={})
+    assert r.status_code == 502 and r.json()["error"]["code"] == "linecheck_failed"
+
+
+def test_alternatives_stream_store_and_select(running: Running) -> None:
+    ev = running.chat(message="first")
+    cid = ev[0]["conversation_id"]
+    for bad in (5, 0, True, "3"):
+        r = running.http.post("/api/chat", headers=running.h(),
+                              json={"model": MODEL, "conversation_id": cid, "regenerate": True, "alternatives": bad})
+        assert r.status_code == 400, bad
+    ev = running.chat(conversation_id=cid, regenerate=True, alternatives=3)
+    assert ev[0]["type"] == "start" and ev[0]["alternatives"] == 3
+    assert running.backend.requests[-1]["n"] == 3
+    deltas = [e for e in ev if e["type"] == "delta"]
+    assert {e["index"] for e in deltas} == {0, 1, 2}
+    texts = ["".join(e["text"] for e in deltas if e["index"] == i) for i in range(3)]
+    msg = ev[-1]["message"]
+    assert ev[-1]["type"] == "done" and msg["verified"] is True and msg["selected"] == 0
+    assert [a["content"] for a in msg["alternatives"]] == texts and msg["content"] == texts[0]
+    assert all(a["finish_reason"] == "stop" for a in msg["alternatives"]) and len(set(texts)) == 3
+    # flip to variant 2: the conversation continues from it
+    h = running.h()
+    url = f"/api/conversations/{cid}/select"
+    for bad in ({"message_id": msg["id"], "index": 3}, {"message_id": "m_nope", "index": 1},
+                {"message_id": msg["id"], "index": True}, {"index": 1}):
+        assert running.http.post(url, headers=h, json=bad).status_code in (400, 404), bad
+    r = running.http.post(url, headers=h, json={"message_id": msg["id"], "index": 2})
+    assert r.status_code == 200 and r.json()["message"]["content"] == texts[2]
+    conv = running.http.get(f"/api/conversations/{cid}", headers=h).json()
+    last = conv["messages"][-1]
+    assert last["selected"] == 2 and last["content"] == texts[2] and len(last["alternatives"]) == 3
+    running.chat(conversation_id=cid, message="next")
+    assert running.backend.requests[-1]["n_messages"] == 3 and "n" not in running.backend.requests[-1]
+    # an error in an alternatives run is shown like any other
+    ev = running.chat(message="/error integrity", alternatives=2)
+    assert ev[-1]["type"] == "error" and ev[-1]["error"]["kind"] == "integrity"

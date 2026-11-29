@@ -69,6 +69,73 @@ describe("App (mock server)", () => {
     expect(screen.getByText("What the GPU service can see")).toBeTruthy();
   });
 
+  it("runs the line check only on click and shows the report", async () => {
+    installMock(globalThis as unknown as Window & typeof globalThis);
+    const calls: string[] = [];
+    const mocked = globalThis.fetch;
+    globalThis.fetch = (input: RequestInfo | URL, init?: RequestInit) => {
+      calls.push(String(input instanceof Request ? input.url : input));
+      return mocked(input, init);
+    };
+    sessionStorage.setItem("pgw-chat-token", TOKEN);
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Settings and connection check" }));
+    const btn = await screen.findByRole("button", { name: "Check my connection" });
+    expect(calls.some((u) => u.includes("/api/linecheck"))).toBe(false); // never on its own
+    fireEvent.click(btn);
+    expect(await screen.findByText(/Measuring idle and loaded round trips/)).toBeTruthy();
+    expect((screen.getByRole("button", { name: "Checking…" }) as HTMLButtonElement).disabled).toBe(true);
+    const report = await screen.findByTestId("linecheck-report");
+    expect(calls.filter((u) => u.includes("/api/linecheck")).length).toBe(1);
+    expect(within(report).getByLabelText("Bufferbloat grade D")).toBeTruthy();
+    expect(within(report).getByText("18 ms")).toBeTruthy(); // idle
+    expect(within(report).getByText("95 ms")).toBeTruthy(); // under load (the worse direction)
+    expect(within(report).getByText("412 Mbit/s")).toBeTruthy();
+    expect(within(report).getByText("39 Mbit/s")).toBeTruthy();
+    expect(within(report).getByText("Wi-Fi")).toBeTruthy();
+    expect(within(report).getByText("about 0.31 tok/s")).toBeTruthy();
+    expect(within(report).getByText(/Enable SQM/)).toBeTruthy();
+    globalThis.fetch = mocked;
+  });
+
+  it("shows a failed line check", async () => {
+    window.history.replaceState(null, "", "/?linecheck=fail");
+    installMock(globalThis as unknown as Window & typeof globalThis);
+    sessionStorage.setItem("pgw-chat-token", TOKEN);
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Settings and connection check" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Check my connection" }));
+    expect(await screen.findByText("The line check failed")).toBeTruthy();
+    expect(screen.getByText(/ConnectionRefusedError/)).toBeTruthy();
+    expect(screen.queryByTestId("linecheck-report")).toBeNull();
+  });
+
+  it("is off by default, then regenerates alternatives and flips between them", async () => {
+    localStorage.clear();
+    installMock(globalThis as unknown as Window & typeof globalThis);
+    sessionStorage.setItem("pgw-chat-token", TOKEN);
+    window.history.replaceState(null, "", "/c/c_000000000000000000000003");
+    render(<App />);
+    await screen.findByText(/Pick a random vector/);
+    expect(screen.queryByRole("button", { name: /alternatives/ })).toBeNull(); // default off
+    fireEvent.click(screen.getByRole("button", { name: "Settings and connection check" }));
+    const toggle = (await screen.findByLabelText("Show alternatives")) as HTMLInputElement;
+    expect(toggle.checked).toBe(false);
+    fireEvent.click(toggle);
+    fireEvent.click(screen.getByRole("radio", { name: "2 versions" }));
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Show 2 alternatives" }));
+    await waitFor(() => expect(screen.getByText("Computed privately")).toBeTruthy(), { timeout: 15000 });
+    expect(screen.getByText(/One way to put it/)).toBeTruthy();
+    expect(screen.getByText("1 / 2")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Next version" }));
+    expect(await screen.findByText(/Another take/)).toBeTruthy();
+    expect(screen.getByText("2 / 2")).toBeTruthy();
+    expect(screen.queryByText(/One way to put it/)).toBeNull();
+    expect(localStorage.getItem("pgw-chat-alternatives")).toBe("2");
+    localStorage.clear();
+  }, 30000);
+
   it("deletes a conversation after confirmation", async () => {
     installMock(globalThis as unknown as Window & typeof globalThis);
     sessionStorage.setItem("pgw-chat-token", TOKEN);

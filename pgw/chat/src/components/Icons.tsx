@@ -95,6 +95,29 @@ export const IconMonitor = (p: P) => (
   </Svg>
 );
 
+export const IconGauge = (p: P) => (
+  <Svg {...p}>
+    <path d="M4.5 16.5a7.5 7.5 0 1 1 15 0" />
+    <path d="M12 16.5l3.5-4.5" />
+  </Svg>
+);
+export const IconLayers = (p: P) => (
+  <Svg {...p}>
+    <path d="M12 4.5l8 4-8 4-8-4z" />
+    <path d="M4 12.5l8 4 8-4M4 16.5l8 4 8-4" />
+  </Svg>
+);
+export const IconLeft = (p: P) => (
+  <Svg {...p}>
+    <path d="M14.5 6.5L9 12l5.5 5.5" />
+  </Svg>
+);
+export const IconRight = (p: P) => (
+  <Svg {...p}>
+    <path d="M9.5 6.5L15 12l-5.5 5.5" />
+  </Svg>
+);
+
 /** The product mark (our own): a rounded square with a "p" stroke and a dot. */
 export function Mark({ size = 22 }: { size?: number }) {
   return (

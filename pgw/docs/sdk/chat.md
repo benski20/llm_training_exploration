@@ -64,6 +64,17 @@ instant one; each answer shows its speed in tokens per second. We are working on
 token, and GPUs placed close to you. While an answer is slow to start, the page says it is waiting for the GPU; you
 can stop an answer at any time, and finished answers are saved.
 
+**Check my connection** (Settings, the gauge button at the bottom of the sidebar) measures the round-trip time to
+the GPU service idle and under load (with a bufferbloat grade), your download and upload speed, whether you are on
+Wi-Fi or a cable, and the speed to expect, with concrete advice (for example enabling smart queue management on the
+router). It sends test traffic for about ten seconds, only when you click; nothing about your chats is sent and the
+result stays on this computer.
+
+**Show alternatives** (Settings, off by default) adds a button under the last answer that writes 2 to 4 versions of
+it at once; flip between them with the arrows, and the conversation continues from the version you show. The
+versions are computed together, so on a fast connection they take little longer than one answer; our service sees
+how many versions you asked for. Not available with `--speculation`.
+
 ## What is private
 
 The **Private** indicator at the top opens "What is true right now":

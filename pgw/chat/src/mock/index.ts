@@ -1,8 +1,9 @@
 // Mock mode (`npm run dev:mock`, `npm run build:mock`): a fake `pgw chat` server inside the page, with canned
 // streamed answers, for UI work, screenshots and tests. `?state=` picks what the status endpoint reports:
 // ready (default), setup, provisioning, stalled, blocked, empty (no saved chats), slow (slow streaming).
+// `?linecheck=fail` makes the line check fail.
 
-import type { ChatEvent, Conversation, Info, Message, Status } from "../api/types";
+import type { ChatEvent, Conversation, Info, LineReport, Message, Status } from "../api/types";
 
 const MODELS = [
   { id: "qwen2.5-0.5b-instruct", label: "Qwen2.5 0.5B", params: "0.5B", trips_per_token: 97, download_gb: 1, disk_gb: 10, stream_disk_gb: 9, memory_gb: 8, cpus: 4, note: "Fastest to set up; short, simple answers" },
@@ -19,6 +20,22 @@ export const ANSWER =
   "3. This computer removes `W r` and **checks** the result before using it.\n\n" +
   "```python\ny = unmask(gpu_matmul(x + r)) # verified here\n```\n\n" +
   "The GPU service still sees *metadata*: the model, token counts and timing.";
+
+export const VARIANTS = [
+  "One way to put it: every layer runs on **masked** numbers on the GPU, and this computer checks every result.",
+  "Another take: the GPU only sees one-time-padded rows; this computer removes the pads and verifies the product.",
+  "In short: your words stay here, the provider computes on noise, and a cheap random test catches wrong answers.",
+  "Put simply: masks hide the inputs, Freivalds' test checks the outputs, and nothing leaves in the clear.",
+];
+
+export const LINE_REPORT: LineReport = {
+  host: "gpu.example.com", port: 443, interface: "wifi", idle_rtt_ms: 18.4, loaded_down_rtt_ms: 61.0,
+  loaded_up_rtt_ms: 95.2, down_mbit: 412, up_mbit: 38.5, grade: "D", probe_endpoint: true, model_tok_s: 0.31,
+  advice: [
+    "Bufferbloat: your RTT rises by 77 ms under load. Enable SQM / smart queue management on your router (fq_codel or cake), or avoid big uploads while chatting.",
+    "You are on Wi-Fi: a cable to the router usually cuts a few ms of RTT and most of the jitter.",
+  ],
+};
 
 function now(): number {
   return Date.now() / 1000;
@@ -83,7 +100,8 @@ export function installMock(win: Window & typeof globalThis = window): void {
     device: { cpus: 8, memory_gb: 16, free_disk_gb: 182 },
     settings: { mask_scheme: "pks-v3", masked_head: "auto", prefix_cache: "auto", speculation: "off", factory_weights: "stream", usage_reports: true, service_url: "https://gpu.example.com" },
     history: { persistent: true, location: "~/.local/state/pgw/chat/conversations" },
-    limits: { max_message_chars: 32000, max_tokens: 1024 },
+    limits: { max_message_chars: 32000, max_tokens: 1024, max_alternatives: 4 },
+    features: { line_check: true, alternatives: true },
   };
 
   const status = (model: string): Status => {
@@ -136,6 +154,22 @@ export function installMock(win: Window & typeof globalThis = window): void {
     if (p === "/api/info") return json(info);
     if (p === "/api/status") return json(status(url.searchParams.get("model") ?? info.default_model));
     if (p === "/api/warmup") return json({ ok: true }, 202);
+    if (p === "/api/linecheck" && method === "POST") {
+      await sleep(state === "slow" ? 3000 : 300);
+      if (params.get("linecheck") === "fail")
+        return json({ error: { code: "linecheck_failed", message: "the line check failed (ConnectionRefusedError)" } }, 502);
+      return json(LINE_REPORT);
+    }
+    const sel = /^\/api\/conversations\/([\w]+)\/select$/.exec(p);
+    if (sel && method === "POST") {
+      const c = convs.get(sel[1]);
+      const m = c?.messages.find((x) => x.id === body.message_id);
+      const alt = m?.alternatives?.[body.index];
+      if (!m || !alt) return json({ error: { code: "not_found", message: "no such answer variant" } }, 404);
+      m.content = alt.content;
+      m.selected = body.index;
+      return json({ message: m });
+    }
     if (p === "/api/conversations" && method === "GET")
       return json({
         conversations: [...convs.values()]
@@ -182,7 +216,7 @@ export function installMock(win: Window & typeof globalThis = window): void {
       const gid = "g_" + Math.random().toString(16).slice(2, 18).padEnd(16, "0");
       const text: string = String(body.message ?? "");
       return stream(async (push, closed) => {
-        push({ type: "start", conversation_id: c.id, generation_id: gid, model: body.model, title: c.title, user_message: userMsg });
+        push({ type: "start", conversation_id: c.id, generation_id: gid, model: body.model, title: c.title, user_message: userMsg, ...(Number(body.alternatives) > 1 ? { alternatives: Number(body.alternatives) } : {}) });
         const t0 = performance.now();
         if (text.startsWith("/error")) {
           await sleep(500);
@@ -196,6 +230,39 @@ export function installMock(win: Window & typeof globalThis = window): void {
           return;
         }
         await sleep(state === "slow" ? 7000 : 500);
+        const nAlt = Number(body.alternatives) > 1 ? Number(body.alternatives) : 0;
+        if (nAlt) {
+          const texts = Array.from({ length: nAlt }, (_, i) => VARIANTS[i % VARIANTS.length]);
+          const ws = texts.map((t) => t.split(" "));
+          const outs = texts.map(() => "");
+          let stopped = false;
+          for (let step = 0; step < Math.max(...ws.map((w) => w.length)) && !stopped; step++) {
+            if (stops.has(gid) || closed()) {
+              stopped = true;
+              break;
+            }
+            ws.forEach((w, i) => {
+              if (step < w.length) {
+                const piece = w[step] + (step < w.length - 1 ? " " : "");
+                outs[i] += piece;
+                push({ type: "delta", text: piece, index: i });
+              }
+            });
+            await sleep(delay);
+          }
+          verified += 1;
+          const m: Message = {
+            id: "m_" + Math.random().toString(16).slice(2, 18), role: "assistant", content: outs[0], created_at: now(),
+            status: stopped ? "stopped" : "done", verified: true, finish_reason: stopped ? null : "stop",
+            usage: { prompt_tokens: 30, completion_tokens: ws.reduce((a, w) => a + w.length, 0), cached_tokens: 0 },
+            elapsed_s: (performance.now() - t0) / 1000, ttft_s: 0.5, tokens_per_s: 31.4,
+            alternatives: outs.map((content) => ({ content, finish_reason: stopped ? null : "stop" })), selected: 0,
+          };
+          c.messages.push(m);
+          c.updated_at = now();
+          push({ type: "done", message: m, error: null });
+          return;
+        }
         const words = ANSWER.split(" ");
         let out = "";
         let stopped = false;

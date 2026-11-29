@@ -77,6 +77,16 @@ async function run(browser, theme, vp) {
   await shot(page, `chat-privacy-${sfx}`);
   await page.keyboard.press("Escape");
 
+  // settings: the line check (run on click) and the alternatives switch
+  await page.goto(`${BASE}/c/c_000000000000000000000001`);
+  await page.waitForSelector(".sidebar-foot");
+  if (!(await page.$(".sidebar.is-open"))) await page.click('[aria-label="Open sidebar"]');
+  await page.click('[aria-label="Settings and connection check"]');
+  await page.click("text=Check my connection");
+  await page.waitForSelector(".linecheck");
+  await shot(page, `chat-settings-${sfx}`);
+  await page.keyboard.press("Escape");
+
   // first-run setup and the stalled provider
   await page.goto(`${BASE}/?state=setup`);
   await page.waitForSelector(".setup-card .setup-progress");

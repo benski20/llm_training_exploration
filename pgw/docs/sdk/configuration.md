@@ -87,12 +87,32 @@ users and several worker processes, see [Scaling](scaling.md).
 | `stream` | `true` or `false` | streaming yields OpenAI-style chunks |
 | `stream_options` | `{"include_usage": true}` | a final chunk with token counts |
 | `logprobs`, `top_logprobs` | `true`/`false`, 0 to 20 | |
-| `n` | 1 | values above 1 are rejected |
+| `n` | 1 to 8 (default 1) | alternative answers of the same prompt, decoded together: see [Alternatives](#alternatives-n) |
 | `user` | string | accepted and ignored (with `speculation`, requests of one `user` are ordered behind the previous one's remaining rounds) |
 
 Not supported in this release: tool or function calling, structured output (`response_format` with a JSON
-schema), `n` above 1, and image or audio inputs. Such requests fail with a clear error instead of being
-silently ignored.
+schema), and image or audio inputs. Such requests fail with a clear error instead of being silently ignored.
+
+### Alternatives (`n`)
+
+`n=K` (2 to 8) returns K independent answers to the same prompt in `choices[0..K-1]` (streamed: every chunk
+carries one choice, by `index`; usage counts the prompt once and every choice's tokens). They are decoded
+together: one pass over the shared prompt, then K rows per round trip, so over a high-RTT link K answers take
+little longer than one (measured model: 1.8 to 4.3x faster than K separate requests on symmetric gigabit fibre;
+little or no gain on cable or 100 Mbit/s links, where the bytes of K rows dominate). There is no quality cost:
+choice `i` is bit-identical to a single request with `seed + i` (with `seed`; otherwise every choice draws its
+own seed), greedy choices are identical to the greedy answer.
+
+What the service sees: the prompt length, K and the number of rounds, which is the longest choice's length
+(a finished choice keeps sending one masked filler row per round, checked like a real one, so it cannot tell
+which choice ended when). `extra_body={"pad_to_budget": True}` always runs `max_tokens` rounds and hides the
+longest length too.
+
+Scheduling: a request with `n > 1` uses the model by itself while it runs. It waits its turn behind the requests
+already running (within its `timeout`; cancelling it leaves the queue), requests that arrive meanwhile wait
+behind it, and its K + 1 sequences go through the usual admission and mask reservation (so `n + 1` must not exceed
+`max_concurrent`). Not available with `speculation` (refused with a clear error), with the `fused` schedule, or
+together with conversation prefix reuse (the choices share the prompt among themselves instead).
 
 ## Environment variables
 
