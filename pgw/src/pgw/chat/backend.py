@@ -65,10 +65,11 @@ def recommended_model(profile: dict[str, Any], free_disk_gb: float | None = None
     from pgw.sdk.options import MODEL_VARIANTS, SUPPORTED_MODELS
 
     for v in MODEL_VARIANTS:
-        i = MODEL_INFO.get(v)
+        vi = MODEL_INFO.get(v)
         mem = profile.get("memory_gb")
-        if v in SUPPORTED_MODELS and i is not None and profile.get("cpus", 1) >= i["cpus"] and (
-                mem is None or mem >= i["memory_gb"]) and (free_disk_gb is None or free_disk_gb >= i["stream_disk_gb"]):
+        if v in SUPPORTED_MODELS and vi is not None and profile.get("cpus", 1) >= vi["cpus"] and (
+                mem is None or mem >= vi["memory_gb"]) and (
+                free_disk_gb is None or free_disk_gb >= vi["stream_disk_gb"]):
             best = v
     return best
 
