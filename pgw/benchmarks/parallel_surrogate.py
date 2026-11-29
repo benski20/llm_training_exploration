@@ -336,6 +336,7 @@ def ridge_fit(g: Gram, w0t: torch.Tensor | None) -> tuple[torch.Tensor, dict]:
 #: 18944-wide Gram ran out of T4 memory).
 CHOL_MIN = int(os.environ.get("PGW_SURROGATE_CHOL_MIN", "8192"))
 #: Fits with more ``features x outputs`` than this run on the host (see :func:`ridge_fit`).
+HOST_ALPHAS = [float(x) for x in os.environ.get("PGW_SURROGATE_HOST_ALPHAS", "0.1,0.3,1,3,10,30").split(",")]
 HOST_SOLVE_ELEMS = int(os.environ.get("PGW_SURROGATE_HOST_SOLVE_ELEMS", str(48 << 20)))
 
 
@@ -390,7 +391,9 @@ def ridge_fit_chol(g: Gram, w0t: torch.Tensor | None) -> tuple[torch.Tensor, dic
                 torch.cuda.empty_cache()
         return e0, best, best_w
 
-    alphas = [a for a in ALPHAS if a >= 1e-5] if dev.type == "cuda" else [1e-3, 1e-2, 1e-1, 1.0]
+    # host: fewer factorizations (each ~40 s at f = 18944 on 4 cores), around the optimum the 7B fits found (the
+    # largest of 1e-3..1 every time, v4): extended to 30
+    alphas = [a for a in ALPHAS if a >= 1e-5] if dev.type == "cuda" else list(HOST_ALPHAS)
     e0, best, best_w = core(A, b, w0, xx_v, xy_v, alphas)
     del A, b, xx_v, xy_v
     if best is None or best_w is None or best[1] >= e0:
