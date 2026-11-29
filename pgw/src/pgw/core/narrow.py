@@ -169,7 +169,7 @@ def _row_masks(plan: NarrowPlan) -> np.ndarray:
 
 def mask_correction(w8t: torch.Tensor, r: np.ndarray, plan: NarrowPlan) -> np.ndarray:
     """``(W8 r)_j mod 2^w_j`` (uint64 ``(T, m)``) for masks ``r`` in ``[0, 2^m)`` (the factory's product)."""
-    from pgw.engine.backends import exact_int_matmul
+    from pgw.core.ringmm import exact_int_matmul
 
     wr = exact_int_matmul(torch.from_numpy(np.ascontiguousarray(r, dtype=np.int64)), w8t, plan.in_bits + 1)
     out: np.ndarray = (wr.numpy().astype(_U64)) & _row_masks(plan)[None, :]
@@ -308,7 +308,7 @@ def unpack_down(data: bytes | bytearray | memoryview, rows: int, plan: NarrowPla
 def provider_apply(w8t: torch.Tensor, x_hat: np.ndarray, plan: NarrowPlan) -> bytes:
     """The provider: ``W8 x_hat`` for integers ``x_hat`` in ``[0, 2^m)`` (exact; equal to today's K32 product mod
     ``2^32`` reduced further), the low ``w_j`` bits of each output, packed. Sees only ``x_hat``."""
-    from pgw.engine.backends import exact_int_matmul
+    from pgw.core.ringmm import exact_int_matmul
 
     xt = torch.from_numpy(np.ascontiguousarray(x_hat).astype(np.int64))
     y = exact_int_matmul(xt, w8t, plan.in_bits + 1)

@@ -626,3 +626,82 @@ def ringmm_reference(x: torch.Tensor | np.ndarray, w8: torch.Tensor | np.ndarray
     wa = np.asarray(torch.as_tensor(w8).cpu().numpy(), dtype=np.int64).astype(object)
     out: np.ndarray = np.asarray((xa @ wa.T) % (1 << k)).astype(np.int64)
     return out
+
+
+def _cuda_int_mm_padded(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:  # pragma: no cover - GPU only
+    """Exact ``a (t, n) @ b (n, m)`` on CUDA, padded to shapes ``torch._int_mm`` accepts.
+
+    ``mat2`` is passed column-major (the transpose of a row-major ``(m, n)`` buffer): cuBLASLt int8
+    GEMMs on Turing (T4) with recent CUDA reject a row-major ``mat2`` (CUBLAS_STATUS_NOT_SUPPORTED).
+    When ``b`` is already such a view with aligned shapes, no copy of the weight is made.
+    """
+    t, n = a.shape
+    m = b.shape[1]
+    # rows: > 16 and a multiple of 8; inner and output dims: multiples of 32 (cuBLASLt on T4 / CUDA 13)
+    tp, np_, mp = max(32, -(-t // 8) * 8), -(-n // 32) * 32, -(-m // 32) * 32
+    if tp == t and np_ == n and a.is_contiguous():
+        ap = a
+    else:
+        ap = torch.zeros((tp, np_), dtype=torch.int8, device=a.device)
+        ap[:t, :n] = a
+    if np_ == n and mp == m and b.stride() == (1, n):
+        bt = b  # already the column-major view of a contiguous (m, n) buffer
+    else:
+        bcm = torch.zeros((mp, np_), dtype=torch.int8, device=a.device)
+        bcm[:m, :n] = b.t()
+        bt = bcm.t()
+    return torch._int_mm(ap, bt)[:t, :m].to(torch.int64)
+
+
+def _digits_needed(value_bits: int) -> int:
+    """Fewest balanced base-256 digits that represent every ``|v| <= 2^(value_bits-1) - 1`` exactly."""
+    vmax = (1 << (value_bits - 1)) - 1
+    n = 1
+    while 127 * ((256**n - 1) // 255) < vmax:
+        n += 1
+    return n
+
+
+def exact_int_matmul(xq: torch.Tensor, w8t: torch.Tensor, value_bits: int) -> torch.Tensor:
+    """Exact ``xq @ w8t`` for int64 ``xq (T, n)`` with ``|xq| < 2^(value_bits-1)`` and int8 ``w8t (n, m)``.
+
+    Uses int8 GEMMs (``torch._int_mm``, int32 accumulation) on balanced base-256 digits of ``xq``,
+    so the result is an exact int64 regardless of BLAS summation order. The digit GEMM and the CPU
+    exactness probe are the shared ones in :mod:`pgw.core.ringmm` (:func:`int8_digit_gemm`,
+    :func:`cpu_int8_available`). Falls back to float64 GEMMs (exact while partial sums stay below
+    2^53) when CPU int8 GEMMs are unavailable or inexact.
+    """
+    t, n = xq.shape
+    m = w8t.shape[1]
+    if t == 0:
+        return torch.zeros((0, m), dtype=torch.int64, device=xq.device)
+    dev = xq.device
+    use_int = (dev.type == "cpu" and cpu_int8_fast()) or dev.type == "cuda"
+    if not use_int:
+        bound = (1 << (value_bits - 1)) * 128 * n
+        if bound >= 1 << 53:  # pragma: no cover - only for exotic rings
+            raise ConfigError("float64 exact fallback cannot represent this product; need int8 GEMMs")
+        return torch.round(xq.to(torch.float64) @ w8t.to(torch.float64)).to(torch.int64)
+    ndig = _digits_needed(value_bits)
+    digits = balanced_digits(xq, 8 * ndig, 8) if ndig > 1 else [xq]
+    pad_rows = dev.type == "cuda"
+    if not pad_rows and ndig > 1:
+        # CPU: one GEMM over the digits stacked as rows. Decode GEMVs are memory-bound, so this reads
+        # the weight once instead of once per digit (~1.9x at 1 row; same integers, so the same bits).
+        y = int8_digit_gemm(torch.cat(digits, 0).to(torch.int8), w8t.t())
+        acc = y[:t].clone()
+        for i in range(1, ndig):
+            acc += y[i * t:(i + 1) * t] << (8 * i)
+        return acc
+    acc = torch.zeros((t, m), dtype=torch.int64, device=dev)
+    for i, d in enumerate(digits):
+        d8 = d.to(torch.int8)
+        if pad_rows:  # pragma: no cover - GPU only
+            y = torch.zeros((t, m), dtype=torch.int64, device=dev)
+            for c0 in range(0, n, INT_MM_MAX_INNER):
+                c1 = min(n, c0 + INT_MM_MAX_INNER)
+                y += _cuda_int_mm_padded(d8[:, c0:c1].contiguous(), w8t[c0:c1])
+        else:
+            y = int8_digit_gemm(d8, w8t.t())
+        acc += y << (8 * i)
+    return acc
