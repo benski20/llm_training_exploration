@@ -374,3 +374,208 @@ estimated for 3B tokens of full distillation.
   phase after the last conversion might do better; there was no sign that it beats a one-step conversion.
 * LoRA rank was not swept (64 only); rank matters more for full conversion, where full weights were slightly ahead.
 <!-- angle 3 section ends -->
+
+<!-- angle 2 section begins -->
+## Angle 2: closed-form surrogates (no training): the stale-attention hybrid
+
+Date: 2026-11-28. Make a sequential layer a one-trip layer by giving its MLP, instead of the attention output `a`
+(which needs the client's softmax, hence the second trip), a **surrogate the provider computes linearly inside the
+same trip** from values it already holds masked or that the client uploads masked, fitted **in closed form** (ridge
+regressions on calibration activations, minutes, no backprop). Everything the provider evaluates stays linear in
+masked inputs: the converted model is a new pinned model computed exactly (masked == plain bit for bit, every returned
+value range- and Freivalds-checked); only its quality differs from the checkpoint. Tags: **measured** (Kaggle T4 or this
+box), **derived**.
+
+Code: `benchmarks/parallel_surrogate.py` (fits + evaluation with `depth_prune_heal.py`'s data selection, seeds and
+metric functions), `benchmarks/kaggle/build_surrogate.py`, `benchmarks/hybrid_quality.py` (engine vs float),
+`research/reviews/parallel_surrogate_numbers.py` (wire and provider costs). Engine: `pgw.engine.fused_parallel`
+(`HybridWeights`, `HybridFusedSchedule`, `hybrid_float_reference`), tables `pgw.modelpack.parallel_surrogate`.
+Results: `benchmarks/results/parallel_surrogate/` (Kaggle kernels `bensliv/pgw-surrogate-r1`, `-r2`, `-r3a`, `-r3b`).
+
+### Summary
+
+1. **The stale-attention surrogate with a refit down beats training-free plain conversion at every share, and holds
+   up where plain conversion collapses.** The converted layer's MLP reads `n2(h_l + W_o Attn_l(n1(h_(l-1))))`: the
+   layer's *own* attention evaluated on the previous layer's input (which the client has before the trip), and its
+   `down` is refit by ridge regression to the teacher's next residual (absorbing the layer's error and the drift of the
+   converted layers before it). Measured, harness evaluation (relative to each run's own original, since angle 1's
+   runs used another perplexity document count):
+
+   | model | share converted | trips | angle 1 plain (ppl, chat top-1, KL) | **SD** stale attention + refit down | GD (linear G + refit down, zero extra cost) |
+   |---|---|---|---|---|---|
+   | Qwen2.5-0.5B | 25 % | 43 / 49 | +7.0 %, 0.866, 0.089 | **+0.8 %, 0.959, 0.008** | +4.5 %, 0.918, 0.041 |
+   | Qwen2.5-0.5B | 50 % | 37 | +39.7 %, 0.738, 0.358 | **+7.4 %, 0.882, 0.065** | +12.4 %, 0.851, 0.118 |
+   | Qwen2.5-0.5B | 75 % | 31 | +127 %, 0.591, 0.946 | **+11.9 %, 0.843, 0.120** | +24.1 %, 0.786, 0.243 |
+   | Qwen2.5-0.5B | 100 % | 25 | 1.7e6 ppl | **+22.8 %, 0.811, 0.186** | (r1: ppl 58.4, 0.502) |
+   | Qwen3-1.7B | 25 % | 50 / 57 | +3.6 %, 0.885, 0.127 | **+2.5 %, 0.971, 0.009** | |
+   | Qwen3-1.7B | 50 % | 43 | +10.0 %, 0.783, 0.395 | **+3.8 %, 0.925, 0.056** | +6.6 %, 0.877, 0.154 |
+   | Qwen3-1.7B | 100 % | 29 | ppl 1739 | **+25.1 %, 0.800, 0.470** | |
+   | Qwen2.5-1.5B | 100 % | 29 / 57 | ppl 4e5 | **+33.1 %, 0.819, 0.215** | |
+   | Qwen3-4B | 25 % | 64 / 73 | +4.7 %, 0.922, 0.069 | (TD, pass-independent) **+1.1 %, 0.972, 0.010** | |
+
+   MMLU (600 items) follows: 0.5B at 25 % 0.490 vs 0.492 original (angle 1: -0.020), at 50 % 0.448 (-0.044; angle 1
+   -0.150); Qwen3-1.7B at 50 % 0.545 vs 0.550 (angle 1 -0.050), at 25 % 0.552. **For comparison, healing by
+   distillation** (`consumer-model-depth.md`, 0.5B, all 24 layers, 7M tokens of training): ppl 20.4 / chat 0.765;
+   closed-form SD at 100 % (no training, 4 GPU-minutes of fitting): 16.7 / 0.811.
+2. **The form that wins (S) must fix the pass split; its pass-independent twin (T) costs some quality.** `S` takes
+   the current token's q, k, v from `h_(l-1)` and *earlier tokens'* k, v exact from the KV cache. A one-row decode
+   pass computes it exactly, but rows of the same pass cannot see each other's exact layer-`l` k, v before the trip.
+   The engine implements it as `stale_past="exact"`: earlier *passes* exact, earlier rows of the same pass stale; the
+   logits then depend on the pass split, so the client fixes it (prompt in one pass, one generated token per pass: the
+   chat-decode tokens, which the chat agreement column measures, are then exactly `S`; strict speculation's multi-row
+   verify passes would see the stale variant for in-pass rows). `T` (`stale_past="stale"`: a second, stale KV cache for
+   all positions) is pass-independent. Measured TD (T + refit down) vs angle 1's plain conversion at
+   the same share: **Qwen3-4B, 25 % (64 of 73 trips): ppl +1.1 %, chat top-1 0.972, KL 0.010, MMLU 0.675 vs 0.678**
+   (angle 1: +4.7 %, 0.922, 0.069, -0.005); Qwen3-1.7B 25 / 37 / 50 % (50 / 47 / 43 trips): +3.3 % / +4.1 % / +6.3 %,
+   chat 0.961 / 0.939 / 0.896, KL 0.018 / 0.037 / 0.115, MMLU 0.553 / 0.552 / 0.527 (angle 1 at 25 / 50 %: +3.6 % /
+   +10.0 %, 0.885 / 0.783, 0.127 / 0.395); Qwen2.5-0.5B 25 / 50 %: +2.7 % / +11.1 %, 0.934 / 0.853. So TD keeps most
+   of SD's chat advantage (KL 3-12x below plain conversion at equal trips) at a somewhat higher perplexity cost; at
+   37 % of the layers Qwen3-1.7B TD (47 trips) is better on every metric than plain conversion at 25 % (50 trips).
+3. **Linear-in-h surrogates are weak, the down refit is strong.** Fitting the MLP input linearly from the layer input
+   (mean, ridge `P h + c`, or the gate_up matrix itself, `G`) only reduces the full-conversion collapse (0.5B at 100 %:
+   plain 1.7e6, mean 926, ridge 672, G 584); the drift-correcting down refit takes G to 58.4 (GD), and is what makes the
+   stale forms work (S alone 37.7, SD 16.7). The attention output is not linearly predictable from the residual
+   (held-out pre-activation error 5-15 % per layer after the fit), but its *staleness* error is small.
+4. **Costs.** GD: none (the refit matrices have the shapes they replace). Stale attention (S or T), per converted layer
+   and row: up `nq + d` elements, down `nq + 2nk + d`, provider `d x nq + d x (nq + 2nk)` MACs: +12-22 % wire and
+   +12-26 % provider work *per converted layer* relative to that layer staying sequential, for one round trip less
+   (table below); the client runs a second attention per converted layer (T also keeps a second KV cache). Calibration:
+   1-12 GPU-minutes per configuration on a T4 (0.5B-1.7B).
+5. **Not deployable:** `Gprev` (the previous token's attention output of the layer as a feature) is token-serial for
+   every pass and dominated by SD (0.5B 50 %: +7.8 % vs SD +7.4 %).
+
+### Forms (per converted layer `l`; `h` its input, `a` its exact attention output)
+
+| form | MLP pre-activations | fit | pass split |
+|---|---|---|---|
+| `zero` | `W_gu n2(h)` (plain parallel, angle 1) | none | free |
+| `mean` / `ridge` | `W_gu n2(h + c)` / `W_gu n2(h + P h + c)` | `a ~ c` / `a ~ P h + c` | free |
+| `G` | `G [h / rms(h); 1]` | `W_gu n2(h + a) ~ G [h / rms(h); 1]` | free |
+| `Gprev` | `G [h; a_(t-1)] / rms(h)` | as G | token-serial |
+| `S` | `W_gu n2(h + W_o Attn(q, k, v of row t from h_(l-1); k, v of rows < t exact))` | none | fixed split (`stale_past="exact"`) |
+| `T` | `W_gu n2(h + W_o Attn_l(n1(h_(l-1))))` (all positions stale) | none | free (`stale_past="stale"`) |
+| suffix `D` | then `W_down'` | `h_teacher(l+1) - h(l) - a(l) ~ W_down' m` | |
+
+Fit details: lockstep teacher / student over the calibration tokens (a layer is fit on the student's own drifted
+inputs), 96 sequences x 1024 tokens (48 FineWeb-Edu, ODC-By 1.0; 48 packed UltraChat prompts, MIT, answered greedily by
+the model itself), 90 / 10 fit / held-out split; ridge with the unconverted matrix as prior (`lam -> inf` keeps it),
+strength chosen per layer on the held-out rows from one eigendecomposition. Layer selection: the layers with the
+smallest held-out local error of the `G` fit on teacher states (training-free; it never picks layers 0-2 early).
+Layer 0 of an `S` / `T` fit is the exact layer (no earlier input), i.e. a sequential layer with a refit down (or one
+trip with angle 1's `local_qkv0`).
+
+### Results (measured, Kaggle T4, one seed)
+
+Harness evaluation: FineWeb-Edu perplexity on 107 held-out docs, 150 UltraChat test prompts answered by the teacher
+(teacher-forced top-1 agreement and KL), MMLU / HellaSwag 600 items, 0-shot.
+
+Qwen2.5-0.5B-Instruct (24 layers):
+
+| config | converted | trips | ppl | chat top-1 | chat KL | MMLU | HellaSwag |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| original | 0 | 49 | 13.57 | 1.000 | 0.000 | 0.492 | 0.522 |
+| zero (this selection) | 6 | 43 | 15.09 | 0.838 | 0.127 | 0.455 | 0.515 |
+| GD | 6 | 43 | 14.18 | 0.918 | 0.041 | 0.488 | 0.517 |
+| **SD** | 6 | 43 | **13.68** | **0.959** | **0.008** | 0.490 | 0.513 |
+| GD | 12 | 37 | 15.26 | 0.851 | 0.118 | 0.418 | 0.477 |
+| GprevD | 12 | 37 | 14.63 | 0.883 | 0.071 | 0.458 | 0.498 |
+| **SD** | 12 | 37 | **14.58** | 0.882 | **0.065** | 0.448 | 0.502 |
+| GD | 18 | 31 | 16.84 | 0.786 | 0.243 | 0.320 | 0.413 |
+| **SD** | 18 | 31 | **15.19** | **0.843** | **0.120** | 0.377 | 0.463 |
+| S (no refit) | 24 | 25 | 37.68 | 0.596 | 0.938 | 0.215 | 0.383 |
+| GprevD | 24 | 25 | 35.39 | 0.606 | 0.941 | 0.240 | 0.343 |
+| **SD** | 24 | 25 | **16.67** | **0.811** | **0.186** | 0.328 | 0.447 |
+
+Run 1 (same model; 50 perplexity docs, original 14.34) at 100 %: zero 1.7e6, mean 926, ridge 672, G 584, GDl (local
+down target) 153, GD 58.4 (chat 0.502), Gprev 255 (chat 0.628).
+
+Qwen3-1.7B (28 layers, revision `70d244cc`):
+
+| config | converted | trips | ppl | chat top-1 | chat KL | MMLU | HellaSwag |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| original | 0 | 57 | 14.79 | 1.000 | 0.000 | 0.550 | 0.585 |
+| **SD** | 7 | 50 | **15.16** | **0.971** | **0.009** | 0.552 | 0.583 |
+| GD | 14 | 43 | 15.77 | 0.877 | 0.154 | 0.525 | 0.577 |
+| **SD** | 14 | 43 | **15.36** | **0.925** | **0.056** | 0.545 | 0.575 |
+| zero | 28 | 29 | 1508.5 | 0.224 | 4.924 | 0.227 | 0.287 |
+| **SD** | 28 | 29 | **18.50** | **0.800** | 0.470 | 0.327 | 0.485 |
+
+Qwen2.5-1.5B-Instruct (28 layers): original 9.79; SD at 100 % (29 trips instead of 57): 13.03, chat 0.819, KL 0.215,
+MMLU 0.385, HellaSwag 0.585 (the GD runs of this lane ran out of T4 memory in the 8960-wide down refit).
+
+TD (pass-independent stale attention + refit down; runs 3b / 3c, single T4 with the teacher's chat logits cached;
+same evaluation):
+
+| model | config | converted | trips | ppl (vs original) | chat top-1 | chat KL | MMLU | HellaSwag |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| Qwen2.5-0.5B | TD | 6 | 43 / 49 | 13.93 (+2.7 %) | 0.934 | 0.025 | 0.502 | 0.510 |
+| Qwen2.5-0.5B | TD | 12 | 37 | 15.08 (+11.1 %) | 0.853 | 0.109 | 0.390 | 0.487 |
+| Qwen3-1.7B | TD | 7 | 50 / 57 | 15.27 (+3.3 %) | 0.961 | 0.018 | 0.553 | 0.582 |
+| Qwen3-1.7B | TD | 10 | 47 | 15.39 (+4.1 %) | 0.939 | 0.037 | 0.552 | 0.578 |
+| Qwen3-1.7B | TD | 14 | 43 | 15.72 (+6.3 %) | 0.896 | 0.115 | 0.527 | 0.575 |
+| Qwen3-4B (rev `1cfa9a72`) | original | 0 | 73 | 12.45 | 1.000 | 0.000 | 0.678 | 0.688 |
+| Qwen3-4B | TD | 9 | 64 | 12.59 (+1.1 %) | 0.972 | 0.010 | 0.675 | 0.680 |
+
+Not measured (GPU budget, out-of-memory): Qwen3-4B at 37 / 50 % (the 9728-wide down refit's eigendecomposition ran out
+of T4 memory after the first configuration; a CPU or fp64-blocked solve fixes it), Qwen2.5-3B, SD on Qwen3-4B. Local CPU
+runs (`local_cpu_05b/`, 8K calibration tokens, wikitext perplexity) agree in direction: at 100 % TD 44.7 vs GD 293 vs
+plain 2.7e6 (original 24.3).
+
+Engine check (this box, CPU, Qwen2.5-0.5B, the engine's exact fixed-point hybrid schedule with the fitted tables, int8
+folds, K56A12C53, folded head; local fits on 8K calibration tokens; 1020 wikitext-2 test tokens;
+`benchmarks/hybrid_quality.py`, `results/parallel_surrogate/local_cpu_05b/hq_*.json`): TD at 50 %: float 27.68, engine
+**27.97**; GD at 50 %: float 26.44, engine **26.85**; unconverted engine reference 23.64 vs float 23.67; top-1 of the
+engine = float-converted model at 93-94 % of positions. The fixed point adds the usual ~1 %.
+
+### Engine (implemented, exact, default off)
+
+* `HybridWeights(pack, surrogate=ParallelSurrogate)` + `enable_fused_hybrid(model, w, ring, head_fold=True)`: per layer
+  sequential (fused2's two trips) or converted (one trip); `1 + L + sequential layers` trips per pass. **Without a
+  surrogate it computes angle 1's `fused_mixed` map bit for bit** (tested), and all-parallel equals `ParallelWeights`.
+* `G` / refit-down tables replace the folded gate_up rows and the down part of the trip's first linear: no new
+  elements anywhere. A sequential layer may carry a refit down.
+* **Stale attention as extra masked inputs in the same trip, no new trip kind:** the trip that starts layer `l - 1`
+  also returns `W_qkv^l n1_l(h_(l-1))` (extra stage-2 rows on the verified residual); the client runs layer `l`'s
+  attention on it (against the real KV cache for earlier passes with `stale_past="exact"`, or a second stale cache with
+  `"stale"`) and uploads `a~_l` masked in the trip that closes layer `l - 1`, whose first linear is extended
+  block-diagonally by `W_o^l`: `H = [h_l ; W_o^l a~_l]`, both halves verified; layer `l`'s gate_up rows read both halves
+  and the client normalizes them by `rms(h_l + W_o a~_l)`. The extra residual half is zero but uploaded masked: the
+  fused2 reparametrization `r_R = v - W1 r_x` needs it to keep the mask corrections single-stage (no product chain).
+* Tables: `surrogate.json` (format, base pack fingerprint, converted and stale layers, `stale_past`, per-tensor SHA-256,
+  manifest fingerprint) + `surrogate.safetensors`, verified at load, fail closed; the weight set's fingerprint includes
+  it; lane item table **v5** (`plan_items`, from `trip_plan()`; v4 stays angle 1's mixed map).
+* Privacy: per trip the provider sees fused2's view with wider rows, `(R + v - hmul W1 r_x, x + r_x)` with
+  `x = [a | m | a~]`: uniform for any data, each mask row once (tested: no payload row repeats, in-process and over a real
+  `LaneManager`). Integrity: every returned value (`H` with its `W_o a~` half, every `Z` row block incl. the stale
+  q/k/v rows, the head) passes range + Freivalds over `F_(2^61-1)` before use (tested: 2 checks per pair trip, 1 per
+  single; tampering `H`, `Z` or a consistent `H`/`Z` on sequential, parallel and stale-extended trips raises).
+* Tests: `tests/engine/test_fused_hybrid.py` (104) and `test_fused_hybrid_lane.py` (8). `T` pass independence and `S`'s
+  pass-split dependence are tested; bytes up / down per pass match `extra_elements()` exactly.
+
+### Bandwidth and provider cost per row (derived, `parallel_surrogate_numbers.py`; K56, 7 bytes per element)
+
+| model | sequential layer up / down (KiB) | converted G/GD | converted S/T | S/T provider weights vs sequential |
+|---|---|---|---|---|
+| Qwen2.5-0.5B | 51.6 / 86.6 | 45.5 / 80.5 | 57.8 / 94.5 (1.12x / 1.09x) | 1.12x |
+| Qwen2.5-1.5B | 92.8 / 157.5 | 82.2 / 147.0 | 103.2 / 171.5 | 1.12x |
+| Qwen2.5-3B | 117.2 / 196.0 | 103.2 / 182.0 | 131.2 / 213.5 | 1.12x |
+| Qwen3-1.7B | 84.0 / 140.0 | 70.0 / 126.0 | 98.0 / 168.0 (1.17x / 1.20x) | 1.25x |
+| Qwen3-4B | 129.5 / 210.0 | 112.0 / 192.5 | 157.5 / 252.0 (1.22x / 1.20x) | 1.26x |
+
+So converting half the layers of Qwen3-4B with the stale form saves 18 of 73 trips (25 %) for about +10 % wire per token
+row; the GD form saves the same trips and *reduces* the wire by ~6 %.
+
+### Recommendation
+
+* **Use the stale-attention hybrid (SD) for conversion without training**: at 25 % of the layers it is within 1-3 %
+  perplexity of the original with chat agreement 0.96-0.97 (angle 1's plain conversion: 0.87-0.89); at 50 % it is where
+  plain conversion is at 25 % or better. For chat decode use `stale_past="exact"` with the canonical pass split; where
+  multi-row passes must be exact independently of the split, use T (Qwen3-4B at 25 %: +1.1 % perplexity, chat agreement 0.97).
+* GD is the zero-cost fallback (no extra wire or provider work), better than plain conversion at every share.
+* SD at 100 % (L + 1 trips, every layer one trip) is usable at 0.5B-1.7B for chat agreement (~0.8) but loses MMLU
+  (0.33 vs 0.49-0.55): it is the natural initialization for any later healing, not a release candidate by itself.
+
+GPU used by this section: Kaggle kernels `pgw-surrogate-r1` (T4 x 2, 36 min), `-r2` (T4 x 2, 97 min), `-r3a` (T4,
+5 min, out of memory in generation), `-r3b` (T4, 49 min), `-r3c` (T4, 56 min): **about 6.3 T4-hours** (the budget was 6;
+`-r2` ran longer than planned after five hours in the T4 x 2 queue).
+<!-- angle 2 section ends -->
