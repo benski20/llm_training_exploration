@@ -104,19 +104,33 @@ def vclient(vprovider: Provider, variant: tuple[Path, Any], tmp_path_factory: py
 
 def variant_reference(pack_dir: Path, vdir: Path, body: dict[str, Any]) -> dict[str, Any]:
     """The gateway's plaintext reference of the variant (``mode = "plain"``, the hybrid schedule)."""
-    import tests.sdk.test_fused_schedule as tfs
-    from pgw.gateway import GatewayModelConfig
+    import asyncio
 
-    real = GatewayModelConfig
+    import httpx
 
-    def cfg(**kw: Any) -> Any:
-        return real(**kw, fused2_variant_path=vdir)
+    from pgw.gateway import ApiKeyStore, GatewayModelConfig, GatewaySettings, create_app
 
-    tfs.GatewayModelConfig = cfg  # type: ignore[attr-defined]
-    try:
-        return tfs.fused_reference(pack_dir, body)
-    finally:
-        del tfs.GatewayModelConfig  # type: ignore[attr-defined]
+    keys = ApiKeyStore(None)
+    key = keys.create("ref")[1]
+    model = GatewayModelConfig(name=VARIANT, pack_path=pack_dir, mode="plain", schedule="fused2", ring="K56A12C53",
+                               head_mode="provider_int8", fused2_local_qkv0=True, float_ops="native",
+                               fused2_variant_path=vdir)
+    settings = GatewaySettings(models=[model], admin_token="ref-admin-token-0123456789", allow_dev_modes=True,
+                               default_max_tokens=8)
+    app = create_app(settings, key_store=keys)
+    req = {k: v for k, v in body.items() if k != "extra_body"}
+    req.update(body.get("extra_body") or {})
+
+    async def run() -> dict[str, Any]:
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://ref.test",
+                                         timeout=300) as c:
+                r = await c.post("/v1/chat/completions", json={"model": VARIANT, "messages": PROMPT, **req},
+                                 headers={"Authorization": f"Bearer {key}"})
+                assert r.status_code == 200, r.text
+                return dict(r.json())
+
+    return asyncio.run(run())
 
 
 def test_provider_advertises_the_variant(vclient: Any, vprovider: Provider, variant: tuple[Path, Any]) -> None:
@@ -146,7 +160,8 @@ def test_variant_answers_are_exact_and_differ_from_the_base(vclient: Any, vprovi
     st = vclient.status()["models"][VARIANT]
     assert st["schedule"] == "fused" and st["schedule_decision"]["requested"] == "fused"
     f2 = st["fused2"]
-    assert f2["variant"]["fingerprint"] == v.fingerprint and f2["base_fingerprint"] == v.base_fingerprint
+    assert f2["variant"] == VARIANT and f2["variant_fingerprint"] == v.fingerprint
+    assert f2["base_fingerprint"] == v.base_fingerprint
     assert st["integrity_failures"] == 0
 
 

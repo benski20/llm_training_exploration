@@ -204,3 +204,53 @@ def test_weight_free_gateway_native_one_slot_per_token(pack4: InMemoryPack, hw: 
         prov.close()
     finally:
         lane.close()
+
+
+QWEN05 = Path(__import__("os").environ.get("PGW_TEST_QWEN05_PACK",
+                                           "/root/.pgw-client-demo/packs/qwen2.5-0.5b-instruct"))
+
+
+@pytest.mark.skipif(not (QWEN05 / "manifest.json").is_file(), reason="no local Qwen2.5-0.5B pack")
+def test_qwen05_variant_native_equals_plain(sock_dir: Path, tmp_path: Path) -> None:  # noqa: F811
+    """The real Qwen2.5-0.5B pack as a variant (a quarter of its layers converted, stale attention + refit down, the
+    shape of the shipped form): the native driver over a real lane == the plaintext reference bit for bit, through
+    a variant directory (write, verify, derive), ``L + S`` trips per decode pass, no payload row twice."""
+    from pgw.core.types import LinearKind
+    from pgw.engine.fused_parallel import _float_linear
+    from pgw.modelpack import ModelPack
+    from pgw.modelpack.parallel_surrogate import LayerSurrogate, ParallelSurrogate
+    from pgw.modelpack.variant import hybrid_weights, load_variant, write_variant
+
+    pack = ModelPack.open(QWEN05, verify="fingerprint")
+    L = int(pack.arch.num_layers)
+    conv = [i for i in range(2, L - 1, 4)]  # 6 of 24 layers, never 0, 1 or the last
+    g = torch.Generator().manual_seed(1)
+    layers = {}
+    for i in conv:
+        wd, _ = _float_linear(pack, i, LinearKind.DOWN)
+        layers[i] = LayerSurrogate(None, None, (wd + 0.02 * torch.randn(wd.shape, generator=g, dtype=torch.float64)
+                                                * wd.abs().mean()).float(), stale=True)
+    v = write_variant(tmp_path / "v", ParallelSurrogate(L, conv, layers, form="TD",
+                                                        base_fingerprint=str(pack.fingerprint)),
+                      name="qwen2.5-0.5b-instruct-test", base_model="qwen2.5-0.5b-instruct")
+    _v, s = load_variant(tmp_path / "v", base_fingerprint=str(pack.fingerprint), expected_fingerprint=v.fingerprint)
+    w = hybrid_weights(pack, s, head=True)
+    entry = Fused2LaneEntry.from_weights(w, RING, device="cpu", max_rows=8)
+    trips = w.trips_per_pass(local_qkv0=True)
+    assert trips == L + (L - len(conv)) == v.trips
+    ref = _gen(_model(pack, Fused2PlainBackend(RING), w, native=False, local0=True), steps=3, prompt_len=4)
+    lane = _Lane(entry, sock_dir, shm=False)
+    try:
+        prov = _provider(lane, w)
+        be = Fused2MaskedBackend(RING, prov, Fused2MaskSource(w, RING))
+        model = _model(pack, be, w, native=True, local0=True)
+        got = _gen(model, steps=3, prompt_len=4)
+        assert model.schedule.native_decode.totals[0] == 4 and prov.calls == 4 * trips
+        rows = [b[i:i + 7 * 16] for _, _, b in lane.bodies for i in range(0, len(b), 7 * 64)]
+        assert len(rows) == len(set(rows))
+        prov.close()
+    finally:
+        lane.close()
+        pack.close()
+    for a, b in zip(ref, got, strict=True):
+        assert torch.equal(a, b)

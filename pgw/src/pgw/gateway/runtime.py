@@ -1062,8 +1062,8 @@ class ModelRuntime:
                                         else f"derived from the pack (migration {c.fused2_migrate_bits} bits)"),
                             "migrated": bool(getattr(w, "migrated", False))}
         if variant is not None:
-            self.fused2_info["variant"] = {"name": variant.name, "fingerprint": variant.fingerprint,
-                                           "converted_layers": len(variant.parallel), "label": variant.label}
+            self.fused2_info.update({"variant": variant.name, "variant_fingerprint": variant.fingerprint,
+                                     "variant_converted_layers": len(variant.parallel), "variant_label": variant.label})
 
     def mask_linears_needed(self) -> list[str]:
         """Linears this model's reservations must cover: every linear it may send to the service. A kind
