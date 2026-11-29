@@ -96,6 +96,14 @@ packs, PKI and keys across pods, use a network volume: `--network-volume pgw-pro
   per run with `--service-env PGW_SERVICE_LANE_READ_SPIN_US=2000` etc.;
 * client provisioning on (`PGW_SERVICE_PROVISION=true`): the SDK downloads the weight-free gateway pack and the
   fingerprint-checked int8 weights for its mask factory from `/pgw/v1/provision/...` (public artifacts);
+* model variants (`pod_boot.VARIANTS`, e.g. `qwen2.5-7b-instruct-fast`, the default 7B of the client library):
+  naming one in `PGW_RUNPOD_MODELS` packs its base too; its tables are rebuilt in `variants/<name>/` from the
+  committed manifests (`deploy/variants/<name>/`) and the compact float16 tables `<name>.f16.safetensors`
+  (`PGW_RUNPOD_VARIANT_TABLES`, or the job's pinned large file: `jobs.py` uploads `~/pgw-variants/<name>.f16.safetensors`
+  or `$PGW_VARIANT_TABLES_DIR/...` with `PUT /large/<name>` before the bundle, its SHA-256 pinned in the pod's
+  environment), verified in full against the manifests, then served with `PGW_SERVICE_VARIANTS` and the fused2
+  head-fold lane entries and maskgen. Make the compact file once with
+  `python -m pgw.modelpack.variant compact <variant dir> ~/pgw-variants/<name>.f16.safetensors`;
 * the developer console (`/platform`: keys, usage, the content-free request log) is off by default; turn it on with
   `--service-env PGW_PLATFORM_ENABLED=1` and sign in with an organisation admin token
   (`pgw service admin-token create --org ORG` on the pod).

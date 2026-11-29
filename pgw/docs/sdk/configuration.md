@@ -76,7 +76,7 @@ users and several worker processes, see [Scaling](scaling.md).
 
 | parameter | supported values | notes |
 |---|---|---|
-| `model` | `qwen2.5-0.5b-instruct`, `qwen2.5-1.5b-instruct`, `qwen2.5-3b-instruct`, `qwen2.5-7b-instruct` | see [Supported models](models.md) |
+| `model` | `qwen2.5-0.5b-instruct`, `qwen2.5-1.5b-instruct`, `qwen2.5-3b-instruct`, `qwen2.5-7b-instruct-fast` (the default 7B: faster, slightly different answers), `qwen2.5-7b-instruct` (the exact original) | see [Supported models](models.md) |
 | `messages` | roles `system`, `developer`, `user`, `assistant`; text content (a string or a list of text parts) | images and other part types are rejected |
 | `max_tokens` / `max_completion_tokens` | 1 to 8192 | clamped to the context left after the prompt |
 | `temperature` | 0 to 2 (default 1.0) | 0 is greedy decoding and is reproducible |

@@ -30,15 +30,17 @@ MODEL_INFO: dict[str, dict[str, Any]] = {
     "qwen2.5-3b-instruct": {"label": "Qwen2.5 3B", "params": "3B", "trips_per_token": 145, "download_gb": 6,
                             "disk_gb": 17, "stream_disk_gb": 14, "memory_gb": 16, "cpus": 8,
                             "note": "Better answers; Qwen research licence"},
-    "qwen2.5-7b-instruct": {"label": "Qwen2.5 7B", "params": "7B", "trips_per_token": 113, "download_gb": 11,
-                            "disk_gb": 26, "stream_disk_gb": 20, "memory_gb": 32, "cpus": 16,
-                            "note": "Best answers; needs a strong machine"},
+    "qwen2.5-7b-instruct": {"label": "Qwen2.5 7B (exact)", "params": "7B", "trips_per_token": 113,
+                            "download_gb": 11, "disk_gb": 26, "stream_disk_gb": 20, "memory_gb": 32, "cpus": 16,
+                            "note": "Best answers, the exact original 7B; needs a strong machine"},
     # a model variant (pgw.sdk.options.MODEL_VARIANTS): listed only when this release pins it and the provider
-    # serves it; the same machine figures as its base, fewer round trips per token
+    # serves it; the same machine figures as its base, fewer round trips per token. The default 7B by product
+    # decision, below the usual quality bar (docs/sdk/models.md: chat top-1 0.931, MMLU -2.2 points, ppl +3.3 %)
     "qwen2.5-7b-instruct-fast": {"label": "Qwen2.5 7B fast", "params": "7B", "trips_per_token": 49, "download_gb": 13,
                                  "disk_gb": 28, "stream_disk_gb": 28, "memory_gb": 32, "cpus": 16,
                                  "variant_of": "qwen2.5-7b-instruct",
-                                 "note": "Faster, slightly different answers than Qwen2.5 7B"},
+                                 "note": "Faster, slightly different answers than Qwen2.5 7B (93 % of tokens agree, "
+                                         "MMLU -2.2 points)"},
 }
 
 

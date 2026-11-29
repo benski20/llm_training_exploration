@@ -404,8 +404,11 @@ def test_sdk_steps_are_checked_before_any_pod() -> None:
 def test_session_disks_fit_the_shardwise_pack() -> None:
     """Volumes sized for the shard-wise packer (the pack plus ~2 shards of scratch, not the whole checkpoint) and the
     client cache plus its mask stock (docs/sdk/scaling.md)."""
-    pack_gb = {"qwen2.5-0.5b-instruct": 1.2, "qwen2.5-7b-instruct": 9, "qwen2.5-32b-instruct": 34}
-    cache_gb = {"qwen2.5-0.5b-instruct": 2.2, "qwen2.5-7b-instruct": 13.3, "qwen2.5-32b-instruct": 44.8}
+    # the 7B variant: the 7B pack plus its tables (1.9 GB float32 + 1 GB compact upload; client: + 1.9 GB tables)
+    pack_gb = {"qwen2.5-0.5b-instruct": 1.2, "qwen2.5-7b-instruct": 9, "qwen2.5-7b-instruct-fast": 12,
+               "qwen2.5-32b-instruct": 34}
+    cache_gb = {"qwen2.5-0.5b-instruct": 2.2, "qwen2.5-7b-instruct": 13.3, "qwen2.5-7b-instruct-fast": 15.2,
+                "qwen2.5-32b-instruct": 44.8}
     for cfg in jobs.SESSIONS.values():
         for s in cfg["steps"]:
             if s["kind"] == "sdk":
@@ -599,3 +602,89 @@ def test_peer_requests_send_their_own_user_agent(monkeypatch: pytest.MonkeyPatch
     for h in seen:
         assert h["x-pgw-pair-token"] == "t0k"
         assert h["user-agent"] and not h["user-agent"].startswith("Python-urllib")
+
+
+# ------------------------------------------------------------------------------------------ the 7B variant
+def test_l40s_session_measures_the_default_7b_variant() -> None:
+    """The l40s session's sdk step runs the default 7B (the variant), its pin and the provider's variant table agree,
+    and the session needs the variant's tables as a pinned large file."""
+    from pgw.sdk.provisioning import PINNED_MODELS
+
+    (step,) = jobs.SESSIONS["l40s"]["steps"]
+    assert step["kind"] == "sdk" and step["model"] == "qwen2.5-7b-instruct-fast" and step["spec"] == "off"
+    pin = PINNED_MODELS[step["model"]]
+    assert jobs.pod_boot.VARIANTS[step["model"]] == pin.variant_of == "qwen2.5-7b-instruct"
+    notes = jobs.check_sdk_steps([step])
+    assert any("variant of qwen2.5-7b-instruct" in n for n in notes)
+    assert not any("preview" in n for n in notes)  # supported, not a preview
+    with pytest.raises(SystemExit, match="does not serve this variant"):
+        orig = jobs.pod_boot.VARIANTS.pop(step["model"])
+        try:
+            jobs.check_sdk_steps([step])
+        finally:
+            jobs.pod_boot.VARIANTS[step["model"]] = orig
+
+
+def test_l40s_launch_uploads_the_pinned_variant_tables_first(state: Path, tmp_path: Path,
+                                                            monkeypatch: pytest.MonkeyPatch) -> None:
+    api = FakeAPI()
+    tables = tmp_path / "tables"
+    monkeypatch.setenv("PGW_VARIANT_TABLES_DIR", str(tables))
+    with pytest.raises(SystemExit, match="no variant tables"):
+        jobs.main(["launch", "l40s", "--dc", "EU-RO-1", "--max-usd", "20", "--price-per-hour", "0.9"],
+                  api_factory=lambda: api)
+    assert not [c for c in api.calls if c[0] == "create_pod"]
+    tables.mkdir()
+    blob = os.urandom(4096)
+    (tables / "qwen2.5-7b-instruct-fast.f16.safetensors").write_bytes(blob)
+    sent: list[tuple[str, str]] = []
+
+    def control(pod_id: str, token: str, path: str, *, method: str = "GET", body: bytes | None = None,
+                timeout: float = 90.0) -> tuple[int, bytes]:
+        if path == "/status":
+            return 200, json.dumps({"state": "waiting-bundle"}).encode()
+        sent.append((pod_id, path))
+        if path.startswith("/large/"):
+            assert body == blob
+        return 200, b'{"accepted": 1}'
+
+    monkeypatch.setattr(jobs, "control", control)
+    assert jobs.main(["launch", "l40s", "--dc", "EU-RO-1", "--max-usd", "20", "--price-per-hour", "0.9"],
+                     api_factory=lambda: api) == 0
+    specs = [c[1] for c in api.calls if c[0] == "create_pod"]
+    gpu_env = specs[0]["env"]
+    assert json.loads(gpu_env["PGW_JOB_LARGE_FILES"]) == {
+        "qwen2.5-7b-instruct-fast.f16.safetensors": hashlib.sha256(blob).hexdigest()}
+    assert all("PGW_JOB_LARGE_FILES" not in s["env"] for s in specs[1:])  # the client pods need none
+    gpu = [p for p, _ in sent if p == "pod0"]
+    assert sent[: len(gpu)][0] == ("pod0", "/large/qwen2.5-7b-instruct-fast.f16.safetensors")
+    assert ("pod0", "/bundle") in sent and sent.index(("pod0", "/large/qwen2.5-7b-instruct-fast.f16.safetensors")) \
+        < sent.index(("pod0", "/bundle"))
+    assert jobs.main(["stop", "--all", "--terminate"], api_factory=lambda: api) == 0
+
+
+def test_pod_job_takes_pinned_large_files_before_the_bundle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _no_proxy(monkeypatch)
+    data, sha = _bundle(tmp_path)
+    tok = "job-token-2"
+    blob = os.urandom(3 << 20)
+    env = {"PGW_JOB_TOKEN_SHA256": hashlib.sha256(tok.encode()).hexdigest(), "PGW_JOB_BUNDLE_SHA256": sha,
+           "PGW_JOB_ROLE": "gpu", "PGW_JOB_PLAN": "[]", "PGW_JOB_STOP_AT": str(int(time.time() + 600)),
+           "PGW_JOB_LARGE_FILES": json.dumps({"t.f16.safetensors": hashlib.sha256(blob).hexdigest()})}
+    p, port = _start_pod(tmp_path / "pod", env)
+    h = {"X-PGW-Job-Token": tok}
+    try:
+        code, body = _req(port, "/bundle", method="PUT", body=data, headers=h)
+        assert code in (409, -1)  # refused (the server may close before reading the body)
+        assert json.loads(_req(port, "/status", headers=h)[1])["state"] == "waiting-bundle"  # the job never started
+        assert _req(port, "/large/t.f16.safetensors", method="PUT", body=b"x", headers={})[0] == 403
+        assert _req(port, "/large/other.bin", method="PUT", body=b"x", headers=h)[0] == 404  # not declared
+        assert _req(port, "/large/t.f16.safetensors", method="PUT", body=blob[:-1] + b"\0", headers=h)[0] == 400
+        assert not (tmp_path / "pod" / "large" / "t.f16.safetensors").exists()
+        assert _req(port, "/large/t.f16.safetensors", method="PUT", body=blob, headers=h)[0] == 200
+        assert (tmp_path / "pod" / "large" / "t.f16.safetensors").read_bytes() == blob
+        assert _req(port, "/bundle", method="PUT", body=data, headers=h)[0] == 200
+        assert _req(port, "/large/t.f16.safetensors", method="PUT", body=blob, headers=h)[0] == 409  # job running
+    finally:
+        p.kill()
+        p.wait()

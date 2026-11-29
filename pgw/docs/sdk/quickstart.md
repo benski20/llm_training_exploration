@@ -75,7 +75,7 @@ from pgw import OpenAI
 
 client = OpenAI()  # reads PGW_API_KEY
 resp = client.chat.completions.create(
-    model="qwen2.5-7b-instruct",
+    model="qwen2.5-7b-instruct-fast",  # the default 7B (faster, slightly different answers); "qwen2.5-7b-instruct" = the exact original
     messages=[{"role": "user", "content": "Say hello in one short sentence."}],
     max_tokens=64,
 )
@@ -109,7 +109,7 @@ For the pilot, that is a CPU machine in the data center we name with your key.
 
 ```python
 stream = client.chat.completions.create(
-    model="qwen2.5-7b-instruct",
+    model="qwen2.5-7b-instruct-fast",  # the default 7B (faster, slightly different answers); "qwen2.5-7b-instruct" = the exact original
     messages=[{"role": "user", "content": "Write a haiku about privacy."}],
     stream=True,
 )

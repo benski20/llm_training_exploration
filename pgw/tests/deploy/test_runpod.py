@@ -397,6 +397,35 @@ def test_public_endpoint_and_models() -> None:
         pod_boot.parse_models("gpt-5")
 
 
+def test_variant_boot_serves_the_variant_from_its_base_pack(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A variant named in PGW_RUNPOD_MODELS brings its base pack; its tables (the job's pinned large file) are rebuilt
+    from the committed manifests and verified by ``pgw.modelpack.variant expand``; the service gets the variant dir
+    and the fused2 lane / maskgen settings (operator overrides win), and the variant table equals the SDK's."""
+    from pgw.sdk.options import MODEL_VARIANTS
+
+    assert pod_boot.VARIANTS == MODEL_VARIANTS
+    v = "qwen2.5-7b-instruct-fast"
+    assert pod_boot.parse_models(v) == [v]
+    assert pod_boot.split_models([v]) == (["qwen2.5-7b-instruct"], [v])
+    assert pod_boot.split_models(["qwen2.5-7b-instruct", v]) == (["qwen2.5-7b-instruct"], [v])
+    assert (pod_boot.PGW_ROOT / "deploy" / "variants" / v / "variant.json").is_file()
+    with pytest.raises(pod_boot.BootError, match="no tables"):
+        pod_boot.variant_tables(v, {"PGW_RUNPOD_VARIANT_TABLES": str(tmp_path)})
+    (tmp_path / f"{v}.f16.safetensors").write_bytes(b"x")
+    t = pod_boot.variant_tables(v, {"PGW_RUNPOD_VARIANT_TABLES": str(tmp_path)})
+    runs: list[list[str]] = []
+    monkeypatch.setattr(pod_boot.subprocess, "run", lambda cmd, **kw: runs.append(cmd))
+    d = pod_boot.ensure_variant(v, tmp_path / "data", t)
+    assert d == tmp_path / "data" / "variants" / v
+    (cmd,) = runs
+    assert cmd[1:4] == ["-m", "pgw.modelpack.variant", "expand"] and cmd[-2:] == [str(t), str(d)]
+    env = pod_boot.variant_service_env([d], {})
+    assert env == {"PGW_SERVICE_FUSED2_FROM_PACK": "8", "PGW_SERVICE_FUSED2_HEAD": "on",
+                   "PGW_SERVICE_FUSED2_MASKGEN": "1", "PGW_SERVICE_VARIANTS": str(d)}
+    assert pod_boot.variant_service_env([d], {"PGW_SERVICE_FUSED2_HEAD": "also"}).get("PGW_SERVICE_FUSED2_HEAD") is None
+    assert pod_boot.variant_service_env([], {}) == {}
+
+
 def test_stop_timer_drains_then_stops_the_pod() -> None:
     now = [0.0]
     order: list[str] = []

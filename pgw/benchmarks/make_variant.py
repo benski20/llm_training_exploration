@@ -32,6 +32,7 @@ def main() -> None:
     ap.add_argument("--layers", type=int, default=None, help="layer count (default: from --results)")
     ap.add_argument("--results", default=None, help="results.json of the fit (quality numbers, layer count)")
     ap.add_argument("--config", default=None, help="the config in --results (e.g. TD@25)")
+    ap.add_argument("--label", default=None, help="the model-list label (default: the variant default)")
     a = ap.parse_args()
     d = torch.load(a.pt, map_location="cpu", weights_only=False)
     form = str(d["form"])
@@ -62,7 +63,7 @@ def main() -> None:
                                         None if t.get("down") is None else t["down"].float(), stale)
     s = ParallelSurrogate(int(L), [int(i) for i in d["converted"]], layers, form=form,
                           base_fingerprint=a.base_fingerprint, calibration=calib, stale_past="stale")
-    v = write_variant(a.out, s, name=a.name, base_model=a.base_model, quality=quality)
+    v = write_variant(a.out, s, name=a.name, base_model=a.base_model, quality=quality, label=a.label)
     print(json.dumps(v.public(), indent=1))
 
 

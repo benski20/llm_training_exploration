@@ -45,6 +45,9 @@ from typing import ClassVar
 PORT = 8888
 MAX_BUNDLE = 96 << 20
 MAX_PEER = 1 << 20
+#: Large job inputs too big for the bundle (a model variant's compact tables, ~1 GB): ``PUT /large/<name>`` before
+#: the bundle, streamed to disk, accepted only with the SHA-256 that ``PGW_JOB_LARGE_FILES`` ({name: sha256}) pins.
+MAX_LARGE = 4 << 30
 NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
 STATE: dict = {"state": "waiting-bundle", "since": time.time(), "rc": None}
 LOCK = threading.Lock()
@@ -96,12 +99,24 @@ def ttl(root: str, stop_at: float | None, pod_id: str | None, key: str | None) -
     log(root, "WARNING: could not stop the pod through the API; the session's watchdog must stop it")
 
 
+def large_files(env: dict[str, str]) -> dict[str, str]:
+    """``PGW_JOB_LARGE_FILES``: the pinned large inputs ``{name: sha256 hex}`` (empty without it)."""
+    raw = env.get("PGW_JOB_LARGE_FILES") or ""
+    try:
+        d = json.loads(raw) if raw.strip() else {}
+    except ValueError:
+        return {}
+    return {str(k): str(v).strip().lower() for k, v in d.items()} if isinstance(d, dict) else {}
+
+
 def run_job(root: str, env: dict[str, str]) -> None:
     src = os.path.join(root, "src")
     res = os.path.join(root, "results")
     os.makedirs(res, exist_ok=True)
     jenv = {k: v for k, v in env.items() if k not in ("RUNPOD_API_KEY", "PGW_JOB_BOOT")}  # least privilege
     jenv.update(PGW_JOB_ROOT=root, PGW_JOB_RESULTS=res, PYTHONUNBUFFERED="1")
+    if large_files(env):  # the provider's variant tables (pod_boot.variant_tables)
+        jenv["PGW_RUNPOD_VARIANT_TABLES"] = os.path.join(root, "large")
     role = env.get("PGW_JOB_ROLE", "cpu")
     cmd = ["bash", "-c", f"bash deploy/runpod/job_setup.sh {role} && exec /opt/pgw/bin/python deploy/runpod/jobs.py "
            "pod"]
@@ -203,14 +218,53 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._send(200, buf.getvalue(), "application/gzip")
         return self._json(404, {"error": "not found"})
 
+    def _large_put(self, name: str) -> None:
+        """A pinned large input, streamed to ``<root>/large/<name>`` (SHA-256 checked before it is kept)."""
+        if not self._job_ok():
+            return self._json(403, {"error": "forbidden"})
+        want = large_files(self.env).get(name)
+        if not NAME.match(name) or want is None:
+            return self._json(404, {"error": "not a declared large file"})
+        with LOCK:
+            if STATE["state"] != "waiting-bundle":
+                return self._json(409, {"error": f"already {STATE['state']}"})
+        n = int(self.headers.get("Content-Length") or -1)
+        if n < 0 or n > MAX_LARGE:
+            return self._json(413, {"error": f"body must have a Content-Length of at most {MAX_LARGE} bytes"})
+        d = os.path.join(self.root, "large")
+        os.makedirs(d, mode=0o755, exist_ok=True)
+        tmp, dst = os.path.join(d, f".{name}.part"), os.path.join(d, name)
+        h = hashlib.sha256()
+        left = n
+        with open(tmp, "wb") as f:
+            while left > 0:
+                chunk = self.rfile.read(min(left, 8 << 20))
+                if not chunk:
+                    break
+                h.update(chunk)
+                f.write(chunk)
+                left -= len(chunk)
+        if left or not hmac.compare_digest(h.hexdigest(), want):
+            os.unlink(tmp)
+            return self._json(400, {"error": "large file incomplete or its sha256 does not match"})
+        os.replace(tmp, dst)
+        os.chmod(dst, 0o644)
+        log(self.root, f"large file {name} accepted ({n} bytes)")
+        return self._json(200, {"accepted": n})
+
     def do_PUT(self) -> None:
         path = self.path.split("?", 1)[0]
         if path.startswith("/peer/"):
             return self._peer_put(path[6:])
+        if path.startswith("/large/"):
+            return self._large_put(path[7:])
         if path != "/bundle":
             return self._json(404, {"error": "not found"})
         if not self._job_ok():
             return self._json(403, {"error": "forbidden"})
+        missing = [n for n in large_files(self.env) if not os.path.isfile(os.path.join(self.root, "large", n))]
+        if missing:
+            return self._json(409, {"error": f"large files missing (PUT /large/<name> first): {missing}"})
         with LOCK:
             if STATE["state"] != "waiting-bundle":
                 return self._json(409, {"error": f"already {STATE['state']}"})

@@ -5,10 +5,10 @@
     from pgw import OpenAI
 
     client = OpenAI()                                   # PGW_API_KEY from the environment
-    r = client.chat.completions.create(model="qwen2.5-7b-instruct",
+    r = client.chat.completions.create(model="qwen2.5-7b-instruct-fast",
                                        messages=[{"role": "user", "content": "Hello"}])
     print(r.choices[0].message.content)
-    for chunk in client.chat.completions.create(model="qwen2.5-7b-instruct", messages=[...], stream=True):
+    for chunk in client.chat.completions.create(model="qwen2.5-7b-instruct-fast", messages=[...], stream=True):
         print(chunk.choices[0].delta.content or "", end="")
 
 Construction parses the key (format errors are raised at once) and does nothing else; the first request

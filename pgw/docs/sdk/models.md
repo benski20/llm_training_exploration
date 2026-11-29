@@ -8,7 +8,12 @@ under the Apache 2.0 license (the 3B model has its own Qwen research license; ch
 | `qwen2.5-0.5b-instruct` | `Qwen/Qwen2.5-0.5B-Instruct` | 0.5 B | 24 | 97 |
 | `qwen2.5-1.5b-instruct` | `Qwen/Qwen2.5-1.5B-Instruct` | 1.5 B | 28 | 113 |
 | `qwen2.5-3b-instruct` | `Qwen/Qwen2.5-3B-Instruct` | 3 B | 36 | 145 |
-| `qwen2.5-7b-instruct` | `Qwen/Qwen2.5-7B-Instruct` | 7 B | 28 | 113 |
+| **`qwen2.5-7b-instruct-fast`** (the default 7B) | `Qwen/Qwen2.5-7B-Instruct` + fitted tables | 7 B | 28 (7 of them one trip) | 50 (fused; 49 with layer 0 local) |
+| `qwen2.5-7b-instruct` (exact original) | `Qwen/Qwen2.5-7B-Instruct` | 7 B | 28 | 113 (57 fused; 56 with layer 0 local) |
+
+The default 7B is the **variant** `qwen2.5-7b-instruct-fast`: faster, with slightly different answers than the
+original 7B (measured below; it ships below the usual quality bar by product decision). Pick
+`qwen2.5-7b-instruct` for the exact original model.
 
 Round trips per token are four per layer plus one for the masked LM head (when the service serves it, as ours
 does); strict speculation (`speculation=`) can yield several tokens per pass of these trips.
@@ -24,9 +29,23 @@ table's SHA-256), and the answer's `model` field names it. Its answers are sligh
 the base model stays available under its own name. Everything else is unchanged: masked == plaintext reference bit
 for bit, every returned value checked, one fresh mask per row, the same encrypted mask generation.
 
-| model id (`model=`) | base | converted layers | round trips per token (fused) | status |
+| model id (`model=`) | base | converted layers | round trips per pass (fused) | pinned fingerprint |
 |---|---|---|---|---|
-| `qwen2.5-7b-instruct-fast` | `qwen2.5-7b-instruct` | 7 of 28 (measured fit) | 49 instead of 56 | not shipped: below the release quality bar (chat agreement 0.93, MMLU -2.2 points) |
+| `qwen2.5-7b-instruct-fast` | `qwen2.5-7b-instruct` | 7 of 28 (17, 20, 22-26; stale attention + refit down) | 50 instead of 57 (49 instead of 56 with layer 0 local) | `cb5c301482ffbbe0c0f70974002f53379bbe656da84832eaca942996ce75ef45` |
+
+Measured quality of `qwen2.5-7b-instruct-fast` against the original 7B (the harness of
+`research/reviews/parallel-conversion.md`; Kaggle T4 x 2, one fit, 64 calibration sequences):
+
+| | original 7B | variant | change |
+|---|---|---|---|
+| chat top-1 agreement with the original (150 held-out prompts, teacher-forced) | 1.000 | 0.931 | 7 % of tokens differ |
+| MMLU (600 items, 0-shot) | 0.723 | 0.702 | -2.2 points |
+| FineWeb-Edu perplexity (107 docs) | 7.740 | 7.995 | +3.3 % |
+| round trips per pass (fused schedule) | 57 | 50 | -12 % |
+
+**This is below the release quality bar we apply to variants** (chat top-1 >= 0.95, MMLU within about 1 point,
+perplexity within about +3 %). It ships as the default 7B **by product decision**, for its speed; if you need the
+original model's answers, use `qwen2.5-7b-instruct`.
 
 * The fused schedule is selected automatically (`schedule=` is ignored for a variant); the provider must serve
   the variant (`PGW_SERVICE_VARIANTS=<variant dir>`, next to `PGW_SERVICE_FUSED2_FROM_PACK` and
@@ -62,6 +81,7 @@ below are planning estimates for a pilot, not measurements; the pilot will confi
 | `qwen2.5-1.5b-instruct` | 4-8 | 8 GB | 13 GB | about 3 GB |
 | `qwen2.5-3b-instruct` | 8 | 16 GB | 17 GB | about 6 GB |
 | `qwen2.5-7b-instruct` | 16 | 32 GB | 26 GB | about 11 GB (6.5 GB of it the int8 weights) |
+| `qwen2.5-7b-instruct-fast` | 16 | 32 GB | 28 GB | about 13 GB (the 7B's files plus 1.9 GB of tables) |
 
 The disk figures include the mask stock budget (`mask_store_gb`, 8 GB per model by default), the public int8
 weights kept for background mask generation, and the one-time mask setup (about 2.4 GB at 7B). The mask setup is
@@ -78,6 +98,7 @@ at a fixed commit), so a service serving anything else is refused before any dow
 | `qwen2.5-1.5b-instruct` | `989aa798...` | `3d198de49e61c32b43150c237c0fad0f1ec062f0a355df75d64706bbac8d70d9` |
 | `qwen2.5-3b-instruct` | `aa8e7253...` | `0ec0b8b24b2bc59632d9530e1bfd749b082c101f82c5ff819f8e8c5ff4d8d752` |
 | `qwen2.5-7b-instruct` | `a09a3545...` | `f7c6fb4f5f8fbc5e4149972c07afdc749de8e5f9adc604d30edb7eb94b834b67` |
+| `qwen2.5-7b-instruct-fast` | `a09a3545...` (+ tables) | `cb5c301482ffbbe0c0f70974002f53379bbe656da84832eaca942996ce75ef45` (variant: binds the 7B pin above) |
 
 You can re-derive any of them from the public checkpoint with `scripts/pin_model_fingerprints.py`
 (`pgw pack <repo> --revision <commit> --name <model>` with the default parameters).

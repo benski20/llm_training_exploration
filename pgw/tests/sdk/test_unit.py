@@ -321,7 +321,8 @@ def test_provider_provisioner_pins_and_defaults(monkeypatch: pytest.MonkeyPatch,
     from pgw.sdk.provisioning import PINNED_MODELS, ProviderProvisioner, default_provisioner
 
     assert set(PINNED_MODELS) == {"qwen2.5-0.5b-instruct", "qwen2.5-1.5b-instruct", "qwen2.5-3b-instruct",
-                                  "qwen2.5-7b-instruct", "qwen2.5-14b-instruct", "qwen2.5-32b-instruct",
+                                  "qwen2.5-7b-instruct", "qwen2.5-7b-instruct-fast", "qwen2.5-14b-instruct",
+                                  "qwen2.5-32b-instruct",
                                   "qwen2.5-72b-instruct"}
     calls: list[Any] = []
     monkeypatch.setattr(pc, "provision", _fake_provision(calls, tmp_path))
@@ -362,6 +363,8 @@ RELEASE_FINGERPRINTS = {
     "qwen2.5-1.5b-instruct": "3d198de49e61c32b43150c237c0fad0f1ec062f0a355df75d64706bbac8d70d9",
     "qwen2.5-3b-instruct": "0ec0b8b24b2bc59632d9530e1bfd749b082c101f82c5ff819f8e8c5ff4d8d752",
     "qwen2.5-7b-instruct": "f7c6fb4f5f8fbc5e4149972c07afdc749de8e5f9adc604d30edb7eb94b834b67",
+    # the 7B variant (deploy/variants/qwen2.5-7b-instruct-fast): binds the 7B pin and its tables' SHA-256
+    "qwen2.5-7b-instruct-fast": "cb5c301482ffbbe0c0f70974002f53379bbe656da84832eaca942996ce75ef45",
     "qwen2.5-14b-instruct": "d4afbe77ff07ee3e0b9fc2f1c2074930e2f8acfd358b73d3e4cdc5329c34c0b4",
     "qwen2.5-32b-instruct": "a4cf6ba9ac2b654fdd8a14b850a792772d7f3f918d671b0b6a124b01020dd372",
     "qwen2.5-72b-instruct": "5e8001c02d7903a66f56d01f99890d56bff3bc5373eeaa451b80ceb0b98ab02f",

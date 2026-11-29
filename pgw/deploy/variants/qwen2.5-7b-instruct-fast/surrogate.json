@@ -1,0 +1,84 @@
+{
+ "base_fingerprint": "f7c6fb4f5f8fbc5e4149972c07afdc749de8e5f9adc604d30edb7eb94b834b67",
+ "calibration": {
+  "calib_minutes": 22.52731526295344,
+  "config": "TD@25",
+  "form": "TD",
+  "model": "Qwen/Qwen2.5-7B-Instruct",
+  "revision": "a09a35458c702b33eeacc393d103063234e8bc28"
+ },
+ "fingerprint": "f6dde55ce57ff268457b09cf26ab94d19dd82faf4ca105cf57243b258e133288",
+ "form": "TD",
+ "format": "pgw-parallel-surrogate-v1",
+ "num_layers": 28,
+ "parallel": [
+  17,
+  20,
+  22,
+  23,
+  24,
+  25,
+  26
+ ],
+ "stale": [
+  17,
+  20,
+  22,
+  23,
+  24,
+  25,
+  26
+ ],
+ "stale_past": "stale",
+ "tensors": {
+  "layers.17.down": {
+   "sha256": "54249369d0bedc2338415b805446c39f1d0cf08263dd7af8f2ed613833d75d43",
+   "shape": [
+    3584,
+    18944
+   ]
+  },
+  "layers.20.down": {
+   "sha256": "3f251f8705c76b7342c62ca26a150a6c8cc2cc0cf6d30fd6c22f4d1b4975714b",
+   "shape": [
+    3584,
+    18944
+   ]
+  },
+  "layers.22.down": {
+   "sha256": "5bd4b958f2d86b9e12c3d239961cf381e53dbfb2829761d48f30cac68bb7b853",
+   "shape": [
+    3584,
+    18944
+   ]
+  },
+  "layers.23.down": {
+   "sha256": "8aa26095356cb4e7e6c3731cfceaad1cd7b040d3b78c40067364200c896a57c1",
+   "shape": [
+    3584,
+    18944
+   ]
+  },
+  "layers.24.down": {
+   "sha256": "291ae6fe693d99f7020863583379cba6f551e20f362f221d09f5eedd1a7c374d",
+   "shape": [
+    3584,
+    18944
+   ]
+  },
+  "layers.25.down": {
+   "sha256": "f5bc487e0b505e695bf3026266b3d45483673081ce9e052a279b97e43f934d18",
+   "shape": [
+    3584,
+    18944
+   ]
+  },
+  "layers.26.down": {
+   "sha256": "bf22e71a38911e8312a2c2900b8f986ceeb05e1baea419c511c18f239d936ec8",
+   "shape": [
+    3584,
+    18944
+   ]
+  }
+ }
+}

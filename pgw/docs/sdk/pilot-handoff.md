@@ -12,7 +12,7 @@ ever seeing your prompts or the answers. This page is all you need to start.
   be revoked and reissued at any time.
 * **The client library** `pgw-sdk` for Python 3.11 to 3.13. Your code keeps the OpenAI client interface:
   change `from openai import OpenAI` to `from pgw import OpenAI`.
-* **Models:** Qwen2.5-Instruct 0.5B, 1.5B, 3B and 7B (`qwen2.5-7b-instruct` and so on).
+* **Models:** Qwen2.5-Instruct 0.5B, 1.5B, 3B and 7B (`qwen2.5-7b-instruct` and so on); the default 7B is `qwen2.5-7b-instruct-fast` (faster, slightly different answers, below the usual quality bar by product decision: [Supported models](models.md)).
 * **Our GPU service** in RunPod data center **`<DATA CENTER ID>`** for the pilot period (`<START>` to `<END>`).
 * **Support:** `<SUPPORT CONTACT>`, answered within `<RESPONSE TIME>` on working days.
 
@@ -61,7 +61,7 @@ ever seeing your prompts or the answers. This page is all you need to start.
    client = OpenAI()
    t0 = time.perf_counter(); first = None; n = 0
    for chunk in client.chat.completions.create(
-           model="qwen2.5-7b-instruct", stream=True, max_tokens=200,
+           model="qwen2.5-7b-instruct-fast", stream=True, max_tokens=200,
            messages=[{"role": "user", "content": "Explain in three bullet points what you can do."}]):
        if chunk.choices and chunk.choices[0].delta.content:
            first = first or time.perf_counter(); n += 1

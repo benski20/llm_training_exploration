@@ -102,6 +102,19 @@ PINNED_MODELS: dict[str, ModelPin] = {
                                     "0ec0b8b24b2bc59632d9530e1bfd749b082c101f82c5ff819f8e8c5ff4d8d752"),
     "qwen2.5-7b-instruct": ModelPin("Qwen/Qwen2.5-7B-Instruct", "a09a35458c702b33eeacc393d103063234e8bc28",
                                     "f7c6fb4f5f8fbc5e4149972c07afdc749de8e5f9adc604d30edb7eb94b834b67"),
+    # A model variant of the 7B (pgw.modelpack.variant; deploy/variants/qwen2.5-7b-instruct-fast): 7 of its 28 layers
+    # converted to one provider trip by closed-form tables (stale attention + refit down, form TD, no training;
+    # Kaggle kernel pgw-surrogate-7b v4). The fingerprint binds the 7B pack's pin above and every table's SHA-256.
+    # Measured against the 7B (harness of research/reviews/parallel-conversion.md): chat top-1 agreement 0.931,
+    # MMLU 0.702 vs 0.723 (-2.2 points), FineWeb perplexity +3.3 %, 50 instead of 57 trips per pass (49 instead
+    # of 56 with layer 0's input local, the client's fused schedule). It is BELOW the usual release bar (chat
+    # top-1 >= 0.95, MMLU within ~1 point, perplexity within ~+3 %) and ships by product decision as the default
+    # 7B for its speed; the base 7B stays selectable by its own name (the exact original).
+    "qwen2.5-7b-instruct-fast": ModelPin(
+        "Qwen/Qwen2.5-7B-Instruct", "a09a35458c702b33eeacc393d103063234e8bc28",
+        "cb5c301482ffbbe0c0f70974002f53379bbe656da84832eaca942996ce75ef45", variant_of="qwen2.5-7b-instruct",
+        label="faster (50 instead of 57 round trips per token), slightly different answers than Qwen2.5 7B",
+        quality=(("chat_top1", 0.931), ("mmlu", 0.702), ("mmlu_base", 0.723), ("ppl_rel", 0.033))),
     "qwen2.5-14b-instruct": ModelPin("Qwen/Qwen2.5-14B-Instruct", "cf98f3b3bbb457ad9e2bb7baf9a0125b6b88caa8",
                                      "d4afbe77ff07ee3e0b9fc2f1c2074930e2f8acfd358b73d3e4cdc5329c34c0b4"),
     "qwen2.5-32b-instruct": ModelPin("Qwen/Qwen2.5-32B-Instruct", "5ede1c97bbab6ce5cda5812749b4c0bdf79b18dd",

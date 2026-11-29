@@ -56,3 +56,42 @@ def test_tampered_directory_refused(tmp_path: Path) -> None:
         load_variant(d2)
     with pytest.raises(ConfigError):
         write_variant(tmp_path / "x", _sur(), name="m", base_model="m")  # a variant never takes its base's name
+
+
+def test_compact_tables_round_trip(tmp_path: Path) -> None:
+    """The compact float16 transport form rebuilds the exact float32 tables (verified in full); tables that are not
+    exactly float16 are refused."""
+    from pgw.modelpack.variant import compact_tables, expand_variant
+
+    s = _sur()
+    for t in s.layers.values():
+        t.down = t.down.half().float()  # fitted tables are float16 values
+    v = write_variant(tmp_path / "v", s, name="m-fast", base_model="m")
+    compact_tables(tmp_path / "v", tmp_path / "t.f16.safetensors")
+    v2, _ = expand_variant(tmp_path / "v", tmp_path / "t.f16.safetensors", tmp_path / "out", base_fingerprint=BASE,
+                           expected_fingerprint=v.fingerprint)
+    assert v2 == v
+    assert (tmp_path / "out" / "surrogate.safetensors").read_bytes() == (tmp_path / "v" /
+                                                                         "surrogate.safetensors").read_bytes()
+    write_variant(tmp_path / "w", _sur(), name="m-fast", base_model="m")
+    with pytest.raises(ConfigError, match="float16"):
+        compact_tables(tmp_path / "w", tmp_path / "w.f16.safetensors")
+
+
+def test_shipped_7b_variant_manifest_matches_the_pin() -> None:
+    """The committed 7B variant manifests (deploy/variants; the tables travel compact and are rebuilt and verified on
+    the provider) carry the pinned fingerprint, bound to the 7B pack pin, and the measured quality the docs state."""
+    from pgw.sdk.options import MODEL_VARIANTS, SUPPORTED_MODELS
+    from pgw.sdk.provisioning import PINNED_MODELS
+
+    d = Path(__file__).resolve().parents[2] / "deploy" / "variants" / "qwen2.5-7b-instruct-fast"
+    v = read_variant_manifest(d)
+    pin, base = PINNED_MODELS[v.name], PINNED_MODELS["qwen2.5-7b-instruct"]
+    assert pin.variant_of == v.base_model == MODEL_VARIANTS[v.name] == "qwen2.5-7b-instruct"
+    assert pin.fingerprint == v.fingerprint and v.base_fingerprint == base.fingerprint
+    assert (pin.hf_repo, pin.revision) == (base.hf_repo, base.revision)
+    assert json.loads((d / "surrogate.json").read_text())["fingerprint"] == v.surrogate_fingerprint
+    assert v.name in SUPPORTED_MODELS and v.trips == 49 and v.base_trips == 56 and len(v.parallel) == 7
+    q = dict(v.quality)
+    assert round(q["chat_top1"], 3) == 0.931 and round(q["mmlu"] - q["mmlu_base"], 3) == -0.022
+    assert round(q["ppl_rel"], 3) == 0.033

@@ -1,0 +1,37 @@
+{
+ "base_fingerprint": "f7c6fb4f5f8fbc5e4149972c07afdc749de8e5f9adc604d30edb7eb94b834b67",
+ "base_model": "qwen2.5-7b-instruct",
+ "base_trips": 56,
+ "fingerprint": "cb5c301482ffbbe0c0f70974002f53379bbe656da84832eaca942996ce75ef45",
+ "format": "pgw-model-variant-v1",
+ "label": "faster (50 instead of 57 round trips per token), slightly different answers than Qwen2.5 7B",
+ "name": "qwen2.5-7b-instruct-fast",
+ "parallel": [
+  17,
+  20,
+  22,
+  23,
+  24,
+  25,
+  26
+ ],
+ "quality": {
+  "chat_kl": 0.0482510012435642,
+  "chat_top1": 0.9306220765761981,
+  "mmlu": 0.7016666666666667,
+  "mmlu_base": 0.7233,
+  "ppl_rel": 0.03292716125694639
+ },
+ "stale": [
+  17,
+  20,
+  22,
+  23,
+  24,
+  25,
+  26
+ ],
+ "stale_past": "stale",
+ "surrogate_fingerprint": "f6dde55ce57ff268457b09cf26ab94d19dd82faf4ca105cf57243b258e133288",
+ "trips": 49
+}

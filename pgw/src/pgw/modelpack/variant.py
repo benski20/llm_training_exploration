@@ -149,6 +149,80 @@ def load_variant(path: str | Path, *, base_fingerprint: str | None = None,
     return v, s
 
 
+#: The compact transport form of a variant's tables (half the bytes): float16 tensors whose float32 expansion is the
+#: manifest's tensors bit for bit (fitted tables are float16 values; :func:`compact_tables` refuses any other).
+COMPACT_SUFFIX = ".f16.safetensors"
+
+
+def compact_tables(variant_dir: str | Path, out: str | Path) -> Path:
+    """Write ``variant_dir``'s tables as float16 (:data:`COMPACT_SUFFIX`), exact: every value must survive
+    float32 -> float16 -> float32 unchanged (else :class:`ConfigError`)."""
+    import torch
+    from safetensors.torch import load_file, save_file
+
+    tens = load_file(str(Path(variant_dir) / "surrogate.safetensors"))
+    half = {}
+    for k, t in tens.items():
+        h = t.to(torch.float16)
+        if not torch.equal(h.to(torch.float32), t):
+            raise ConfigError(f"model variant tables: {k} is not exactly float16 (keep the float32 file)")
+        half[k] = h.contiguous()
+    save_file(half, str(out))
+    return Path(out)
+
+
+def expand_variant(manifest_dir: str | Path, tables: str | Path, out_dir: str | Path, *,
+                   base_fingerprint: str | None = None,
+                   expected_fingerprint: str | None = None) -> tuple[ModelVariant, ParallelSurrogate]:
+    """Rebuild a variant directory from its committed manifests (``variant.json``, ``surrogate.json``) and the compact
+    float16 tables, then verify it in full (:func:`load_variant`: every tensor's SHA-256, the fingerprints, the
+    base)."""
+    import shutil
+
+    import torch
+    from safetensors.torch import load_file, save_file
+
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    for name in (VARIANT_FILE, "surrogate.json"):
+        shutil.copyfile(Path(manifest_dir) / name, out / name)
+    tens = {k: t.to(torch.float32).contiguous() for k, t in load_file(str(tables)).items()}
+    save_file(tens, str(out / "surrogate.safetensors"))
+    return load_variant(out, base_fingerprint=base_fingerprint, expected_fingerprint=expected_fingerprint)
+
+
+def main(argv: list[str] | None = None) -> int:
+    """``python -m pgw.modelpack.variant expand <manifest dir> <tables.f16.safetensors> <out dir> [--base FP]
+    [--expect FP]`` / ``compact <variant dir> <out.f16.safetensors>`` / ``show <variant dir>``. Prints the
+    variant manifest as JSON."""
+    import argparse
+
+    ap = argparse.ArgumentParser(prog="python -m pgw.modelpack.variant")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    e = sub.add_parser("expand")
+    e.add_argument("manifest_dir")
+    e.add_argument("tables")
+    e.add_argument("out_dir")
+    e.add_argument("--base", default=None)
+    e.add_argument("--expect", default=None)
+    c = sub.add_parser("compact")
+    c.add_argument("variant_dir")
+    c.add_argument("out")
+    s = sub.add_parser("show")
+    s.add_argument("variant_dir")
+    a = ap.parse_args(argv)
+    if a.cmd == "expand":
+        v, _ = expand_variant(a.manifest_dir, a.tables, a.out_dir, base_fingerprint=a.base,
+                              expected_fingerprint=a.expect)
+    elif a.cmd == "compact":
+        compact_tables(a.variant_dir, a.out)
+        v, _ = load_variant(a.variant_dir)
+    else:
+        v, _ = load_variant(a.variant_dir)
+    print(json.dumps(v.public(), indent=1, sort_keys=True))
+    return 0
+
+
 def hybrid_weights(pack: Any, surrogate: ParallelSurrogate, *, head: bool = True, bits: int = 8,
                    sigma: bool = True) -> Any:
     """The variant's public fused tables from the verified base pack (gateway, factory and provider derive the same
@@ -158,3 +232,7 @@ def hybrid_weights(pack: Any, surrogate: ParallelSurrogate, *, head: bool = True
     if surrogate.base_fingerprint != str(getattr(pack, "fingerprint", "")):
         raise IntegrityError("model variant: the surrogate was fit on another base pack")
     return HybridWeights(pack, surrogate=surrogate, bits=int(bits), head=head, sigma=sigma)
+
+
+if __name__ == "__main__":  # pragma: no cover - process entry point
+    raise SystemExit(main())

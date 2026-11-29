@@ -51,8 +51,19 @@ MODELS: dict[str, tuple[str, str]] = {
     "qwen2.5-7b-instruct": ("Qwen/Qwen2.5-7B-Instruct", "a09a35458c702b33eeacc393d103063234e8bc28"),
     "qwen2.5-32b-instruct": ("Qwen/Qwen2.5-32B-Instruct", "5ede1c97bbab6ce5cda5812749b4c0bdf79b18dd"),
 }
+#: Model variants served next to their base pack (pgw.sdk.options.MODEL_VARIANTS; a test keeps them equal): the
+#: committed manifests in ``deploy/variants/<name>/`` plus the compact float16 tables ``<name>.f16.safetensors``
+#: (the job bundle's ``extras/``, or ``PGW_RUNPOD_VARIANT_TABLES``), rebuilt on the volume and verified in full
+#: (pgw.modelpack.variant.expand_variant), then served with ``PGW_SERVICE_VARIANTS`` and the fused2 head-fold lane
+#: entries and maskgen (the variant runs the fused schedule only). Naming a variant serves its base model too.
+VARIANTS: dict[str, str] = {"qwen2.5-7b-instruct-fast": "qwen2.5-7b-instruct"}
 #: The release's SDK models (docs/sdk/CONTRACT.md): the launcher's default.
 SDK_MODELS = ("qwen2.5-0.5b-instruct", "qwen2.5-1.5b-instruct", "qwen2.5-3b-instruct", "qwen2.5-7b-instruct")
+#: The service settings a variant needs (set unless ``PGW_RUNPOD_SERVICE_ENV`` sets them): the fused2 lane entries
+#: derived from every pack with the folded head, and encrypted fused2 mask generation for the client's factory.
+VARIANT_SERVICE_ENV = {"PGW_SERVICE_FUSED2_FROM_PACK": "8", "PGW_SERVICE_FUSED2_HEAD": "on",
+                       "PGW_SERVICE_FUSED2_MASKGEN": "1"}
+PGW_ROOT = Path(__file__).resolve().parents[2]
 
 SERVICE_PORT = 8443
 LANE_PORT = 8444
@@ -132,10 +143,58 @@ def checked_service_env(raw: str | None) -> dict[str, str]:
 
 def parse_models(raw: str | None) -> list[str]:
     models = [m.strip().lower() for m in (raw or ",".join(SDK_MODELS)).split(",") if m.strip()]
-    bad = [m for m in models if m not in MODELS]
+    bad = [m for m in models if m not in MODELS and m not in VARIANTS]
     if bad or not models:
-        raise BootError(f"unknown model(s) {bad}; use some of {', '.join(MODELS)}")
+        raise BootError(f"unknown model(s) {bad}; use some of {', '.join([*MODELS, *VARIANTS])}")
     return list(dict.fromkeys(models))
+
+
+def split_models(models: list[str]) -> tuple[list[str], list[str]]:
+    """``(base packs to build, variants to serve)``: a variant brings its base along (served under its own name)."""
+    variants = [m for m in models if m in VARIANTS]
+    bases = [m for m in models if m in MODELS]
+    for v in variants:
+        if VARIANTS[v] not in bases:
+            bases.append(VARIANTS[v])
+    return bases, variants
+
+
+def variant_tables(name: str, env: dict[str, str]) -> Path:
+    """The compact tables of variant ``name``: ``$PGW_RUNPOD_VARIANT_TABLES/<name>.f16.safetensors`` or the job
+    bundle's ``extras/`` (``jobs.py`` adds them)."""
+    fname = f"{name}.f16.safetensors"
+    for d in (env.get("PGW_RUNPOD_VARIANT_TABLES"), str(PGW_ROOT / "extras")):
+        if d and (Path(d) / fname).is_file():
+            return Path(d) / fname
+    raise BootError(f"variant {name}: no tables {fname} (bundle extras/ or PGW_RUNPOD_VARIANT_TABLES)")
+
+
+def ensure_variant(name: str, data: Path, tables: Path, *, uid: int | None = None) -> Path:
+    """``variants/<name>`` rebuilt from the committed manifests and the compact tables and verified in full (every
+    tensor's SHA-256, the manifest and variant fingerprints), as the service user. The service checks again at
+    start-up that the variant's base fingerprint is a pack it serves (fail closed)."""
+    manifests = PGW_ROOT / "deploy" / "variants" / name
+    if not (manifests / "variant.json").is_file():
+        raise BootError(f"variant {name}: no committed manifests in {manifests}")
+    dst = data / "variants" / name
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if uid is not None and os.geteuid() == 0:
+        os.chown(dst.parent, uid, uid)
+    env = {"PATH": "/opt/pgw/bin:/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8", "PYTHONUNBUFFERED": "1"}
+    t0 = time.time()
+    subprocess.run([sys.executable, "-m", "pgw.modelpack.variant", "expand", str(manifests), str(tables),  # noqa: S603
+                    str(dst)], env=env, check=True, preexec_fn=_demote(uid), stdout=subprocess.DEVNULL)
+    log(f"variant {name}: tables rebuilt and verified in {time.time() - t0:.0f}s")
+    return dst
+
+
+def variant_service_env(dirs: list[Path], extra: dict[str, str]) -> dict[str, str]:
+    """The service settings of the variants in ``dirs`` (``extra``, the operator's overrides, wins)."""
+    if not dirs:
+        return {}
+    out = {k: v for k, v in VARIANT_SERVICE_ENV.items() if k not in extra}
+    out["PGW_SERVICE_VARIANTS"] = ",".join(str(d) for d in dirs)
+    return out
 
 
 def public_endpoint(env: dict[str, str]) -> tuple[str, int, int | None]:
@@ -547,11 +606,15 @@ def provider_main(env: dict[str, str]) -> int:
     relocate_if_no_chown(data, uid)
     _prepare_dirs(data, uid)
     pki = ensure_pki(data / "pki", [host, "localhost", "127.0.0.1"], service_uid=uid)
-    packs = [ensure_pack(m, data / "packs", data / "hf", uid=uid) for m in models]
+    bases, variants = split_models(models)
+    packs = [ensure_pack(m, data / "packs", data / "hf", uid=uid) for m in bases]
+    vdirs = [ensure_variant(v, data, variant_tables(v, env), uid=uid) for v in variants]
     senv = service_env(data=data, pki=pki, packs=packs, public_url=url, lane_public_port=lane_port,
-                       admin_token_sha256=admin_hash, key_env=key_env, extra=extra)
+                       admin_token_sha256=admin_hash, key_env=key_env,
+                       extra={**extra, **variant_service_env(vdirs, extra)})
     status = {"service_url": url, "ca_sha256": ca_sha256(pki["service_ca"]), "models": models,
-              "lane_port": lane_port, "started_at": time.time(), "stop_at": stop_at,
+              "variants": {v: str(d) for v, d in zip(variants, vdirs, strict=True)}, "lane_port": lane_port,
+              "started_at": time.time(), "stop_at": stop_at,
               "pod_id": env.get("RUNPOD_POD_ID")}
     (data / "state" / "boot.json").write_text(json.dumps(status, indent=1) + "\n")
     logf = open(data / "logs" / "service.log", "ab")
@@ -701,7 +764,7 @@ def placement_steps(env: dict[str, str], ctx: dict[str, Any], *, http_post: Any 
     uid = SERVICE_UID if os.geteuid() == 0 else None
     packs_root = Path(env.get("PGW_PLACEMENT_PACKS") or PLACEMENT_PACKS)
     key_dir = Path(env.get("PGW_PLACEMENT_KEY_DIR") or PLACEMENT_KEY_DIR)
-    models = parse_models(env.get("PGW_RUNPOD_MODELS"))
+    models = split_models(parse_models(env.get("PGW_RUNPOD_MODELS")))[0]  # placement serves base packs only
     ctx.update(pod_id=env.get("RUNPOD_POD_ID") or "local", pod_name=env.get("PGW_PLACEMENT_POD_NAME") or "",
                dc=env.get("PGW_PLACEMENT_DC") or "", model=models[0], token=env.get("PGW_PLACEMENT_TOKEN") or "",
                selftests={}, fingerprints=[])
@@ -845,7 +908,7 @@ def stage_packs_main(env: dict[str, str]) -> int:
     root = Path(env.get("PGW_PLACEMENT_PACKS") or PLACEMENT_PACKS)
     root.mkdir(parents=True, exist_ok=True)
     out = {}
-    for m in parse_models(env.get("PGW_RUNPOD_MODELS")):
+    for m in split_models(parse_models(env.get("PGW_RUNPOD_MODELS")))[0]:  # base packs (a variant: its base)
         try:
             p = verify_staged(root, m)
             log(f"{m}: already staged and verified")

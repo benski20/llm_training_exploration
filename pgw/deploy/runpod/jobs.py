@@ -133,7 +133,10 @@ SESSIONS["l40s"] = {
             "(setup, TTFT, tok/s, N = 1 / 4, speculation off)",
     "gpu": "NVIDIA L40S", "gpu_count": 1, "client_vcpus": 8, "volume_gb": 40, "client_disk_gb": 40, "minutes": 60,
     "clients": [{"name": "same-dc", "dc": None, "tokens": 128}, {"name": "near", "dc": "US-GA-2", "tokens": 64}],
-    "steps": [{"kind": "sdk", "model": "qwen2.5-7b-instruct", "spec": "off", "conc": "1,4", "tokens": 128,
+    # the default 7B (the variant qwen2.5-7b-instruct-fast: 50 instead of 57 trips per pass, slightly different
+    # answers): the provider serves it from the 7B pack plus its tables (pod_boot.VARIANTS) and the exact
+    # qwen2.5-7b-instruct alongside (the bench key may use both)
+    "steps": [{"kind": "sdk", "model": "qwen2.5-7b-instruct-fast", "spec": "off", "conc": "1,4", "tokens": 128,
                "mask_store_gb": 6, "stages": "setup,conc", "client_budget_min": 45,
                "service_env": {"PGW_PLATFORM_ENABLED": "1"}}]}
 #: ``wan`` (docs/sdk/wan.md): one GPU provider, client pods in other data centres at increasing distance, measured one
@@ -402,6 +405,13 @@ def check_sdk_steps(steps: list[dict[str, Any]]) -> list[str]:
         pin = PINNED_MODELS.get(m)
         if pin is None or not pin.fingerprint:
             raise SystemExit(f"sdk step {m}: no baked pin in PINNED_MODELS; the client would refuse it")
+        if pin.variant_of:  # a model variant: the provider packs its base and serves the variant's tables
+            if pod_boot.VARIANTS.get(m) != pin.variant_of:
+                raise SystemExit(f"sdk step {m}: the provider (pod_boot.VARIANTS) does not serve this variant")
+            notes.append(f"sdk {m}: a variant of {pin.variant_of} (pin {pin.fingerprint[:12]}...); its tables go to "
+                         "the GPU pod as a pinned large file")
+            m = pin.variant_of
+            pin = PINNED_MODELS[m]
         if m not in pod_boot.MODELS or pod_boot.MODELS[m][1] != pin.revision:
             raise SystemExit(f"sdk step {m}: the provider (pod_boot.MODELS) does not pack the pinned commit "
                              f"{pin.revision[:12]}")
@@ -413,6 +423,34 @@ def check_sdk_steps(steps: list[dict[str, Any]]) -> list[str]:
                 raise SystemExit(f"sdk step {m}: draft_head has no shipped head; pass --extra <head file>")
             notes.append(f"sdk {m}: draft_head uses the shipped pinned head {PINNED_DRAFT_HEADS[m].file}")
     return notes
+
+
+#: Where the launcher finds a variant's compact tables (``<name>.f16.safetensors``, from
+#: ``python -m pgw.modelpack.variant compact``); ``PGW_VARIANT_TABLES_DIR`` overrides it.
+VARIANT_TABLES_DIR = Path.home() / "pgw-variants"
+
+
+def variant_large_files(steps: list[dict[str, Any]]) -> dict[str, Path]:
+    """The compact tables of every model variant the session's sdk steps serve (``{file name: local path}``), for the
+    GPU pod (pod_job ``PUT /large/<name>``, SHA-256 pinned in its environment). Refuses a missing file at launch."""
+    d = Path(os.environ.get("PGW_VARIANT_TABLES_DIR") or VARIANT_TABLES_DIR)
+    out: dict[str, Path] = {}
+    for s in steps:
+        if s["kind"] == "sdk" and s["model"] in pod_boot.VARIANTS:
+            name = f"{s['model']}.f16.safetensors"
+            if not (d / name).is_file():
+                raise SystemExit(f"sdk step {s['model']}: no variant tables {d / name} (set PGW_VARIANT_TABLES_DIR; "
+                                 "python -m pgw.modelpack.variant compact <variant dir> <file>)")
+            out[name] = d / name
+    return out
+
+
+def _file_sha256(p: Path) -> str:
+    h = hashlib.sha256()
+    with p.open("rb") as f:
+        while b := f.read(8 << 20):
+            h.update(b)
+    return h.hexdigest()
 
 
 def cmd_launch(args: argparse.Namespace, api: RunPodAPI | None) -> int:
@@ -441,6 +479,10 @@ def cmd_launch(args: argparse.Namespace, api: RunPodAPI | None) -> int:
             s["draft_head"] = f"extras/{extras[0].name}"
     for line in check_sdk_steps(cfg["steps"]):
         print(f"  {line}")
+    large = variant_large_files(cfg["steps"])
+    large_sha = {n: _file_sha256(p) for n, p in large.items()}
+    for n, p in large.items():
+        print(f"  large file {n} ({p.stat().st_size / 1e6:.0f} MB, sha256 {large_sha[n][:16]}...) for the GPU pod")
     ttl = args.ttl_min or session_minutes(args.session, cfg)
     if api is not None and args.price_per_hour is None:
         price_h, src = launch.gpu_price(cfg["gpu"], community=False, gpu_count=cfg["gpu_count"], api=api)
@@ -497,7 +539,8 @@ def cmd_launch(args: argparse.Namespace, api: RunPodAPI | None) -> int:
               "PGW_JOB_BUNDLE_SHA256": sha, "PGW_JOB_PLAN": json.dumps(steps), "PGW_JOB_SESSION": args.session}
     g = gpu_spec(args.session, cfg, dc=args.dc, stop_at=stop_at,
                  env={**common, "PGW_JOB_ROLE": "gpu",
-                      "PGW_JOB_PAIR_TOKEN_SHA256": hashlib.sha256(pair_token.encode()).hexdigest()})
+                      "PGW_JOB_PAIR_TOKEN_SHA256": hashlib.sha256(pair_token.encode()).hexdigest(),
+                      **({"PGW_JOB_LARGE_FILES": json.dumps(large_sha, sort_keys=True)} if large_sha else {})})
     print(f"  bundle {bundle} ({bundle.stat().st_size / 1e6:.1f} MB, sha256 {sha[:16]}...)")
     kill_at = launch.runpod_terminate_at(stop_at)  # RunPod terminates it itself then (GraphQL terminateAfter)
     if args.dry_run:
@@ -523,7 +566,8 @@ def cmd_launch(args: argparse.Namespace, api: RunPodAPI | None) -> int:
     assert api is not None
     rec: dict[str, Any] = {"active": True, "dc": args.dc, "est_usd": est["total_usd"], "max_usd": args.max_usd,
                            "price_h": price_h, "launched_at": time.time(), "stop_at": stop_at, "ttl_min": ttl,
-                           "job_token": job_token, "bundle": str(bundle), "pods": {}}
+                           "job_token": job_token, "bundle": str(bundle), "pods": {},
+                           "large": {n: str(p) for n, p in large.items()}}
     st["sessions"][args.session] = rec
     save_state(st)
     gp = api.create_pod(g, terminate_after=kill_at)
@@ -604,6 +648,14 @@ def upload(session: str, st: dict[str, Any], *, timeout_min: float) -> int:
                 if state != "waiting-bundle":
                     print(f"  {role} pod {p['id']}: already {state}")
                     break
+                if role == "gpu":  # the pinned large inputs first (the pod refuses the bundle without them)
+                    for name, path in (rec.get("large") or {}).items():
+                        blob = Path(path).read_bytes()
+                        code, body = control(p["id"], rec["job_token"], f"/large/{name}", method="PUT", body=blob,
+                                             timeout=300 + len(blob) / 2e6)
+                        print(f"  {role} pod {p['id']}: {name} -> HTTP {code} "
+                              f"{body[:200].decode(errors='replace')}")
+                        del blob
                 code, body = control(p["id"], rec["job_token"], "/bundle", method="PUT", body=data, timeout=300)
                 print(f"  {role} pod {p['id']}: bundle -> HTTP {code} {body[:200].decode(errors='replace')}")
                 break
@@ -1049,19 +1101,26 @@ def gpu_sdk(step: dict[str, Any], res: Path, py: str) -> int:
             except SystemExit:
                 if time.time() > deadline:
                     raise
+        base = pod_boot.VARIANTS.get(model)
+        key_models = [model] if base is None else [model, base]  # a variant: the exact base model on the same key
         key, _ca_pem, rec = launch.bootstrap_sdk_key(url, admin, org="pgw-bench", key_name=f"bench-{model}",
-                                                    models=[model])
+                                                    models=key_models)
         boot = json.loads((data / "state" / "boot.json").read_text())
         from pgw.modelpack.loader import ModelPack
 
-        fp = ModelPack.open(data / "packs" / model).fingerprint
+        if base is None:
+            fp = ModelPack.open(data / "packs" / model).fingerprint
+        else:  # the variant's fingerprint (verified by the boot; bound to the base pack it is served from)
+            from pgw.modelpack.variant import read_variant_manifest
+
+            fp = read_variant_manifest(boot["variants"][model]).fingerprint
         (res / f"provider-{model}.json").write_text(json.dumps({"boot": boot, "fingerprint": fp,
                                                                 "key_id": rec.get("key_id")}, indent=1))
         peer_put_local(f"sdk-{model}.json", json.dumps({"url": boot["service_url"], "ca_sha256": boot["ca_sha256"],
                                                         "key": key, "fingerprint": fp}).encode())
         if step.get("external_key"):  # a second key for a client outside the data center (fetched with the results)
             ext, _, _ = launch.bootstrap_sdk_key(url, admin, org="pgw-bench", key_name=f"external-{model}",
-                                                 models=[model])
+                                                 models=key_models)
             p = res / "external-sdk.json"
             p.write_text(json.dumps({"url": boot["service_url"], "ca_sha256": boot["ca_sha256"], "key": ext,
                                      "fingerprint": fp}))
