@@ -312,7 +312,8 @@ def stop_self(pod_id: str, api_key: str, *, opener: Any = None, timeout: float =
     """Stop this pod through the RunPod REST API (``POST /pods/{id}/stop``) with the pod-scoped key. True on
     success. The key is sent in a header only and never logged."""
     req = urllib.request.Request(f"{REST_URL}/pods/{pod_id}/stop", method="POST", data=b"{}",  # noqa: S310
-                                 headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"})
+                                 headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json",
+                                          "User-Agent": "pgw-pod"})  # Cloudflare refuses urllib's default agent
     try:
         with (opener or urllib.request.urlopen)(req, timeout=timeout) as r:
             return 200 <= int(getattr(r, "status", 200)) < 300

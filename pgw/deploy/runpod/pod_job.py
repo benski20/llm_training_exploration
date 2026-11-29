@@ -68,7 +68,8 @@ def stop_pod(pod_id: str | None, key: str | None) -> bool:
     if not pod_id or not key:
         return False
     req = urllib.request.Request(f"https://rest.runpod.io/v1/pods/{pod_id}/stop", data=b"{}", method="POST",
-                                 headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"})
+                                 headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json",
+                                          "User-Agent": "pgw-pod"})  # Cloudflare refuses urllib's default agent
     try:
         with urllib.request.urlopen(req, timeout=30) as r:  # noqa: S310 - fixed https RunPod URL
             return 200 <= r.status < 300

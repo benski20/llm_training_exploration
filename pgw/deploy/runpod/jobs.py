@@ -738,6 +738,11 @@ def _peer_url(name: str) -> str:
     return proxy_url(os.environ["PGW_JOB_PEER_POD"], f"/peer/{name}")
 
 
+def _peer_headers() -> dict[str, str]:
+    # A User-Agent of our own: RunPod's proxy (Cloudflare) refuses urllib's default one with 403 "error code: 1010"
+    return {"X-PGW-Pair-Token": os.environ["PGW_JOB_PAIR_TOKEN"], "User-Agent": "pgw-jobs"}
+
+
 def peer_put_local(name: str, data: bytes) -> None:
     """GPU side: publish a file to the client pod (served by this pod's pod_job.py under /peer/)."""
     d = Path(os.environ.get("PGW_JOB_ROOT", "/workspace/job")) / "peer"
@@ -752,12 +757,17 @@ def peer_put_local(name: str, data: bytes) -> None:
 def peer_get(name: str, timeout_s: float) -> bytes | None:
     """CPU side: wait for the GPU pod's file ``name`` (pair token)."""
     t0 = time.time()
+    said: set[int] = set()
     while time.time() - t0 < timeout_s:
-        req = urllib.request.Request(_peer_url(name),  # noqa: S310 - https RunPod proxy
-                                     headers={"X-PGW-Pair-Token": os.environ["PGW_JOB_PAIR_TOKEN"]})
+        req = urllib.request.Request(_peer_url(name), headers=_peer_headers())  # noqa: S310 - https RunPod proxy
         try:
             with urllib.request.urlopen(req, timeout=30) as r:  # noqa: S310 - https RunPod proxy
                 return r.read()
+        except urllib.error.HTTPError as exc:
+            if exc.code != 404 and exc.code not in said:  # 404 = not published yet; anything else is worth a line
+                said.add(exc.code)
+                print(f"peer {name}: HTTP {exc.code} {exc.read()[:80]!r} (retrying)", flush=True)
+            time.sleep(10)
         except (urllib.error.URLError, OSError):
             time.sleep(10)
     return None
@@ -765,8 +775,7 @@ def peer_get(name: str, timeout_s: float) -> bytes | None:
 
 def peer_put_remote(name: str, data: bytes) -> bool:
     """CPU side: tell the GPU pod something (a done marker)."""
-    req = urllib.request.Request(_peer_url(name), data=data, method="PUT",  # noqa: S310
-                                 headers={"X-PGW-Pair-Token": os.environ["PGW_JOB_PAIR_TOKEN"]})
+    req = urllib.request.Request(_peer_url(name), data=data, method="PUT", headers=_peer_headers())  # noqa: S310
     for _ in range(5):
         try:
             with urllib.request.urlopen(req, timeout=30) as r:  # noqa: S310

@@ -567,3 +567,35 @@ def test_datacenters_is_one_read_only_catalog_call(capsys: pytest.CaptureFixture
     out = capsys.readouterr().out
     assert "| US-KS-2 | US Kansas 2 | NORTH_AMERICA |" in out and jobs.H100 in out
     assert seen == [("GET", runpod_api.CATALOG_URL + "?include=GPU_AVAILABILITY,CPU_AVAILABILITY&regions=NORTH_AMERICA")]
+
+
+def test_peer_requests_send_their_own_user_agent(monkeypatch: pytest.MonkeyPatch) -> None:
+    """RunPod's proxy (Cloudflare) answers urllib's default User-Agent with 403 "error code: 1010": every peer
+    request must carry its own agent and the pair token."""
+    seen: list[dict[str, str]] = []
+
+    class _R:
+        status = 200
+
+        def __enter__(self) -> _R:
+            return self
+
+        def __exit__(self, *a: object) -> None:
+            return None
+
+        def read(self) -> bytes:
+            return b"ok"
+
+    def fake_urlopen(req: Any, timeout: float = 0) -> _R:
+        seen.append({k.lower(): v for k, v in req.header_items()})
+        return _R()
+
+    monkeypatch.setenv("PGW_JOB_PEER_POD", "pod1")
+    monkeypatch.setenv("PGW_JOB_PAIR_TOKEN", "t0k")
+    monkeypatch.setattr(jobs.urllib.request, "urlopen", fake_urlopen)
+    assert jobs.peer_get("x.json", timeout_s=5) == b"ok"
+    assert jobs.peer_put_remote("x.done", b"1")
+    assert len(seen) == 2
+    for h in seen:
+        assert h["x-pgw-pair-token"] == "t0k"
+        assert h["user-agent"] and not h["user-agent"].startswith("Python-urllib")
