@@ -32,7 +32,8 @@ fi
 t0=$(date +%s)
 [ "$(uname -m)" = x86_64 ] || { echo "only x86_64 pods are pinned here" >&2; exit 2; }
 pkgs="build-essential curl ca-certificates"
-command -v python3.12 >/dev/null || pkgs="$pkgs python3.12 python3.12-venv python3.12-dev"
+# always: the boot command may have installed python3 alone, without venv (ensurepip) or the headers
+pkgs="$pkgs python3.12 python3.12-venv python3.12-dev"
 apt-get update -qq
 apt-get install -y -qq --no-install-recommends $pkgs >/dev/null
 python3.12 -m venv /opt/pgw
