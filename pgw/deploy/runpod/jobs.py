@@ -1019,7 +1019,18 @@ def gpu_sdk(step: dict[str, Any], res: Path, py: str) -> int:
     sampler.start()
     try:
         url = "https://127.0.0.1:8443"
-        launch.wait_for_ready(url, timeout_s=max(300.0, (minutes_left() - 20) * 60))
+        deadline = time.time() + max(300.0, (minutes_left() - 20) * 60)
+        while True:  # in short rounds, so a provider that exits (boot error) ends the step at once
+            if prov.poll() is not None:
+                print(f"sdk {model}: the provider exited with {prov.returncode} before it was ready "
+                      f"(provider-{model}.log)", flush=True)
+                return 1
+            try:
+                launch.wait_for_ready(url, timeout_s=60.0)
+                break
+            except SystemExit:
+                if time.time() > deadline:
+                    raise
         key, _ca_pem, rec = launch.bootstrap_sdk_key(url, admin, org="pgw-bench", key_name=f"bench-{model}",
                                                     models=[model])
         boot = json.loads((data / "state" / "boot.json").read_text())

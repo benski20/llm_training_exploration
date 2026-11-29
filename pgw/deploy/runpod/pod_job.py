@@ -117,6 +117,15 @@ def run_job(root: str, env: dict[str, str]) -> None:
     with LOCK:
         STATE.update(state="done" if rc == 0 else "failed", rc=rc, since=time.time())
     log(root, f"job exited with {rc}")
+    linger = float(env.get("PGW_JOB_LINGER_MIN", "10"))  # time to fetch the results, then the pod stops itself
+    if linger >= 0 and env.get("PGW_JOB_SETUP") != "none":
+        time.sleep(linger * 60)
+        log(root, f"job ended {linger:g} min ago: stopping this pod (saves the rest of the TTL)")
+        for attempt in range(4):
+            if stop_pod(env.get("RUNPOD_POD_ID"), env.get("RUNPOD_API_KEY")):
+                log(root, "stop requested through the RunPod API")
+                return
+            time.sleep(min(60.0, 5.0 * 2 ** attempt))
 
 
 class Handler(http.server.BaseHTTPRequestHandler):

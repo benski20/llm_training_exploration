@@ -462,3 +462,25 @@ def test_bootstrap_sdk_key_against_real_tls_service(tiny_pack_dir: Path, tmp_pat
         assert out["n"] == 5 and out["rtt_p50_ms"] > 0 and "warning" not in out
         with pytest.raises(SystemExit, match="pin mismatch"):
             rtt_probe.probe(svc.url, "00" * 32, 1)
+
+
+def test_data_moves_to_container_disk_when_the_volume_refuses_chown(tmp_path: Path,
+                                                                     monkeypatch: pytest.MonkeyPatch) -> None:
+    """RunPod pod volumes may refuse chown: the provider keeps its unprivileged service user by moving the data
+    directory to the container disk, with a symlink at the old path."""
+    import pod_boot
+
+    data, local = tmp_path / "vol" / "pgw", tmp_path / "local"
+    (data / "packs").mkdir(parents=True)
+    (data / "packs" / "x").write_text("1")
+
+    def refuse(*_a: object) -> None:
+        raise PermissionError(1, "Operation not permitted")
+
+    monkeypatch.setattr(pod_boot.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(pod_boot.os, "chown", refuse)
+    pod_boot.relocate_if_no_chown(data, 10001, local=local)
+    assert data.is_symlink() and data.resolve() == local.resolve()
+    assert (data / "packs" / "x").read_text() == "1"
+    pod_boot.relocate_if_no_chown(data, 10001, local=local)  # idempotent
+    assert data.is_symlink()

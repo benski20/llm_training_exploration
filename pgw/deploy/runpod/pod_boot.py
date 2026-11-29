@@ -453,6 +453,33 @@ def ensure_pack(model: str, packs: Path, hf_home: Path, *, uid: int | None = Non
 
 
 # ------------------------------------------------------------------------------------------------ main
+def _chown_supported(data: Path) -> bool:
+    """Whether ``data``'s file system lets root hand a directory to the service user (RunPod's pod volumes may not)."""
+    probe = data / ".chown-probe"
+    try:
+        probe.mkdir(parents=True, exist_ok=True)
+        os.chown(probe, SERVICE_UID, SERVICE_UID)
+        return True
+    except PermissionError:
+        return False
+    finally:
+        shutil.rmtree(probe, ignore_errors=True)
+
+
+def relocate_if_no_chown(data: Path, uid: int | None, local: Path = Path("/var/lib/pgw-data")) -> None:
+    """Keep the service unprivileged on volumes that refuse ``chown``: the data directory moves to the container's
+    own disk and ``data`` becomes a symlink to it (every path stays the same; packs are rebuilt after a restart)."""
+    if uid is None or os.geteuid() != 0 or data.is_symlink() or _chown_supported(data):
+        return
+    local.mkdir(parents=True, exist_ok=True)
+    if data.exists():
+        for child in data.iterdir():
+            shutil.move(str(child), str(local / child.name))
+        data.rmdir()
+    data.symlink_to(local, target_is_directory=True)
+    log(f"{data}: the volume refuses chown; data kept on the container disk at {local} (service stays uid {uid})")
+
+
 def _prepare_dirs(data: Path, uid: int | None) -> None:
     for sub, mode in (("", 0o755), ("state", 0o700), ("packs", 0o755), ("hf", 0o700), ("logs", 0o700),
                       ("home", 0o700)):
@@ -516,6 +543,7 @@ def provider_main(env: dict[str, str]) -> int:
     if stop_at is not None and stop_at <= time.time():
         timer.fired.wait(120)
         return 0
+    relocate_if_no_chown(data, uid)
     _prepare_dirs(data, uid)
     pki = ensure_pki(data / "pki", [host, "localhost", "127.0.0.1"], service_uid=uid)
     packs = [ensure_pack(m, data / "packs", data / "hf", uid=uid) for m in models]
