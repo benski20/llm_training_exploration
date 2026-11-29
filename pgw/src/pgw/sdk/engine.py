@@ -36,6 +36,7 @@ from typing import Any, TypeVar
 
 from pgw.core.errors import (
     AuthError,
+    ConfigError,
     ErrorCode,
     MaskExhaustedError,
     PGWError,
@@ -151,6 +152,21 @@ def apply_native_env(on: bool = True) -> None:
                 setattr(_store, name[4:], True)
             except Exception:  # pragma: no cover - defensive
                 log.debug("mask store flag %s not set", name, exc_info=True)
+
+
+def fused_pack_path(prov: Any) -> Path:
+    """The pack the fused schedule derives its public tables from: they fold the model's int8 weights (public, like
+    the checkpoint), which the weight-free gateway pack does not hold, so the verified full pack the factory keeps
+    (``factory_pack_path``; same fingerprint) is used. ``factory_weights="stream"`` keeps no full pack."""
+    from pgw.provision.pack import LINEAR_META_FILE
+
+    full = getattr(prov, "factory_pack_path", None)
+    if full is not None:
+        return Path(full)
+    if (Path(prov.pack_path) / LINEAR_META_FILE).is_file():
+        raise ConfigError("schedule='fused' needs the model's int8 weights on disk, which factory_weights='stream' "
+                          "does not keep; use factory_weights='pack' (the default) or another schedule")
+    return Path(prov.pack_path)
 
 
 @dataclass
@@ -960,7 +976,8 @@ class Engine:
             # fused2 + the folded head (head_mode provider_int8 with fused2) + layer 0's qkv local: 2L trips;
             # the pinned fused reference (migration 8 bits, derived from the verified pack like the provider's)
             kw.update({"schedule": "fused2", "head_mode": "provider_int8", "fused2_local_qkv0": True,
-                       "fused2_migrate_bits": 8, "prefix_cache": "off", "float_ops": "native"})
+                       "fused2_migrate_bits": 8, "prefix_cache": "off", "float_ops": "native",
+                       "pack_path": fused_pack_path(prov)})
             if getattr(prov, "variant_path", None) is not None:  # a model variant: its verified tables, its pin
                 kw.update({"fused2_variant_path": prov.variant_path, "fused2_variant_fingerprint": prov.fingerprint,
                            "fingerprint": str(prov.base_fingerprint)})

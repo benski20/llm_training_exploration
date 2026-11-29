@@ -260,3 +260,21 @@ def test_defaults_unchanged() -> None:
     assert o.schedule == "standard"
     assert "qwen2.5-7b-instruct-fast" in MODEL_VARIANTS and MODEL_VARIANTS["qwen2.5-7b-instruct-fast"] == \
         "qwen2.5-7b-instruct"
+
+
+def test_fused_schedule_uses_the_full_pack(tmp_path: Path) -> None:
+    # the fused tables fold the (public) int8 weights: a provisioned model's weight-free gateway pack lacks them,
+    # so the fused schedule reads the verified full pack kept for the factory (same fingerprint)
+    from types import SimpleNamespace
+
+    from pgw.core.errors import ConfigError
+    from pgw.provision.pack import LINEAR_META_FILE
+    from pgw.sdk.engine import fused_pack_path
+
+    gw, full = tmp_path / "gw", tmp_path / "full"
+    gw.mkdir()
+    (gw / LINEAR_META_FILE).write_bytes(b"")
+    assert fused_pack_path(SimpleNamespace(pack_path=gw, factory_pack_path=full)) == full
+    with pytest.raises(ConfigError, match="int8 weights"):
+        fused_pack_path(SimpleNamespace(pack_path=gw, factory_pack_path=None))
+    assert fused_pack_path(SimpleNamespace(pack_path=full, factory_pack_path=None)) == full  # a local full pack
