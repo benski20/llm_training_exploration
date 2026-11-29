@@ -643,9 +643,9 @@ def test_l40s_launch_uploads_the_pinned_variant_tables_first(state: Path, tmp_pa
                 timeout: float = 90.0) -> tuple[int, bytes]:
         if path == "/status":
             return 200, json.dumps({"state": "waiting-bundle"}).encode()
-        sent.append((pod_id, path))
+        sent.append((pod_id, path.split("?", 1)[0]))
         if path.startswith("/large/"):
-            assert body == blob
+            assert path.endswith("?off=0&final=1") and body == blob  # one part: the test blob is small
         return 200, b'{"accepted": 1}'
 
     monkeypatch.setattr(jobs, "control", control)
@@ -674,17 +674,49 @@ def test_pod_job_takes_pinned_large_files_before_the_bundle(tmp_path: Path, monk
     p, port = _start_pod(tmp_path / "pod", env)
     h = {"X-PGW-Job-Token": tok}
     try:
-        code, body = _req(port, "/bundle", method="PUT", body=data, headers=h)
+        code, _ = _req(port, "/bundle", method="PUT", body=data, headers=h)
         assert code in (409, -1)  # refused (the server may close before reading the body)
         assert json.loads(_req(port, "/status", headers=h)[1])["state"] == "waiting-bundle"  # the job never started
         assert _req(port, "/large/t.f16.safetensors", method="PUT", body=b"x", headers={})[0] == 403
         assert _req(port, "/large/other.bin", method="PUT", body=b"x", headers=h)[0] == 404  # not declared
         assert _req(port, "/large/t.f16.safetensors", method="PUT", body=blob[:-1] + b"\0", headers=h)[0] == 400
         assert not (tmp_path / "pod" / "large" / "t.f16.safetensors").exists()
-        assert _req(port, "/large/t.f16.safetensors", method="PUT", body=blob, headers=h)[0] == 200
+        # in parts, as the launcher sends it through RunPod's proxy: a gap is refused, a resent part is fine
+        u = "/large/t.f16.safetensors"
+        assert _req(port, f"{u}?off=0", method="PUT", body=blob[: 1 << 20], headers=h)[0] == 200
+        assert _req(port, f"{u}?off={2 << 20}", method="PUT", body=blob[2 << 20 :], headers=h)[0] == 409  # gap
+        assert _req(port, f"{u}?off=0", method="PUT", body=blob[: 1 << 20], headers=h)[0] == 200  # resent
+        assert _req(port, f"{u}?off={1 << 20}", method="PUT", body=blob[1 << 20 : 2 << 20], headers=h)[0] == 200
+        assert not (tmp_path / "pod" / "large" / "t.f16.safetensors").exists()  # not final yet
+        assert _req(port, f"{u}?off={2 << 20}&final=1", method="PUT", body=blob[2 << 20 :], headers=h)[0] == 200
         assert (tmp_path / "pod" / "large" / "t.f16.safetensors").read_bytes() == blob
         assert _req(port, "/bundle", method="PUT", body=data, headers=h)[0] == 200
         assert _req(port, "/large/t.f16.safetensors", method="PUT", body=blob, headers=h)[0] == 409  # job running
     finally:
         p.kill()
         p.wait()
+
+
+def test_upload_large_sends_parts_in_order_and_retries(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(jobs.time, "sleep", lambda s: None)
+    blob = os.urandom(10_000)
+    f = tmp_path / "t.bin"
+    f.write_bytes(blob)
+    got = bytearray()
+    calls: list[str] = []
+    fails = {"off=4000": 1}
+
+    def put(pod: str, tok: str, path: str, *, method: str, body: bytes, timeout: float) -> tuple[int, bytes]:
+        q = path.split("?", 1)[1]
+        calls.append(q)
+        if fails.get(q.split("&")[0], 0):
+            fails[q.split("&")[0]] -= 1
+            return 502, b"bad gateway"
+        off = int(q.split("&")[0][4:])
+        del got[off:]
+        got.extend(body)
+        return 200, b"{}"
+
+    assert jobs.upload_large("p", "t", "t.bin", f, part=4000, put=put)[0] == 200
+    assert bytes(got) == blob
+    assert calls == ["off=0", "off=4000", "off=4000", "off=8000&final=1"]

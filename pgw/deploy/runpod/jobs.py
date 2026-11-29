@@ -47,6 +47,7 @@ import time
 import urllib.error
 import urllib.request
 import zlib
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -453,6 +454,35 @@ def _file_sha256(p: Path) -> str:
     return h.hexdigest()
 
 
+#: Part size of a large-file upload: under the request-body limit of RunPod's HTTPS proxy (pod_job MAX_LARGE_PART).
+LARGE_PART = 48 << 20
+
+
+def upload_large(pod_id: str, token: str, name: str, path: Path, *, part: int = LARGE_PART,
+                 put: Callable[..., tuple[int, bytes]] | None = None) -> tuple[int, bytes]:
+    """``PUT /large/<name>?off=..`` in parts (each retried up to 4 times), the last with ``final=1``."""
+    put = put or control
+    size = path.stat().st_size
+    off = 0
+    code, body = 0, b""
+    with path.open("rb") as f:
+        while True:
+            f.seek(off)
+            blob = f.read(part)
+            final = off + len(blob) >= size
+            q = f"off={off}" + ("&final=1" if final else "")
+            for _ in range(5):
+                code, body = put(pod_id, token, f"/large/{name}?{q}", method="PUT", body=blob, timeout=300)
+                if code == 200:
+                    break
+                time.sleep(5)
+            if code != 200:
+                return code, body
+            off += len(blob)
+            if final:
+                return code, body
+
+
 def cmd_launch(args: argparse.Namespace, api: RunPodAPI | None) -> int:
     cfg = json.loads(json.dumps(SESSIONS[args.session]))
     if args.gpu:
@@ -650,12 +680,9 @@ def upload(session: str, st: dict[str, Any], *, timeout_min: float) -> int:
                     break
                 if role == "gpu":  # the pinned large inputs first (the pod refuses the bundle without them)
                     for name, path in (rec.get("large") or {}).items():
-                        blob = Path(path).read_bytes()
-                        code, body = control(p["id"], rec["job_token"], f"/large/{name}", method="PUT", body=blob,
-                                             timeout=300 + len(blob) / 2e6)
+                        code, body = upload_large(p["id"], rec["job_token"], name, Path(path))
                         print(f"  {role} pod {p['id']}: {name} -> HTTP {code} "
                               f"{body[:200].decode(errors='replace')}")
-                        del blob
                 code, body = control(p["id"], rec["job_token"], "/bundle", method="PUT", body=data, timeout=300)
                 print(f"  {role} pod {p['id']}: bundle -> HTTP {code} {body[:200].decode(errors='replace')}")
                 break

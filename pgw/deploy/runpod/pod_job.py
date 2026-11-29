@@ -48,6 +48,8 @@ MAX_PEER = 1 << 20
 #: Large job inputs too big for the bundle (a model variant's compact tables, ~1 GB): ``PUT /large/<name>`` before
 #: the bundle, streamed to disk, accepted only with the SHA-256 that ``PGW_JOB_LARGE_FILES`` ({name: sha256}) pins.
 MAX_LARGE = 4 << 30
+#: One part of a large file (RunPod's HTTPS proxy refuses bigger request bodies).
+MAX_LARGE_PART = 64 << 20
 NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
 STATE: dict = {"state": "waiting-bundle", "since": time.time(), "rc": None}
 LOCK = threading.Lock()
@@ -218,8 +220,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._send(200, buf.getvalue(), "application/gzip")
         return self._json(404, {"error": "not found"})
 
-    def _large_put(self, name: str) -> None:
-        """A pinned large input, streamed to ``<root>/large/<name>`` (SHA-256 checked before it is kept)."""
+    def _large_put(self, name: str, query: str) -> None:
+        """A pinned large input, in parts (RunPod's proxy limits request bodies): ``PUT /large/<name>?off=<bytes>``
+        writes its body at that offset of ``<root>/large/.<name>.part`` (the offset must not pass the part's size;
+        a resent part truncates there), and ``&final=1`` checks the whole file's SHA-256 before it is kept."""
         if not self._job_ok():
             return self._json(403, {"error": "forbidden"})
         want = large_files(self.env).get(name)
@@ -228,36 +232,54 @@ class Handler(http.server.BaseHTTPRequestHandler):
         with LOCK:
             if STATE["state"] != "waiting-bundle":
                 return self._json(409, {"error": f"already {STATE['state']}"})
+        q = dict(kv.split("=", 1) for kv in query.split("&") if "=" in kv)
+        try:
+            off = int(q.get("off", "0"))
+        except ValueError:
+            return self._json(400, {"error": "bad off"})
+        final = q.get("final", "1" if "off" not in q else "0") == "1"
         n = int(self.headers.get("Content-Length") or -1)
-        if n < 0 or n > MAX_LARGE:
-            return self._json(413, {"error": f"body must have a Content-Length of at most {MAX_LARGE} bytes"})
+        if n < 0 or n > MAX_LARGE_PART:
+            return self._json(413, {"error": f"a part must have a Content-Length of at most {MAX_LARGE_PART} bytes"})
         d = os.path.join(self.root, "large")
         os.makedirs(d, mode=0o755, exist_ok=True)
         tmp, dst = os.path.join(d, f".{name}.part"), os.path.join(d, name)
-        h = hashlib.sha256()
+        have = os.path.getsize(tmp) if os.path.exists(tmp) else 0
+        if off < 0 or off > have or off + n > MAX_LARGE:
+            return self._json(409, {"error": f"offset {off} does not follow the {have} bytes received", "have": have})
         left = n
-        with open(tmp, "wb") as f:
+        with open(tmp, "r+b" if have else "wb") as f:
+            f.truncate(off)
+            f.seek(off)
             while left > 0:
                 chunk = self.rfile.read(min(left, 8 << 20))
                 if not chunk:
                     break
-                h.update(chunk)
                 f.write(chunk)
                 left -= len(chunk)
-        if left or not hmac.compare_digest(h.hexdigest(), want):
+        if left:
+            return self._json(400, {"error": "part incomplete", "have": off + n - left})
+        if not final:
+            return self._json(200, {"have": off + n})
+        h = hashlib.sha256()
+        with open(tmp, "rb") as f:
+            while b := f.read(8 << 20):
+                h.update(b)
+        if not hmac.compare_digest(h.hexdigest(), want):
             os.unlink(tmp)
-            return self._json(400, {"error": "large file incomplete or its sha256 does not match"})
+            return self._json(400, {"error": "large file sha256 does not match"})
+        size = os.path.getsize(tmp)
         os.replace(tmp, dst)
         os.chmod(dst, 0o644)
-        log(self.root, f"large file {name} accepted ({n} bytes)")
-        return self._json(200, {"accepted": n})
+        log(self.root, f"large file {name} accepted ({size} bytes)")
+        return self._json(200, {"accepted": size})
 
     def do_PUT(self) -> None:
         path = self.path.split("?", 1)[0]
         if path.startswith("/peer/"):
             return self._peer_put(path[6:])
         if path.startswith("/large/"):
-            return self._large_put(path[7:])
+            return self._large_put(path[7:], self.path.split("?", 1)[1] if "?" in self.path else "")
         if path != "/bundle":
             return self._json(404, {"error": "not found"})
         if not self._job_ok():
