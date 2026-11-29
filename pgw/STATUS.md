@@ -5112,3 +5112,37 @@ no engine, pack or protocol change.
   unknown MMLU outcome.
 - GPU used: 9.8 Kaggle T4-hours (kernels `pgw-parheal-05b`, `pgw-parheal-2b`, `pgw-parheal-r3`). Not done: 3B/4B/14B
   runs, healing the sibling's greedy map, keeping only layer 0 sequential (`L + 2` trips), rank sweep.
+
+## 2026-11-28: closed-form parallel conversion: the stale-attention hybrid (no training; engine exact, opt-in)
+
+Review: `research/reviews/parallel-conversion.md`, section "Angle 2". A converted layer's MLP reads a surrogate of the
+attention output that the provider computes linearly inside the same trip, fitted by ridge regression (minutes, no
+backprop); everything stays linear in masked inputs, so the converted model is a new pinned model computed exactly.
+
+- **Best form: the layer's own attention one layer early plus a refit down.** MLP input `n2(h_l + W_o
+  Attn_l(n1(h_(l-1))))`, `down` refit to the teacher's next residual. Measured (harness evaluation, Kaggle T4), against
+  angle 1's training-free plain conversion at equal trips: **Qwen3-4B 25 % (64 of 73 trips): ppl +1.1 %, chat top-1
+  0.972, KL 0.010, MMLU 0.675 vs 0.678** (plain: +4.7 %, 0.922, 0.069); Qwen3-1.7B 25 / 37 / 50 % (pass-independent
+  form TD): +3.3 / +4.1 / +6.3 %, chat 0.961 / 0.939 / 0.896 (plain 25 / 50 %: +3.6 / +10.0 %, 0.885 / 0.783); with exact
+  earlier-token k/v (form SD, decode passes): Qwen3-1.7B 50 % +3.8 %, 0.925, MMLU 0.545 vs 0.550; Qwen2.5-0.5B 25 / 50 /
+  75 / 100 %: +0.8 / +7.4 / +11.9 / +22.8 %, chat 0.959 / 0.882 / 0.843 / 0.811 (plain at 100 %: ppl 1.7e6; healed by
+  7M tokens of distillation: +50 %, 0.765).
+- **Zero-cost fallback GD** (gate_up refit on `h / rms(h)` + refit down, same matrix shapes): better than plain at every
+  share (0.5B 25 %: +4.5 %, 0.918; Qwen3-1.7B 50 %: +6.6 %, 0.877). Linear-in-h surrogates alone (mean, ridge, G) do not
+  survive full conversion (0.5B: 926 / 672 / 584 ppl); `Gprev` is token-serial and dominated.
+- **Engine** (`pgw.engine.fused_parallel.HybridWeights` / `HybridFusedSchedule`, tables
+  `pgw.modelpack.parallel_surrogate` with a verified manifest): per-layer sequential or converted (`1 + L + S` trips),
+  equal to angle 1's `fused_mixed` bit for bit without a surrogate; stale attention as **extra masked inputs in the same
+  trip** (extra q/k/v rows one trip ahead, the first linear extended block-diagonally by `W_o`, `H = [h ; W_o a~]`
+  verified); `stale_past="stale"` (form T, pass-independent, second KV cache) or `"exact"` (form S, earlier passes from
+  the real cache; fixed pass split). Masked == plain, every returned value range + Freivalds checked, tampering raises,
+  no payload row repeats (in-process and over a real `LaneManager`, item table v5). Engine vs float on 0.5B (CPU): TD 50 %
+  27.97 vs 27.68, GD 50 % 26.85 vs 26.44.
+- **Cost per converted stale layer and row:** up `nq + d`, down `nq + 2nk + d` elements more than a G/GD layer (+12-22 %
+  vs keeping the layer sequential), provider +12-26 % for that layer; GD layers are 6-17 % *cheaper* on the wire than
+  sequential ones. `research/reviews/parallel_surrogate_numbers.py`.
+- Not done: Qwen3-4B at 37 / 50 % and Qwen2.5-3B (budget; the 9728-wide down refit ran out of T4 memory), SD on
+  Qwen3-4B, the native fused2 driver and the client library for hybrid weights, mask-store / K56 factory for the wider
+  stale items. Tests: `tests/engine/test_fused_hybrid.py` (104), `test_fused_hybrid_lane.py` (8); `tests/engine` 1392
+  passed, 15 skipped (before the merge with angle 1; the hybrid + mixed + lane files 219 passed after it); `tests/service`
+  609 passed, 80 skipped. GPU: about 6.3 Kaggle T4-hours (kernels `pgw-surrogate-r1`, `-r2`, `-r3a/b/c`).
