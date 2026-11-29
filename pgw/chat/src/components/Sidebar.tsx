@@ -2,7 +2,7 @@ import { useState } from "react";
 import type { ConversationSummary } from "../api/types";
 import { groupOf } from "../lib/format";
 import type { ThemePref } from "../lib/theme";
-import { IconClose, IconLock, IconMonitor, IconMoon, IconPlus, IconSidebar, IconSun, IconTrash, Mark } from "./Icons";
+import { IconClose, IconGauge, IconLock, IconMonitor, IconMoon, IconPlus, IconSidebar, IconSun, IconTrash, Mark } from "./Icons";
 
 interface Props {
   open: boolean;
@@ -17,6 +17,7 @@ interface Props {
   onDeleteAll(): void;
   onClose(): void;
   onPrivacy(): void;
+  onSettings(): void;
 }
 
 export function Sidebar(p: Props) {
@@ -85,6 +86,10 @@ export function Sidebar(p: Props) {
         <button type="button" className="foot-btn" onClick={p.onPrivacy}>
           <IconLock />
           Privacy
+        </button>
+        <button type="button" className="foot-btn" onClick={p.onSettings} aria-label="Settings and connection check"
+          title="Settings and connection check">
+          <IconGauge />
         </button>
         <button type="button" className="foot-btn" onClick={() => p.onTheme(nextTheme[p.theme])}
           aria-label={`Theme: ${p.theme}`} title={`Theme: ${p.theme}`}>

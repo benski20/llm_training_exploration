@@ -122,6 +122,25 @@ class ConversationStore:
                 msgs.pop()
             self._save(conv)
 
+    def select_alternative(self, cid: str, message_id: str, index: int) -> dict[str, Any] | None:
+        """Make variant ``index`` of an answer with alternatives its content (what the conversation continues
+        from); returns the message, or ``None`` when there is no such answer or variant."""
+        with self._mu:
+            conv = self._load(cid)
+            if conv is None:
+                return None
+            for msg in conv["messages"]:
+                alts = msg.get("alternatives")
+                if msg.get("id") == message_id and msg.get("role") == "assistant" and isinstance(alts, list):
+                    if not 0 <= index < len(alts) or not isinstance(alts[index], dict):
+                        return None
+                    msg["content"] = str(alts[index].get("content") or "")
+                    msg["finish_reason"] = alts[index].get("finish_reason")
+                    msg["selected"] = index
+                    self._save(conv)
+                    return dict(msg)
+            return None
+
     def delete(self, cid: str) -> bool:
         if not valid_id(cid):
             return False

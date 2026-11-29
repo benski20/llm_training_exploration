@@ -20,8 +20,12 @@ Security model (the user's own machine; the browser on it is the only intended c
 API (JSON; ``/api/chat`` answers with Server-Sent Events, ``data:`` lines of ``{"type": ...}``):
 ``GET /api/info``, ``GET /api/status?model=``, ``POST /api/warmup {model}``, ``GET /api/conversations``,
 ``GET|DELETE /api/conversations/<id>``, ``DELETE /api/conversations``,
-``POST /api/chat {conversation_id?, model, message | regenerate: true, temperature?, max_tokens?, seed?}``
-(events ``start``, ``delta {text}``, ``done {message}``, ``error {error, message}``), ``POST /api/chat/<gen>/stop``.
+``POST /api/chat {conversation_id?, model, message | regenerate: true, temperature?, max_tokens?, seed?,
+alternatives?}`` (events ``start``, ``delta {text, index?}``, ``done {message}``, ``error {error, message}``;
+``alternatives`` = 2-4: that many alternative answers decoded together, ``n`` in the client library, each delta
+naming its ``index`` and the stored answer keeping every variant), ``POST /api/chat/<gen>/stop``,
+``POST /api/conversations/<id>/select {message_id, index}`` (the variant the conversation continues from),
+``POST /api/linecheck`` (the line check, ``pgw sdk netcheck``: probe traffic to the provider, only when the user asks).
 """
 
 from __future__ import annotations
@@ -71,6 +75,8 @@ _MEDIA = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=
 MAX_BODY = 1 << 20
 MAX_MESSAGE_CHARS = 32_000
 MAX_TOKENS_LIMIT = 8192
+#: the most alternative answers one request of the app may ask for (the client library allows up to 8)
+MAX_ALTERNATIVES = 4
 _GEN_RE = re.compile(r"g_[0-9a-f]{16}")
 _NOT_BUILT = (b"<!doctype html><meta charset=utf-8><title>PGW Chat</title><p>PGW Chat is not built in this "
               b"installation (pgw/chat/static is missing). Build it with scripts/build-chat.sh.")
@@ -119,6 +125,7 @@ class ChatServer:
         self.demo = demo
         self._gens: dict[str, _Generation] = {}
         self._gmu = threading.Lock()
+        self._linecheck = threading.Lock()
         handler = type("Handler", (_Handler,), {"app": self})
         self.httpd = _Server((host, port), handler)
         self.port = int(self.httpd.server_address[1])
@@ -386,15 +393,22 @@ class _Handler(BaseHTTPRequestHandler):
             if self._model_ok(model):
                 self._json(200, app.backend.status(model))
         elif parts == ["linecheck"] and m == "POST":
-            # local line check (pgw.sdk.netcheck): probe traffic to the provider only, the result stays here
+            # local line check (pgw.sdk.netcheck), only on the user's click: probe traffic to the provider only,
+            # the result stays on this machine; one at a time (it saturates the link for a few seconds)
+            if self._body() is None:
+                return
             fn = getattr(app.backend, "line_check", None)
             if fn is None:
                 self._error(404, "not_found", "this backend has no line check")
+            elif not app._linecheck.acquire(blocking=False):
+                self._error(409, "busy", "a line check is already running")
             else:
                 try:
                     self._json(200, fn())
                 except Exception as exc:
-                    self._error(502, "linecheck_failed", type(exc).__name__)
+                    self._error(502, "linecheck_failed", f"the line check failed ({type(exc).__name__})")
+                finally:
+                    app._linecheck.release()
         elif parts == ["warmup"] and m == "POST":
             body = self._body()
             if body is not None and self._model_ok(body.get("model")):
@@ -415,6 +429,8 @@ class _Handler(BaseHTTPRequestHandler):
             else:
                 app._stop_conversation(cid)
                 self._json(200, {"deleted": app.store.delete(cid)})
+        elif len(parts) == 3 and parts[0] == "conversations" and parts[2] == "select" and m == "POST":
+            self._select(parts[1])
         elif parts == ["chat"] and m == "POST":
             self._chat()
         elif len(parts) == 3 and parts[0] == "chat" and parts[2] == "stop" and m == "POST":
@@ -447,7 +463,35 @@ class _Handler(BaseHTTPRequestHandler):
                 "settings": app.backend.settings(),
                 "history": {"persistent": app.store.persistent,
                             "location": str(app.history_dir) if app.history_dir and app.store.persistent else None},
-                "limits": {"max_message_chars": MAX_MESSAGE_CHARS, "max_tokens": app.max_tokens}}
+                "limits": {"max_message_chars": MAX_MESSAGE_CHARS, "max_tokens": app.max_tokens,
+                           "max_alternatives": MAX_ALTERNATIVES},
+                "features": {"line_check": callable(getattr(app.backend, "line_check", None)),
+                             "alternatives": self._alternatives_ok()}}
+
+    def _alternatives_ok(self) -> bool:
+        """Alternatives need the backend's n-choice stream and a client without speculation."""
+        b = self.app.backend
+        return callable(getattr(b, "stream_alternatives", None)) and b.settings().get("speculation", "off") == "off"
+
+    def _select(self, cid: str) -> None:
+        body = self._body()
+        if body is None:
+            return
+        mid, index = body.get("message_id"), body.get("index")
+        if not valid_id(cid) or self.app.store.get(cid) is None:
+            self._error(404, "not_found", "no such conversation")
+            return
+        if not isinstance(mid, str) or not isinstance(index, int) or isinstance(index, bool):
+            self._error(400, "bad_request", "message_id and index are required")
+            return
+        if cid in self.app.active():
+            self._error(409, "busy", "this conversation is answering")
+            return
+        msg = self.app.store.select_alternative(cid, mid, index)
+        if msg is None:
+            self._error(404, "not_found", "no such answer variant")
+            return
+        self._json(200, {"message": msg})
 
     def _params(self, body: dict[str, Any]) -> dict[str, Any] | None:
         p: dict[str, Any] = {"max_tokens": self.app.max_tokens}
@@ -490,6 +534,15 @@ class _Handler(BaseHTTPRequestHandler):
         params = self._params(body)
         if params is None:
             return
+        alts = body.get("alternatives")
+        if alts is not None:
+            if not isinstance(alts, int) or isinstance(alts, bool) or not 1 <= alts <= MAX_ALTERNATIVES:
+                self._error(400, "bad_request", f"alternatives must be between 1 and {MAX_ALTERNATIVES}")
+                return
+            if alts > 1 and not self._alternatives_ok():
+                self._error(400, "unsupported", "alternatives are not available with this client's settings")
+                return
+        n = int(alts or 1)
         cid = body.get("conversation_id")
         if cid is None:
             if regenerate:
@@ -504,7 +557,7 @@ class _Handler(BaseHTTPRequestHandler):
             self._error(409, "busy", "this conversation is already answering")
             return
         try:
-            self._run_chat(gen, cid, str(model), None if regenerate else text, params)
+            self._run_chat(gen, cid, str(model), None if regenerate else text, params, n)
         finally:
             app._end(gen)
 
@@ -517,7 +570,8 @@ class _Handler(BaseHTTPRequestHandler):
                 out.append({"role": role, "content": content})
         return out
 
-    def _run_chat(self, gen: _Generation, cid: str, model: str, text: str | None, params: dict[str, Any]) -> None:
+    def _run_chat(self, gen: _Generation, cid: str, model: str, text: str | None, params: dict[str, Any],
+                  n: int = 1) -> None:
         app = self.app
         if text is None:
             app.store.truncate_to_last_user(cid)
@@ -542,16 +596,21 @@ class _Handler(BaseHTTPRequestHandler):
         conv = app.store.get(cid) or {}
         t0 = time.monotonic()
         parts: list[str] = []
+        variants: list[list[str]] = [[] for _ in range(n)]
         status, err, ttft, finish, usage = "done", None, None, None, None
         stream: Any = None
         q: queue.Queue[tuple[str, Any]] = queue.Queue()
         pump: threading.Thread | None = None
         gone = False
         try:
-            send({"type": "start", "conversation_id": cid, "generation_id": gen.id, "model": model,
-                  "title": conv.get("title") or "", "user_message": user_msg})
+            start: dict[str, Any] = {"type": "start", "conversation_id": cid, "generation_id": gen.id, "model": model,
+                                     "title": conv.get("title") or "", "user_message": user_msg}
+            if n > 1:
+                start["alternatives"] = n
+            send(start)
             try:
-                stream = app.backend.stream(model, messages, params, cid)
+                stream = (app.backend.stream_alternatives(model, messages, params, n)  # type: ignore[attr-defined]
+                          if n > 1 else app.backend.stream(model, messages, params, cid))
             except Exception as exc:
                 raise _FailedError(exc) from exc
 
@@ -584,8 +643,14 @@ class _Handler(BaseHTTPRequestHandler):
                 if kind == "delta":
                     if ttft is None:
                         ttft = time.monotonic() - t0
-                    parts.append(val)
-                    send({"type": "delta", "text": val})
+                    if n > 1:
+                        idx, piece = val
+                        variants[idx].append(piece)
+                        parts.append(piece)
+                        send({"type": "delta", "text": piece, "index": idx})
+                    else:
+                        parts.append(val)
+                        send({"type": "delta", "text": val})
                     last_beat = time.monotonic()
                 elif kind == "end":
                     finish, usage = stream.finish_reason, stream.usage
@@ -599,7 +664,7 @@ class _Handler(BaseHTTPRequestHandler):
         finally:
             if stream is not None and status != "done":
                 stream.close()  # stop generating; the request's unused masks are burned, never reused
-            content = "".join(parts)
+            content = "".join(parts) if n == 1 else "".join(variants[0])
             elapsed = time.monotonic() - t0
             n_out = (usage or {}).get("completion_tokens") or len(parts)
             decode_s = elapsed - (ttft or 0.0)
@@ -610,8 +675,15 @@ class _Handler(BaseHTTPRequestHandler):
                 "finish_reason": finish, "usage": usage, "error": err,
                 "elapsed_s": round(elapsed, 3), "ttft_s": None if ttft is None else round(ttft, 3),
                 "tokens_per_s": round((n_out - 1) / decode_s, 2) if n_out > 1 and decode_s > 0 else None}
+            if n > 1:
+                reasons = list(getattr(stream, "finish_reasons", None) or [None] * n)
+                record["alternatives"] = [{"content": "".join(v), "finish_reason": reasons[i] if i < len(reasons)
+                                           else None} for i, v in enumerate(variants)]
+                record["selected"] = 0
+                record["verified"] = err is None and any(variants)
+                record["finish_reason"] = reasons[0] if reasons else None
             saved = None
-            if content or err is not None:
+            if content or err is not None or (n > 1 and any(variants)):
                 with contextlib.suppress(KeyError):
                     saved = app.store.append(cid, record, model=model)
             if not gone:

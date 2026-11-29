@@ -3,6 +3,19 @@
 All notable changes to the PGW client library (`pgw-sdk`). Versions follow semantic versioning; while the
 major version is 0, minor versions may change interfaces, and such changes are listed here.
 
+## Unreleased: alternatives (`n`) and the line check in PGW Chat
+
+* `chat.completions.create(..., n=K)` (2 to 8) returns K alternative answers decoded together in fixed-width
+  rounds; each is bit-identical to a single request with `seed + i`. See
+  [Configuration](configuration.md#alternatives-n). Requests that need the model by themselves (`n > 1`, the
+  experimental `parallel_answer`) now queue in arrival order with the other requests of the model instead of
+  polling; `client.status()` shows the queue (`gate`).
+* `OpenAI.parallel_answer` (outline-then-expand) is marked experimental: the research measured it to hurt quality
+  at these model sizes. Prefer `n`.
+* PGW Chat: Settings (sidebar) has a "Check my connection" line check (RTT idle and under load, bufferbloat grade,
+  bandwidth, Wi-Fi or wired, expected speed, advice; it runs only when clicked) and an opt-in "Show alternatives"
+  switch that regenerates an answer as 2 to 4 versions to flip between.
+
 ## Unreleased: prefix cache
 
 * `prefix_cache=True` now works with the masked output layer (it used to turn the masked layer off) and keeps

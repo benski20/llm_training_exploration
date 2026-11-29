@@ -97,6 +97,39 @@ def test_chat_through_the_server_is_bit_identical_to_the_sdk(chat_env: dict[str,
     assert conv_file.stat().st_mode & 0o777 == 0o600
 
 
+def test_alternatives_through_the_server_match_the_sdk(chat_env: dict[str, Any]) -> None:
+    """Regenerate with 2 alternatives (n=2 in the SDK): both variants stream, are stored, and are bit-identical to
+    the SDK's n=2 answer; selecting variant 1 makes the next turn continue from it."""
+    server, http, client = chat_env["server"], chat_env["http"], chat_env["client"]
+    prompt = "Name a colour."
+    ev = parse_sse(http.post("/api/chat", headers=_h(server), json={"model": MODEL, "message": prompt}).text)
+    cid = ev[0]["conversation_id"]
+    body = {"model": MODEL, "conversation_id": cid, "regenerate": True, "alternatives": 2, "temperature": 0.9,
+            "seed": 77}
+    saved = server.backend._overrides  # sampled here (the fixture's overrides force greedy answers)
+    server.backend._overrides = {"extra_body": {"ignore_eos": True}}
+    try:
+        r = http.post("/api/chat", headers=_h(server), json=body)
+    finally:
+        server.backend._overrides = saved
+    assert r.status_code == 200, r.text
+    ev = parse_sse(r.text)
+    assert ev[-1]["type"] == "done", ev[-1]
+    msg = ev[-1]["message"]
+    texts = [a["content"] for a in msg["alternatives"]]
+    assert msg["verified"] is True and len(texts) == 2 and all(texts) and msg["content"] == texts[0]
+    want = client.chat.completions.create(model=MODEL, messages=[{"role": "user", "content": prompt}], n=2,
+                                          max_tokens=MAX_TOKENS, **{**GREEDY, "temperature": 0.9, "seed": 77})
+    assert texts == [c.message.content for c in want.choices]  # bit for bit
+    assert texts[0] != texts[1]  # seeds 77 and 78
+    r = http.post(f"/api/conversations/{cid}/select", headers=_h(server), json={"message_id": msg["id"], "index": 1})
+    assert r.status_code == 200 and r.json()["message"]["content"] == texts[1]
+    got = text_of(parse_sse(http.post("/api/chat", headers=_h(server), json={"model": MODEL, "message": "Why?",
+                                                                               "conversation_id": cid}).text))
+    assert got == _sdk(client, [{"role": "user", "content": prompt}, {"role": "assistant", "content": texts[1]},
+                                {"role": "user", "content": "Why?"}])
+
+
 def test_typed_into_the_web_app(chat_env: dict[str, Any]) -> None:
     """The built app in headless Chromium: type, send, see the streamed answer; it equals the SDK's."""
     sync_api = pytest.importorskip("playwright.sync_api", reason="playwright (Python) is not installed")

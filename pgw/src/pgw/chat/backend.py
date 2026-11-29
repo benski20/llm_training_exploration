@@ -109,6 +109,39 @@ class _SDKStream:
             self._it.close()
 
 
+class _SDKAltStream:
+    """``n`` streamed alternatives: iterate for ``(choice index, text delta)``; ``finish_reasons`` per choice."""
+
+    def __init__(self, it: Any, n: int):
+        self._it = it
+        self.finish_reasons: list[str | None] = [None] * n
+        self.usage: dict[str, Any] | None = None
+
+    def __iter__(self) -> Iterator[tuple[int, str]]:
+        for chunk in self._it:
+            if getattr(chunk, "usage", None) is not None:
+                u = chunk.usage
+                self.usage = {"prompt_tokens": getattr(u, "prompt_tokens", None),
+                              "completion_tokens": getattr(u, "completion_tokens", None), "cached_tokens": 0}
+            for ch in chunk.choices or ():
+                i = int(getattr(ch, "index", 0) or 0)
+                if not 0 <= i < len(self.finish_reasons):
+                    continue
+                if ch.finish_reason:
+                    self.finish_reasons[i] = ch.finish_reason
+                text = getattr(ch.delta, "content", None)
+                if text:
+                    yield i, text
+
+    @property
+    def finish_reason(self) -> str | None:
+        return self.finish_reasons[0]
+
+    def close(self) -> None:
+        with contextlib.suppress(Exception):
+            self._it.close()
+
+
 class SDKBackend:
     """The client library in this process.
 
@@ -205,6 +238,20 @@ class SDKBackend:
         with self._mu:
             self._warm_error.pop(model, None)
         return _SDKStream(self.client.chat.completions.create(**kw))
+
+    def stream_alternatives(self, model: str, messages: list[dict[str, str]], params: dict[str, Any],
+                            n: int) -> _SDKAltStream:
+        """``n`` alternative answers decoded together (``n`` of the client library, :mod:`pgw.sdk.alternatives`).
+        No conversation prefix reuse: the alternatives share the prompt among themselves instead."""
+        kw: dict[str, Any] = {"model": model, "messages": messages, "stream": True, "n": int(n),
+                              "stream_options": {"include_usage": True}, **params}
+        extra = dict(self._overrides.get("extra_body") or {})
+        kw.update({k: v for k, v in self._overrides.items() if k != "extra_body"})
+        if extra:
+            kw["extra_body"] = extra
+        with self._mu:
+            self._warm_error.pop(model, None)
+        return _SDKAltStream(self.client.chat.completions.create(**kw), int(n))
 
     def close(self) -> None:
         self.client.close()

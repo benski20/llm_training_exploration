@@ -5,6 +5,7 @@ import { Composer } from "./components/Composer";
 import { IconLock, IconSidebar, Mark } from "./components/Icons";
 import { ModelPicker } from "./components/ModelPicker";
 import { PrivacyPanel } from "./components/PrivacyPanel";
+import { SettingsPanel } from "./components/SettingsPanel";
 import { SetupCard, isSettingUp } from "./components/SetupCard";
 import { Sidebar } from "./components/Sidebar";
 import { type Live, Thread } from "./components/Thread";
@@ -14,6 +15,16 @@ import { applyTheme, loadTheme, type ThemePref } from "./lib/theme";
 import { takeTokenFromLocation } from "./lib/token";
 
 const MODEL_KEY = "pgw-chat-model";
+const ALT_KEY = "pgw-chat-alternatives";
+
+function loadAlternatives(): number {
+  try {
+    const n = Number(localStorage.getItem(ALT_KEY));
+    return Number.isInteger(n) && n >= 2 && n <= 4 ? n : 1;
+  } catch {
+    return 1; // storage blocked: off
+  }
+}
 
 function conversationFromPath(path: string): string | null {
   const m = /^\/c\/(c_[0-9a-f]{24})$/.exec(path);
@@ -58,6 +69,8 @@ export function App() {
   const [draft, setDraft] = useState("");
   const [sidebar, setSidebar] = useState(() => window.matchMedia?.("(min-width: 900px)").matches ?? true);
   const [privacy, setPrivacy] = useState(false);
+  const [settings, setSettings] = useState(false);
+  const [altPref, setAltPref] = useState<number>(loadAlternatives);
   const [theme, setTheme] = useState<ThemePref>(loadTheme);
   const [now, setNow] = useState(Date.now());
   const gen = useRef<string | null>(null);
@@ -163,7 +176,7 @@ export function App() {
     if (!window.matchMedia?.("(min-width: 900px)").matches) setSidebar(false);
   };
 
-  const run = async (req: { message?: string; regenerate?: boolean }) => {
+  const run = async (req: { message?: string; regenerate?: boolean; alternatives?: number }) => {
     if (!info || gen.current) return;
     setFailure(null);
     const ctl = new AbortController();
@@ -171,7 +184,11 @@ export function App() {
     gen.current = "pending";
     stick.current = true;
     const t0 = Date.now();
-    setLive({ text: "", tokens: 0, startedAt: t0, firstAt: null, lastAt: null, rate: null });
+    const nAlt = req.alternatives && req.alternatives > 1 ? req.alternatives : 0;
+    setLive({
+      text: "", tokens: 0, startedAt: t0, firstAt: null, lastAt: null, rate: null,
+      ...(nAlt ? { variants: Array.from({ length: nAlt }, () => ""), view: 0 } : {}),
+    });
     if (req.message) {
       setMessages((ms) => [...ms, { id: "pending-user", role: "user", content: req.message!, created_at: t0 / 1000 }]);
     } else {
@@ -201,7 +218,13 @@ export function App() {
           if (!l) return l;
           const tokens = l.tokens + 1;
           const firstAt = l.firstAt ?? t;
-          return { ...l, text: l.text + e.text, tokens, firstAt, lastAt: t, rate: liveRate(tokens, firstAt, t) };
+          const timing = { tokens, firstAt, lastAt: t, rate: liveRate(tokens, firstAt, t) };
+          if (l.variants && e.index !== undefined && e.index >= 0 && e.index < l.variants.length) {
+            const variants = [...l.variants];
+            variants[e.index] += e.text;
+            return { ...l, ...timing, variants };
+          }
+          return { ...l, ...timing, text: l.text + e.text };
         });
       } else if (e.type === "done" || e.type === "error") {
         setMessages((ms) => [...ms, e.message]);
@@ -213,7 +236,8 @@ export function App() {
     } catch (e) {
       const v = apiErrorView(e);
       setLive((l) => {
-        if (l?.text) setMessages((ms) => [...ms, { id: "partial", role: "assistant", content: l.text, created_at: Date.now() / 1000, status: "stopped", verified: true }]);
+        const text = l?.variants ? l.variants[l.view ?? 0] : l?.text;
+        if (text) setMessages((ms) => [...ms, { id: "partial", role: "assistant", content: text, created_at: Date.now() / 1000, status: "stopped", verified: true }]);
         return null;
       });
       if (v.kind !== "aborted") setFailure(v);
@@ -250,6 +274,27 @@ export function App() {
     void api.warmup(m).catch(() => undefined);
   };
 
+  const pickAlternatives = (n: number) => {
+    setAltPref(n);
+    try {
+      if (n > 1) localStorage.setItem(ALT_KEY, String(n));
+      else localStorage.removeItem(ALT_KEY);
+    } catch {
+      // storage blocked: the choice lasts for this tab
+    }
+  };
+
+  // flip the variant an answer shows (and that the conversation continues from)
+  const selectVariant = (m: Message, index: number) => {
+    const alts = m.alternatives;
+    if (!current || !alts || index < 0 || index >= alts.length || gen.current) return;
+    const cid = current;
+    setMessages((ms) => ms.map((x) => (x.id === m.id ? { ...x, selected: index, content: alts[index].content } : x)));
+    void api.select(cid, m.id, index).catch(() => {
+      api.conversation(cid).then((c) => setMessages(c.messages), () => undefined);
+    });
+  };
+
   const remove = (id: string) => {
     void api.deleteConversation(id).then(() => {
       if (id === current) go(null);
@@ -280,6 +325,7 @@ export function App() {
   const blocked = status?.phase === "blocked";
   const empty = messages.length === 0 && !live;
   const mInfo = info.models.find((x) => x.id === model);
+  const altOn = (info.features?.alternatives ?? false) && altPref > 1 ? altPref : 0;
   const hint = setting
     ? "Setup is still running; you can send when it is ready."
     : blocked
@@ -296,7 +342,7 @@ export function App() {
       {info.demo ? <div className="demo-banner">Demo mode: canned answers, no model and no GPU.</div> : null}
       <Sidebar open={sidebar} conversations={convs} current={current} persistent={info.history.persistent}
         theme={theme} onTheme={setTheme} onNew={() => go(null)} onOpen={go} onDelete={remove} onDeleteAll={removeAll}
-        onClose={() => setSidebar(false)} onPrivacy={() => setPrivacy(true)} />
+        onClose={() => setSidebar(false)} onPrivacy={() => setPrivacy(true)} onSettings={() => setSettings(true)} />
       {sidebar ? <div className="scrim" onClick={() => setSidebar(false)} aria-hidden="true" /> : null}
       <main className="main">
         <header className="topbar">
@@ -331,7 +377,9 @@ export function App() {
               <div className="column">
                 <SetupCard info={info} status={status?.phase === "preparing" ? null : status} onRetry={() => void api.warmup(model)} />
                 <Thread messages={messages} live={live} now={now} tripsPerToken={mInfo?.trips_per_token}
-                  onRetry={() => void run({ regenerate: true })} failure={failure} />
+                  onRetry={() => void run({ regenerate: true })} failure={failure}
+                  alternatives={altOn} onAlternatives={altOn ? () => void run({ regenerate: true, alternatives: altOn }) : undefined}
+                  onSelect={selectVariant} onLiveView={(i) => setLive((l) => (l ? { ...l, view: i } : l))} />
               </div>
             </>
           )}
@@ -344,6 +392,9 @@ export function App() {
         ) : null}
       </main>
       {privacy ? <PrivacyPanel info={info} status={status} onClose={() => setPrivacy(false)} /> : null}
+      {settings ? (
+        <SettingsPanel info={info} alternatives={altPref} onAlternatives={pickAlternatives} onClose={() => setSettings(false)} />
+      ) : null}
     </div>
   );
 }
