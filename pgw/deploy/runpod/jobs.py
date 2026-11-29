@@ -124,17 +124,17 @@ SESSIONS: dict[str, dict[str, Any]] = {
                    "budget_min": 60}]},
 }
 #: ``l40s``: the production deployment check on a 48 GB card (7B fits; from a client outside the data center an
-#: H100 is no faster, the RTT dominates): the provider with the developer console on, the client library on the GPU
-#: pod itself through its public address (setup, TTFT, tok/s at N = 1 / 4, speculation off; no CPU pod needed),
-#: then the provider keeps serving until the TTL (``hold``) so an outside client can test with the second SDK key
-#: (``external_key``: ``external-sdk.json`` in the results; a test org on a pod terminated at the end).
-#: Stop it early with ``stop --terminate``.
+#: H100 is no faster, the RTT dominates): the provider with the developer console on; client pods, one at a time, in
+#: the provider's data center and in a nearby region (``--clients``) run the endpoint probe (health, models, console
+#: page, line check) and the client library at 7B over the public address, TLS pinned to the provider CA.
 SESSIONS["l40s"] = {
-    "what": "production check on one L40S: provider + console, the client library at 7B on the GPU pod itself "
-            "(setup, TTFT, tok/s, N = 1 / 4, speculation off), then held for an outside client (second SDK key)",
-    "gpu": "NVIDIA L40S", "gpu_count": 1, "client_vcpus": 0, "volume_gb": 60, "client_disk_gb": 0, "minutes": 60,
+    "what": "production check on one L40S: provider + console; client pods (same DC, then a nearby region) run "
+            "the endpoint probe (health, models, console page, line check) and the client library at 7B "
+            "(setup, TTFT, tok/s, N = 1 / 4, speculation off)",
+    "gpu": "NVIDIA L40S", "gpu_count": 1, "client_vcpus": 8, "volume_gb": 40, "client_disk_gb": 40, "minutes": 60,
+    "clients": [{"name": "same-dc", "dc": None, "tokens": 128}, {"name": "near", "dc": "US-GA-2", "tokens": 64}],
     "steps": [{"kind": "sdk", "model": "qwen2.5-7b-instruct", "spec": "off", "conc": "1,4", "tokens": 128,
-               "mask_store_gb": 6, "stages": "setup,conc", "external_key": True, "hold": True, "local_client": True,
+               "mask_store_gb": 6, "stages": "setup,conc", "client_budget_min": 45,
                "service_env": {"PGW_PLATFORM_ENABLED": "1"}}]}
 #: ``wan`` (docs/sdk/wan.md): one GPU provider, client pods in other data centres at increasing distance, measured one
 #: client at a time (turns handed out by the GPU pod, nearest first, so the low-RTT end is measured even if the TTL
@@ -448,6 +448,12 @@ def cmd_launch(args: argparse.Namespace, api: RunPodAPI | None) -> int:
         price_h, src = args.price_per_hour * cfg["gpu_count"], "--price-per-hour"
     else:
         price_h, src = table_price(cfg["gpu"], cfg["gpu_count"]), "table"
+    if api is not None and args.min_balance_usd is not None:  # the real account balance, not the estimates
+        bal = float(api.account().get("clientBalance") or 0.0)
+        print(f"  account balance ${bal:.2f}; --min-balance-usd {args.min_balance_usd:.2f}")
+        floor_ok = lambda est: bal - est >= args.min_balance_usd  # noqa: E731
+    else:
+        floor_ok = None
     if not args.dry_run and src not in ("RunPod API", "--price-per-hour"):
         raise SystemExit(f"refused: no live Secure price for {cfg['gpu']!r} (the table can be stale); pass "
                          "--price-per-hour so the cost guards hold")
@@ -470,6 +476,9 @@ def cmd_launch(args: argparse.Namespace, api: RunPodAPI | None) -> int:
           f"{args.max_usd:.2f}; sessions so far ${spent_cap:.2f} of --budget-usd {args.budget_usd:.2f}")
     if est["total_usd"] > args.max_usd:
         raise SystemExit(f"refused: estimate ${est['total_usd']:.2f} exceeds --max-usd {args.max_usd:.2f}")
+    if floor_ok is not None and not floor_ok(est["total_usd"]):
+        raise SystemExit(f"refused: the balance minus the estimate ${est['total_usd']:.2f} would fall below "
+                         f"--min-balance-usd {args.min_balance_usd:.2f}")
     if spent_cap + est["total_usd"] > args.budget_usd:
         raise SystemExit(f"refused: ${spent_cap:.2f} already committed + ${est['total_usd']:.2f} exceeds "
                          f"--budget-usd {args.budget_usd:.2f}")
@@ -1106,6 +1115,8 @@ def sdk_client_bench(step: dict[str, Any], res: Path, py: str, info: dict[str, A
         env.pop(k)
     _run([py, "deploy/runpod/rtt_probe.py", info["url"], "--ca-sha256", info["ca_sha256"], "-n", "200"],
          res / f"rtt-{model}.log", env=env, timeout=300)
+    _run([py, "deploy/runpod/endpoint_probe.py", info["url"], "--ca-sha256", info["ca_sha256"],
+          "--out", str(res / f"endpoints-{model}.json")], res / f"endpoints-{model}.log", env=env, timeout=300)
     from pgw.sdk.options import SUPPORTED_MODELS
     from pgw.sdk.provisioning import PINNED_MODELS
 
@@ -1230,6 +1241,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="multi-DC sessions (wan): name=DC[:tokens],... nearest first (empty DC = the GPU pod's)")
     p.add_argument("--extra", action="append", default=[], help="file shipped as extras/<name> (the draft head)")
     p.add_argument("--start-timeout-min", type=float, default=20.0)
+    p.add_argument("--min-balance-usd", type=float, default=None,
+                   help="refuse when the live account balance minus this session's estimate would fall below it")
     p.add_argument("--dry-run", action="store_true")
     p = sub.add_parser("upload", help="retry the bundle upload of a launched session")
     p.add_argument("session")
