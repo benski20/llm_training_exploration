@@ -126,8 +126,9 @@ class PairConfig:
         for v in (self.block_m, self.block_n):
             if v < 1 or v & (v - 1):
                 raise ShapeError("ring64: tile sizes must be powers of two")
-        if self.variant == "dot" and (self.block_m < 16 or self.block_n < 16 or self.block_n > _DOT_MAX_BLOCK_N):
-            raise ShapeError("ring64: the dot variant needs 16 <= block sizes, block_n <= 2^16")
+        if self.variant == "dot" and (self.block_m < 16 or self.block_n < 32 or self.block_n > _DOT_MAX_BLOCK_N):
+            # block_n is the K of an int8 tl.dot, which needs K >= 32 on GPUs (Triton refuses to compile K = 16)
+            raise ShapeError("ring64: the dot variant needs block_m >= 16, 32 <= block_n <= 2^16")
         if self.split < 1:
             raise ShapeError("ring64: split must be >= 1")
 
@@ -584,7 +585,7 @@ def self_check(device: torch.device | str, *, k: int = 56, rows: tuple[int, ...]
                         if why:
                             fails.append(f"{variant}: {why}")
                 # small tiles and splits too: several partials per output, the unfused epilogue
-                small = PairConfig(16, 32 if variant == "planes" else 16, 3, 4, variant)
+                small = PairConfig(16, 32, 3, 4, variant)  # int8 tl.dot: K >= 32
                 rr = rows[-1]
                 op.set_config(rr, small, small if op.pair else None)
                 for case in range(2):

@@ -414,7 +414,10 @@ def load_fused2_entries(state: Any, *, device: str | torch.device | None = None,
                 pack.close()
     entries += variant_entries(state, ring, int(from_pack or 8), device=device, max_rows=max_rows)
     for e in entries:
-        fails = e.self_check()
+        try:
+            fails = e.self_check()
+        except Exception as exc:  # a kernel that does not even compile here: this entry only, not the service
+            fails = [f"{type(exc).__name__}: {str(exc)[-300:]}"]
         if fails:
             log.error("fused2 lane entry %s not served: kernel self-check failed (%s)", e.fingerprint[:12], fails[:3])
             continue

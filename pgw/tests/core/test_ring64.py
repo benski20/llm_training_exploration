@@ -63,7 +63,7 @@ def test_pair_op_exact(variant: str, k: int) -> None:
     w1, w2 = _w(gen, 24, 40), _w(gen, 33, 24)
     hm = torch.randint(1, 1 << 12, (24,), generator=gen, dtype=torch.int64)
     op = PairOp(k, w1, w2, hm, device=DEV, max_rows=5, variant=variant)
-    bn = 32 if variant == "planes" else 16  # int8 tl.dot needs K >= 32
+    bn = 16 if variant == "sum" else 32  # int8 tl.dot needs K >= 32
     op.set_config(2, PairConfig(16, bn, 3, 4, variant), PairConfig(16, bn, 2, 4, variant))  # several partials
     for rows in (1, 2, 5):
         for extreme in (False, True):
@@ -78,7 +78,7 @@ def test_variants_and_splits_agree_bit_for_bit() -> None:
     x = torch.randint(-(1 << 62), 1 << 62, (3, 200), generator=gen, dtype=torch.int64).to(DEV)
     sums = []
     for cfg, ndig in ((PairConfig(16, 64, 1, 4, "sum"), 8), (PairConfig(8, 32, 5, 4, "sum"), 8),
-                      (PairConfig(16, 16, 7, 4, "dot"), 8), (PairConfig(32, 64, 2, 4, "dot"), 8)):
+                      (PairConfig(16, 32, 7, 4, "dot"), 8), (PairConfig(32, 64, 2, 4, "dot"), 8)):
         p = gemv64(x, w, cfg, ndig=ndig)
         sums.append(p.sum(dim=0).cpu())  # torch int64 sums wrap mod 2^64 like the epilogue
     for s in sums[1:]:
@@ -145,3 +145,14 @@ def test_planes_pair_mixed_rows_reuse_buffers() -> None:
         assert check_op(op, rows, seed=rows + 100, extreme=extreme) is None
     with pytest.raises(Exception):
         op.set_config(1, PairConfig(16, 32, 1, 4, "planes"), PairConfig(16, 16, 1, 4, "sum"))
+
+
+def test_dot_and_planes_refuse_k_blocks_under_32() -> None:
+    from pgw.core.errors import ShapeError
+
+    # int8 tl.dot needs K >= 32 on GPUs: Triton refuses to compile K = 16 (seen on an L40S)
+    for variant in ("dot", "planes"):
+        with pytest.raises(ShapeError):
+            PairConfig(16, 16, 1, 4, variant).validate()
+        PairConfig(16, 32, 1, 4, variant).validate()
+    PairConfig(16, 16, 1, 4, "sum").validate()

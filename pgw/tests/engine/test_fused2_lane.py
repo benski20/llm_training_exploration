@@ -330,3 +330,17 @@ def test_entry_derived_from_the_providers_pack(qwen_pack: InMemoryPack, entry: F
     derived = Fused2LaneEntry.from_pack(qwen_pack, 8, RING, device="cpu", max_rows=2)
     assert derived.fingerprint == entry.fingerprint
     assert derived.names() == entry.names()
+
+
+def test_entry_whose_self_check_raises_is_not_served(entry: Fused2LaneEntry, monkeypatch: pytest.MonkeyPatch
+                                                     ) -> None:
+    # a kernel Triton refuses to compile on this GPU drops that entry only; the service still starts
+    import pgw.service.fused2_lane as f2l
+
+    def boom(self: Any) -> list[str]:
+        raise RuntimeError("CompilationError: K >= 32")
+
+    monkeypatch.setenv(f2l.ENV_VARIANTS, "/nonexistent")
+    monkeypatch.setattr(f2l, "variant_entries", lambda *a, **k: [entry])
+    monkeypatch.setattr(Fused2LaneEntry, "self_check", boom)
+    assert f2l.load_fused2_entries(SimpleNamespace(), device="cpu") == {}
