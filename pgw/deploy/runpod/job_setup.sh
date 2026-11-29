@@ -32,8 +32,14 @@ fi
 t0=$(date +%s)
 [ "$(uname -m)" = x86_64 ] || { echo "only x86_64 pods are pinned here" >&2; exit 2; }
 pkgs="build-essential curl ca-certificates"
-# always: the boot command may have installed python3 alone, without venv (ensurepip) or the headers
-pkgs="$pkgs python3.12 python3.12-venv python3.12-dev"
+# Ubuntu (GPU base): the boot command may have installed python3 alone, without venv (ensurepip) or the headers.
+# The python:3.12 image (CPU pods) has a complete interpreter in /usr/local and no python3.12 apt packages.
+if ! command -v python3.12 >/dev/null; then
+    pkgs="$pkgs python3.12 python3.12-venv python3.12-dev"
+elif ! python3.12 -c "import ensurepip, sysconfig, os; \
+assert os.path.exists(os.path.join(sysconfig.get_paths()['include'], 'Python.h'))" 2>/dev/null; then
+    pkgs="$pkgs python3.12-venv python3.12-dev"
+fi
 apt-get update -qq
 apt-get install -y -qq --no-install-recommends $pkgs >/dev/null
 python3.12 -m venv /opt/pgw
