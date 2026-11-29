@@ -837,6 +837,7 @@ def peer_get(name: str, timeout_s: float) -> bytes | None:
     """CPU side: wait for the GPU pod's file ``name`` (pair token)."""
     t0 = time.time()
     said: set[int] = set()
+    said_net: set[str] = set()
     while time.time() - t0 < timeout_s:
         req = urllib.request.Request(_peer_url(name), headers=_peer_headers())  # noqa: S310 - https RunPod proxy
         try:
@@ -847,7 +848,11 @@ def peer_get(name: str, timeout_s: float) -> bytes | None:
                 said.add(exc.code)
                 print(f"peer {name}: HTTP {exc.code} {exc.read()[:80]!r} (retrying)", flush=True)
             time.sleep(10)
-        except (urllib.error.URLError, OSError):
+        except (urllib.error.URLError, OSError) as exc:  # TLS, DNS, resets: once per kind, so a stall is visible
+            why = f"{type(exc).__name__}: {getattr(exc, 'reason', exc)}"[:160]
+            if why not in said_net:
+                said_net.add(why)
+                print(f"peer {name}: {why} (retrying)", flush=True)
             time.sleep(10)
     return None
 
