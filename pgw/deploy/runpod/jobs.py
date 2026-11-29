@@ -292,6 +292,14 @@ def client_env(cfg: dict[str, Any], cl: dict[str, Any]) -> dict[str, str]:
             "PGW_JOB_CLIENT_TOKENS": str(int(cl.get("tokens") or 32))}
 
 
+def gpu_clients_env(cfg: dict[str, Any]) -> dict[str, str]:
+    """The GPU pod of a multi-DC session needs every client's name in turn order too: without it, it never hands
+    out a turn (run_turns) and each client waits for one until its TTL."""
+    if not cfg.get("clients"):
+        return {}
+    return {"PGW_JOB_CLIENTS": json.dumps([c["name"] for c in cfg["clients"]])}
+
+
 def redacted(spec: dict[str, Any]) -> dict[str, Any]:
     out = json.loads(json.dumps(spec))
     for k, v in list(out.get("env", {}).items()):
@@ -568,7 +576,7 @@ def cmd_launch(args: argparse.Namespace, api: RunPodAPI | None) -> int:
     common = {"PGW_JOB_BOOT": boot_payload(), "PGW_JOB_TOKEN_SHA256": hashlib.sha256(job_token.encode()).hexdigest(),
               "PGW_JOB_BUNDLE_SHA256": sha, "PGW_JOB_PLAN": json.dumps(steps), "PGW_JOB_SESSION": args.session}
     g = gpu_spec(args.session, cfg, dc=args.dc, stop_at=stop_at,
-                 env={**common, "PGW_JOB_ROLE": "gpu",
+                 env={**common, **gpu_clients_env(cfg), "PGW_JOB_ROLE": "gpu",
                       "PGW_JOB_PAIR_TOKEN_SHA256": hashlib.sha256(pair_token.encode()).hexdigest(),
                       **({"PGW_JOB_LARGE_FILES": json.dumps(large_sha, sort_keys=True)} if large_sha else {})})
     print(f"  bundle {bundle} ({bundle.stat().st_size / 1e6:.1f} MB, sha256 {sha[:16]}...)")

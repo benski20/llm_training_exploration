@@ -484,6 +484,9 @@ def test_wan_session_dry_run_one_client_pod_per_dc(state: Path, capsys: pytest.C
                       "--clients", "same=,ams=EU-NL-1:24"], api_factory=no_api) == 0
     out = capsys.readouterr().out
     assert out.count("create_cpu_pod") == 2 and '"EU-NL-1"' in out
+    # the GPU pod knows the clients' turn order too (else it never hands out a turn and every client times out)
+    gpu = json.loads(out[out.index("{"): out.index('"create_cpu_pod"')].rstrip().rstrip("{").rstrip())["create_gpu_pod"]
+    assert json.loads(gpu["env"]["PGW_JOB_CLIENTS"]) == ["same", "ams"]
     with pytest.raises(SystemExit, match="multi-DC"):
         jobs.main(["launch", "sdk7b", "--dc", "EU-RO-1", "--max-usd", "20", "--dry-run", "--clients", "a=X"],
                   api_factory=no_api)
