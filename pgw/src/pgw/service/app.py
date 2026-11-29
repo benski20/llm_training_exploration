@@ -310,6 +310,10 @@ def create_app(
 
     # Client provisioning (public artifacts and pks-v3 hint operands; answers 'unavailable' unless s.provision).
     add_provision_routes(app, state)
+    from pgw.service.fused2_lane import served_variants
+
+    # model variants on the lane (PGW_SERVICE_VARIANTS) are listed in /pgw/v1/models under their own name
+    state.handler.variants_fn = lambda: served_variants(state)
     if s.endpoint_directory_file is not None or s.demand_reports:  # placement (off unless configured)
         from pgw.service.placement_routes import add_placement_routes
 
@@ -344,6 +348,16 @@ def create_app(
                 e = out.setdefault(fp, {"name": m.name, "fingerprint": fp, "rings": list(m.rings),
                                         "pack_path": m.pack_path, "masked_head": False})
                 e["masked_head"] = bool(e["masked_head"] or m.base_fingerprint)
+            # model variants (PGW_SERVICE_VARIANTS): their own name and fingerprint, served from the base pack
+            from pgw.service.fused2_lane import served_variants
+
+            for v, ent in served_variants(state):
+                base = out.get(v.base_fingerprint)
+                if base is None:
+                    continue
+                out[v.fingerprint] = {"name": v.name, "fingerprint": v.fingerprint, "rings": [ent.ring.name],
+                                      "pack_path": base["pack_path"], "masked_head": False,
+                                      "variant": {**v.public(), "lane_fingerprint": ent.fingerprint}}
             return list(out.values())
 
         enroll_svc = add_enroll_routes(app, s, state.handler.authenticator, _served)
@@ -371,7 +385,9 @@ def create_app(
                 f2 = getattr(lane, "fused2", None) or {}
                 if not f2 or getattr(state.handler, "fused2_maskgen", None) is None:
                     return {}
-                return {e.base_fingerprint: e.ring.name for e in f2.values() if int(e.items_version) >= 2}
+                # a variant's entry marks the variant (by its own fingerprint) as fused-served, never its base
+                return {(e.variant.fingerprint if getattr(e, "variant", None) is not None else e.base_fingerprint):
+                        e.ring.name for e in f2.values() if int(e.items_version) >= 2}
 
             acc.fused_hint = _fused_hint
             state.accounts = acc

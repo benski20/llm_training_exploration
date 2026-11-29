@@ -1050,13 +1050,20 @@ class ModelRuntime:
         self._f2_weights = w
         self._f2_tables = gateway_tables(w, keep_qkv0=bool(c.fused2_local_qkv0))
         head = w.head is not None
-        trips = 2 * int(w.num_layers) + 1 - int(bool(c.fused2_local_qkv0))
+        variant = getattr(w, "variant", None)
+        if variant is not None:  # a model variant (hybrid schedule): 1 trip per converted layer
+            trips = int(w.trips_per_pass(local_qkv0=bool(c.fused2_local_qkv0)))
+        else:
+            trips = 2 * int(w.num_layers) + 1 - int(bool(c.fused2_local_qkv0))
         self.fused2_info = {"lane_fingerprint": self.fingerprint, "base_fingerprint": pack.fingerprint,
                             "ring": self.ring.name, "trips_per_token": trips, "head_fold": head,
                             "local_qkv0": bool(c.fused2_local_qkv0),
                             "weights": (str(c.fused2_weights_path) if c.fused2_weights_path is not None
                                         else f"derived from the pack (migration {c.fused2_migrate_bits} bits)"),
                             "migrated": bool(getattr(w, "migrated", False))}
+        if variant is not None:
+            self.fused2_info.update({"variant": variant.name, "variant_fingerprint": variant.fingerprint,
+                                     "variant_converted_layers": len(variant.parallel), "variant_label": variant.label})
 
     def mask_linears_needed(self) -> list[str]:
         """Linears this model's reservations must cover: every linear it may send to the service. A kind
@@ -1266,8 +1273,14 @@ class ModelRuntime:
             raise ConfigError("fused2: no engine")
         if not isinstance(self.model.float_ops, NativeFloatOps):
             self.model.set_float_ops("native")
-        enable_fused2(self.model, self._f2_tables, self.ring, head_fold=self._f2_tables.head is not None,
-                      local_qkv0=bool(c.fused2_local_qkv0))
+        if callable(getattr(self._f2_tables, "trip_plan", None)):  # a model variant: the hybrid schedule
+            from pgw.engine.fused_parallel import enable_fused_hybrid
+
+            enable_fused_hybrid(self.model, self._f2_tables, self.ring, head_fold=self._f2_tables.head is not None,
+                                local_qkv0=bool(c.fused2_local_qkv0))
+        else:
+            enable_fused2(self.model, self._f2_tables, self.ring, head_fold=self._f2_tables.head is not None,
+                          local_qkv0=bool(c.fused2_local_qkv0))
         native = False
         if self.mode == "masked" and c.fused2_decode_native != "off":
             from pgw.core.native import fast

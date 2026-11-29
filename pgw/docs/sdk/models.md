@@ -15,6 +15,26 @@ does); strict speculation (`speculation=`) can yield several tokens per pass of 
 
 Your key lists the models it may use; a model outside that list fails with `model_not_found`.
 
+## Model variants (faster, slightly different answers)
+
+A **variant** is a base model with some layers converted to one provider round trip each by closed-form tables
+fitted on calibration text (no training; `research/reviews/parallel-conversion.md`, "Angle 2"). It is a different
+model: it has its own `model=` name, its own pinned fingerprint (bound to the base pack's fingerprint and to every
+table's SHA-256), and the answer's `model` field names it. Its answers are slightly different from the base's;
+the base model stays available under its own name. Everything else is unchanged: masked == plaintext reference bit
+for bit, every returned value checked, one fresh mask per row, the same encrypted mask generation.
+
+| model id (`model=`) | base | converted layers | round trips per token (fused) | status |
+|---|---|---|---|---|
+| `qwen2.5-7b-instruct-fast` | `qwen2.5-7b-instruct` | see its pin | `L + S` instead of `2L` | listed once its pin ships |
+
+* The fused schedule is selected automatically (`schedule=` is ignored for a variant); the provider must serve
+  the variant (`PGW_SERVICE_VARIANTS=<variant dir>`, next to `PGW_SERVICE_FUSED2_FROM_PACK` and
+  `PGW_SERVICE_FUSED2_HEAD=on`); it is served from the same base pack, only the tables are extra.
+* A variant refuses, with a clear error, `speculation`, `masked_head="on"`, `prefix_cache=True`,
+  `factory_weights="stream"`, `lane` other than `"auto"` and `native=False`. Use the base model for those.
+* The chat app lists a variant only when the provider serves it, labelled "faster, slightly different answers".
+
 ## What "the same answer" means
 
 The service runs each model with int8 weights and a fixed activation quantization (the pinned reference).

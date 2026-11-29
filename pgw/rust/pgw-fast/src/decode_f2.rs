@@ -178,6 +178,30 @@ struct TripCfg {
     dup: Option<DupCfg>,
 }
 
+/// One trip of a hybrid program (`pgw.engine.fused_parallel.HybridWeights`: sequential and converted layers, the
+/// stale-attention extra inputs): its widths and the float work after it.
+#[derive(Clone, Copy, Default)]
+struct Prog {
+    n1: usize,
+    m1: usize,
+    m2: usize,
+    /// 0: the trip's second stage (trip 0: its only stage) is layer `layer`'s input stage; 1: trip A of the
+    /// sequential layer `layer` (`o` + residual -> `gate_up`); 2: the pass's last trip.
+    kind: u8,
+    layer: usize,
+    /// Row blocks of the input stage: qkv, the parallel layer's gate_up, the next layer's stale qkv (`b == a`: none).
+    q: (usize, usize),
+    gu: (usize, usize),
+    sq: (usize, usize),
+    /// The input stage reads `[h | W_o a~]` (a stale-attention layer): its gate_up rows are normalized by
+    /// `rms(h + W_o a~)`.
+    ext: bool,
+    /// The layer is a converted (parallel) layer.
+    par: bool,
+    /// The next layer is a stale-attention layer: the trip that ends this layer carries its stale output.
+    next_stale: bool,
+}
+
 /// The pass state between calls (secret: wiped when the pass ends or fails).
 #[derive(Default)]
 struct Pass {
@@ -204,6 +228,13 @@ struct Pass {
     f64b: Vec<f64>,
     /// head_fold: the last trip's logits (float32), `(t, vocab)`.
     logits: Vec<f32>,
+    /// Hybrid programs: the next trip's inputs `x` and residual (float64, the trip's `n1` / `m1` per row), the stale
+    /// attention output of the next layer (float32, `(t, nq)`) and scratch.
+    xin: Vec<f64>,
+    hin: Vec<f64>,
+    stale: Vec<f32>,
+    attn: Vec<f32>,
+    hfull: Vec<f64>,
 }
 
 impl Pass {
@@ -221,6 +252,11 @@ impl Pass {
         wipe(&mut self.f64a);
         wipe(&mut self.f64b);
         wipe(&mut self.logits);
+        wipe(&mut self.xin);
+        wipe(&mut self.hin);
+        wipe(&mut self.stale);
+        wipe(&mut self.attn);
+        wipe(&mut self.hfull);
         self.active = false;
     }
 }
@@ -284,6 +320,10 @@ struct View<'a> {
     head_fold: bool,
     /// local_qkv0: layer 0's public folded qkv int8 matrix `(m, n)` row-major; trip 0 is computed here exactly.
     local0: Option<&'a [i8]>,
+    /// A hybrid program (one entry per trip) instead of fused2's fixed `2L + 1` trips.
+    prog: Option<&'a [Prog]>,
+    /// Hybrid: the stale attention writes the real KV cache (`stale_past = "exact"`) instead of the stale one.
+    stale_exact: bool,
 }
 
 /// `y = W8 xq` exactly for one row (`|w| <= 127`, `|x| <= 2^C`: every product and sum fits int64): the integers
@@ -492,6 +532,7 @@ fn run_loop<T: Kv>(
     dup_hist: Option<&DupHistory>,
     kc: &mut [T],
     vc: &mut [T],
+    mut skv: Option<(&mut [T], &mut [T])>,
     cos: &[f32],
     sin: &[f32],
     sampled: &mut Vec<(usize, Vec<i64>, Vec<i64>)>,
@@ -505,7 +546,7 @@ fn run_loop<T: Kv>(
     let kmask = if k == 64 { u64::MAX } else { (1u64 << k) - 1 };
     let bound = 1i64 << cfg.c_bits;
     let hidden = cfg.hidden;
-    let total = 2 * cfg.layers + 1;
+    let total = cfg.trips.len();
     let mut tmp: Vec<f64> = Vec::new();
     let mut svals = vec![0f64; t];
     while p.pos < end {
@@ -518,7 +559,10 @@ fn run_loop<T: Kv>(
         let m2 = l2.map_or(0, |l| l.m);
         let last = pos + 1 == total;
         let local = pos == 0 && cfg.local0.is_some();
-        let kind = if pos == 0 { 0 } else if (pos - 1) % 2 == 0 { 1 } else { 2 };
+        let kind = match cfg.prog {
+            Some(pr) => if pos == 0 { 0 } else if pr[pos].kind == 1 { 1 } else { 2 },
+            None => if pos == 0 { 0 } else if (pos - 1) % 2 == 0 { 1 } else { 2 },
+        };
         let t0 = Instant::now();
         // ---- quantize (the gateway's roundings) ----
         p.xq.resize(t * n1, 0);
@@ -539,6 +583,31 @@ fn run_loop<T: Kv>(
                 }
             }
             p.rq.clear();
+        } else if cfg.prog.is_some() {
+            // hybrid: the inputs the previous trip's float work left (x and the residual on l1's rows)
+            if p.xin.len() != t * n1 || p.hin.len() != t * m1 {
+                return Outcome::Overflow(format!("fused2 hybrid: trip {pos} inputs do not match the program"));
+            }
+            if !p.xin.iter().all(|v| v.is_finite()) || !p.hin.iter().all(|v| v.is_finite()) {
+                return Outcome::NonFinite;
+            }
+            p.rq.resize(t * m1, 0);
+            let mut rrow = vec![0f64; m1];
+            for r in 0..t {
+                let l2q = if last && !cfg.head_fold { None } else { l2 };
+                match quantize_pair_row(&p.xin[r * n1..(r + 1) * n1], &p.hin[r * m1..(r + 1) * m1], l1, l2q,
+                                        cfg.a_bits, cfg.c_bits, &mut qrow, &mut rrow, &mut tmp) {
+                    Some(s) => svals[r] = s,
+                    None => return Outcome::Overflow(format!("fused2: trip {pos} cannot be bounded by 2^{}", cfg.c_bits)),
+                }
+                for (o, &v) in p.xq[r * n1..(r + 1) * n1].iter_mut().zip(&qrow) {
+                    *o = v as i64;
+                }
+                for (o, &v) in p.rq[r * m1..(r + 1) * m1].iter_mut().zip(&rrow) {
+                    *o = v as i64;
+                }
+            }
+            wipe(&mut rrow);
         } else {
             if !p.act[..t * n1].iter().all(|v| v.is_finite()) || !p.h[..t * hidden].iter().all(|v| v.is_finite()) {
                 return Outcome::NonFinite;
@@ -758,7 +827,14 @@ fn run_loop<T: Kv>(
         } // the provider trip (not local)
         let tfl = Instant::now();
         // ---- the float work after the trip ----
-        if pos == 0 {
+        if let (Some(pr), false) = (cfg.prog, last) {
+            let next_n1 = cfg.trips[pos + 1].l1.as_ref().map_or(0, |l| l.n);
+            let next_m1 = cfg.trips[pos + 1].l1.as_ref().map_or(0, |l| l.m);
+            if let Err(o) = hy_post(cfg, p, &pr[pos], pos, l1, l2, &svals, next_n1, next_m1, kc, vc, &mut skv, cos,
+                                    sin, &mut tmp) {
+                return o;
+            }
+        } else if pos == 0 {
             let qc = m1;
             p.qkv.resize(t * qc, 0.0);
             for r in 0..t {
@@ -771,6 +847,7 @@ fn run_loop<T: Kv>(
             // (fused2.Fused2Schedule._last_with_head: residual_from, normed_output with rinv of the new residual)
             let hl = l2.expect("head");
             p.logits.resize(t * m2, 0.0);
+            p.h.resize(t * hidden, 0.0);
             for r in 0..t {
                 residual_row(&p.y[r * m1..(r + 1) * m1], l1, svals[r], &mut p.h[r * hidden..(r + 1) * hidden]);
                 let rinv = rinv_row(&p.h[r * hidden..(r + 1) * hidden], cfg.eps, &mut tmp);
@@ -798,6 +875,7 @@ fn run_loop<T: Kv>(
                 }
             }
         } else if last {
+            p.h.resize(t * hidden, 0.0);
             for r in 0..t {
                 let hq: Vec<i64> = (0..m1).map(|j| p.y[r * m1 + j] + p.rq[r * m1 + j]).collect();
                 residual_row(&hq, l1, svals[r], &mut p.h[r * hidden..(r + 1) * hidden]);
@@ -870,6 +948,196 @@ fn run_loop<T: Kv>(
     Outcome::Done
 }
 
+/// `HybridFusedSchedule._outputs` of one row: `(((Z * scale) * s) * mult + bias) as f32` (numpy's order: the
+/// row factor `s` first, then the per-block norm factor).
+fn hy_row(z: &[i64], lin: &Lin, s: f64, mult: &[f64], out: &mut [f32]) {
+    for (j, o) in out.iter_mut().enumerate() {
+        let mut v = ((z[j] as f64 * lin.scale[j]) * s) * mult[j];
+        if let Some(b) = &lin.bias {
+            v += b[j];
+        }
+        *o = v as f32;
+    }
+}
+
+/// The float work after a hybrid trip (`pgw.engine.fused_parallel.HybridFusedSchedule.layer`): the residual from
+/// the verified `H`, then for an input stage the outputs per block, the layer's attention, the next layer's stale
+/// attention and (converted layer) the SiLU; for trip A the normed gate_up and SiLU. Leaves the next trip's
+/// `x` / residual in `p.xin` / `p.hin`.
+#[allow(clippy::too_many_arguments)]
+fn hy_post<T: Kv>(cfg: &View<'_>, p: &mut Pass, pg: &Prog, pos: usize, l1: &Lin, l2: Option<&Lin>, svals: &[f64],
+                  next_n1: usize, next_m1: usize, kc: &mut [T], vc: &mut [T], skv: &mut Option<(&mut [T], &mut [T])>,
+                  cos: &[f32], sin: &[f32], tmp: &mut Vec<f64>) -> Result<(), Outcome> {
+    let t = p.t;
+    let d = cfg.hidden;
+    let nq = cfg.nh * cfg.hd;
+    let inter = cfg.inter;
+    let qcols = (cfg.nh + 2 * cfg.kvh) * cfg.hd;
+    let bad = || Outcome::Overflow(format!("fused2 hybrid: trip {pos} does not match the program"));
+    let m1 = l1.m;
+    // the residual (input stage / trip A: from H; trip 0: the embedded rows already in p.h)
+    if pos > 0 {
+        p.hfull.resize(t * m1, 0.0);
+        for r in 0..t {
+            residual_row(&p.y[r * m1..(r + 1) * m1], l1, svals[r], &mut p.hfull[r * m1..(r + 1) * m1]);
+        }
+        let hw = if pg.ext { 2 * d } else { d };
+        if m1 != hw {
+            return Err(bad());
+        }
+        p.h.resize(t * d, 0.0);
+        for r in 0..t {
+            let (a, b) = (r * d, r * m1);
+            let src: Vec<f64> = p.hfull[b..b + d].to_vec();
+            p.h[a..a + d].copy_from_slice(&src);
+        }
+    } else {
+        p.hfull.clear();
+        let src: Vec<f64> = p.h[..t * d].to_vec();
+        p.hfull.extend_from_slice(&src);
+    }
+    let hw = if pos > 0 { m1 } else { d };
+    let mut silu_in = std::mem::take(&mut p.gu);
+    let mut act = std::mem::take(&mut p.act);
+    let res = (|| -> Result<(), Outcome> {
+        if pg.kind == 1 {
+            // trip A of a sequential layer: gate_up (normed by rms(h1)), SiLU; then the end trip's inputs
+            let l2 = l2.ok_or_else(bad)?;
+            let m2 = l2.m;
+            if m2 != 2 * inter || p.z.len() < t * m2 {
+                return Err(bad());
+            }
+            silu_in.resize(t * m2, 0.0);
+            for r in 0..t {
+                let rinv = rinv_row(&p.h[r * d..(r + 1) * d], cfg.eps, tmp);
+                normed_row(&p.z[r * m2..(r + 1) * m2], l2, svals[r], rinv, &mut silu_in[r * m2..(r + 1) * m2]);
+            }
+            act.resize(t * inter, 0.0);
+            silu_rows(&silu_in[..t * m2], &mut act[..t * inter], inter);
+            let ext = if pg.next_stale { nq } else { 0 };
+            if next_n1 != inter + ext || next_m1 != d * if pg.next_stale { 2 } else { 1 } {
+                return Err(bad());
+            }
+            p.xin.clear();
+            p.hin.clear();
+            for r in 0..t {
+                p.xin.extend(act[r * inter..(r + 1) * inter].iter().map(|&v| f64::from(v)));
+                if pg.next_stale {
+                    if p.stale.len() < t * nq {
+                        return Err(bad());
+                    }
+                    p.xin.extend(p.stale[r * nq..(r + 1) * nq].iter().map(|&v| f64::from(v)));
+                }
+                p.hin.extend_from_slice(&p.h[r * d..(r + 1) * d]);
+                if pg.next_stale {
+                    p.hin.extend(std::iter::repeat_n(0.0, d));
+                }
+            }
+            return Ok(());
+        }
+        if pg.kind != 0 {
+            return Err(bad());
+        }
+        // an input stage: Z of the trip's second stage (trip 0: its only stage)
+        let (lz, zsrc) = if pos == 0 { (l1, &p.y) } else { (l2.ok_or_else(bad)?, &p.z) };
+        let mz = lz.m;
+        if zsrc.len() < t * mz || pg.q.1 - pg.q.0 != qcols {
+            return Err(bad());
+        }
+        let mut zf = vec![0f32; t * mz];
+        let mut mult = vec![0f64; mz];
+        for r in 0..t {
+            let hr = &p.hfull[r * hw..(r + 1) * hw];
+            let rh = rinv_row(&hr[..d], cfg.eps, tmp);
+            mult.iter_mut().for_each(|m| *m = rh);
+            if pg.ext && pg.gu.1 > pg.gu.0 {
+                let sum: Vec<f64> = (0..d).map(|j| hr[j] + hr[d + j]).collect();
+                let re = rinv_row(&sum, cfg.eps, tmp);
+                mult[pg.gu.0..pg.gu.1].iter_mut().for_each(|m| *m = re);
+            }
+            hy_row(&zsrc[r * mz..(r + 1) * mz], lz, svals[r], &mult, &mut zf[r * mz..(r + 1) * mz]);
+        }
+        // the layer's attention (real KV cache)
+        p.qkv.resize(t * qcols, 0.0);
+        for r in 0..t {
+            p.qkv[r * qcols..(r + 1) * qcols].copy_from_slice(&zf[r * mz + pg.q.0..r * mz + pg.q.1]);
+        }
+        p.attn.resize(t * nq, 0.0);
+        attend_buf(cfg, t, p.start, pg.layer, &p.qkv[..t * qcols], kc, vc, cos, sin, &mut p.attn);
+        // the next layer's stale attention (the stale KV cache, or the real one with stale_past = "exact")
+        if pg.sq.1 > pg.sq.0 {
+            if pg.sq.1 - pg.sq.0 != qcols || pg.layer + 1 >= cfg.layers {
+                return Err(bad());
+            }
+            for r in 0..t {
+                p.qkv[r * qcols..(r + 1) * qcols].copy_from_slice(&zf[r * mz + pg.sq.0..r * mz + pg.sq.1]);
+            }
+            p.stale.resize(t * nq, 0.0);
+            if cfg.stale_exact {
+                attend_buf(cfg, t, p.start, pg.layer + 1, &p.qkv[..t * qcols], kc, vc, cos, sin, &mut p.stale);
+            } else {
+                let (sk, sv) = skv.as_mut().ok_or_else(|| Outcome::Overflow("fused2 hybrid: no stale KV cache".into()))?;
+                attend_buf(cfg, t, p.start, pg.layer + 1, &p.qkv[..t * qcols], sk, sv, cos, sin, &mut p.stale);
+            }
+        }
+        p.xin.clear();
+        p.hin.clear();
+        if pg.par {
+            if pg.gu.1 - pg.gu.0 != 2 * inter {
+                return Err(bad());
+            }
+            silu_in.resize(t * 2 * inter, 0.0);
+            for r in 0..t {
+                silu_in[r * 2 * inter..(r + 1) * 2 * inter].copy_from_slice(&zf[r * mz + pg.gu.0..r * mz + pg.gu.1]);
+            }
+            act.resize(t * inter, 0.0);
+            silu_rows(&silu_in[..t * 2 * inter], &mut act[..t * inter], inter);
+            let ext = if pg.next_stale { nq } else { 0 };
+            if next_n1 != nq + inter + ext || next_m1 != d * if pg.next_stale { 2 } else { 1 } {
+                return Err(bad());
+            }
+            for r in 0..t {
+                p.xin.extend(p.attn[r * nq..(r + 1) * nq].iter().map(|&v| f64::from(v)));
+                p.xin.extend(act[r * inter..(r + 1) * inter].iter().map(|&v| f64::from(v)));
+                if pg.next_stale {
+                    p.xin.extend(p.stale[r * nq..(r + 1) * nq].iter().map(|&v| f64::from(v)));
+                }
+                p.hin.extend_from_slice(&p.h[r * d..(r + 1) * d]);
+                if pg.next_stale {
+                    p.hin.extend(std::iter::repeat_n(0.0, d));
+                }
+            }
+        } else {
+            // sequential: trip A next (o + residual -> gate_up)
+            if next_n1 != nq || next_m1 != d {
+                return Err(bad());
+            }
+            for r in 0..t {
+                p.xin.extend(p.attn[r * nq..(r + 1) * nq].iter().map(|&v| f64::from(v)));
+                p.hin.extend_from_slice(&p.h[r * d..(r + 1) * d]);
+            }
+        }
+        wipe(&mut zf);
+        Ok(())
+    })();
+    p.gu = silu_in;
+    p.act = act;
+    res
+}
+
+/// RoPE + KV-cache write + attention of `layer` from `qkv` into `out` (the native float ops' bits).
+#[allow(clippy::too_many_arguments)]
+fn attend_buf<T: Kv>(cfg: &View<'_>, t: usize, start: usize, layer: usize, qkv: &[f32], kc: &mut [T], vc: &mut [T],
+                     cos: &[f32], sin: &[f32], out: &mut [f32]) {
+    let (nh, kvh, hd) = (cfg.nh, cfg.kvh, cfg.hd);
+    let lsz = cfg.cap * kvh * hd;
+    let kl = &mut kc[layer * lsz..(layer + 1) * lsz];
+    let vl = &mut vc[layer * lsz..(layer + 1) * lsz];
+    let dm = Dims { nh, kvh, hd, scale: cfg.attn_scale };
+    let threads = auto_threads(t, start, cfg.attn_threads);
+    rope_attend(qkv, cos, sin, kl, vl, t, start, dm, &mut out[..t * nh * hd], threads, cfg.attn_block);
+}
+
 /// RoPE + KV-cache write + attention of `layer` from `p.qkv` into `p.act` (the native float ops' bits).
 fn attend<T: Kv>(cfg: &View<'_>, p: &mut Pass, layer: usize, kc: &mut [T], vc: &mut [T], cos: &[f32], sin: &[f32]) {
     let t = p.t;
@@ -929,11 +1197,18 @@ pub struct Fused2Driver {
     head_m: usize,
     /// local_qkv0: layer 0's public folded qkv int8 matrix (row-major `(m, n)`).
     local0: Option<Vec<i8>>,
+    /// A hybrid program (:meth:`set_program`), one entry per trip.
+    prog: Option<Vec<Prog>>,
+    stale_exact: bool,
 }
 
 impl Fused2Driver {
     /// `(n1, m1, m2)` of trip `idx` (`m2 = 0`: single).
     fn widths(&self, idx: usize) -> (usize, usize, usize) {
+        if let Some(pr) = &self.prog {
+            let g = &pr[idx];
+            return (g.n1, g.m1, g.m2);
+        }
         let (h, q, i2) = (self.hidden, (self.nh + 2 * self.kvh) * self.hd, 2 * self.inter);
         if idx == 0 {
             (h, q, 0)
@@ -967,6 +1242,8 @@ impl Fused2Driver {
             pass: Pass::default(),
             head_m: 0,
             local0: None,
+            prog: None,
+            stale_exact: false,
         })
     }
 
@@ -992,6 +1269,38 @@ impl Fused2Driver {
         Ok(())
     }
 
+    /// A hybrid program (opt-in; `pgw.engine.fused_parallel.HybridWeights`): per trip ``(n1, m1, m2, kind, layer,
+    /// qa, qb, ga, gb, sa, sb, ext, par, next_stale)`` (see `Prog`); replaces fused2's fixed trip layout. Call
+    /// before :meth:`set_head_fold` / :meth:`set_local_qkv0` / :meth:`set_linear`. ``stale_exact``: the stale
+    /// attention reads and writes the real KV cache (``stale_past = "exact"``), else the stale cache :meth:`run`
+    /// takes as ``skc`` / ``svc``.
+    #[allow(clippy::type_complexity)]
+    fn set_program(&mut self, prog: Vec<Vec<usize>>, stale_exact: bool) -> PyResult<()> {
+        if prog.len() < 2 {
+            return Err(verr("a hybrid program has at least two trips"));
+        }
+        let mut out = Vec::with_capacity(prog.len());
+        for (i, e) in prog.iter().enumerate() {
+            if e.len() != 14 || e[3] > 2 || e[11] > 1 || e[12] > 1 || e[13] > 1 {
+                return Err(verr(format!("hybrid program: trip {i} needs 14 entries")));
+            }
+            let (n1, m1, m2, kind, layer) = (e[0], e[1], e[2], e[3] as u8, e[4]);
+            let (qa, qb, ga, gb, sa, sb) = (e[5], e[6], e[7], e[8], e[9], e[10]);
+            let (ext, par, ns) = (e[11] == 1, e[12] == 1, e[13] == 1);
+            let last = i + 1 == prog.len();
+            if n1 == 0 || m1 == 0 || kind > 2 || layer >= self.layers || qa > qb || ga > gb || sa > sb
+                || (last != (kind == 2)) || qb.max(gb).max(sb) > if i == 0 { m1 } else { m2 } {
+                return Err(verr(format!("hybrid program: bad trip {i}")));
+            }
+            out.push(Prog { n1, m1, m2, kind, layer, q: (qa, qb), gu: (ga, gb), sq: (sa, sb), ext, par,
+                            next_stale: ns });
+        }
+        self.trips = (0..out.len()).map(|_| TripCfg::default()).collect();
+        self.prog = Some(out);
+        self.stale_exact = stale_exact;
+        Ok(())
+    }
+
     /// Whether the driver runs the folded head / local qkv0.
     #[getter]
     fn head_fold(&self) -> bool {
@@ -1001,7 +1310,7 @@ impl Fused2Driver {
     /// Trips per pass (``2L + 1``).
     #[getter]
     fn trips(&self) -> usize {
-        2 * self.layers + 1
+        self.trips.len()
     }
 
     /// The public constants of trip ``idx``'s linear ``stage`` (1: the first, 2: the folded second of a pair):
@@ -1141,7 +1450,7 @@ impl Fused2Driver {
     /// hand back the trip's ``(x_hat, xq)`` (noise sample); ``rids`` 16 bytes per trip; ``lane``: ``(channel,
     /// ring index, deadline_ms, timeout_s)``. Returns ``(code, info, stats, sampled, recorded)`` (``recorded``: the
     /// payloads of trips with flag bit 2, a test hook).
-    #[pyo3(signature = (end, masks, flags, rids, kc, vc, cos, sin, lane, dup_hist = None))]
+    #[pyo3(signature = (end, masks, flags, rids, kc, vc, cos, sin, lane, dup_hist = None, skc = None, svc = None))]
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn run<'py>(
         &mut self,
@@ -1156,6 +1465,8 @@ impl Fused2Driver {
         sin: &Bound<'py, PyArray2<f32>>,
         lane: (Bound<'py, TripChannel>, u8, u32, f64),
         dup_hist: Option<Bound<'py, DupHistory>>,
+        skc: Option<Bound<'py, PyAny>>,
+        svc: Option<Bound<'py, PyAny>>,
     ) -> PyResult<(u8, PyObject, PyObject, PyObject, PyObject)> {
         if !self.pass.active {
             return Err(verr("no pass in progress (begin first)"));
@@ -1238,7 +1549,31 @@ impl Fused2Driver {
         // the KV cache
         let mut kf = None;
         let mut kb = None;
+        let mut skf = None;
+        let mut skb = None;
         let shape: Vec<usize>;
+        if skc.is_some() != svc.is_some() {
+            return Err(verr("skc and svc go together"));
+        }
+        if let (Some(k), Some(v)) = (skc.as_ref(), svc.as_ref()) {
+            if self.kv_bf16 {
+                let k = k.downcast::<PyArray4<u16>>().map_err(|_| verr("skc must be a uint16 (bf16) 4-D array"))?;
+                let v = v.downcast::<PyArray4<u16>>().map_err(|_| verr("svc must be a uint16 (bf16) 4-D array"))?;
+                if v.shape() != k.shape() || !k.is_c_contiguous() || !v.is_c_contiguous() {
+                    return Err(verr("skc/svc shapes"));
+                }
+                skb = Some((k.try_readwrite().map_err(|e| verr(format!("skc: {e}")))?,
+                            v.try_readwrite().map_err(|e| verr(format!("svc: {e}")))?));
+            } else {
+                let k = k.downcast::<PyArray4<f32>>().map_err(|_| verr("skc must be a float32 4-D array"))?;
+                let v = v.downcast::<PyArray4<f32>>().map_err(|_| verr("svc must be a float32 4-D array"))?;
+                if v.shape() != k.shape() || !k.is_c_contiguous() || !v.is_c_contiguous() {
+                    return Err(verr("skc/svc shapes"));
+                }
+                skf = Some((k.try_readwrite().map_err(|e| verr(format!("skc: {e}")))?,
+                            v.try_readwrite().map_err(|e| verr(format!("svc: {e}")))?));
+            }
+        }
         if self.kv_bf16 {
             let k = kc.downcast::<PyArray4<u16>>().map_err(|_| verr("kc must be a uint16 (bf16) 4-D array"))?;
             let v = vc.downcast::<PyArray4<u16>>().map_err(|_| verr("vc must be a uint16 (bf16) 4-D array"))?;
@@ -1261,11 +1596,19 @@ impl Fused2Driver {
         if shape[0] != self.layers || shape[2] != self.kvh || shape[3] != hd || self.pass.start + t > shape[1] {
             return Err(verr("kc/vc must be (layers, capacity, kvh, head_dim) with room for the pass"));
         }
+        let sshape: Option<Vec<usize>> = skf.as_ref().map(|(k, _)| k.shape().to_vec())
+            .or_else(|| skb.as_ref().map(|(k, _)| k.shape().to_vec()));
+        if let Some(ss) = &sshape {
+            if ss != &shape {
+                return Err(verr("skc/svc must have kc's shape"));
+            }
+        }
         let view = View {
             hidden: self.hidden, nh: self.nh, kvh: self.kvh, hd, inter: self.inter, attn_scale: self.attn_scale,
             eps: self.eps, attn_threads: self.attn_threads, attn_block: self.attn_block, layers: self.layers,
             cap: shape[1], k: self.k, a_bits: self.a_bits, c_bits: self.c_bits, trips: &self.trips,
-            head_fold: self.head_m > 0, local0: self.local0.as_deref(),
+            head_fold: self.head_m > 0, local0: self.local0.as_deref(), prog: self.prog.as_deref(),
+            stale_exact: self.stale_exact,
         };
         let pass = &mut self.pass;
         let mut sampled: Vec<(usize, Vec<i64>, Vec<i64>)> = Vec::new();
@@ -1275,12 +1618,20 @@ impl Fused2Driver {
         let _warm = crate::prepare::pool::Warm::new();
         let outcome = if let Some((k, v)) = kf.as_mut() {
             let (ks, vs) = (k.as_slice_mut()?, v.as_slice_mut()?);
-            py.allow_threads(|| run_loop::<f32>(&view, pass, &mask_in, flags, &rid_v, end, &lane_in, hist, ks, vs, cs, ss,
-                                               &mut sampled, &mut recorded, &mut stats))
+            let skv = match skf.as_mut() {
+                Some((a, b)) => Some((a.as_slice_mut()?, b.as_slice_mut()?)),
+                None => None,
+            };
+            py.allow_threads(|| run_loop::<f32>(&view, pass, &mask_in, flags, &rid_v, end, &lane_in, hist, ks, vs, skv,
+                                               cs, ss, &mut sampled, &mut recorded, &mut stats))
         } else if let Some((k, v)) = kb.as_mut() {
             let (ks, vs) = (k.as_slice_mut()?, v.as_slice_mut()?);
-            py.allow_threads(|| run_loop::<u16>(&view, pass, &mask_in, flags, &rid_v, end, &lane_in, hist, ks, vs, cs, ss,
-                                               &mut sampled, &mut recorded, &mut stats))
+            let skv = match skb.as_mut() {
+                Some((a, b)) => Some((a.as_slice_mut()?, b.as_slice_mut()?)),
+                None => None,
+            };
+            py.allow_threads(|| run_loop::<u16>(&view, pass, &mask_in, flags, &rid_v, end, &lane_in, hist, ks, vs, skv,
+                                               cs, ss, &mut sampled, &mut recorded, &mut stats))
         } else {
             unreachable!()
         };
@@ -1321,7 +1672,7 @@ impl Fused2Driver {
     #[pyo3(signature = (h_out, logits_out = None))]
     fn end(&mut self, h_out: &Bound<'_, PyArray2<f32>>, logits_out: Option<&Bound<'_, PyArray2<f32>>>) -> PyResult<()> {
         let p = &mut self.pass;
-        if !p.active || p.pos != 2 * self.layers + 1 {
+        if !p.active || p.pos != self.trips.len() {
             p.wipe();
             return Err(verr("no finished pass to end"));
         }

@@ -113,6 +113,9 @@ class FactoryPlan:
     #: ``"fused2"`` (``schedule = "fused"``): K56 fused2 pair-mask segments with the folded head (item table v2)
     #: under the fused2 lane fingerprint, from the encrypted factory by the top-digit plan
     schedule: str = "standard"
+    #: a model variant (``schedule = "fused2"``): its verified directory; the masks are for its hybrid tables, under
+    #: its own lane fingerprint (never the base's)
+    variant_path: Path | None = None
 
 
 #: pks-v3 encrypts in groups of 256 slots and amortises the upload's public NTTs over the groups of one request:
@@ -165,6 +168,8 @@ def factory_env(plan: FactoryPlan) -> dict[str, str]:
         env.update({"PGW_FACTORY_SCHEDULE": "fused2", "PGW_FACTORY_FUSED2_HEAD": "true",
                     "PGW_FACTORY_FUSED2_MIGRATE_BITS": "8", "PGW_FACTORY_FUSED2_HE_DIGITS": "top",
                     "PGW_FACTORY_CHECK_FIELD": "auto", "PGW_FACTORY_MASKED_HEAD": "false"})
+        if plan.variant_path is not None:
+            env["PGW_FACTORY_FUSED2_VARIANT_PATH"] = str(plan.variant_path)
     if plan.scheme in ("pks-v3", "mlwe"):
         assert plan.service_url is not None
         env["PGW_FACTORY_HE_SERVICE_URL"] = plan.service_url

@@ -491,7 +491,37 @@ def add_provision_routes(app: Any, state: Any) -> None:
         except Exception as exc:
             return fail(exc)
 
+    async def variant_file(request: Request) -> Response:
+        """A served model variant's public files (``variant.json``, the surrogate manifest and tables): the client
+        verifies them against its pin (:func:`pgw.modelpack.variant.load_variant`), the base pack it provisions as
+        usual. Same authentication and model scope as every provisioning route."""
+        try:
+            ident = await auth(request)
+            from pgw.modelpack.variant import VARIANT_FILES
+            from pgw.service.fused2_lane import served_variants
+
+            fp, name = fp_of(request), str(request.path_params["name"])
+            if name not in VARIANT_FILES:
+                raise ProtocolError("unknown variant file")
+            hit = [(v, e) for v, e in served_variants(state) if v.fingerprint == fp]
+            if not hit:
+                from pgw.core.errors import ModelNotFoundError
+
+                raise ModelNotFoundError("this service does not serve that model variant")
+            v, e = hit[0]
+            acc = getattr(state, "accounts", None)
+            if acc is not None:
+                acc.admit(ident.tenant_id, fp, 0, model_name=v.name)
+            data = await asyncio.to_thread((e.variant_dir / name).read_bytes)
+            import hashlib
+
+            return Response(content=data, media_type="application/octet-stream",
+                            headers={"PGW-Sha256": hashlib.sha256(data).hexdigest(), "Cache-Control": "no-store"})
+        except Exception as exc:
+            return fail(exc)
+
     p = PROVISION_PREFIX
+    app.add_route(p + "/variants/{fp}/{name}", variant_file, methods=["GET"], include_in_schema=False)
     app.add_route(f"{p}/models", models, methods=["GET"], include_in_schema=False)
     app.add_route(p + "/hint/{job}/h", hint_h, methods=["GET"], include_in_schema=False)
     app.add_route(p + "/hint/{job}", hint_delete, methods=["DELETE"], include_in_schema=False)

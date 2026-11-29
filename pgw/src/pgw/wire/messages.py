@@ -198,6 +198,9 @@ class ModelInfo:
     linears: tuple[LinearInfo, ...]
     max_rows_per_item: int
     max_request_bytes: int
+    #: A model variant (``pgw.modelpack.variant``): the base pack's fingerprint it is served from (msgpack
+    #: ``"variant_of"``, only when set; its linears are the base's, its fused tables a lane entry of its own).
+    variant_of: str = ""
 
     def linear_dims(self) -> dict[str, tuple[int, int]]:
         """``{linear_id: (out_features m, in_features n)}``."""

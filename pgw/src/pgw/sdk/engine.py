@@ -680,6 +680,9 @@ class Engine:
             h.runtime = None
             with contextlib.suppress(Exception):
                 await old.stop()
+        from pgw.sdk.options import check_variant_options
+
+        check_variant_options(self.options, h.name)  # a model variant refuses what it does not run with, up front
         h.state = "enrolling"
         session = await self.ensure_session()
         entry = session.model_entry(h.name)
@@ -865,6 +868,12 @@ class Engine:
 
         o = self.options
         served = "fused" in (entry.get("schedules") or ()) and str(entry.get("fused_ring", FUSED_RING)) == FUSED_RING
+        if getattr(prov, "variant_path", None) is not None:  # a model variant runs the fused (hybrid) schedule only
+            if not served:
+                raise NotFoundError(f"the provider does not serve the fused schedule of model variant "
+                                    f"{entry.get('name')!r}", details={"model": entry.get("name")})
+            return await asyncio.to_thread(decide, "fused", fused_served=True, arch=None, session=session,
+                                           rtt_threshold_ms=o.schedule_auto_rtt_ms, margin=o.schedule_auto_margin)
         arch = None
         if o.schedule == "auto" and served:
             from pgw.modelpack import ModelPack
@@ -952,6 +961,9 @@ class Engine:
             # the pinned fused reference (migration 8 bits, derived from the verified pack like the provider's)
             kw.update({"schedule": "fused2", "head_mode": "provider_int8", "fused2_local_qkv0": True,
                        "fused2_migrate_bits": 8, "prefix_cache": "off", "float_ops": "native"})
+            if getattr(prov, "variant_path", None) is not None:  # a model variant: its verified tables, its pin
+                kw.update({"fused2_variant_path": prov.variant_path, "fused2_variant_fingerprint": prov.fingerprint,
+                           "fingerprint": str(prov.base_fingerprint)})
         kw.update(self._spec_config(h.name))
         return GatewayModelConfig(**kw)
 
@@ -1043,7 +1055,9 @@ class Engine:
             hint_dir=(self.layout.models_dir / h.provisioned.fingerprint[:16] / "hint-fused" if fused else
                       h.provisioned.hint_dir or (self.layout.models_dir / h.provisioned.fingerprint[:16] / "hint")),
             hint_key_file=hint_key, factory_weights="stream" if stream else "pack",
-            weights_source=o.factory_weights_source, pack_fingerprint=prov.fingerprint, hf_repo=prov.hf_repo,
+            weights_source=o.factory_weights_source,
+            pack_fingerprint=getattr(prov, "base_fingerprint", None) or prov.fingerprint, hf_repo=prov.hf_repo,
+            variant_path=getattr(prov, "variant_path", None),
             hf_revision=prov.hf_revision, check_stock_segments=int(o.check_stock_segments),
             hint_work=self._hint_work(rt) if scheme == "pks-v3" else (),
             store_fingerprint=getattr(rt, "fingerprint", None) or None, schedule="fused2" if fused else "standard",
