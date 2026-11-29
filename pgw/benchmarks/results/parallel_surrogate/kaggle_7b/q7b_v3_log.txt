@@ -1,0 +1,40 @@
+[   0.3m] model Qwen/Qwen2.5-7B-Instruct @ a09a35458c702b33eeacc393d103063234e8bc28 student cuda:0 teacher cuda:0
+[   3.0m]   teacher answers 32/150
+[   6.2m]   teacher answers 32/200
+[   9.3m] calibration: 32 FineWeb-Edu + 32 chat sequences x 1024 tokens; ppl eval 107 docs; chat eval 150
+[   9.5m] lockstep plumbing check: max rel logit err 1.37e-02
+[  12.9m]   score layer 0: err_zero 1.700e+00 err_G 1.647e-01 G alpha 1e-04 val err 0.013 (prior 1.077)
+[  16.3m]   score layer 1: err_zero 2.232e-01 err_G 1.638e-02 G alpha 1e-05 val err 0.001 (prior 0.027)
+[  19.8m]   score layer 2: err_zero 3.143e-02 err_G 1.188e-02 G alpha 1e-01 val err 0.001 (prior 0.004)
+[  23.2m]   score layer 3: err_zero 7.181e-02 err_G 2.481e-02 G alpha 1e-05 val err 0.005 (prior 0.012)
+[  26.6m]   score layer 4: err_zero 4.155e-02 err_G 1.788e-02 G alpha 1e-06 val err 0.004 (prior 0.010)
+[  30.0m]   score layer 5: err_zero 2.711e-02 err_G 1.186e-02 G alpha 1e-06 val err 0.003 (prior 0.008)
+[  33.4m]   score layer 6: err_zero 7.187e-02 err_G 2.222e-02 G alpha 1e-05 val err 0.009 (prior 0.032)
+[  36.9m]   score layer 7: err_zero 5.785e-02 err_G 3.521e-02 G alpha 1e-01 val err 0.052 (prior 0.087)
+[  40.3m]   score layer 8: err_zero 4.818e-02 err_G 2.367e-02 G alpha 1e-01 val err 0.043 (prior 0.082)
+[  43.8m]   score layer 9: err_zero 9.496e-02 err_G 5.299e-02 G alpha 1e-01 val err 0.021 (prior 0.038)
+[  47.2m]   score layer 10: err_zero 4.290e-02 err_G 1.889e-02 G alpha 1e-01 val err 0.029 (prior 0.059)
+[  50.6m]   score layer 11: err_zero 3.649e-02 err_G 1.585e-02 G alpha 1e-01 val err 0.037 (prior 0.067)
+[  54.1m]   score layer 12: err_zero 3.640e-02 err_G 1.593e-02 G alpha 1e-01 val err 0.043 (prior 0.081)
+[  57.5m]   score layer 13: err_zero 4.861e-02 err_G 2.278e-02 G alpha 1e-01 val err 0.056 (prior 0.098)
+[  60.9m]   score layer 14: err_zero 3.198e-02 err_G 1.331e-02 G alpha 1e-01 val err 0.037 (prior 0.069)
+[  64.3m]   score layer 15: err_zero 2.707e-02 err_G 1.046e-02 G alpha 1e-01 val err 0.038 (prior 0.081)
+[  67.7m]   score layer 16: err_zero 2.243e-02 err_G 1.040e-02 G alpha 1e-01 val err 0.042 (prior 0.071)
+[  71.2m]   score layer 17: err_zero 1.617e-02 err_G 8.725e-03 G alpha 1e-01 val err 0.033 (prior 0.054)
+[  74.5m]   score layer 18: err_zero 2.773e-02 err_G 1.313e-02 G alpha 1e-02 val err 0.042 (prior 0.080)
+[  77.8m]   score layer 19: err_zero 3.328e-02 err_G 1.504e-02 G alpha 1e-01 val err 0.039 (prior 0.081)
+[  81.1m]   score layer 20: err_zero 1.850e-02 err_G 8.292e-03 G alpha 1e-01 val err 0.020 (prior 0.035)
+[  84.5m]   score layer 21: err_zero 2.424e-02 err_G 1.053e-02 G alpha 1e-01 val err 0.021 (prior 0.035)
+[  87.8m]   score layer 22: err_zero 1.334e-02 err_G 5.515e-03 G alpha 1e-01 val err 0.010 (prior 0.024)
+[  91.1m]   score layer 23: err_zero 2.790e-02 err_G 5.308e-03 G alpha 1e-01 val err 0.008 (prior 0.054)
+[  94.4m]   score layer 24: err_zero 7.605e-03 err_G 3.043e-03 G alpha 1e-01 val err 0.006 (prior 0.015)
+[  97.8m]   score layer 25: err_zero 1.461e-02 err_G 2.503e-03 G alpha 1e-01 val err 0.005 (prior 0.027)
+[ 101.1m]   score layer 26: err_zero 1.477e-02 err_G 4.435e-03 G alpha 1e-01 val err 0.007 (prior 0.021)
+[ 104.4m]   score layer 27: err_zero 2.606e-01 err_G 1.364e-02 G alpha 1e-05 val err 0.006 (prior 0.087)
+[ 104.4m] layer order zero [24, 22, 25, 26, 17, 20, 16, 21, 15, 5, 18, 23, 2, 14, 19, 12, 11, 4, 10, 8, 13, 7, 3, 6, 9, 1, 27, 0]; fitted [25, 24, 26, 23, 22, 20, 17, 16, 15, 21, 5, 2, 18, 14, 27, 19, 11, 12, 1, 4, 10, 6, 13, 8, 3, 7, 9, 0]
+[ 109.6m]   eval original: ppl 7.740 chat top1 1.0000 kl 0.0000 mmlu 0.7233
+[ 112.8m]   ridge fit f=18944: GPU out of memory, solving on the host
+[ 115.4m]   fit layer 15 TD: D a=1e+00 val 0.086/0.119; student drift |hS - hT|^2/|hT|^2 4.571e-03
+[ 115.8m]   ridge fit f=18944: GPU out of memory, solving on the host
+[ 118.3m]   fit layer 16 TD: D a=1e+00 val 0.200/0.278; student drift |hS - hT|^2/|hT|^2 8.876e-03
+[ 118.7m]   ridge fit f=18944: GPU out of memory, solving on the host

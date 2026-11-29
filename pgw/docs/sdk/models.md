@@ -26,7 +26,7 @@ for bit, every returned value checked, one fresh mask per row, the same encrypte
 
 | model id (`model=`) | base | converted layers | round trips per token (fused) | status |
 |---|---|---|---|---|
-| `qwen2.5-7b-instruct-fast` | `qwen2.5-7b-instruct` | see its pin | `L + S` instead of `2L` | listed once its pin ships |
+| `qwen2.5-7b-instruct-fast` | `qwen2.5-7b-instruct` | 7 of 28 (measured fit) | 49 instead of 56 | not shipped: below the release quality bar (chat agreement 0.93, MMLU -2.2 points) |
 
 * The fused schedule is selected automatically (`schedule=` is ignored for a variant); the provider must serve
   the variant (`PGW_SERVICE_VARIANTS=<variant dir>`, next to `PGW_SERVICE_FUSED2_FROM_PACK` and

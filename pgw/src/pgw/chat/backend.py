@@ -51,8 +51,10 @@ def device_profile() -> dict[str, Any]:
     return {"cpus": cpus, "memory_gb": None if mem_gb is None else round(mem_gb, 1)}
 
 
-def recommended_model(profile: dict[str, Any], free_disk_gb: float | None = None) -> str:
-    """The largest model the machine meets the planning figures for, capped at 3B (7B is opt-in)."""
+def recommended_model(profile: dict[str, Any], free_disk_gb: float | None = None,
+                      served: set[str] | None = None) -> str:
+    """The largest model the machine meets the planning figures for, capped at 3B (7B is opt-in); a shipped model
+    variant only when ``served`` (the picker's list: what the provider serves) includes it."""
     best = "qwen2.5-0.5b-instruct"
     for m in ("qwen2.5-0.5b-instruct", "qwen2.5-1.5b-instruct", "qwen2.5-3b-instruct"):
         i = MODEL_INFO[m]
@@ -67,7 +69,9 @@ def recommended_model(profile: dict[str, Any], free_disk_gb: float | None = None
     for v in MODEL_VARIANTS:
         vi = MODEL_INFO.get(v)
         mem = profile.get("memory_gb")
-        if v in SUPPORTED_MODELS and vi is not None and profile.get("cpus", 1) >= vi["cpus"] and (
+        if v not in SUPPORTED_MODELS or served is None or v not in served or vi is None:
+            continue
+        if profile.get("cpus", 1) >= vi["cpus"] and (
                 mem is None or mem >= vi["memory_gb"]) and (
                 free_disk_gb is None or free_disk_gb >= vi["stream_disk_gb"]):
             best = v

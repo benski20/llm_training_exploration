@@ -512,11 +512,23 @@ def add_provision_routes(app: Any, state: Any) -> None:
             acc = getattr(state, "accounts", None)
             if acc is not None:
                 acc.admit(ident.tenant_id, fp, 0, model_name=v.name)
-            data = await asyncio.to_thread((e.variant_dir / name).read_bytes)
-            import hashlib
+            from starlette.responses import StreamingResponse
 
-            return Response(content=data, media_type="application/octet-stream",
-                            headers={"PGW-Sha256": hashlib.sha256(data).hexdigest(), "Cache-Control": "no-store"})
+            size, digest = (e.variant_files or {}).get(name, (None, None))
+            path = e.variant_dir / name
+            fh = await asyncio.to_thread(path.open, "rb")
+
+            async def body() -> Any:  # streamed in chunks: the tables are GBs at 7B
+                try:
+                    while chunk := await asyncio.to_thread(fh.read, 4 << 20):
+                        yield chunk
+                finally:
+                    fh.close()
+
+            headers = {"Cache-Control": "no-store"}
+            if digest is not None:
+                headers.update({"PGW-Sha256": str(digest), "Content-Length": str(size)})
+            return StreamingResponse(body(), media_type="application/octet-stream", headers=headers)
         except Exception as exc:
             return fail(exc)
 

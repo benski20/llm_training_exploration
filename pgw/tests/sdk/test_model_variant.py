@@ -148,6 +148,31 @@ def test_provider_advertises_the_variant(vclient: Any, vprovider: Provider, vari
     assert v.fingerprint in served and b["fingerprint"] in served
 
 
+def test_variant_tables_route_streams_verified_files(vclient: Any, variant: tuple[Path, Any], tmp_path: Path) -> None:
+    """The provider's table route (what ``ProviderProvisioner`` downloads, streamed): the same bytes, its SHA-256
+    header, and the client's verification against the pin; an unknown file or variant is refused."""
+    import hashlib
+
+    from pgw.modelpack.variant import VARIANT_FILES, load_variant
+
+    vdir, v = variant
+    s = vclient._engine.session  # type: ignore[attr-defined]
+    out = tmp_path / "dl"
+    out.mkdir()
+    with s.http_client(timeout_s=60) as c:
+        for name in VARIANT_FILES:
+            with c.stream("GET", f"/pgw/v1/provision/variants/{v.fingerprint}/{name}") as r:
+                assert r.status_code == 200
+                data = b"".join(r.iter_bytes())
+                assert r.headers["PGW-Sha256"] == hashlib.sha256(data).hexdigest()
+            assert data == (vdir / name).read_bytes()
+            (out / name).write_bytes(data)
+        assert c.get(f"/pgw/v1/provision/variants/{v.fingerprint}/manifest.json").status_code >= 400
+        assert c.get(f"/pgw/v1/provision/variants/{'ab' * 32}/variant.json").status_code == 404
+    v2, _ = load_variant(out, base_fingerprint=v.base_fingerprint, expected_fingerprint=v.fingerprint)
+    assert v2 == v
+
+
 def test_variant_answers_are_exact_and_differ_from_the_base(vclient: Any, vprovider: Provider,
                                                             variant: tuple[Path, Any]) -> None:
     vdir, v = variant

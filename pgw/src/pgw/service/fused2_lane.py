@@ -246,6 +246,8 @@ class Fused2LaneEntry:
     #: A model variant's entry (:class:`pgw.modelpack.variant.ModelVariant`) and its directory; None: a base entry.
     variant: Any = None
     variant_dir: Any = None
+    #: ``{file name: (size, SHA-256)}`` of the variant directory, hashed once at start-up (the table route streams)
+    variant_files: Any = None
 
     @classmethod
     def from_weights(cls, weights: Any, ring: RingParams | str = DEFAULT_RING, *, device: str | torch.device = "cpu",
@@ -323,15 +325,26 @@ class Fused2LaneEntry:
 ENV_VARIANTS = "PGW_SERVICE_VARIANTS"
 
 
+def _file_sha256(path: Path, chunk: int = 8 << 20) -> tuple[int, str]:
+    """``(size, SHA-256 hex)`` of a file, read in chunks."""
+    h = hashlib.sha256()
+    n = 0
+    with path.open("rb") as f:
+        while b := f.read(chunk):
+            h.update(b)
+            n += len(b)
+    return n, h.hexdigest()
+
+
 def variant_entries(state: Any, ring: RingParams, bits: int = 8, *, device: str | torch.device = "cpu",
                     max_rows: int = 8) -> list[Fused2LaneEntry]:
     """The lane entries of ``PGW_SERVICE_VARIANTS`` (item table v5 with the folded head), each derived from its
     verified base pack plus the verified surrogate tables (the base pack is the one the base model is served
     from: only the tables are extra). A variant whose base pack is not served is refused (logged, not served)."""
     from pgw.modelpack import ModelPack
-    from pgw.modelpack.variant import hybrid_weights, load_variant
+    from pgw.modelpack.variant import VARIANT_FILES, hybrid_weights, load_variant
 
-    dirs = [p.strip() for p in os.environ.get(ENV_VARIANTS, "").split(",") if p.strip()]
+    dirs =[p.strip() for p in os.environ.get(ENV_VARIANTS, "").split(",") if p.strip()]
     out: list[Fused2LaneEntry] = []
     for d in dirs:
         v, s = load_variant(d)
@@ -348,6 +361,7 @@ def variant_entries(state: Any, ring: RingParams, bits: int = 8, *, device: str 
             pack.close()
         e = Fused2LaneEntry.from_weights(w, ring, device=device, max_rows=max_rows)
         e.variant, e.variant_dir = v, Path(d)
+        e.variant_files = {name: _file_sha256(Path(d) / name) for name in VARIANT_FILES}
         out.append(e)
         log.info("model variant %s (%s) on base %s: lane %s, %d trips per pass", v.name, v.fingerprint[:12],
                  v.base_fingerprint[:12], e.fingerprint[:12], w.trips_per_pass(local_qkv0=True))

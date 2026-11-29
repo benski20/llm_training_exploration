@@ -515,6 +515,17 @@ same evaluation):
 | Qwen3-1.7B | TD | 14 | 43 | 15.72 (+6.3 %) | 0.896 | 0.115 | 0.527 | 0.575 |
 | Qwen3-4B (rev `1cfa9a72`) | original | 0 | 73 | 12.45 | 1.000 | 0.000 | 0.678 | 0.688 |
 | Qwen3-4B | TD | 9 | 64 | 12.59 (+1.1 %) | 0.972 | 0.010 | 0.675 | 0.680 |
+| Qwen2.5-7B-Instruct (rev `a09a3545`) | original | 0 | 57 | 7.740 | 1.000 | 0.000 | 0.723 | - |
+| Qwen2.5-7B-Instruct | TD (layers 17, 20, 22-26) | 7 | 50 / 57 | 7.995 (+3.3 %) | **0.931** | 0.048 | 0.702 (-2.2) | - |
+
+Qwen2.5-7B (2026-11-29, Kaggle T4 x 2, kernel `bensliv/pgw-surrogate-7b` v3 + v4, model dispatched over both GPUs,
+64 calibration sequences instead of 96, the 18944-wide down refits solved on the host with alphas up to 1 only;
+`benchmarks/results/parallel_surrogate/kaggle_7b/`): **TD at 25 % misses the release bar** (chat top-1 >= 0.95,
+MMLU within ~1 point, perplexity within ~+3 %) on every metric, unlike Qwen3-4B at 25 % (0.972, -0.3 points). The
+7B variant is therefore wired but not pinned and not the default. Untried, in order of expected value: SD
+(``stale_past="exact"``, the stronger form, needs the fixed pass split), a smaller share (TD at 18 %), the full 96
+calibration sequences, and the host refit's alpha grid extended to 10 (every 7B layer chose the largest alpha
+tried, 1.0, so the optimum was likely cut off).
 
 Not measured (GPU budget, out-of-memory): Qwen3-4B at 37 / 50 % (the 9728-wide down refit's eigendecomposition ran out
 of T4 memory after the first configuration; a CPU or fp64-blocked solve fixes it), Qwen2.5-3B, SD on Qwen3-4B. Local CPU

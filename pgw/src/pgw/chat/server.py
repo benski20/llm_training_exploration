@@ -119,6 +119,8 @@ class ChatServer:
         self.static_dir = Path(static_dir or DEFAULT_STATIC_DIR)
         self.device = device_profile()
         self.default_model = default_model or recommended_model(self.device)
+        #: no --model: the status's default follows the recommendation (a served shipped variant included)
+        self.auto_default = default_model is None
         self.heartbeat_s = heartbeat_s
         self.max_tokens = max_tokens
         self.history_dir = history_dir
@@ -456,10 +458,12 @@ class _Handler(BaseHTTPRequestHandler):
         free = None
         with contextlib.suppress(OSError):
             free = round(shutil.disk_usage(app.history_dir or Path.home()).free / 2**30, 1)
+        models = app.backend.models()
+        rec = recommended_model(app.device, free, served={m["id"] for m in models})  # variants: only when served
         return {"app": "PGW Chat", "version": __version__, "deployment": "local", "demo": app.demo,
-                "default_model": app.default_model, "models": app.backend.models(),
+                "default_model": rec if app.auto_default else app.default_model, "models": models,
                 "device": {**app.device, "free_disk_gb": free},
-                "recommended_model": recommended_model(app.device, free),
+                "recommended_model": rec,
                 "settings": app.backend.settings(),
                 "history": {"persistent": app.store.persistent,
                             "location": str(app.history_dir) if app.history_dir and app.store.persistent else None},

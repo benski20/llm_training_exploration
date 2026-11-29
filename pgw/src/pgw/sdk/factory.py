@@ -170,6 +170,10 @@ def factory_env(plan: FactoryPlan) -> dict[str, str]:
                     "PGW_FACTORY_CHECK_FIELD": "auto", "PGW_FACTORY_MASKED_HEAD": "false"})
         if plan.variant_path is not None:
             env["PGW_FACTORY_FUSED2_VARIANT_PATH"] = str(plan.variant_path)
+        if plan.store_fingerprint:
+            # the gateway's fused2 lane fingerprint: a factory deriving other tables fails at start-up instead of
+            # writing masks the gateway never reserves
+            env["PGW_FACTORY_FUSED2_EXPECT_FINGERPRINT"] = str(plan.store_fingerprint)
     if plan.scheme in ("pks-v3", "mlwe"):
         assert plan.service_url is not None
         env["PGW_FACTORY_HE_SERVICE_URL"] = plan.service_url
