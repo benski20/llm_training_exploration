@@ -182,10 +182,10 @@ class Surrogate:
         v = h.float()
         if self.base == "S":  # the stale attention (layer 0: h_prev = h, exact; needs the local layer-0 qkv)
             assert ctx is not None
-            v = v + stale_attn(ctx["layer"], h, ctx["h_prev"], ctx["pe"])
+            v = v + stale_attn(ctx["layer"], h, ctx["h_prev"].to(h.device), ctx["pe"])
         elif self.base == "T":  # fully stale: this layer's attention on the previous layer's input (all positions)
             assert ctx is not None
-            hp = ctx["h_prev"]
+            hp = ctx["h_prev"].to(h.device)
             v = v + attn_out(ctx["layer"], hp, ctx["pe"], causal_mask(hp.shape[1], ctx["layer"].input_layernorm.weight.dtype, hp.device))
         elif self.base == "ridge":
             v = v + F.linear(v, self.P) + self.c
@@ -291,6 +291,8 @@ def ridge_fit(g: Gram, w0t: torch.Tensor | None) -> tuple[torch.Tensor, dict]:
     every ``alpha``; the prior itself is kept if nothing beats it). Returns ``W^T`` (f, o) float32 and diagnostics."""
     dev = g.xx[0].device
     f = g.xx[0].shape[0]
+    if f > CHOL_MIN:
+        return ridge_fit_chol(g, w0t)
     big = f > 6144
     wt = torch.float32 if big else torch.float64
     xx_t = g.xx[0].to(wt)
@@ -324,6 +326,63 @@ def ridge_fit(g: Gram, w0t: torch.Tensor | None) -> tuple[torch.Tensor, dict]:
     return w.float(), {"alpha": best[0], "val_err_prior": e0 / yy, "val_err": best[1] / yy, "n": list(g.n)}
 
 
+#: Features above this width take :func:`ridge_fit_chol` (the eigendecomposition's workspace of a 9728- or
+#: 18944-wide Gram ran out of T4 memory).
+CHOL_MIN = int(os.environ.get("PGW_SURROGATE_CHOL_MIN", "8192"))
+
+
+def ridge_fit_chol(g: Gram, w0t: torch.Tensor | None) -> tuple[torch.Tensor, dict]:
+    """:func:`ridge_fit` for wide features without an eigendecomposition: one fp32 Cholesky factorization per
+    ``alpha`` (``cholesky_ex``; an ``alpha`` whose factorization fails is skipped), the fit Gram normalized in
+    place: about three ``f x f`` matrices of memory. Same objective, prior and selection rule."""
+    dev = g.xx[0].device
+    f = g.xx[0].shape[0]
+    A = g.xx[0]  # normalized in place (not used afterwards)
+    md = float(torch.diagonal(A).mean())
+    A.div_(md)
+    w0 = torch.zeros(f, g.xy[0].shape[1], device=dev) if w0t is None else w0t.to(dev, torch.float32)
+    b = g.xy[0].div_(md)
+    xx_v, xy_v = g.xx[1], g.xy[1]
+
+    def err(w):
+        return float((w * (xx_v @ w)).sum() - 2 * (w * xy_v).sum()) + g.yy[1]
+
+    e0 = err(w0)
+    best: tuple[float, float] | None = None
+    best_w = None
+    for al in ALPHAS:
+        if al < 1e-5:
+            continue
+        A.diagonal().add_(al)
+        Lc, info = torch.linalg.cholesky_ex(A)
+        A.diagonal().sub_(al)
+        if int(info) != 0:
+            del Lc
+            continue
+        w = torch.cholesky_solve(b + al * w0, Lc)
+        del Lc
+        e = err(w)
+        if math.isfinite(e) and (best is None or e < best[1]):
+            best, best_w = (al, e), w
+        else:
+            del w
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    if best is None or best_w is None or best[1] >= e0:
+        best, best_w = (float("inf"), e0), w0
+    yy = max(g.yy[1], 1e-30)
+    return best_w.float(), {"alpha": best[0], "val_err_prior": e0 / yy, "val_err": best[1] / yy, "n": list(g.n),
+                            "solver": "cholesky"}
+
+
+def _ldev(layer) -> torch.device:
+    return next(layer.parameters()).device
+
+
+def _multi_device(model) -> bool:
+    return len({str(p.device) for p in model.parameters()}) > 1
+
+
 # ---- calibration (lockstep teacher / student over the calibration tokens) ----------------------------------------
 def _chunks(N: int, bs: int):
     for s in range(0, N, bs):
@@ -345,11 +404,11 @@ def calibrate(model, data: torch.Tensor, plan: dict[int, str], args, *, score_on
     nval = max(1, N // 10)
     split = [0] * (N - nval) + [1] * nval
     bs = args.calib_batch
-    pid = torch.arange(T, device=dev)[None]
-    mask = causal_mask(T, dt, dev)
-    hT = torch.cat([model.model.embed_tokens(data[s:e].to(dev)) for s, e in _chunks(N, bs)])
+    sdev = torch.device("cpu") if _multi_device(model) else dev  # where the per-sequence states live
+    hT = torch.cat([model.model.embed_tokens(data[s:e].to(dev)).to(sdev) for s, e in _chunks(N, bs)])
     hS = hT if score_only else hT.clone()
-    pe = model.model.rotary_emb(hT[:1], pid)
+    pes: dict = {}
+    masks: dict = {}
     aS = torch.empty_like(hS)
     stale = any(f.startswith(("S", "T")) for f in plan.values())
     hP = hS.clone() if stale else None  # the student's input of the previous layer (the stale attention's h_prev)
@@ -357,6 +416,16 @@ def calibrate(model, data: torch.Tensor, plan: dict[int, str], args, *, score_on
     scores: dict[int, dict] = {}
     d = hT.shape[2]
     for li, layer in enumerate(model.model.layers):
+        ldev = _ldev(layer)
+        if str(ldev) not in pes:
+            x0 = hT[:1].to(ldev)
+            pes[str(ldev)] = model.model.rotary_emb(x0, torch.arange(T, device=ldev)[None])
+            masks[str(ldev)] = causal_mask(T, dt, ldev)
+        pe, mask = pes[str(ldev)], masks[str(ldev)]
+
+        def X(t, ldev=ldev):
+            return t.to(ldev, non_blocking=True)
+
         norm2 = layer.post_attention_layernorm
         eps = _norm_eps(norm2)
         Wgu = gate_up_weight(layer)
@@ -371,20 +440,23 @@ def calibrate(model, data: torch.Tensor, plan: dict[int, str], args, *, score_on
         # pass 1: the teacher's layer, the student's attention, the surrogate's grams
         gG = gR = None
         if s_ is not None and s_.base in ("G", "Gprev"):
-            gG = Gram(d * (2 if s_.base == "Gprev" else 1) + 1, Wgu.shape[0], dev)
+            gG = Gram(d * (2 if s_.base == "Gprev" else 1) + 1, Wgu.shape[0], ldev)
         if s_ is not None and s_.base == "ridge":
-            gR = Gram(d + 1, d, dev)
-        g_mean = torch.zeros(d, device=dev, dtype=torch.float64)
+            gR = Gram(d + 1, d, ldev)
+        g_mean = torch.zeros(d, device=ldev, dtype=torch.float64)
         hT_next = None if score_only else torch.empty_like(hT)
         for s, e in _chunks(N, bs):
             if not score_only:
-                uT = hT[s:e].float() + attn_out(layer, hT[s:e], pe, mask)
-                hT_next[s:e] = (uT + F.linear(mlp_from_gu(layer, seq_gu(uT)), Wd).float()).to(dt)
-            aS[s:e] = attn_out(layer, hS[s:e], pe, mask).to(dt)
+                hTc = X(hT[s:e])
+                uT = hTc.float() + attn_out(layer, hTc, pe, mask)
+                hT_next[s:e] = (uT + F.linear(mlp_from_gu(layer, seq_gu(uT)), Wd).float()).to(dt).to(sdev)
+            hSc = X(hS[s:e])
+            a_c = attn_out(layer, hSc, pe, mask).to(dt)
+            aS[s:e] = a_c.to(sdev)
             if s_ is None:
                 continue
-            a = aS[s:e].float()
-            h = hS[s:e]
+            a = a_c.float()
+            h = hSc
             u = h.float() + a
             for j in range(s, e):
                 sp, k = split[j], j - s
@@ -402,7 +474,7 @@ def calibrate(model, data: torch.Tensor, plan: dict[int, str], args, *, score_on
                 wt, s_.diag["ridge"] = ridge_fit(gR, None)
                 s_.P, s_.c = wt[:-1].t().contiguous(), wt[-1].contiguous()
             elif gG is not None:
-                w0 = torch.zeros(Wgu.shape[0], gG.xx[0].shape[0], device=dev)
+                w0 = torch.zeros(Wgu.shape[0], gG.xx[0].shape[0], device=ldev)
                 w0[:, :d] = Wgu.float() * g2[None, :]  # the plain parallel layer's gate_up on h / rms(h)
                 wt, s_.diag["G"] = ridge_fit(gG, w0.t())
                 s_.G = wt.t().contiguous()
@@ -410,29 +482,29 @@ def calibrate(model, data: torch.Tensor, plan: dict[int, str], args, *, score_on
         # pass 2: the down refit's grams, or the selection scores
         gD = None
         if s_ is not None and not score_only and s_.form.endswith(("D", "Dl")):
-            gD = Gram(Wd.shape[1], d, dev)
+            gD = Gram(Wd.shape[1], d, ldev)
         sc = {"err_zero": 0.0, "err_G": 0.0, "n": 0}
         if score_only or gD is not None:
             for s, e in _chunks(N, bs):
                 if score_only and split[e - 1] == 0:
                     continue
-                a, h = aS[s:e].float(), hS[s:e]
+                a, h = X(aS[s:e]).float(), X(hS[s:e])
                 u = h.float() + a
                 m_seq = mlp_from_gu(layer, seq_gu(u))
-                ctx = {"layer": layer, "pe": pe, "h_prev": hP[s:e]} if stale else None
+                ctx = {"layer": layer, "pe": pe, "h_prev": X(hP[s:e])} if stale else None
                 m = mlp_from_gu(layer, s_.gate_up(norm2, Wgu, h, a, eps, ctx).to(dt))
                 if score_only:
                     ref = F.linear(m_seq, Wd).float()
                     y_g = F.linear(m, Wd).float()
                     y_0 = F.linear(mlp_from_gu(layer, seq_gu(h)), Wd).float()
                     nrm = (u + ref).pow(2).sum(-1)  # |h_(l+1)|^2 per token
-                    sel = torch.tensor(split[s:e], device=dev) == 1
+                    sel = torch.tensor(split[s:e], device=ldev) == 1
                     sc["err_G"] += float(((y_g - ref).pow(2).sum(-1) / nrm)[sel].sum())
                     sc["err_zero"] += float(((y_0 - ref).pow(2).sum(-1) / nrm)[sel].sum())
                     sc["n"] += int(sel.sum()) * T
                 else:
                     tgt = (F.linear(m_seq, Wd).float() if s_.form.endswith("Dl")
-                           else hT_next[s:e].float() - u)
+                           else X(hT_next[s:e]).float() - u)
                     for j in range(s, e):
                         gD.add(m[j - s], tgt[j - s], split[j])
             if gD is not None:
@@ -446,17 +518,17 @@ def calibrate(model, data: torch.Tensor, plan: dict[int, str], args, *, score_on
                 f"(prior {s_.diag['G']['val_err_prior']:.3f})")
         # pass 3: advance the student (the teacher is the student when scoring)
         for s, e in _chunks(N, bs):
-            a, h = aS[s:e].float(), hS[s:e]
+            a, h = X(aS[s:e]).float(), X(hS[s:e])
             u = h.float() + a
             if s_ is None or score_only:
                 y = F.linear(mlp_from_gu(layer, seq_gu(u)), Wd).float()
             else:
-                ctx = {"layer": layer, "pe": pe, "h_prev": hP[s:e]} if stale else None
+                ctx = {"layer": layer, "pe": pe, "h_prev": X(hP[s:e])} if stale else None
                 y = F.linear(mlp_from_gu(layer, s_.gate_up(norm2, Wgu, h, a, eps, ctx).to(dt)),
                              s_.down_w(Wd)).float()
             if hP is not None:
                 hP[s:e] = hS[s:e]
-            hS[s:e] = (u + y).to(dt)
+            hS[s:e] = (u + y).to(dt).to(sdev)
         if not score_only:
             hT.copy_(hT_next)
             del hT_next
@@ -464,8 +536,8 @@ def calibrate(model, data: torch.Tensor, plan: dict[int, str], args, *, score_on
             out[li] = s_
             gap = 0.0
             for s, e in _chunks(N, bs):
-                gap += float(((hS[s:e].float() - hT[s:e].float()).pow(2).sum(-1)
-                              / hT[s:e].float().pow(2).sum(-1)).sum())
+                gap += float(((X(hS[s:e]).float() - X(hT[s:e]).float()).pow(2).sum(-1)
+                              / X(hT[s:e]).float().pow(2).sum(-1)).sum())
             s_.diag["drift"] = gap / (N * T)
             dg = " ".join(f"{k} a={v['alpha']:.0e} val {v['val_err']:.3f}/{v['val_err_prior']:.3f}"
                           for k, v in s_.diag.items() if isinstance(v, dict))
@@ -486,6 +558,12 @@ def lockstep_logits(model, x: torch.Tensor, surr: dict[int, Surrogate] | None = 
     mask = causal_mask(T, dt, dev)
     h_prev = None
     for i, layer in enumerate(model.model.layers):
+        ldev = _ldev(layer)
+        if h.device != ldev:
+            h = h.to(ldev)
+            h_prev = None if h_prev is None else h_prev.to(ldev)
+            pe = tuple(t.to(ldev) for t in pe)
+            mask = mask.to(ldev)
         norm2, Wgu, Wd = layer.post_attention_layernorm, gate_up_weight(layer), layer.mlp.down_proj.weight
         a = attn_out(layer, h, pe, mask).to(dt).float()
         u = h.float() + a
@@ -498,11 +576,13 @@ def lockstep_logits(model, x: torch.Tensor, surr: dict[int, Surrogate] | None = 
                          s_.down_w(Wd)).float()
         h_prev = h
         h = (u + y).to(dt)
-    return model.lm_head(model.model.norm(h)).float()
+    return model.lm_head(model.model.norm(h.to(_ldev(model.model.norm)))
+                         .to(_ldev(model.lm_head))).float()
 
 
 def rel_err(a: torch.Tensor, b: torch.Tensor) -> float:
-    return float((a.float() - b.float().to(a.device)).abs().max() / b.float().abs().max())
+    b = b.float().to(a.device)
+    return float((a.float() - b).abs().max() / b.abs().max())
 
 
 class _Rows:
@@ -551,13 +631,16 @@ def load(args, dev):
     from transformers import AutoModelForCausalLM
 
     dt = torch.float16 if str(dev).startswith("cuda") else torch.float32
+    kw: dict = {"attn_implementation": "sdpa"}
+    if getattr(args, "device_map", "") and torch.cuda.device_count() > 1:  # dispatched over the GPUs (7B on T4 x 2)
+        n = torch.cuda.device_count()
+        kw["device_map"] = "auto"
+        kw["max_memory"] = {i: args.gpu_mem for i in range(n)} | {"cpu": "24GiB"}
     try:
-        m = AutoModelForCausalLM.from_pretrained(args.model, revision=args.revision, dtype=dt,
-                                                 attn_implementation="sdpa")
+        m = AutoModelForCausalLM.from_pretrained(args.model, revision=args.revision, dtype=dt, **kw)
     except TypeError:
-        m = AutoModelForCausalLM.from_pretrained(args.model, revision=args.revision, torch_dtype=dt,
-                                                 attn_implementation="sdpa")
-    return m.to(dev).eval()
+        m = AutoModelForCausalLM.from_pretrained(args.model, revision=args.revision, torch_dtype=dt, **kw)
+    return (m if "device_map" in kw else m.to(dev)).eval()
 
 
 def parse_cfg(c: str, L: int) -> tuple[str, int]:
@@ -589,6 +672,10 @@ def main() -> None:
     ap.add_argument("--samples", type=int, default=2)
     ap.add_argument("--cache-teacher", action="store_true",
                     help="keep the teacher's chat-eval logits in host memory (fp16) and free the teacher: one GPU")
+    ap.add_argument("--device-map", action="store_true",
+                    help="dispatch the model over every visible GPU (device_map, --gpu-mem each; states on the host)")
+    ap.add_argument("--gpu-mem", default="8GiB")
+    ap.add_argument("--save-fp32", action="store_true", help="save the fitted tensors as float32 (default fp16)")
     ap.add_argument("--smoke", action="store_true")
     ap.add_argument("--smoke-vocab", type=int, default=151936)
     args = ap.parse_args()
@@ -709,7 +796,8 @@ def main() -> None:
         results["configs"].append(rec)
         if c in saves:
             torch.save({"model": args.model, "revision": rev_sha, "form": form, "converted": conv,
-                        "layers": {i: {k: (getattr(s, k).half().cpu() if getattr(s, k) is not None else None)
+                        "layers": {i: {k: ((getattr(s, k).float() if args.save_fp32 else getattr(s, k).half()).cpu()
+                                           if getattr(s, k) is not None else None)
                                        for k in ("c", "P", "G", "down")} for i, s in surr.items()}},
                        os.path.join(args.out, f"surrogate_{c.replace('@', '_')}.pt"))
         with open(os.path.join(args.out, "results.json"), "w") as f:

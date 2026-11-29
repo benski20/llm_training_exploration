@@ -78,13 +78,21 @@ class Fused2NativeDecode:
         self.local_qkv0 = bool(getattr(schedule, "local_qkv0", False))
         if (self.head_fold or self.local_qkv0) and not hasattr(fast.Fused2Driver, "set_head_fold"):
             raise ConfigError("this pgw_fast has no fused2 head_fold / local_qkv0 pass (rebuild rust/pgw-fast)")
+        #: A hybrid weight set (a model variant: sequential and converted layers, stale-attention extra inputs;
+        #: :class:`pgw.engine.fused_parallel.HybridWeights`): the driver runs its trip program.
+        self.hybrid = callable(getattr(w, "trip_plan", None)) and hasattr(w, "kinds")
+        if self.hybrid and not hasattr(fast.Fused2Driver, "set_program"):
+            raise ConfigError("this pgw_fast has no hybrid fused2 program (rebuild rust/pgw-fast)")
+        qkv0 = w.second[0] if self.hybrid else w.qkv[0]
         self.keys = [lin.key for lin in w.all_linears()]
         if self.local_qkv0:
-            self.keys = [k for k in self.keys if k != w.qkv[0].key]
+            self.keys = [k for k in self.keys if k != qkv0.key]
         self.drv = fast.Fused2Driver(int(model.arch.hidden_size), int(model.num_heads), int(model.num_kv_heads),
                                      int(model.head_dim), int(model.split_gate_up[0]), float(model.scale),
                                      float(model.eps), int(ops.attn_threads), int(ops.attn_block), bool(ops.kv_bf16),
                                      L, int(ring.k), int(ring.a), int(ring.cap))
+        #: hybrid, ``stale_past = "stale"``: the stale attention's own KV cache (passed per pass)
+        self.stale_cache = self.hybrid and any(w.stale) and w.stale_past != "exact"
         prov = backend.provider
         #: Store sessions only: check vectors come with each pass's masks (per segment), not once here.
         static = backend.masks is not None and not getattr(backend.masks, "partial", False)
@@ -92,15 +100,19 @@ class Fused2NativeDecode:
         self._tokens: dict[tuple[int, int], Any] = {}
         self._store_checks = False
         #: ``(l1, l2)`` per trip, ``l2`` None for a single (the masks' and the lane items' trip plan).
-        self.plan: list[tuple[Any, Any]] = [(w.qkv[0], None)]
-        for i in range(L):
-            self.plan.append((w.o[i], w.gu[i]))
-            self.plan.append((w.down[i], w.qkv[i + 1] if i + 1 < L else (w.head if self.head_fold else None)))
+        if self.hybrid:
+            self.plan, prog = hybrid_program(w, self.head_fold)
+            self.drv.set_program(prog, w.stale_past == "exact")
+        else:
+            self.plan = [(w.qkv[0], None)]
+            for i in range(L):
+                self.plan.append((w.o[i], w.gu[i]))
+                self.plan.append((w.down[i], w.qkv[i + 1] if i + 1 < L else (w.head if self.head_fold else None)))
         self.names = [l1.key + ("+" + l2.key if l2 is not None else "") for l1, l2 in self.plan]
         if self.head_fold:
             self.drv.set_head_fold(int(w.head.m))
         if self.local_qkv0:
-            w0 = w.qkv[0].w8
+            w0 = qkv0.w8
             if w0.numel() and 0 in tuple(w0.stride()):  # the weight-free tables' placeholder (a broadcast zero)
                 raise ConfigError("local_qkv0 needs layer 0's folded qkv matrix (gateway_tables(keep_qkv0=True))")
             self.drv.set_local_qkv0(np.ascontiguousarray(w0.numpy()))
@@ -236,6 +248,13 @@ class Fused2NativeDecode:
         prov = be.provider
         drv = self.drv
         hn = h.detach().numpy() if h.is_contiguous() else np.ascontiguousarray(h.detach().numpy())
+        skv: tuple[Any, Any] = (None, None)
+        scache = None
+        if self.stale_cache:  # the stale attention's KV cache (HybridFusedSchedule's, same positions and checks)
+            from pgw.engine.fused_parallel import _stale_caches
+
+            scache = _stale_caches(model, st)[0]
+            skv = scache.numpy_views()
         sessions = getattr(st, "sessions", None)
         src = be.masks_for(sessions[0] if sessions else None)
         masks = self._masks(t, src)
@@ -267,7 +286,9 @@ class Fused2NativeDecode:
                 lane = (prov.ch, int(prov.ring_index), int(prov.deadline_ms), float(prov.timeout_s))
                 t0 = time.perf_counter()
                 code, info, stats, sampled, recorded = drv.run(end, arrs[pos:end], bytes(flags), rids, kc, vc, cos,
-                                                               sin, lane, self.dup_hist)
+                                                               sin, lane, self.dup_hist, skv[0], skv[1])
+                if scache is not None and code == _DONE:
+                    scache._hi = max(scache._hi, start + t)
                 self._book(stats, t, time.perf_counter() - t0)
                 if self.record is not None:
                     self.record.extend((int(p), bytes(b)) for p, b in recorded)
@@ -354,11 +375,45 @@ class Fused2NativeDecode:
         raise ProtocolError(f"fused2 native driver: code {code}")
 
 
+def hybrid_program(w: Any, head_fold: bool) -> tuple[list[tuple[Any, Any]], list[list[int]]]:
+    """The trip plan ``(l1, l2)`` and the driver program (``Fused2Driver.set_program``) of hybrid weights: per trip
+    its widths and the float work after it (``HybridFusedSchedule.layer``): an input stage of layer ``j`` (its row
+    blocks, whether it reads the stale half, whether ``j`` is converted, whether ``j + 1`` is a stale layer), trip A
+    of a sequential layer, or the pass's last trip (with the folded head as its second stage)."""
+    L = int(w.num_layers)
+
+    def nxt(j: int) -> int:
+        return int(j + 1 < L and bool(w.stale[j + 1]))
+
+    def stage(j: int, l1: Any, l2: Any) -> list[int]:
+        b = w.blocks[j]
+        q, g, s = b["qkv"], b["gu"] or (0, 0), b["sqkv"] or (0, 0)
+        return [int(l1.n), int(l1.m), 0 if l2 is None else int(l2.m), 0, j, q[0], q[1], g[0], g[1], s[0], s[1],
+                int(j > 0 and bool(w.stale[j])), int(w.kinds[j] == "par"), nxt(j)]
+
+    plan: list[tuple[Any, Any]] = [(w.second[0], None)]
+    prog: list[list[int]] = [stage(0, w.second[0], None)]
+    for i in range(L):
+        if w.kinds[i] == "seq":
+            o, gu = w.o[i], w.gu[i]
+            plan.append((o, gu))
+            prog.append([int(o.n), int(o.m), int(gu.m), 1, i, 0, 0, 0, 0, 0, 0, 0, 0, nxt(i)])
+        f = w.first[i]
+        if i + 1 < L:
+            plan.append((f, w.second[i + 1]))
+            prog.append(stage(i + 1, f, w.second[i + 1]))
+        else:
+            hd = w.head if head_fold else None
+            plan.append((f, hd))
+            prog.append([int(f.n), int(f.m), 0 if hd is None else int(hd.m), 2, i, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    return plan, prog
+
+
 def enable_fused2_native(model: Any) -> Fused2NativeDecode:
     """Attach the native driver to ``model``'s fused2 schedule (the ordinary path stays the fallback)."""
     sched = model.schedule
-    if sched is None or getattr(sched, "name", "") != "fused2":
-        raise ConfigError("the native fused2 driver needs the fused2 schedule")
+    if sched is None or getattr(sched, "name", "") not in ("fused2", "fused_hybrid"):
+        raise ConfigError("the native fused2 driver needs the fused2 schedule (or the hybrid one of a model variant)")
     nd = Fused2NativeDecode(model, sched, model.backend)
     sched.native_decode = nd
     model.backend.native_decode = nd  # the backend's release_session_checks also wipes the driver's copies

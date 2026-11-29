@@ -274,6 +274,10 @@ def gateway_tables(weights: Any, *, keep_qkv0: bool = False) -> Any:
     import copy
     import dataclasses
 
+    own = getattr(weights, "gateway_tables", None)
+    if callable(own):  # hybrid weights (a model variant): their own layout
+        return own(keep_qkv0=keep_qkv0)
+
     def blank(lin: Any) -> Any:
         return dataclasses.replace(lin, w8=torch.zeros((), dtype=torch.int8).expand(lin.m, lin.n))
 

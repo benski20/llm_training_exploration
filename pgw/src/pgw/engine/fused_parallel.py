@@ -458,9 +458,32 @@ class HybridWeights:
             fh = load(name, dtype=torch.float32)
             self.head = _fold(f"{nl}.lm_head/p", fh, g_fin * self.first[-1].grid, None)
 
-    def trips_per_pass(self) -> int:
-        """Provider trips of one pass with the head folded: ``1 + L + sequential layers``."""
-        return 1 + self.num_layers + sum(k == "seq" for k in self.kinds)
+    def trips_per_pass(self, *, local_qkv0: bool = False) -> int:
+        """Provider trips of one pass with the head folded: ``1 + L + sequential layers`` (``local_qkv0``: one
+        less, layer 0's input stage computed on the gateway)."""
+        return (0 if local_qkv0 else 1) + self.num_layers + sum(k == "seq" for k in self.kinds)
+
+    def gateway_tables(self, *, keep_qkv0: bool = False) -> HybridWeights:
+        """A copy without the int8 matrices (stride-0 zero views of the same shapes; scales, biases, bounds and
+        multipliers kept): what a weight-free gateway holds (:func:`pgw.engine.fused2_masks.gateway_tables`).
+        ``keep_qkv0``: layer 0's input matrix stays (``local_qkv0``)."""
+        import copy
+        import dataclasses
+
+        def blank(lin: F2Linear) -> F2Linear:
+            return dataclasses.replace(lin, w8=torch.zeros((), dtype=torch.int8).expand(lin.m, lin.n))
+
+        w = copy.copy(self)
+        w.second = [lin if keep_qkv0 and i == 0 else blank(lin) for i, lin in enumerate(self.second)]
+        w.first = [blank(lin) for lin in self.first]
+        w.o = {i: blank(lin) for i, lin in self.o.items()}
+        w.gu = {i: blank(lin) for i, lin in self.gu.items()}
+        w.head = blank(self.head) if self.head is not None else None
+        return w
+
+    def gateway_cost(self) -> dict[str, int]:
+        """No split-fold gateway columns (the interface of ``Fused2Weights.gateway_cost``)."""
+        return {"columns": 0, "weight_bytes": 0, "macs_per_token": 0}
 
     def trip_plan(self) -> list[tuple[F2Linear, F2Linear | None]]:
         """``(l1, l2)`` of every trip of one pass in order (``l2`` None: single); with the head, the last trip's
@@ -529,7 +552,8 @@ class HybridFusedSchedule(Fused2Schedule):
 
     name = "fused_hybrid"
 
-    def __init__(self, weights: HybridWeights, ring: RingParams, *, head_fold: bool = False):
+    def __init__(self, weights: HybridWeights, ring: RingParams, *, head_fold: bool = False,
+                 local_qkv0: bool = False):
         if not ring.cap or ring.cap + 1 >= 61:
             raise ConfigError("the hybrid fused schedule needs a capped ring with 2^(C+1) < 2^61 - 1")
         if head_fold and weights.head is None:
@@ -537,7 +561,9 @@ class HybridFusedSchedule(Fused2Schedule):
         self.w = weights  # type: ignore[assignment]
         self.ring = ring
         self.head_fold = bool(head_fold)
-        self.local_qkv0 = False
+        #: layer 0's input stage computed exactly on the gateway from its public folded matrix (no mask, no trip):
+        #: ``L + sequential layers`` trips per pass
+        self.local_qkv0 = bool(local_qkv0)
         self.head_rows = 0
         self.gateway_macs = 0
         self.h_absmax = None
@@ -550,7 +576,7 @@ class HybridFusedSchedule(Fused2Schedule):
         lids = [LinearId(layer, LinearKind.O)]
         if w.kinds[layer] == "seq":
             lids.append(LinearId(layer, LinearKind.DOWN))
-        return [LinearId(0, LinearKind.QKV), *lids] if layer == 0 else lids
+        return [LinearId(0, LinearKind.QKV), *lids] if layer == 0 and not self.local_qkv0 else lids
 
     def _outputs(self, i: int, zq: torch.Tensor, s: np.ndarray, hfull: np.ndarray, eps: float) -> torch.Tensor:
         """Layer ``i``'s stage-2 outputs as floats: every block normalized by ``rms(h)``, a stale layer's ``gu``
@@ -583,8 +609,13 @@ class HybridFusedSchedule(Fused2Schedule):
             for h in hs:
                 xq, s = quantize_single(torch.from_numpy(h), lin, ring)
                 trips.append((Fused2Trip("single", lin, xq, ring.cap), s))
-            ys = yield [LinearCall(LinearId(0, LinearKind.QKV), t.x, sess, {FUSED2_META: t})
-                        for (t, _), sess in zip(trips, st.sessions, strict=True)]
+            if self.local_qkv0:  # the same exact integers as the provider's product (no trip, no mask)
+                from pgw.engine.fused2 import _exact
+
+                ys = [_exact(t.x, lin, ring) for t, _ in trips]
+            else:
+                ys = yield [LinearCall(LinearId(0, LinearKind.QKV), t.x, sess, {FUSED2_META: t})
+                            for (t, _), sess in zip(trips, st.sessions, strict=True)]
             zs = [self._outputs(0, y, s, h, eps) for y, (_, s), h in zip(ys, trips, hs, strict=True)]
         else:
             hs, zs = ex["h"], ex["z"]
@@ -654,14 +685,26 @@ class HybridFusedSchedule(Fused2Schedule):
 
 
 def enable_fused_hybrid(model: Any, weights: HybridWeights, ring: RingParams, *,
-                        head_fold: bool = False) -> HybridFusedSchedule:
-    """Install the hybrid fused schedule (its backend must take fused2 calls; torch float ops only)."""
+                        head_fold: bool = False, local_qkv0: bool = False) -> HybridFusedSchedule:
+    """Install the hybrid fused schedule (its backend must take fused2 calls; torch or native float ops: the native
+    ones are the reference the native fused2 driver reproduces bit for bit, :mod:`pgw.engine.fused2_native`)."""
     if not getattr(model.backend, "fused2", False):
         raise ConfigError("the model's backend does not take fused2 calls")
     if model.float_ops is not None:
-        raise ConfigError("the hybrid fused prototype runs on the torch float ops")
-    sched = HybridFusedSchedule(weights, ring, head_fold=head_fold)
+        from pgw.engine.model import NativeFloatOps
+
+        if not isinstance(model.float_ops, NativeFloatOps):
+            raise ConfigError("the hybrid fused schedule runs on the torch or the native float ops")
+    if int(model.num_layers) != weights.num_layers:
+        raise ConfigError("hybrid fused weights of another depth")
+    if local_qkv0:
+        w0 = weights.second[0].w8
+        if w0.numel() and 0 in tuple(w0.stride()):
+            raise ConfigError("local_qkv0 needs layer 0's folded input matrix (gateway_tables(keep_qkv0=True))")
+    sched = HybridFusedSchedule(weights, ring, head_fold=head_fold, local_qkv0=local_qkv0)
     if head_fold:
+        if getattr(model, "lm_head_fn", None) is not None:
+            raise ConfigError("the folded head does not combine with a draft head (lm_head_fn)")
         model.head_mode = Fused2FoldedHead()
     model.schedule = sched
     return sched

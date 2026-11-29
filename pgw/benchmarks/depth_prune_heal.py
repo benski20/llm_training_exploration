@@ -265,7 +265,8 @@ def ppl(model, data: torch.Tensor, bs: int) -> float:
         x = data[s:s + bs].to(dev)
         with torch.autocast("cuda", dtype=torch.float16, enabled=dev.type == "cuda"):
             lg = model(input_ids=x).logits
-        lp = F.cross_entropy(lg[:, :-1].float().reshape(-1, lg.shape[-1]), x[:, 1:].reshape(-1), reduction="sum")
+        lp = F.cross_entropy(lg[:, :-1].float().reshape(-1, lg.shape[-1]), x[:, 1:].reshape(-1).to(lg.device),
+                             reduction="sum")
         tot += float(lp)
         n += x[:, 1:].numel()
     return math.exp(tot / n)
@@ -282,8 +283,8 @@ def chat_agreement(student, teacher, items: list[tuple[list[int], int]]) -> dict
         x = torch.tensor([ids])
         with torch.autocast("cuda", dtype=torch.float16, enabled=dev_s.type == "cuda"):
             ls = student(input_ids=x.to(dev_s)).logits[0, plen - 1:-1].float()
-            lt = teacher(input_ids=x.to(dev_t)).logits[0, plen - 1:-1].float().to(dev_s)
-        y = x[0, plen:].to(dev_s)
+            lt = teacher(input_ids=x.to(dev_t)).logits[0, plen - 1:-1].float().to(ls.device)
+        y = x[0, plen:].to(ls.device)
         if len(y) == 0:
             continue
         agree += float((ls.argmax(-1) == lt.argmax(-1)).sum())
@@ -317,8 +318,8 @@ def mc_eval(model, tok, items: list[dict]) -> float:
                 lg = model(input_ids=x.to(dev)).logits.float()
             lp = F.log_softmax(lg, -1)
             for j, c in enumerate(conts):
-                pos = torch.arange(len(ctx) - 1, len(ctx) - 1 + len(c), device=dev)
-                s = lp[j, pos, torch.tensor(c, device=dev)].sum()
+                pos = torch.arange(len(ctx) - 1, len(ctx) - 1 + len(c), device=lp.device)
+                s = lp[j, pos, torch.tensor(c, device=lp.device)].sum()
                 chars = len(it["choices"][j])
                 scores.append(float(s) / max(chars, 1))  # acc_norm: per character
         correct += int(max(range(len(scores)), key=lambda k: scores[k]) == it["label"])
