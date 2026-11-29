@@ -1,0 +1,376 @@
+{
+ "setup": {
+  "model": "Qwen2.5-0.5B-Instruct (float32, CPU)",
+  "attacker_text": "wikitext-103 train",
+  "victim_text": "Dolly-15k prompts after the public chat-template prefix",
+  "mask": "fresh per-token permutation; + sign/log-uniform scale e^U[-3,3] (RMSNorm input, up); + per-row shift U[-1000,1000] (softmax rows)",
+  "vocab_matching_acceptance": "clean views: accept a match within 1e-3 (else widen to top-16384, then the full vocabulary at layer <= 1); noisy views: within tau = the noise level (rms-relative), else widen to top-16384; best match kept"
+ },
+ "vocab_matching": {
+  "res_attn@L1 noise=0.0": {
+   "stage": "res_attn",
+   "layer": 1,
+   "noise": 0.0,
+   "k": 64,
+   "n": 396,
+   "top1": 1.0,
+   "full_vocab_searches": 6,
+   "misses_seq_pos_true_pred_dist": [],
+   "median_match_dist": 2.1038647446403047e-07,
+   "seconds": 509.9
+  },
+  "logp@L1 noise=0.0": {
+   "stage": "logp",
+   "layer": 1,
+   "noise": 0.0,
+   "k": 64,
+   "n": 396,
+   "top1": 1.0,
+   "full_vocab_searches": 6,
+   "misses_seq_pos_true_pred_dist": [],
+   "median_match_dist": 1.9560106011340395e-05,
+   "seconds": 333.6
+  },
+  "res_attn@L12 noise=0.0": {
+   "stage": "res_attn",
+   "layer": 12,
+   "noise": 0.0,
+   "k": 64,
+   "n": 396,
+   "top1": 1.0,
+   "full_vocab_searches": 0,
+   "misses_seq_pos_true_pred_dist": [],
+   "median_match_dist": 8.343122317455709e-07,
+   "seconds": 2087.0
+  },
+  "gate@L12 noise=0.0": {
+   "stage": "gate",
+   "layer": 12,
+   "noise": 0.0,
+   "k": 64,
+   "n": 197,
+   "top1": 1.0,
+   "full_vocab_searches": 0,
+   "misses_seq_pos_true_pred_dist": [],
+   "median_match_dist": 7.067069986987917e-07,
+   "seconds": 1158.7
+  },
+  "res_mlp@L23 noise=0.0": {
+   "stage": "res_mlp",
+   "layer": 23,
+   "noise": 0.0,
+   "k": 64,
+   "n": 197,
+   "top1": 1.0,
+   "full_vocab_searches": 0,
+   "misses_seq_pos_true_pred_dist": [],
+   "median_match_dist": 6.43686689727474e-07,
+   "seconds": 4088.5
+  },
+  "res_attn@L12 noise=0.01": {
+   "stage": "res_attn",
+   "layer": 12,
+   "noise": 0.01,
+   "k": 64,
+   "n": 197,
+   "top1": 1.0,
+   "full_vocab_searches": 0,
+   "misses_seq_pos_true_pred_dist": [],
+   "median_match_dist": 0.005246500950306654,
+   "seconds": 1151.7
+  },
+  "res_attn@L12 noise=0.1": {
+   "stage": "res_attn",
+   "layer": 12,
+   "noise": 0.1,
+   "k": 64,
+   "n": 197,
+   "top1": 0.34517766497461927,
+   "full_vocab_searches": 0,
+   "misses_seq_pos_true_pred_dist": [
+    [
+     0,
+     39,
+     6685,
+     81216,
+     0.071706
+    ],
+    [
+     1,
+     5,
+     19338,
+     1084,
+     0.073053
+    ],
+    [
+     1,
+     6,
+     17518,
+     726,
+     0.088511
+    ],
+    [
+     1,
+     7,
+     287,
+     14418,
+     0.059298
+    ],
+    [
+     1,
+     9,
+     311,
+     306,
+     0.08368
+    ],
+    [
+     1,
+     10,
+     5267,
+     1939,
+     0.043178
+    ],
+    [
+     1,
+     11,
+     11309,
+     36120,
+     0.067705
+    ],
+    [
+     1,
+     12,
+     19496,
+     7290,
+     0.087443
+    ],
+    [
+     1,
+     13,
+     320,
+     65006,
+     0.056866
+    ],
+    [
+     1,
+     14,
+     18654,
+     2606,
+     0.074111
+    ],
+    [
+     1,
+     15,
+     2598,
+     264,
+     0.086268
+    ],
+    [
+     1,
+     16,
+     18020,
+     1705,
+     0.092131
+    ],
+    [
+     1,
+     17,
+     19496,
+     84874,
+     0.073471
+    ],
+    [
+     1,
+     18,
+     11,
+     10603,
+     0.078121
+    ],
+    [
+     1,
+     19,
+     476,
+     116302,
+     0.060697
+    ],
+    [
+     1,
+     20,
+     5796,
+     285,
+     0.095452
+    ],
+    [
+     1,
+     21,
+     13625,
+     98526,
+     0.06865
+    ],
+    [
+     1,
+     22,
+     287,
+     13240,
+     0.090248
+    ],
+    [
+     1,
+     23,
+     8,
+     323,
+     0.173491
+    ],
+    [
+     1,
+     24,
+     374,
+     525,
+     0.137036
+    ],
+    [
+     1,
+     25,
+     264,
+     8877,
+     0.110534
+    ],
+    [
+     1,
+     26,
+     1707,
+     429,
+     0.077411
+    ],
+    [
+     1,
+     27,
+     315,
+     3695,
+     0.080838
+    ],
+    [
+     1,
+     28,
+     19496,
+     504,
+     0.082212
+    ],
+    [
+     1,
+     30,
+     10328,
+     38123,
+     0.081966
+    ],
+    [
+     1,
+     31,
+     279,
+     71921,
+     0.130477
+    ],
+    [
+     1,
+     32,
+     17133,
+     6853,
+     0.098429
+    ],
+    [
+     1,
+     33,
+     19257,
+     4297,
+     0.085215
+    ],
+    [
+     1,
+     34,
+     311,
+     279,
+     0.100084
+    ],
+    [
+     1,
+     35,
+     19496,
+     6604,
+     0.073068
+    ],
+    [
+     1,
+     36,
+     2041,
+     1184,
+     0.06442
+    ],
+    [
+     1,
+     37,
+     1667,
+     374,
+     0.071778
+    ],
+    [
+     1,
+     38,
+     279,
+     71565,
+     0.09719
+    ],
+    [
+     1,
+     39,
+     5530,
+     1052,
+     0.079112
+    ],
+    [
+     2,
+     3,
+     35127,
+     86119,
+     0.091599
+    ],
+    [
+     2,
+     4,
+     752,
+     16,
+     0.099978
+    ],
+    [
+     2,
+     5,
+     264,
+     46618,
+     0.078369
+    ],
+    [
+     2,
+     6,
+     7028,
+     6910,
+     0.079125
+    ],
+    [
+     2,
+     7,
+     6873,
+     27873,
+     0.069441
+    ],
+    [
+     2,
+     8,
+     1140,
+     25400,
+     0.11093
+    ]
+   ],
+   "median_match_dist": 0.07436267286539078,
+   "seconds": 3219.7
+  }
+ }
+}
