@@ -74,6 +74,12 @@ class ModelPin:
     hf_repo: str
     revision: str
     fingerprint: str | None = None
+    #: A model variant (``pgw.modelpack.variant``): its base model (whose own pin checks the base pack), and the
+    #: fingerprint above is the variant's (bound to the base pack's and the surrogate tables'); ``label`` is shown
+    #: in model lists. ``quality``: measured against the base (informational).
+    variant_of: str | None = None
+    label: str | None = None
+    quality: tuple[tuple[str, float], ...] = ()
 
 
 #: The release's pins: every model's pack fingerprint (pack format 2: bfloat16 embeddings / head), derived with
@@ -131,6 +137,10 @@ class Provisioned:
     #: the pinned public checkpoint (the factory's ``factory_weights_source="hf"``)
     hf_repo: str | None = None
     hf_revision: str | None = None
+    #: a model variant: its verified directory (variant.json + surrogate tables) on top of ``pack_path`` (the
+    #: base pack); ``fingerprint`` is then the variant's
+    variant_path: Path | None = None
+    base_fingerprint: str | None = None
 
 
 def _first(obj: Any, *names: str) -> Any:
@@ -246,6 +256,77 @@ class ProviderProvisioner:
 
     def _provision(self, model: str, *, session: Any, cache_dir: Path, progress: Callable[[str], None] | None,
                    masked_head: bool, build_hint: bool = False, resume: bool = False) -> Provisioned:
+        pin = self.pins.get(model.lower())
+        if pin is not None and pin.variant_of:
+            return self._provision_variant(model, pin, session=session, cache_dir=cache_dir, progress=progress,
+                                           build_hint=build_hint, resume=resume)
+        return self._provision_base(model, session=session, cache_dir=cache_dir, progress=progress,
+                                    masked_head=masked_head, build_hint=build_hint, resume=resume)
+
+    def _provision_variant(self, model: str, pin: ModelPin, *, session: Any, cache_dir: Path,
+                           progress: Callable[[str], None] | None, build_hint: bool, resume: bool) -> Provisioned:
+        """A model variant: its base model's artifacts (checked against the base's own pin, as for the base), then
+        the variant's tables from the provider, verified against this release's variant pin (which binds the base
+        pack's fingerprint and every table's SHA-256). Fails closed; a variant never stands in for its base."""
+        import dataclasses
+        import hashlib
+
+        from pgw.core.errors import IntegrityError
+        from pgw.core.fingerprint import validate_fingerprint
+        from pgw.modelpack.variant import VARIANT_FILES, load_variant
+
+        entry = session.model_entry(model) if session is not None else None
+        if not entry:
+            raise ConfigError(f"the provider's enrollment does not list model {model!r}")
+        served = validate_fingerprint(str(entry["fingerprint"]).lower())
+        expected = self.fingerprints.get(model.lower()) or pin.fingerprint
+        if expected is None:
+            raise ConfigError(f"model variant {model!r} has no fingerprint pin")
+        if served != expected:
+            raise FingerprintMismatchError(
+                f"the provider serves {model!r} as {served[:12]}, but this library pins {expected[:12]}; refusing it",
+                details={"model": model})
+        base_name = str(pin.variant_of)
+        base = self._provision_base(base_name, session=session, cache_dir=cache_dir, progress=progress,
+                                    masked_head=False, build_hint=build_hint, resume=resume)
+        root = Path(cache_dir)
+        root = root if root.name == "models" else root / "models"
+        vdir = root / expected[:16] / "variant"
+        v = None
+        if vdir.is_dir():
+            try:
+                v, _s = load_variant(vdir, base_fingerprint=base.fingerprint, expected_fingerprint=expected)
+            except Exception as exc:  # a damaged or stale cache copy: fetched again below, verified the same way
+                log.warning("model variant %s: cached tables refused (%s); fetching them again", model,
+                            getattr(exc, "message", type(exc).__name__))
+        if v is None:
+            import shutil
+
+            shutil.rmtree(vdir, ignore_errors=True)
+            tmp = vdir.with_name("variant.part")
+            shutil.rmtree(tmp, ignore_errors=True)
+            tmp.mkdir(parents=True, mode=0o700)
+            with session.http_client(timeout_s=self.timeout_s) as c:
+                for name in VARIANT_FILES:
+                    if progress is not None:
+                        progress(f"model variant tables: {name}")
+                    r = c.get(f"/pgw/v1/provision/variants/{expected}/{name}")
+                    if r.status_code != 200:
+                        raise ConfigError(f"the provider did not hand out {model!r}'s tables (HTTP {r.status_code})")
+                    data = r.content
+                    got = r.headers.get("PGW-Sha256")
+                    if got is not None and got != hashlib.sha256(data).hexdigest():
+                        raise IntegrityError(f"model variant {model!r}: {name} was damaged in transit")
+                    (tmp / name).write_bytes(data)
+            v, _s = load_variant(tmp, base_fingerprint=base.fingerprint, expected_fingerprint=expected)
+            tmp.rename(vdir)
+        if v.name != model.lower():
+            raise IntegrityError(f"model variant tables of {v.name!r}, not {model!r}")
+        return dataclasses.replace(base, name=model, fingerprint=expected, variant_path=vdir,
+                                   base_fingerprint=base.fingerprint, source=base.source + "+variant")
+
+    def _provision_base(self, model: str, *, session: Any, cache_dir: Path, progress: Callable[[str], None] | None,
+                        masked_head: bool, build_hint: bool = False, resume: bool = False) -> Provisioned:
         from pgw.core.fingerprint import validate_fingerprint
         from pgw.provision.client import provision
         from pgw.provision.session import ProvisionSession
@@ -370,14 +451,35 @@ class LocalPackProvisioner:
         hint_dirs: Optional ``{model name: pks-v3 hint root}``; without one the factory builds the hint locally.
     """
 
-    def __init__(self, packs: Mapping[str, Path | str], hint_dirs: Mapping[str, Path | str] | None = None):
+    def __init__(self, packs: Mapping[str, Path | str], hint_dirs: Mapping[str, Path | str] | None = None,
+                 variants: Mapping[str, Path | str] | None = None, pins: Mapping[str, ModelPin] | None = None):
         self.packs = {k.lower(): Path(v) for k, v in packs.items()}
         self.hint_dirs = {k.lower(): Path(v) for k, v in (hint_dirs or {}).items()}
+        #: ``{variant name: variant directory}`` on this host, checked against the variant pin of ``pins``
+        self.variants = {k.lower(): Path(v) for k, v in (variants or {}).items()}
+        self.pins = dict(PINNED_MODELS if pins is None else pins)
 
     def __call__(self, model: str, *, session: Any, cache_dir: Path,
                  progress: Callable[[str], None] | None = None) -> Provisioned:
         from pgw.modelpack import ModelPack
 
+        pin = self.pins.get(model.lower())
+        if pin is not None and pin.variant_of:  # a model variant: the base's local pack + the pinned tables
+            import dataclasses
+
+            from pgw.modelpack.variant import load_variant
+
+            vdir = self.variants.get(model.lower())
+            if vdir is None or not pin.fingerprint:
+                raise ConfigError(f"no local tables or no pin for model variant {model!r}")
+            entry = session.model_entry(model) if session is not None else None
+            if entry is not None and str(entry["fingerprint"]).lower() != pin.fingerprint:
+                raise FingerprintMismatchError(f"the provider serves {model!r} as {str(entry['fingerprint'])[:12]}, "
+                                               f"but this library pins {pin.fingerprint[:12]}; refusing it")
+            base = self(str(pin.variant_of), session=session, cache_dir=cache_dir, progress=progress)
+            v, _s = load_variant(vdir, base_fingerprint=base.fingerprint, expected_fingerprint=pin.fingerprint)
+            return dataclasses.replace(base, name=model, fingerprint=v.fingerprint, variant_path=vdir,
+                                       base_fingerprint=base.fingerprint, source="local+variant")
         path = self.packs.get(model.lower())
         if path is None:
             raise ConfigError(f"no local pack for model {model!r}")

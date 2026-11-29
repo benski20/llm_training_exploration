@@ -178,6 +178,11 @@ class FactorySettings(PGWSettings):
         None, description="schedule = 'fused2': a Fused2Weights.save() file (provider-only is enough) instead of "
         "deriving the weights from the pack (one pack only)",
     )
+    fused2_variant_path: Path | None = Field(
+        None, description="schedule = 'fused2': a model variant directory (pgw.modelpack.variant) on top of the "
+        "pack: masks for the variant's hybrid tables under its own lane fingerprint (one pack only; the same "
+        "encrypted mask generation as the base, one fresh mask row per token row)",
+    )
     # ---- GPU mask service (pgw.factory.mask_service; customer-cloud deployment, opt-in) ----------
     mask_service: bool = Field(
         False, description="Run as the customer-cloud GPU mask service (deploy/customer-cloud): the plain W8 r "

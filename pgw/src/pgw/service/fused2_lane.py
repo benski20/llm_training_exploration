@@ -41,6 +41,7 @@ import os
 import threading
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -242,6 +243,9 @@ class Fused2LaneEntry:
     #: The item table's version (:data:`ITEMS_V1` / :data:`ITEMS_V2`), offered in the lane ticket.
     items_version: int = 1
     calls: int = 0
+    #: A model variant's entry (:class:`pgw.modelpack.variant.ModelVariant`) and its directory; None: a base entry.
+    variant: Any = None
+    variant_dir: Any = None
 
     @classmethod
     def from_weights(cls, weights: Any, ring: RingParams | str = DEFAULT_RING, *, device: str | torch.device = "cpu",
@@ -314,6 +318,49 @@ class Fused2LaneEntry:
         return self_check(self.device, k=self.ring.k)
 
 
+#: Opt-in: model variant directories (:mod:`pgw.modelpack.variant`: variant.json + surrogate tables), comma
+#: separated. Each is served on the lane from its base pack (which the service must serve) as its own entry.
+ENV_VARIANTS = "PGW_SERVICE_VARIANTS"
+
+
+def variant_entries(state: Any, ring: RingParams, bits: int = 8, *, device: str | torch.device = "cpu",
+                    max_rows: int = 8) -> list[Fused2LaneEntry]:
+    """The lane entries of ``PGW_SERVICE_VARIANTS`` (item table v5 with the folded head), each derived from its
+    verified base pack plus the verified surrogate tables (the base pack is the one the base model is served
+    from: only the tables are extra). A variant whose base pack is not served is refused (logged, not served)."""
+    from pgw.modelpack import ModelPack
+    from pgw.modelpack.variant import hybrid_weights, load_variant
+
+    dirs = [p.strip() for p in os.environ.get(ENV_VARIANTS, "").split(",") if p.strip()]
+    out: list[Fused2LaneEntry] = []
+    for d in dirs:
+        v, s = load_variant(d)
+        base = [m for m in state.registry.models()
+                if m.pack_path is not None and not m.masked_head and m.fingerprint == v.base_fingerprint]
+        if not base:
+            log.error("model variant %s not served: its base pack %s is not served here", v.name,
+                      v.base_fingerprint[:12])
+            continue
+        pack = ModelPack.open(base[0].pack_path, verify="fingerprint")
+        try:
+            w = hybrid_weights(pack, s, head=True, bits=bits, sigma=False)
+        finally:
+            pack.close()
+        e = Fused2LaneEntry.from_weights(w, ring, device=device, max_rows=max_rows)
+        e.variant, e.variant_dir = v, Path(d)
+        out.append(e)
+        log.info("model variant %s (%s) on base %s: lane %s, %d trips per pass", v.name, v.fingerprint[:12],
+                 v.base_fingerprint[:12], e.fingerprint[:12], w.trips_per_pass(local_qkv0=True))
+    return out
+
+
+def served_variants(state: Any) -> list[tuple[Any, Fused2LaneEntry]]:
+    """``(ModelVariant, lane entry)`` of every variant this service serves on its lane."""
+    lane = getattr(state, "lane", None)
+    f2 = getattr(lane, "fused2", None) or {}
+    return [(e.variant, e) for e in f2.values() if getattr(e, "variant", None) is not None]
+
+
 def load_fused2_entries(state: Any, *, device: str | torch.device | None = None, max_rows: int = 8
                         ) -> dict[str, Fused2LaneEntry]:
     """Entries the environment asks for (empty without ``PGW_SERVICE_FUSED2_WEIGHTS`` / ``..._FROM_PACK``).
@@ -321,7 +368,7 @@ def load_fused2_entries(state: Any, *, device: str | torch.device | None = None,
     Every entry passes :meth:`Fused2LaneEntry.self_check` or is not served (logged)."""
     files = [p for p in os.environ.get(ENV_WEIGHTS, "").split(",") if p.strip()]
     from_pack = os.environ.get(ENV_FROM_PACK, "").strip()
-    if not files and not from_pack:
+    if not files and not from_pack and not os.environ.get(ENV_VARIANTS, "").strip():
         return {}
     ring = RingParams.from_name(os.environ.get(ENV_RING, DEFAULT_RING))
     if device is None:
@@ -351,6 +398,7 @@ def load_fused2_entries(state: Any, *, device: str | torch.device | None = None,
                                                              max_rows=max_rows, head=hd))
             finally:
                 pack.close()
+    entries += variant_entries(state, ring, int(from_pack or 8), device=device, max_rows=max_rows)
     for e in entries:
         fails = e.self_check()
         if fails:

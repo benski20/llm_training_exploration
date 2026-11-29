@@ -293,6 +293,12 @@ def ridge_fit(g: Gram, w0t: torch.Tensor | None) -> tuple[torch.Tensor, dict]:
     f = g.xx[0].shape[0]
     if f > CHOL_MIN:
         return ridge_fit_chol(g, w0t)
+    if dev.type == "cuda" and f * g.xy[0].shape[1] > HOST_SOLVE_ELEMS:
+        # a wide output (the G fit's 2I columns at 7B: ~1 GiB per fp64 copy) next to the weights on one T4 ran out
+        # of memory (Kaggle run pgw-surrogate-7b v2): solve on the host (fp64 eigh of a small f x f Gram)
+        g.xx, g.xy = [x.cpu() for x in g.xx], [x.cpu() for x in g.xy]
+        w, diag = ridge_fit(g, None if w0t is None else w0t.cpu())
+        return w.to(dev), diag
     big = f > 6144
     wt = torch.float32 if big else torch.float64
     xx_t = g.xx[0].to(wt)
@@ -329,6 +335,8 @@ def ridge_fit(g: Gram, w0t: torch.Tensor | None) -> tuple[torch.Tensor, dict]:
 #: Features above this width take :func:`ridge_fit_chol` (the eigendecomposition's workspace of a 9728- or
 #: 18944-wide Gram ran out of T4 memory).
 CHOL_MIN = int(os.environ.get("PGW_SURROGATE_CHOL_MIN", "8192"))
+#: Fits with more ``features x outputs`` than this run on the host (see :func:`ridge_fit`).
+HOST_SOLVE_ELEMS = int(os.environ.get("PGW_SURROGATE_HOST_SOLVE_ELEMS", str(48 << 20)))
 
 
 def ridge_fit_chol(g: Gram, w0t: torch.Tensor | None) -> tuple[torch.Tensor, dict]:

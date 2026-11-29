@@ -53,6 +53,19 @@ def load_fused2_weights(pack: Any, config: Any) -> Any:
 
     # head_mode = "provider_int8" with fused2: the LM head folded into the last trip (item table v2)
     head = getattr(config, "head_mode", "gateway") == "provider_int8"
+    vpath = getattr(config, "fused2_variant_path", None)
+    if vpath is not None:  # a model variant: the base pack plus its verified surrogate tables (hybrid schedule)
+        from pgw.modelpack.variant import hybrid_weights, load_variant
+
+        v, s = load_variant(vpath, base_fingerprint=str(pack.fingerprint),
+                            expected_fingerprint=getattr(config, "fused2_variant_fingerprint", None))
+        t0 = time.perf_counter()
+        w = hybrid_weights(pack, s, head=head, bits=int(getattr(config, "fused2_migrate_bits", 8)))
+        w.variant = v
+        log.info("model variant %s (%s) on pack %s: %d converted layers, %d trips per pass, tables in %.1f s",
+                 v.name, v.fingerprint[:12], str(pack.fingerprint)[:12], len(v.parallel),
+                 w.trips_per_pass(local_qkv0=True), time.perf_counter() - t0)
+        return w
     path = getattr(config, "fused2_weights_path", None)
     if path is not None:
         w = Fused2Weights.load(path)

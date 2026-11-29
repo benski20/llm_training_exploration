@@ -19,8 +19,8 @@ from typing import Any, Literal
 
 from pgw.sdk.errors import UnsupportedModelError
 
-__all__ = ["PREVIEW_ENV", "SUPPORTED_MODELS", "SDKOptions", "canonical_model", "default_mask_workers",
-           "preview_models"]
+__all__ = ["MODEL_VARIANTS", "PREVIEW_ENV", "SUPPORTED_MODELS", "SDKOptions", "canonical_model",
+           "check_variant_options", "default_mask_workers", "preview_models"]
 
 #: Models of this release (provider names). Anything else is refused with a clear message.
 SUPPORTED_MODELS: tuple[str, ...] = (
@@ -29,6 +29,62 @@ SUPPORTED_MODELS: tuple[str, ...] = (
     "qwen2.5-3b-instruct",
     "qwen2.5-7b-instruct",
 )
+
+#: Model **variants** of this release: ``{variant name: base model}``. A variant is the base model with some layers
+#: converted to one provider trip by closed-form tables (``pgw.modelpack.variant``): fewer round trips per token,
+#: slightly different answers than the base (measured agreement in its pin, :data:`pgw.sdk.provisioning.
+#: PINNED_MODELS`). It is its own model: its own name, its own pinned fingerprint (bound to the base pack's), and
+#: the answer's ``model`` field names it; the base stays selectable by its own name. A variant always runs the
+#: fused schedule (selected automatically) and refuses what that path does not support (speculation, the masked
+#: LM head, prefix reuse, the weight-free factory). Only variants whose pin carries a fingerprint are supported.
+MODEL_VARIANTS: dict[str, str] = {
+    "qwen2.5-7b-instruct-fast": "qwen2.5-7b-instruct",
+}
+
+
+def variant_base(name: str) -> str | None:
+    """The base model of a variant name (None: not a variant)."""
+    return MODEL_VARIANTS.get(name)
+
+
+def check_variant_options(options: Any, name: str) -> None:
+    """Refuse the features a model variant does not run with (clear message; nothing starts).
+
+    Raises:
+        ConfigError: speculation, the masked LM head forced on, prefix reuse forced on, the weight-free factory,
+            a schedule other than fused / auto, the trip lane off, or the Python float ops.
+    """
+    from pgw.core.errors import ConfigError
+
+    base = MODEL_VARIANTS.get(name)
+    if base is None:
+        return
+    why = []
+    if getattr(options, "speculation", "off") != "off":
+        why.append("speculation (use speculation='off')")
+    if getattr(options, "masked_head", "auto") == "on":
+        why.append("masked_head='on' (its LM head is folded into the last provider trip)")
+    if getattr(options, "prefix_cache", "auto") is True:
+        why.append("prefix_cache=True")
+    if getattr(options, "factory_weights", "pack") != "pack":
+        why.append("factory_weights='stream' (its masks need the int8 weights)")
+    if getattr(options, "lane", "auto") != "auto":
+        why.append("lane other than 'auto' (its trips ride the trip lane)")
+    if getattr(options, "native", True) is False:
+        why.append("native=False")
+    if why:
+        raise ConfigError(f"model {name!r} is a faster variant of {base!r} with slightly different answers; it does "
+                          f"not combine with: {'; '.join(why)}. Use {base!r} for these features.",
+                          details={"model": name, "base_model": base})
+
+
+def _shipped_variants() -> tuple[str, ...]:
+    from pgw.sdk.provisioning import PINNED_MODELS
+
+    return tuple(v for v in MODEL_VARIANTS if (p := PINNED_MODELS.get(v)) is not None and p.fingerprint)
+
+
+SUPPORTED_MODELS = SUPPORTED_MODELS + _shipped_variants()
 
 #: Measurement-only PREVIEW of models that this release pins (``pgw.sdk.provisioning.PINNED_MODELS``, with a baked
 #: fingerprint) but does not support: a comma list of model names, off (empty) by default. It is not a support

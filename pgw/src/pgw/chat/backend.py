@@ -33,6 +33,12 @@ MODEL_INFO: dict[str, dict[str, Any]] = {
     "qwen2.5-7b-instruct": {"label": "Qwen2.5 7B", "params": "7B", "trips_per_token": 113, "download_gb": 11,
                             "disk_gb": 26, "stream_disk_gb": 20, "memory_gb": 32, "cpus": 16,
                             "note": "Best answers; needs a strong machine"},
+    # a model variant (pgw.sdk.options.MODEL_VARIANTS): listed only when this release pins it and the provider
+    # serves it; the same machine figures as its base, fewer round trips per token
+    "qwen2.5-7b-instruct-fast": {"label": "Qwen2.5 7B fast", "params": "7B", "trips_per_token": 49, "download_gb": 13,
+                                 "disk_gb": 28, "stream_disk_gb": 28, "memory_gb": 32, "cpus": 16,
+                                 "variant_of": "qwen2.5-7b-instruct",
+                                 "note": "Faster, slightly different answers than Qwen2.5 7B"},
 }
 
 
@@ -54,6 +60,16 @@ def recommended_model(profile: dict[str, Any], free_disk_gb: float | None = None
         if profile.get("cpus", 1) >= i["cpus"] and (mem is None or mem >= i["memory_gb"]) and (
                 free_disk_gb is None or free_disk_gb >= i["stream_disk_gb"]):
             best = m
+    # a shipped 7B variant (fewer round trips, measured close to the base; pgw.sdk.options.MODEL_VARIANTS) is
+    # recommended on machines that meet the 7B figures; the base 7B stays opt-in by its own name
+    from pgw.sdk.options import MODEL_VARIANTS, SUPPORTED_MODELS
+
+    for v in MODEL_VARIANTS:
+        i = MODEL_INFO.get(v)
+        mem = profile.get("memory_gb")
+        if v in SUPPORTED_MODELS and i is not None and profile.get("cpus", 1) >= i["cpus"] and (
+                mem is None or mem >= i["memory_gb"]) and (free_disk_gb is None or free_disk_gb >= i["stream_disk_gb"]):
+            best = v
     return best
 
 
@@ -137,9 +153,25 @@ class SDKBackend:
                 "service_url": getattr(getattr(self.client, "_key", None), "service_url", None)}
 
     def models(self) -> list[dict[str, Any]]:
-        from pgw.sdk.options import SUPPORTED_MODELS
+        from pgw.sdk.options import MODEL_VARIANTS, SUPPORTED_MODELS
 
-        return [{"id": m, **MODEL_INFO.get(m, {"label": m})} for m in SUPPORTED_MODELS]
+        out = [{"id": m, **MODEL_INFO.get(m, {"label": m})} for m in SUPPORTED_MODELS if m not in MODEL_VARIANTS]
+        served = self._served_variants()
+        return out + [{"id": m, **MODEL_INFO.get(m, {"label": m})} for m in SUPPORTED_MODELS if m in served]
+
+    def _served_variants(self) -> set[str]:
+        """Model variants the provider serves to this key (asked once; the picker lists only these)."""
+        from pgw.sdk.options import MODEL_VARIANTS, SUPPORTED_MODELS
+
+        if not any(m in MODEL_VARIANTS for m in SUPPORTED_MODELS):
+            return set()
+        cached = getattr(self, "_variants_served", None)
+        if cached is None:
+            cached = set()
+            with contextlib.suppress(Exception):
+                cached = {m.id for m in self.client.models.list().data} & set(MODEL_VARIANTS)
+            self._variants_served = cached
+        return set(cached)
 
     def _raw_status(self) -> dict[str, Any]:
         now = time.monotonic()

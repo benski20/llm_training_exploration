@@ -306,6 +306,8 @@ class ServiceHandler:
         self.lane_requests = 0
         #: SDK-key policy and usage metering (:class:`pgw.service.accounts.Accounts`), or ``None`` (off)
         self.accounts: Any = None
+        #: ``() -> [(ModelVariant, lane entry)]``: the model variants served on the lane (set by the app)
+        self.variants_fn: Any = None
         from pgw.hemask.progress import MaskgenProgress
 
         #: item-level maskgen liveness (``/readyz`` bit, ``GET /pgw/v1/maskgen/status``)
@@ -330,6 +332,16 @@ class ServiceHandler:
             linears = tuple(LinearInfo(sp.id.key, sp.out_features, sp.in_features) for sp in m.specs)
             infos.append(ModelInfo(m.name, m.fingerprint, tuple(m.rings), linears, s.max_rows_per_item,
                                    s.max_request_bytes))
+        # model variants (PGW_SERVICE_VARIANTS) on the lane: listed under their own name and fingerprint, bound to
+        # the base pack they are served from (no linears of their own: their trips are lane items)
+        fn = getattr(self, "variants_fn", None)
+        if fn is not None:
+            served = {i.fingerprint for i in infos}
+            for v, ent in fn():
+                if v.base_fingerprint in served and v.fingerprint not in served:
+                    infos.append(ModelInfo(v.name, v.fingerprint, (ent.ring.name,), (), s.max_rows_per_item,
+                                           s.max_request_bytes, variant_of=v.base_fingerprint))
+                    served.add(v.fingerprint)
         return ModelsResponse(tuple(infos), server=s.server_name)
 
     async def compute(self, request: ComputeRequest, ctx: RequestContext) -> ComputeResponse:

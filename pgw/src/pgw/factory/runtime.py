@@ -197,8 +197,17 @@ def build_fused2_generators(settings: FactorySettings, packs: list[Any], *, work
     from pgw.service.fused2_lane import fused2_fingerprint
 
     gens: dict[tuple[str, str], Any] = {}
+    vpath = getattr(settings, "fused2_variant_path", None)
+    if vpath is not None and len(packs) != 1:
+        raise ConfigError("fused2_variant_path serves one pack only")
     for pack in packs:
-        if settings.fused2_weights_path is not None:
+        if vpath is not None:  # a model variant: the hybrid tables (head folded, sigma off like the base's)
+            from pgw.modelpack.variant import hybrid_weights, load_variant
+
+            _v, sur = load_variant(vpath, base_fingerprint=str(pack.fingerprint))
+            w = hybrid_weights(pack, sur, head=bool(getattr(settings, "fused2_head", False)),
+                               bits=int(settings.fused2_migrate_bits), sigma=False)
+        elif settings.fused2_weights_path is not None:
             w = Fused2Weights.load(settings.fused2_weights_path)
             if str(w.fingerprint) != str(pack.fingerprint):
                 raise ConfigError("fused2_weights_path holds weights of another pack")

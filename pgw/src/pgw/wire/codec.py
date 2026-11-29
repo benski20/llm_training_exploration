@@ -96,7 +96,7 @@ def _linear_to_dict(li: LinearInfo) -> dict[str, Any]:
 
 
 def _model_to_dict(m: ModelInfo) -> dict[str, Any]:
-    return {
+    out = {
         "name": m.name,
         "fp": m.fingerprint,
         "rings": list(m.rings),
@@ -104,6 +104,9 @@ def _model_to_dict(m: ModelInfo) -> dict[str, Any]:
         "max_rows_per_item": int(m.max_rows_per_item),
         "max_request_bytes": int(m.max_request_bytes),
     }
+    if m.variant_of:
+        out["variant_of"] = m.variant_of
+    return out
 
 
 def _json_safe(value: Any, depth: int = 0) -> Any:
@@ -675,6 +678,7 @@ def _parse_models(d: dict[str, Any], v: int) -> ModelsResponse:
                 linears=tuple(linears),
                 max_rows_per_item=_int(_req(m, "max_rows_per_item", ctx), f"{ctx}.max_rows_per_item", lo=1),
                 max_request_bytes=_int(_req(m, "max_request_bytes", ctx), f"{ctx}.max_request_bytes", lo=1),
+                variant_of=(_fp(m["variant_of"], f"{ctx}.variant_of") if m.get("variant_of") else ""),
             )
         )
     fps = [m.fingerprint for m in models]

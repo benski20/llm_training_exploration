@@ -339,7 +339,7 @@ class EnrollmentService:
                 self._manifest_cache[fp] = meta
             rings = list(m.get("rings") or [])
             out.append({"name": m["name"], "fingerprint": fp, "ring": rings[0] if rings else None, "rings": rings,
-                        **meta})
+                        **meta, **({"variant": m["variant"]} if m.get("variant") else {})})
         return out
 
     def enroll(self, body: Any, client: str) -> dict[str, Any]:
