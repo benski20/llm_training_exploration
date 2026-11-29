@@ -858,6 +858,8 @@ def capture_lane_graphs(mgr: LaneManager, *, inject_mismatch: bool = False,
         by_dev: dict[str, list[tuple[int, int, int, Any, RingParams]]] = {}
         sharded: list[tuple[int, int, int, Any, RingParams]] = []
         for fp, slot in mgr._slots.items():
+            if slot in mgr._f2slots:  # fused2 entries are not registry models: captured below
+                continue
             t = mgr._tables[slot]
             model = mgr.state.registry.get(fp)
             for li, name in enumerate(t.linears):
