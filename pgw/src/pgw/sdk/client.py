@@ -36,7 +36,7 @@ from pgw.sdk.options import SDKOptions
 
 __all__ = ["AsyncOpenAI", "OpenAI"]
 
-_UNSUPPORTED = ("tools", "functions", "response_format", "n", "audio", "modalities", "prediction")
+_UNSUPPORTED = ("tools", "functions", "response_format", "audio", "modalities", "prediction")
 
 
 # ---- shared engines -------------------------------------------------------------------------------------
@@ -109,11 +109,14 @@ def _configure_logging(level: str | None) -> None:
         root.setLevel(level.upper())
 
 
-def _build_request(kwargs: dict[str, Any]) -> Any:
-    """Validate ``create(**kwargs)`` into the gateway's :class:`ChatCompletionRequest` (same rules as the API)."""
+def _build_request(kwargs: dict[str, Any]) -> tuple[Any, dict[str, Any]]:
+    """Validate ``create(**kwargs)`` into the gateway's :class:`ChatCompletionRequest` (same rules as the API) and
+    the client-side options ``{"n", "pad_to_budget"}`` (``n`` alternative choices, :mod:`pgw.sdk.alternatives`;
+    ``extra_body={"pad_to_budget": True}`` runs ``max_tokens`` passes whatever the choices' lengths)."""
     from pydantic import ValidationError
 
     from pgw.gateway.openai_schemas import ChatCompletionRequest
+    from pgw.sdk.alternatives import MAX_N
 
     body = {k: v for k, v in kwargs.items() if v is not None}
     extra_body = body.pop("extra_body", None) or {}
@@ -128,10 +131,14 @@ def _build_request(kwargs: dict[str, Any]) -> Any:
                             for m in msgs]
     if "stop" in body and isinstance(body["stop"], tuple):
         body["stop"] = list(body["stop"])
-    if body.get("n", 1) != 1:
-        raise BadRequestError("only n=1 is supported")
+    n = body.pop("n", 1)
+    if not isinstance(n, int) or isinstance(n, bool) or not 1 <= n <= MAX_N:
+        raise BadRequestError(f"n must be an integer between 1 and {MAX_N}")
+    pad = body.pop("pad_to_budget", False)
+    if not isinstance(pad, bool):
+        raise BadRequestError("pad_to_budget must be a boolean")
     try:
-        return ChatCompletionRequest.model_validate(body)
+        return ChatCompletionRequest.model_validate(body), {"n": n, "pad_to_budget": pad}
     except ValidationError as exc:
         first = exc.errors()[0] if exc.errors() else {"msg": "invalid request", "loc": ()}
         loc = ".".join(str(x) for x in first.get("loc", ()))
@@ -217,14 +224,15 @@ def _cancel(fut: Any) -> None:
         fut.cancel()
 
 
-def _pump(engine: Any, req: Any, conversation: str | None, timeout_s: float | None, put: Any, end: object) -> Any:
+def _pump(engine: Any, req: Any, conversation: str | None, timeout_s: float | None, put: Any, end: object,
+          opts: dict[str, Any] | None = None) -> Any:
     """The coroutine that runs one streamed request on the engine loop and hands its chunks to ``put``. It holds no
     reference to the stream object, so a stream the application drops is collected and its finalizer stops the
     generation (no tokens, masks or provider work are spent on an answer nobody reads)."""
 
     async def pump() -> None:
         try:
-            async for c in engine.chat_stream(req, conversation=conversation, timeout_s=timeout_s):
+            async for c in engine.chat_stream(req, conversation=conversation, timeout_s=timeout_s, **(opts or {})):
                 put(c)
         except asyncio.CancelledError:
             put(engine.closed_error())  # read only if the client was closed under a running stream
@@ -246,11 +254,11 @@ class _SyncStream:
     _END = object()
 
     def __init__(self, engine: Any, req: Any, conversation: str | None, timeout_s: float,
-                 request_timeout_s: float | None = None):
+                 request_timeout_s: float | None = None, opts: dict[str, Any] | None = None):
         self._q: queue.Queue[Any] = queue.Queue()
         self._timeout_s = timeout_s
         self._done = False
-        self._fut = engine.submit(_pump(engine, req, conversation, request_timeout_s, self._q.put, self._END))
+        self._fut = engine.submit(_pump(engine, req, conversation, request_timeout_s, self._q.put, self._END, opts))
         self._finalizer = weakref.finalize(self, _cancel, self._fut)
 
     def __iter__(self) -> Iterator[T.ChatCompletionChunk]:
@@ -295,7 +303,14 @@ class _Completions:
 
     def create(self, **kwargs: Any) -> T.ChatCompletion | _SyncStream:
         """``chat.completions.create(model=..., messages=..., stream=False, temperature, top_p, max_tokens,
-        max_completion_tokens, seed, stop, logprobs, top_logprobs, user, stream_options, extra_body)``.
+        max_completion_tokens, seed, stop, logprobs, top_logprobs, user, stream_options, n, extra_body)``.
+
+        ``n`` (1-8): that many independent alternative choices of the same prompt, decoded together in fixed-width
+        lockstep passes (:mod:`pgw.sdk.alternatives`): choice ``i`` is bit-identical to a single request with
+        ``seed + i`` (with ``seed``; otherwise each choice draws its own seed); streamed chunks carry one choice each
+        by ``index``. The provider sees ``n``, the prompt length and the longest choice's length
+        (``extra_body={"pad_to_budget": True}``: ``max_tokens`` passes, hiding that too). Not combined with
+        speculation or conversation prefix reuse; the request takes the model exclusive while it runs.
 
         Returns:
             :class:`ChatCompletion`, or with ``stream=True`` an iterator of :class:`ChatCompletionChunk`.
@@ -304,14 +319,14 @@ class _Completions:
         o._check_open()
         conv = _conversation(kwargs)
         rto = _request_timeout(kwargs)
-        req = _build_request(_strip_conversation(kwargs))
+        req, opts = _build_request(_strip_conversation(kwargs))
         eng = o._engine
         if req.stream:
             return _SyncStream(eng, req, conv, rto if rto is not None else o.options.timeout_s
-                               + o.options.ready_timeout_s, rto)
+                               + o.options.ready_timeout_s, rto, opts)
         try:
             # the engine enforces the budget; the extra second only covers handing the result back
-            return eng.call(eng.chat(req, conversation=conv, timeout_s=rto),  # type: ignore[no-any-return]
+            return eng.call(eng.chat(req, conversation=conv, timeout_s=rto, **opts),  # type: ignore[no-any-return]
                             timeout_s=rto + 1.0 if rto is not None else None)
         except PGWAPIError:
             raise
@@ -380,7 +395,8 @@ class OpenAI(_Base):
     def parallel_answer(self, model: str, messages: list[dict[str, Any]], *, width: int = 4, suffix_rows: int = 24,
                         outline_tokens: int = 64, branch_tokens: int = 128, pad_to_budget: bool = False,
                         timeout: float | None = None) -> dict[str, Any]:
-        """Opt-in: an outline, then every point expanded in its own branch, all branches decoded together
+        """**Experimental** (prefer ``n`` alternatives): an outline, then every point expanded in its own branch,
+        all branches decoded together
         (Skeleton-of-Thought on fixed-width parallel branches; ``research/reviews/consumer-parallel-streams.md``).
         Faster over a high-RTT link for lists, how-tos and multi-part questions; do not use it for reasoning or
         code. The provider sees a fixed shape (``width`` rows per pass, ``suffix_rows`` in the first branch pass,
@@ -423,8 +439,9 @@ class _AsyncStream:
     _END = object()
 
     def __init__(self, engine: Any, req: Any, conversation: str | None, timeout_s: float,
-                 request_timeout_s: float | None = None):
+                 request_timeout_s: float | None = None, opts: dict[str, Any] | None = None):
         self._engine = engine
+        self._opts = opts
         self._req = req
         self._conv = conversation
         self._timeout_s = timeout_s
@@ -443,7 +460,8 @@ class _AsyncStream:
             with contextlib.suppress(RuntimeError):  # the caller's loop closed
                 caller.call_soon_threadsafe(q.put_nowait, item)
 
-        self._fut = self._engine.submit(_pump(self._engine, self._req, self._conv, self._rto, put, self._END))
+        self._fut = self._engine.submit(_pump(self._engine, self._req, self._conv, self._rto, put, self._END,
+                                                 self._opts))
         self._finalizer = weakref.finalize(self, _cancel, self._fut)
 
     def _stop(self) -> None:
@@ -499,12 +517,12 @@ class _AsyncCompletions:
         o._check_open()
         conv = _conversation(kwargs)
         rto = _request_timeout(kwargs)
-        req = _build_request(_strip_conversation(kwargs))
+        req, opts = _build_request(_strip_conversation(kwargs))
         eng = o._engine
         if req.stream:
             return _AsyncStream(eng, req, conv, rto if rto is not None else o.options.timeout_s
-                                + o.options.ready_timeout_s, rto)
-        fut = eng.submit(eng.chat(req, conversation=conv, timeout_s=rto))
+                                + o.options.ready_timeout_s, rto, opts)
+        fut = eng.submit(eng.chat(req, conversation=conv, timeout_s=rto, **opts))
         return await _await(eng, fut)  # type: ignore[no-any-return]
 
 

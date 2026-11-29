@@ -1,25 +1,29 @@
-"""Opt-in parallel answers in the client library: outline, then every point in its own branch, decoded together
+"""**Experimental** (not on any default path): an outline, then every point in its own branch, decoded together
 (``OpenAI.parallel_answer``; :mod:`pgw.engine.skeleton`, ``research/reviews/consumer-parallel-streams.md``).
 
-Every step runs on this device's engine exactly as a chat request does (plaintext stays here, every linear is
-masked and checked). The run takes the model for itself: it starts when no other request of the model is in
-flight, and requests that arrive meanwhile wait for it (the branches are one lockstep run on the model's plaintext
-worker thread). Mask reservations are taken through the runtime's normal admission and reservation path before the
-run starts: one for the outline, one for its filler passes and one per branch slot, all of public sizes.
+The research measured outline-then-expand (Skeleton-of-Thought) to be at best neutral on lists and how-tos and to
+hurt multi-part questions, reasoning and code at the model sizes the client runs; prefer ``n`` alternatives
+(``chat.completions.create(..., n=K)``, :mod:`pgw.sdk.alternatives`), which uses the same lever with no quality cost.
+This entry point is kept for experiments and may change or go away.
 
-Use it for lists, how-tos and multi-part questions; the review measured it to hurt reasoning and code.
+Every step runs on this device's engine exactly as a chat request does (plaintext stays here, every linear is
+masked and checked). The run takes the model exclusive through its FIFO gate (:mod:`pgw.sdk.gate`): it waits its
+turn behind the requests in flight (bounded, cancellable), and requests that arrive meanwhile queue behind it (the
+branches are one lockstep run on the model's plaintext worker thread). Mask reservations are taken through the
+runtime's normal admission and reservation path before the run starts: one for the outline, one for its filler
+passes and one per branch slot, all of public sizes.
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
-import time
 from collections.abc import Sequence
 from typing import Any
 
 from pgw.core.errors import ConfigError
 from pgw.engine.sampling import SamplingParams
+from pgw.sdk.gate import GateTimeoutError
 
 __all__ = ["run_parallel"]
 
@@ -40,20 +44,19 @@ async def run_parallel(h: Any, rt: Any, messages: Sequence[dict[str, Any]], *, w
                        outline_tokens: int = 64, branch_tokens: int = 128, pad_to_budget: bool = False,
                        rid: str = "parallel", wait_s: float = 600.0, prompts: dict[str, Any] | None = None
                        ) -> dict[str, Any]:
-    """Run one outline-then-expand answer on ``rt`` (the model handle ``h`` is held exclusively). ``prompts``:
-    ``skeleton_prompt`` / ``expand_prompt`` / ``fallback_prompt`` overrides of :class:`SkeletonOrchestrator`."""
+    """**Experimental.** Run one outline-then-expand answer on ``rt`` (the model handle ``h`` is held exclusively).
+    ``prompts``: ``skeleton_prompt`` / ``expand_prompt`` / ``fallback_prompt`` overrides of
+    :class:`SkeletonOrchestrator`."""
     from pgw.engine.skeleton import SkeletonOrchestrator
 
     gen = rt.generator
     tok = rt.tokenizer
     if gen is None or tok is None:
         raise ConfigError("the model is not running")
-    deadline = time.monotonic() + wait_s
-    while h.active > 0 or getattr(h, "parallel", False):  # wait for the requests in flight to finish
-        if time.monotonic() > deadline:
-            raise TimeoutError("other requests of this model did not finish")
-        await asyncio.sleep(0.02)
-    h.parallel = True
+    try:
+        await h.gate.acquire(True, wait_s)  # FIFO behind the requests in flight; later ones queue behind this run
+    except GateTimeoutError as exc:
+        raise TimeoutError("other requests of this model did not finish") from exc
     h.active += 1
     pool: list[Any] = []
     try:
@@ -86,4 +89,4 @@ async def run_parallel(h: Any, rt: Any, messages: Sequence[dict[str, Any]], *, w
                 with contextlib.suppress(Exception):
                     await asyncio.to_thread(gen._close_session, r)
         h.active -= 1
-        h.parallel = False
+        h.gate.release(True)

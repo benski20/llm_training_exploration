@@ -31,12 +31,12 @@ masks are never shared between branches, even where two branches feed identical 
 from __future__ import annotations
 
 import logging
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
 from pgw.core.errors import ConfigError
-from pgw.engine.generate import FinishReason, GenerationResult, Generator
+from pgw.engine.generate import FinishReason, GenerationResult, Generator, TokenEvent
 from pgw.engine.kv_cache import KVCache
 from pgw.engine.model import SequenceInput
 from pgw.engine.prefix_cache import PrefixHit
@@ -176,12 +176,16 @@ class BranchDecoder:
     # ---- the branches ----------------------------------------------------------------------------------
     def run(self, prefix: CapturedPrefix, shared_ids: Sequence[int], suffixes: Sequence[Sequence[int]],
             params: SamplingParams | Sequence[SamplingParams], *, sessions: Sequence[object | None] | None = None,
-            wipe_prefix: bool = True) -> BranchRun:
+            wipe_prefix: bool = True, on_events: Callable[[int, list[TokenEvent]], None] | None = None,
+            should_stop: Callable[[], bool] | None = None) -> BranchRun:
         """Decode branch ``i`` = ``shared_ids + suffixes[i]`` for every ``i`` in fixed-width lockstep passes.
 
         ``sessions``: one mask session per slot (``width`` of them, each of :meth:`rows_needed` rows; the run owns
         and closes them), or ``None`` (plain / float backends, or a ``session_factory`` on the generator).
         ``params`` may differ per branch (seeds, budgets); passes run until the last branch ends.
+        ``on_events(i, events)``: called after every pass with branch ``i``'s new token events (streaming; on the
+        calling thread). ``should_stop()``: checked before every pass; when true, the live branches end as
+        cancelled (their unused masks are burned with the sessions) and the run returns.
         """
         gen = self.gen
         width, s_rows = self.plan(prefix, shared_ids, suffixes)
@@ -217,7 +221,7 @@ class BranchDecoder:
                 else:
                     ghosts.append((fork, slist[i]))
             slist = []
-            out = self._lockstep(states, ghosts, s_rows, budget, width)
+            out = self._lockstep(states, ghosts, s_rows, budget, width, on_events, should_stop)
         finally:
             for st in states:
                 if st.finish is None:
@@ -238,11 +242,18 @@ class BranchDecoder:
         return int(self.gen._filler())  # a uniformly random token id, never emitted
 
     def _lockstep(self, states: list[Any], ghosts: list[tuple[KVCache, object | None]], s_rows: int,
-                  budget: int, width: int) -> BranchRun:
+                  budget: int, width: int, on_events: Callable[[int, list[TokenEvent]], None] | None = None,
+                  should_stop: Callable[[], bool] | None = None) -> BranchRun:
         gen = self.gen
         run = BranchRun([], width, s_rows, 0)
         first = True
         while True:
+            if should_stop is not None and should_stop():
+                for st in states:
+                    if not st.done:
+                        st.cancelled = True
+                        st.finish = FinishReason.CANCELLED
+                break
             live = [st for st in states if not st.done]
             if not live and not (self.pad_to_budget and run.passes < budget):
                 break
@@ -278,7 +289,9 @@ class BranchDecoder:
                 if first and len(inputs[i].input_ids) > k:
                     st.cache.set_length(starts[i] + k)  # drop the filler rows' positions (never attended)
                 lg = logits[i][k - 1] if first else logits[i]
-                gen._consume_step(st, lg)
+                evs = gen._consume_step(st, lg)
+                if on_events is not None and evs:
+                    on_events(i, evs)
             run.filler_rows += sum(len(x.input_ids) for x in inputs[len(states):])
             first = False
         run.results = [gen._result(st) for st in states]

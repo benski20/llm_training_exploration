@@ -200,6 +200,41 @@ def test_concurrent_requests_from_threads(state: dict[str, Any]) -> None:
     assert all(o.to_dict()["choices"][0] == want for o in outs)
 
 
+def test_n_alternatives_are_bit_identical_to_single_requests(state: dict[str, Any]) -> None:
+    """n=3 on the production path: each choice equals the single request with seed + i (text and logprobs, bit for
+    bit), streamed and not; greedy choices equal the greedy answer; ordinary requests running at the same time
+    queue fairly behind the run (the model's gate) and are unchanged."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    c = state["client"]
+    r = c.chat.completions.create(model=MODEL, messages=PROMPT, n=3, **SAMPLED)
+    assert [ch.index for ch in r.choices] == [0, 1, 2]
+    assert r.usage is not None and r.usage.completion_tokens == 30
+    for i, ch in enumerate(r.choices):
+        one = c.chat.completions.create(model=MODEL, messages=PROMPT, **{**SAMPLED, "seed": SAMPLED["seed"] + i})
+        assert ch.message.content == one.choices[0].message.content
+        assert r.to_dict()["choices"][i]["logprobs"] == one.to_dict()["choices"][0]["logprobs"]
+        assert ch.finish_reason == one.choices[0].finish_reason == "length"
+    chunks = list(c.chat.completions.create(model=MODEL, messages=PROMPT, n=3, stream=True,
+                                            stream_options={"include_usage": True}, **SAMPLED))
+    texts = ["", "", ""]
+    for ch in chunks:
+        for x in ch.choices:
+            texts[x.index] += x.delta.content or ""
+    assert texts == [ch.message.content for ch in r.choices]
+    assert chunks[-1].choices == [] and chunks[-1].usage is not None and chunks[-1].usage.completion_tokens == 30
+    want = _greedy(state).to_dict()["choices"][0]
+    with ThreadPoolExecutor(3) as ex:
+        futs = [ex.submit(c.chat.completions.create, model=MODEL, messages=PROMPT, n=2, **GREEDY)]
+        futs += [ex.submit(c.chat.completions.create, model=MODEL, messages=PROMPT, **GREEDY) for _ in range(2)]
+        g, *singles = [f.result(timeout=600) for f in futs]
+    for ch in g.to_dict()["choices"]:
+        assert {**ch, "index": 0} == want
+    assert all(o.to_dict()["choices"][0] == want for o in singles)
+    st = c.status()["models"][MODEL]
+    assert st["gate"] == {"shared": 0, "exclusive": False, "waiting": 0} and st["integrity_failures"] == 0
+
+
 def test_status_cli_shows_the_session(state: dict[str, Any]) -> None:
     from pgw.sdk.cli import status_report
 

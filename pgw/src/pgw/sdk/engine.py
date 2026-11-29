@@ -67,6 +67,7 @@ from pgw.sdk.factory import (
     read_factory_state,
     write_demand,
 )
+from pgw.sdk.gate import GateTimeoutError, ModelGate
 from pgw.sdk.halt import HaltRecord, HaltStore
 from pgw.sdk.keys import SdkKey
 from pgw.sdk.options import SDKOptions, canonical_model
@@ -196,9 +197,15 @@ class ModelHandle:
     session: Any = None
     active: int = 0
     peak_active: int = 0
-    #: an opt-in parallel answer (pgw.sdk.parallel) holds the model: new requests wait until it ends
-    parallel: bool = False
+    #: the model's FIFO request gate (pgw.sdk.gate): ordinary requests hold it shared, a run of parallel branches
+    #: (n > 1 alternatives, the experimental outline-then-expand answer) exclusive
+    gate: ModelGate = field(default_factory=ModelGate)
     demand_reported_at: float = -1e18
+
+    @property
+    def parallel(self) -> bool:
+        """A run of parallel branches holds the model (requests that arrive meanwhile queue behind it)."""
+        return self.gate.exclusive
 
     def public(self) -> dict[str, Any]:
         """Status view (no secrets, no content)."""
@@ -210,6 +217,7 @@ class ModelHandle:
                                "verified_requests": self.verified_requests,
                                "integrity_failures": self.integrity_failures,
                                "requests_waiting_for_masks": len(self.mask_waiters),
+                               "gate": self.gate.public(),
                                "last_integrity_check_ok_at": self.last_verified_at,
                                "last_integrity_failure_at": self.last_integrity_failure_at}
         if self.local_errors:
@@ -1202,8 +1210,11 @@ class Engine:
             log.exception("could not persist the integrity halt of %s", h.name)
 
     async def _open(self, h: ModelHandle, rt: Any, ids: list[int], params: Any, rid: str, prefix_key: str | None,
-                    deadline: float, setup_deadline: float | None = None, conversation: str | None = None) -> Any:
+                    deadline: float, setup_deadline: float | None = None, conversation: str | None = None,
+                    prompts: list[list[int]] | None = None) -> Any:
         """Admit and reserve masks; waits (back-pressure) while the mask stock is empty or the service reconnects.
+        ``prompts``: admit these sequences together instead of ``ids`` (atomically, one request id) and return
+        their sessions as a list (``n > 1`` alternatives).
 
         ``mask_wait_s`` bounds the wait for masks, except
         * during the model's first fill on this host (no mask seen yet, the factory running and making progress: it
@@ -1243,6 +1254,10 @@ class Engine:
                     continue
                 try:
                     self._apply_halt(h, rt)
+                    if prompts is not None:
+                        many = await rt.open_sessions(prompts, params, request_id=rid)
+                        h.masks_seen = True
+                        return many
                     sess = (await rt.open_sessions([ids], params, request_id=rid, prefix_key=prefix_key,
                                                    conversation=conversation))[0]
                     h.masks_seen = True
@@ -1445,15 +1460,19 @@ class Engine:
 
     async def chat_events(self, req: Any, *, conversation: str | None = None,
                           meta: dict[str, Any] | None = None,
-                          timeout_s: float | None = None) -> AsyncIterator[tuple[Any, Any]]:
-        """:meth:`_chat_events` plus the content-free request report (:mod:`pgw.sdk.reports`)."""
+                          timeout_s: float | None = None, n: int = 1,
+                          pad_to_budget: bool = False) -> AsyncIterator[tuple[Any, Any]]:
+        """:meth:`_chat_events` (``n > 1``: :meth:`_chat_n_events`, items ``(handle, (choice, event))``) plus the
+        content-free request report (:mod:`pgw.sdk.reports`)."""
         meta = meta if meta is not None else {}
         started, t0 = time.time(), time.monotonic()
         first: float | None = None
         status: str = "error"
         code: str | None = "cancelled"
+        source = (self._chat_n_events(req, n, pad_to_budget=pad_to_budget, meta=meta, timeout_s=timeout_s)
+                  if n > 1 else self._chat_events(req, conversation=conversation, meta=meta, timeout_s=timeout_s))
         try:
-            async for item in self._chat_events(req, conversation=conversation, meta=meta, timeout_s=timeout_s):
+            async for item in source:
                 if first is None:
                     first = time.monotonic()
                 yield item
@@ -1500,22 +1519,43 @@ class Engine:
         rid = "chatcmpl-" + uuid.uuid4().hex[:24]
         meta["id"] = rid
         meta["t0"] = t0
-        h, rt = await self._ready_runtime(
-            req.model, deadline if timeout_s is not None else deadline + self.options.ready_timeout_s)
-        while h.parallel:  # an opt-in parallel answer holds the model (pgw.sdk.parallel)
-            if time.monotonic() > deadline:
-                raise NotReadyError(f"model {h.name!r} is busy with a parallel answer")
-            await asyncio.sleep(0.02)
-        h.active += 1  # no await since ensure_model returned: a switch never starts under this request
-        h.peak_active = max(h.peak_active, h.active)
+        h, rt = await self._enter(req.model, deadline if timeout_s is not None
+                                  else deadline + self.options.ready_timeout_s, deadline, exclusive=False)
         try:
             async for item in self._chat_events_on(h, rt, req, conversation=conversation, meta=meta,
                                                    timeout_s=timeout_s, deadline=deadline, rid=rid):
                 yield item
         finally:
-            h.active -= 1
-            if self.router is not None:
-                self._report_demand(h)
+            self._leave(h, exclusive=False)
+
+    async def _enter(self, model: str, ready_deadline: float, deadline: float, *,
+                     exclusive: bool) -> tuple[ModelHandle, Any]:
+        """The ready model with its gate held (``exclusive`` for a run of parallel branches) and ``h.active``
+        counting this request. Waits in the gate's FIFO queue until ``deadline`` when the model is busy (a
+        parallel run holds it, or this is one and requests are in flight); release with :meth:`_leave`."""
+        h, rt = await self._ready_runtime(model, ready_deadline)
+        gate = h.gate
+        if not gate.try_acquire(exclusive):
+            try:
+                await gate.acquire(exclusive, deadline - time.monotonic())
+            except GateTimeoutError as exc:
+                raise NotReadyError(f"model {h.name!r} is busy: " + (
+                    "requests in flight did not finish in time for this parallel run" if exclusive
+                    else "a run of parallel answers did not finish in time")) from exc
+            try:  # the wait may have spanned a reconnect or an endpoint switch: the runtime in use now
+                h, rt = await self._ready_runtime(model, ready_deadline)
+            except BaseException:
+                gate.release(exclusive)
+                raise
+        h.active += 1  # no await since the runtime was read: a switch never starts under this request
+        h.peak_active = max(h.peak_active, h.active)
+        return h, rt
+
+    def _leave(self, h: ModelHandle, *, exclusive: bool) -> None:
+        h.active -= 1
+        h.gate.release(exclusive)
+        if self.router is not None:
+            self._report_demand(h)
 
     async def _chat_events_on(self, h: ModelHandle, rt: Any, req: Any, *, conversation: str | None,
                               meta: dict[str, Any], timeout_s: float | None, deadline: float,
@@ -1596,9 +1636,91 @@ class Engine:
                 if sess is not None:
                     await sess.close()
 
+    async def _chat_n_events(self, req: Any, n: int, *, pad_to_budget: bool, meta: dict[str, Any],
+                             timeout_s: float | None) -> AsyncIterator[tuple[Any, Any]]:
+        """``n`` alternative answers of one request decoded together (:mod:`pgw.sdk.alternatives`); yields
+        ``(ModelHandle, (choice index, TokenEvent))``. Holds the model exclusive through its FIFO gate; the K + 1
+        sequences are admitted and their masks reserved through :meth:`_open`. Never retried (a run that failed
+        before its first token is reported, not repeated), never combined with speculation."""
+        from pgw.gateway.openai_render import chat_messages, sampling_params
+        from pgw.sdk.alternatives import MAX_N, choice_params, decode_alternatives, sizing_prompts
+
+        if not 2 <= n <= MAX_N:
+            raise BadRequestError(f"n must be between 1 and {MAX_N}")
+        if self.options.speculation != "off":
+            raise BadRequestError("n > 1 is not combined with speculation: this client runs with speculation="
+                                  f"{self.options.speculation!r}; use n=1, or a client with speculation='off'")
+        if n + 1 > self.options.max_concurrent:
+            raise BadRequestError(f"n={n} needs {n + 1} concurrent sequences; this client allows max_concurrent="
+                                  f"{self.options.max_concurrent}")
+        t0 = time.monotonic()
+        deadline = t0 + (float(timeout_s) if timeout_s is not None else self.options.timeout_s)
+        rid = "chatcmpl-" + uuid.uuid4().hex[:24]
+        meta["id"] = rid
+        meta["t0"] = t0
+        meta["n"] = n
+        h, rt = await self._enter(req.model, deadline if timeout_s is not None
+                                  else deadline + self.options.ready_timeout_s, deadline, exclusive=True)
+        try:
+            meta["model"] = h.name
+            meta["system_fingerprint"] = rt.fingerprint[:12] if rt.fingerprint else None
+            gen = rt.generator
+            if gen is None:
+                raise NotReadyError(f"model {h.name!r} is not running")
+            ok, why = gen.prefix_reuse_supported()
+            if not ok:
+                raise BadRequestError(f"n > 1 needs exact KV prefix reuse on this model's engine ({why}); use n=1")
+            ids = await asyncio.to_thread(rt.encode_chat, chat_messages(req))
+            if len(ids) < 2:
+                raise BadRequestError("n > 1 needs a prompt of at least two tokens")
+            # one spare position: every branch's cache is forked with room for a full last pass
+            max_tokens = rt.clamp_max_tokens(len(ids) + 1, req.requested_max_tokens)
+            lp = (req.top_logprobs or 0) if req.logprobs else None
+            params = sampling_params(req, max_tokens, lp)
+            meta["params"] = params
+            plist = choice_params(params, n)
+            prompts, sizing = sizing_prompts(len(ids), n, max_tokens)
+            sessions = await self._open(h, rt, [], sizing, rid, None, deadline,
+                                        None if timeout_s is not None else deadline + self.options.ready_timeout_s,
+                                        prompts=prompts)
+            try:
+                h.requests += 1
+                meta["opened"] = True
+                meta["prompt_tokens"] = len(ids)
+                meta["cached_tokens"] = 0
+                for sess in sessions:
+                    sess.handed_over = True  # decode_alternatives owns (and closes) every reservation from here on
+                produced = 0
+                async for i, ev in decode_alternatives(rt, ids, plist, [sess.reservation for sess in sessions],
+                                                       pad_to_budget=pad_to_budget, shape=meta.setdefault("shape", {})):
+                    produced += 1
+                    meta["completion_tokens"] = produced
+                    yield h, (i, ev)
+                h.verified_requests += 1
+                h.last_verified_at = time.time()
+                self._status_after_passes(rt)
+            except (CoreIntegrityError, IntegrityError) as exc:
+                h.integrity_failures += 1
+                h.last_integrity_failure_at = time.time()
+                if isinstance(exc, CoreIntegrityError) and not (h.halt is not None and h.halt.halted):
+                    self._persist_failure(h, "integrity_check_failed")
+                self._write_status()
+                if isinstance(exc, IntegrityError):
+                    raise
+                raise from_pgw_error(exc, request_id=rid) from exc
+            finally:
+                for sess in sessions:
+                    await sess.close()  # the admission slots (every reservation was closed by the run)
+        except PGWError as exc:
+            if str(exc.code) in _AUTH_CODES:
+                self._note_auth_failure(h, exc)
+            raise from_pgw_error(exc, request_id=rid) from exc
+        finally:
+            self._leave(h, exclusive=True)
+
     async def parallel_answer(self, model: str, messages: list[dict[str, Any]], *, timeout_s: float | None = None,
                               **kw: Any) -> dict[str, Any]:
-        """Opt-in outline-then-expand answer on parallel branches (:mod:`pgw.sdk.parallel`)."""
+        """**Experimental** outline-then-expand answer on parallel branches (:mod:`pgw.sdk.parallel`)."""
         from pgw.sdk.parallel import run_parallel
 
         budget = float(timeout_s) if timeout_s is not None else self.options.timeout_s
@@ -1608,9 +1730,12 @@ class Engine:
             return await run_parallel(h, rt, messages, rid="par-" + uuid.uuid4().hex[:16], wait_s=budget, **kw)
 
     async def chat(self, req: Any, *, conversation: str | None = None,
-                   timeout_s: float | None = None) -> T.ChatCompletion:
-        """Non-streaming chat completion."""
+                   timeout_s: float | None = None, n: int = 1, pad_to_budget: bool = False) -> T.ChatCompletion:
+        """Non-streaming chat completion (``n > 1``: that many alternative choices, :mod:`pgw.sdk.alternatives`)."""
         from pgw.gateway.openai_render import TokenText, chat_logprobs, stop_ids, visible
+
+        if n > 1:
+            return await self._chat_n(req, timeout_s, n, pad_to_budget)
 
         meta: dict[str, Any] = {}
         parts: list[str] = []
@@ -1642,9 +1767,44 @@ class Engine:
                          "logprobs": logprobs, "finish_reason": finish}],
             "usage": usage})
 
+    async def _chat_n(self, req: Any, timeout_s: float | None, n: int, pad_to_budget: bool) -> T.ChatCompletion:
+        from pgw.gateway.openai_render import TokenText, chat_logprobs, stop_ids, visible
+
+        meta: dict[str, Any] = {}
+        parts: list[list[str]] = [[] for _ in range(n)]
+        events: list[list[Any]] = [[] for _ in range(n)]
+        finish: list[str | None] = [None] * n
+        rt = None
+        stops: frozenset[int] = frozenset()
+        async with asyncio.timeout(self._budget(timeout_s)):
+            async for h, (i, ev) in self.chat_events(req, meta=meta, timeout_s=timeout_s, n=n,
+                                                     pad_to_budget=pad_to_budget):
+                if rt is None:
+                    rt = h.runtime
+                    stops = stop_ids(rt, meta["params"])
+                parts[i].append(ev.text)
+                if visible(ev, stops):
+                    events[i].append(ev)
+                if ev.finish_reason is not None:
+                    finish[i] = str(ev.finish_reason)
+        tt = TokenText(rt) if rt is not None else None
+        choices = []
+        for i in range(n):
+            lps = (chat_logprobs(events[i], tt) if tt is not None and any(ev.logprob is not None for ev in events[i])
+                   else None)
+            choices.append({"index": i, "message": {"role": "assistant", "content": "".join(parts[i])},
+                            "logprobs": lps, "finish_reason": finish[i]})
+        p, c = int(meta.get("prompt_tokens", 0)), int(meta.get("completion_tokens", 0))
+        return T.ChatCompletion.model_validate({
+            "id": meta["id"], "created": int(time.time()), "model": meta.get("model", req.model),
+            "system_fingerprint": meta.get("system_fingerprint"), "choices": choices,
+            "usage": {"prompt_tokens": p, "completion_tokens": c, "total_tokens": p + c}})
+
     async def chat_stream(self, req: Any, *, conversation: str | None = None,
-                          timeout_s: float | None = None) -> AsyncIterator[T.ChatCompletionChunk]:
-        """Streaming chat completion (chunks as the gateway's SSE stream sends them)."""
+                          timeout_s: float | None = None, n: int = 1,
+                          pad_to_budget: bool = False) -> AsyncIterator[T.ChatCompletionChunk]:
+        """Streaming chat completion (chunks as the gateway's SSE stream sends them; ``n > 1``: every chunk carries
+        one choice, by ``index``)."""
         meta: dict[str, Any] = {"stream": True}
         created = int(time.time())
 
@@ -1655,8 +1815,35 @@ class Engine:
             return T.ChatCompletionChunk.model_validate(body)
 
         async with asyncio.timeout(self._budget(timeout_s)):
-            async for item in self._chat_stream_body(req, conversation, meta, timeout_s, chunk):
+            body = (self._chat_n_stream_body(req, n, pad_to_budget, meta, timeout_s, chunk) if n > 1
+                    else self._chat_stream_body(req, conversation, meta, timeout_s, chunk))
+            async for item in body:
                 yield item
+
+    async def _chat_n_stream_body(self, req: Any, n: int, pad_to_budget: bool, meta: dict[str, Any],
+                                  timeout_s: float | None, chunk: Any) -> AsyncIterator[T.ChatCompletionChunk]:
+        from pgw.gateway.openai_render import TokenText, chat_logprobs, stop_ids, visible
+
+        tt = None
+        stops: frozenset[int] = frozenset()
+        async for h, (i, ev) in self.chat_events(req, meta=meta, timeout_s=timeout_s, n=n,
+                                                 pad_to_budget=pad_to_budget):
+            if tt is None:
+                tt = TokenText(h.runtime)
+                stops = stop_ids(h.runtime, meta["params"])
+                for j in range(n):
+                    yield chunk([{"index": j, "delta": {"role": "assistant", "content": ""}, "logprobs": None,
+                                  "finish_reason": None}])
+            vis = visible(ev, stops)
+            if not ev.text and ev.finish_reason is None and not (vis and ev.logprob is not None):
+                continue
+            delta: dict[str, Any] = {"content": ev.text} if ev.text else {}
+            lp = chat_logprobs([ev], tt) if (vis and ev.logprob is not None) else None
+            yield chunk([{"index": i, "delta": delta, "logprobs": lp,
+                          "finish_reason": str(ev.finish_reason) if ev.finish_reason else None}])
+        if req.include_usage and "id" in meta:
+            p, c = int(meta.get("prompt_tokens", 0)), int(meta.get("completion_tokens", 0))
+            yield chunk([], usage={"prompt_tokens": p, "completion_tokens": c, "total_tokens": p + c})
 
     async def _chat_stream_body(self, req: Any, conversation: str | None, meta: dict[str, Any],
                                 timeout_s: float | None, chunk: Any) -> AsyncIterator[T.ChatCompletionChunk]:

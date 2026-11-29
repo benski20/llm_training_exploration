@@ -121,14 +121,17 @@ def test_request_validation() -> None:
     from pgw.sdk.client import _build_request, _conversation, _strip_conversation
 
     msgs = [{"role": "user", "content": "hi"}]
-    r = _build_request({"model": "m", "messages": msgs, "max_tokens": 5, "temperature": 0, "seed": 3,
-                        "stop": ("a", "b"), "logprobs": True, "top_logprobs": 2, "timeout": 5,
-                        "extra_headers": {"x": "y"}, "extra_body": {"ignore_eos": True, "top_k": 4}})
+    r, opts = _build_request({"model": "m", "messages": msgs, "max_tokens": 5, "temperature": 0, "seed": 3,
+                              "stop": ("a", "b"), "logprobs": True, "top_logprobs": 2, "timeout": 5,
+                              "extra_headers": {"x": "y"}, "extra_body": {"ignore_eos": True, "top_k": 4}})
+    assert opts == {"n": 1, "pad_to_budget": False}
     assert r.requested_max_tokens == 5 and r.seed == 3 and r.stop == ["a", "b"] and r.ignore_eos and r.top_k == 4
-    for bad in ({"tools": [{"type": "function"}]}, {"response_format": {"type": "json_object"}}, {"n": 2},
-                {"temperature": 3}, {"top_logprobs": 50}, {"messages": []}):
+    for bad in ({"tools": [{"type": "function"}]}, {"response_format": {"type": "json_object"}}, {"n": 0},
+                {"n": 9}, {"n": True}, {"n": 2.0}, {"extra_body": {"pad_to_budget": "yes"}}, {"temperature": 3}, {"top_logprobs": 50}, {"messages": []}):
         with pytest.raises(E.BadRequestError):
             _build_request({"model": "m", "messages": msgs, **bad})
+    _, opts = _build_request({"model": "m", "messages": msgs, "n": 3, "extra_body": {"pad_to_budget": True}})
+    assert opts == {"n": 3, "pad_to_budget": True}
     kw = {"model": "m", "messages": msgs, "extra_body": {"conversation_id": "c1", "ignore_eos": True}}
     assert _conversation(kw) == "c1" and "conversation_id" not in _strip_conversation(kw)["extra_body"]
     assert _conversation({"extra_headers": {"X-PGW-Conversation-Id": "c2"}}) == "c2"
@@ -145,7 +148,7 @@ def test_message_objects_are_accepted() -> None:
         role: str
         content: str
 
-    r = _build_request({"model": "m", "messages": [Msg(role="user", content="hi")]})
+    r, _ = _build_request({"model": "m", "messages": [Msg(role="user", content="hi")]})
     assert r.messages[0].content == "hi"
 
 
@@ -175,6 +178,23 @@ def test_client_needs_a_valid_key_and_does_no_io(tmp_path: Path, monkeypatch: py
         c.chat.completions.create(model="qwen2.5-7b-instruct", messages=[{"role": "user", "content": "x"}])
     with OpenAI(api_key=key, cache_dir=tmp_path / "c", state_dir=tmp_path / "s") as c3:
         assert c3.api_key_id == c._key.key_id_hex
+
+
+def test_n_alternatives_refuse_speculation_and_oversized_runs(tmp_path: Path) -> None:
+    """n > 1 is never combined with speculation, and needs n + 1 admission slots: refused clearly, before any I/O."""
+    from pgw import OpenAI
+
+    key = SdkKey.new("live", "https://gpu.example.com", bytes(32 * [7])).encode()
+    msgs = [{"role": "user", "content": "x"}]
+    with OpenAI(api_key=key, cache_dir=tmp_path / "c1", state_dir=tmp_path / "s1", speculation="lookup") as c:
+        with pytest.raises(E.BadRequestError, match="speculation"):
+            c.chat.completions.create(model="qwen2.5-7b-instruct", messages=msgs, n=2)
+        with pytest.raises(E.BadRequestError, match="speculation"):
+            list(c.chat.completions.create(model="qwen2.5-7b-instruct", messages=msgs, n=2, stream=True))
+    with OpenAI(api_key=key, cache_dir=tmp_path / "c2", state_dir=tmp_path / "s2", max_concurrent=3) as c:
+        with pytest.raises(E.BadRequestError, match="max_concurrent"):
+            c.chat.completions.create(model="qwen2.5-7b-instruct", messages=msgs, n=3)
+    assert not (tmp_path / "c1").exists() and not (tmp_path / "c2").exists()
 
 
 def test_import_pgw_is_light() -> None:
