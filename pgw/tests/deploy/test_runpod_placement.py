@@ -59,6 +59,13 @@ class FakeRunPod:
         return 404, b"{}"
 
 
+@pytest.fixture(autouse=True)
+def _rest_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The fake answers REST v1: no transport probe (``runpod_api`` auto mode)."""
+    monkeypatch.setenv("PGW_RUNPOD_API", "rest")
+    monkeypatch.delenv("PGW_RUNPOD_READ_ONLY", raising=False)
+
+
 class Clock:
     def __init__(self) -> None:
         self.t = 1_800_000_000.0

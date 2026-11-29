@@ -38,6 +38,7 @@ class FakeAPI:
         self.calls: list[tuple[str, Any]] = []
         self.pods: dict[str, dict[str, Any]] = {}
         self.refuse_cpu = False
+        self.terminate_after: list[float | None] = []
 
     def gpu_prices(self) -> dict[str, dict[str, Any]]:
         self.calls.append(("gpu_prices", None))
@@ -54,8 +55,9 @@ class FakeAPI:
     def get_pod(self, pod_id: str) -> dict[str, Any]:
         return self.pods[pod_id]
 
-    def create_pod(self, spec: dict[str, Any]) -> dict[str, Any]:
+    def create_pod(self, spec: dict[str, Any], *, terminate_after: float | None = None) -> dict[str, Any]:
         self.calls.append(("create_pod", spec))
+        self.terminate_after.append(terminate_after)
         if spec["computeType"] == "CPU" and self.refuse_cpu:
             raise runpod_api.RunPodError("no CPU capacity", 400)
         pid = f"pod{sum(1 for c in self.calls if c[0] == 'create_pod') - 1}"
@@ -69,6 +71,14 @@ class FakeAPI:
     def terminate_pod(self, pod_id: str) -> None:
         self.calls.append(("terminate_pod", pod_id))
         self.pods.pop(pod_id, None)
+
+
+@pytest.fixture(autouse=True)
+def _rest_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The API client's transport is pinned (no auto probe); no live key leaks into a test."""
+    monkeypatch.setenv("PGW_RUNPOD_API", "rest")
+    monkeypatch.delenv("PGW_RUNPOD_READ_ONLY", raising=False)
+    monkeypatch.delenv("RUNPOD_API_KEY", raising=False)
 
 
 @pytest.fixture
@@ -478,11 +488,11 @@ def test_wan_launch_skips_a_refused_remote_client(state: Path, monkeypatch: pyte
     api = FakeAPI()
     orig = api.create_pod
 
-    def create(spec: dict[str, Any]) -> dict[str, Any]:
+    def create(spec: dict[str, Any], **kw: Any) -> dict[str, Any]:
         if spec["name"].endswith("-far"):
             api.calls.append(("refused", spec["name"]))
             raise runpod_api.RunPodError("no CPU capacity", 400)
-        return orig(spec)
+        return orig(spec, **kw)
 
     api.create_pod = create  # type: ignore[method-assign]
     monkeypatch.setattr(jobs, "upload", lambda *a, **k: 0)

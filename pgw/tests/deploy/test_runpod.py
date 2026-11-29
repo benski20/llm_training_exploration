@@ -89,6 +89,8 @@ def fake(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> FakeRunPod:
     f = FakeRunPod()
     monkeypatch.setattr(launch, "STATE_DIR", tmp_path / "state")
     monkeypatch.setenv("RUNPOD_API_KEY", SECRET)
+    monkeypatch.setenv("PGW_RUNPOD_API", "rest")
+    monkeypatch.delenv("PGW_RUNPOD_READ_ONLY", raising=False)
     return f
 
 

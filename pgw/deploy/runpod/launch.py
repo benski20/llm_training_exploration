@@ -354,6 +354,13 @@ def run_watchdog(api: RunPodAPI, pod_id: str, at: float, *, terminate: bool = Fa
     return "failed"
 
 
+def runpod_terminate_at(stop_at: float) -> float:
+    """RunPod's own terminate time of a pod (GraphQL ``terminateAfter``; ignored over REST): 5 min after the
+    watchdog's deadline, so the pod's own TTL stop and the watchdog go first. Only for pods whose watchdog
+    terminates (a stopped provider pod keeps its volume)."""
+    return stop_at + (WATCHDOG_GRACE_MIN + 5.0) * 60.0
+
+
 def kill_watchdog(pid: int | None) -> None:
     if pid:
         try:
@@ -413,7 +420,7 @@ def cmd_launch(args: argparse.Namespace, api: RunPodAPI | None) -> int:
         print("dry run: nothing created, nothing spent")
         return 0
     assert api is not None
-    pod = api.create_pod(spec)
+    pod = api.create_pod(spec, terminate_after=runpod_terminate_at(stop_at) if args.terminate_at_ttl else None)
     pod_id = str(pod["id"])
     wd = spawn_watchdog(pod_id, stop_at, terminate=args.terminate_at_ttl)
     admin_file = write_secret(f"admin-token-{pod_id}", admin_token)
@@ -500,7 +507,7 @@ def cmd_client_pod(args: argparse.Namespace, api: RunPodAPI | None) -> int:
         print("dry run: nothing created, nothing spent")
         return 0
     assert api is not None
-    pod = api.create_pod(spec)
+    pod = api.create_pod(spec, terminate_after=runpod_terminate_at(stop_at) if args.terminate_at_ttl else None)
     pod_id = str(pod["id"])
     wd = spawn_watchdog(pod_id, stop_at, terminate=args.terminate_at_ttl)
     st["client"] = {"pod_id": pod_id, "dc": dc, "stop_at": stop_at, "watchdog_pid": wd, "price_h": price_h}

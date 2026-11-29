@@ -76,8 +76,27 @@ Secure and Community prices of H100 SXM, H200, H100 PCIe and H100 NVL. Every cal
 * **no pod is running.** If one is, it is not yours to stop: ask the user;
 * `currentSpendPerHr` is 0.
 
-Choose the data center now: one with H100 SXM in Secure Cloud and CPU pods (`cpu5c`), e.g. `US-KS-2`,
-`EU-RO-1` or `US-GA-2`. Use the same `--dc` for every session.
+Choose the data center now: one with H100 SXM in Secure Cloud and CPU pods (`cpu5c`). Use the same `--dc` for
+every session. `jobs.py datacenters --secure-gpu "NVIDIA H100 80GB HBM3" --cpu-instance cpu5c-32-64
+--cpu-instance cpu5c-16-32` lists both per DC (read-only). On 2026-11-29 only `EUR-IS-1` had both (H100 SXM Secure
+"Low", `cpu5c-16-32` "High", `cpu5c-32-64` none); stock moves, so check again right before a launch.
+
+### GraphQL-only sessions (`PGW_RUNPOD_API`)
+
+From a session whose egress proxy cannot reach `rest.runpod.io` (HTTP 502) and does not pass an `Authorization`
+header to `api.runpod.io`, everything this machine runs (`check-key`, `launch`, `status`, `stop`,
+`teardown-check`, `datacenters`, `launch.py`, the watchdog) goes over `https://api.runpod.io/graphql` with the key
+only as `?api_key=` (redacted in every message). `PGW_RUNPOD_API=auto` (default) picks this after one
+`GET /pods` probe sent without the key; `PGW_RUNPOD_API=graphql` forces it. Pods are created with
+`podFindAndDeployOnDemand` (GPU) / `deployCpuPod` (CPU, `instanceId` `<flavor>-<vCPUs>-<GiB>`, e.g.
+`cpu5c-32-64`; `PGW_RUNPOD_CPU_RAM_MULTIPLIER` changes the GiB per vCPU, `PGW_RUNPOD_CPU_TEMPLATE` the template)
+and get RunPod's own `terminateAfter` 5 min after the watchdog's deadline (a third TTL guard). Network volumes need
+REST and are refused. The pods' own TTL self-stop still uses REST (RunPod's network reaches it).
+`PGW_RUNPOD_READ_ONLY=1` refuses every create / stop / terminate before it is sent. In GraphQL mode the dry run
+also prices the GPU and the client pod live, checks Secure stock in the DC and has RunPod's schema validate both
+create inputs (a `query`, nothing executes); a real launch is refused without a live price or without stock
+(`--skip-stock-check`). `--gpu` takes e.g. `"NVIDIA L40S"`, `"NVIDIA A40"`, `"NVIDIA RTX A6000"` (48 GB) and
+`--client-vcpus` a smaller client.
 
 ## 2. Spend guards (all on by default; do not turn any off)
 
@@ -548,6 +567,11 @@ Exercised here only against a fake API or on loopback (no RunPod call was made w
   for CPU pods, `vcpuCount` and `cpuFlavorIds`. They follow RunPod's REST v1 docs; `runpod_api.py` and the specs
   in `jobs.py` are the one place to fix them. On an HTTP 400 at `create_pod`, read the message and adjust; the
   guards still hold.
+* **The GraphQL mutations** (never sent while writing them; the inputs pass RunPod's schema validation, read-only):
+  how RunPod splits `dockerArgs` (`bash -c '<boot command>'`, shell-quoted; the boot command has no single
+  quote), whether `terminateAfter` terminates at that time, the `instanceId` memory part (`cpu5c-32-64`: the stock
+  query ignores it), the `runpod-ubuntu` template on CPU pods (RunPod's SDK always sent one), and the error text of
+  `podStop` / `podTerminate` for a pod that is gone (read as 404 when it says "not found").
 * **The GraphQL `myself { clientBalance currentSpendPerHr spendLimit }` query.** If it is refused, `check-key`
   says so and still lists the pods. Then use the RunPod console's balance for the stop rule.
 * **RunPod's HTTPS proxy for port 8888** (`https://<pod>-8888.proxy.runpod.net`): first answer after ~1-3 min (CUDA

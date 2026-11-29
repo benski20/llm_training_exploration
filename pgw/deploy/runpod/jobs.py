@@ -65,7 +65,8 @@ CPU_IMAGE = "python:3.12-slim-bookworm@sha256:935c3c5b12357a7e10caa9c1e6ca569234
 #: The pod's start command: Python from the base image (installed on the CUDA base), then pod_job.py from the env.
 BOOT_CMD = ("command -v python3 >/dev/null || (apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install "
             "-y -qq --no-install-recommends python3 ca-certificates >/dev/null); exec python3 -c \"import base64,os,"
-            "zlib;exec(compile(zlib.decompress(base64.b64decode(os.environ['PGW_JOB_BOOT'])),'pod_job','exec'))\"")
+            "zlib;exec(compile(zlib.decompress(base64.b64decode(os.environ[\\\"PGW_JOB_BOOT\\\"])),\\\"pod_job\\\","
+            "\\\"exec\\\"))\"")
 CONTROL_PORT = 8888
 #: torch 2.15.0+cu132 needs a CUDA 13 driver on the host.
 CUDA_VERSIONS = ["13.0", "13.1", "13.2"]
@@ -210,11 +211,15 @@ def session_minutes(name: str, cfg: dict[str, Any]) -> float:
     return float(cfg["minutes"]) + SETUP_MIN + MARGIN_MIN
 
 
-def session_estimate(cfg: dict[str, Any], ttl_min: float, gpu_price_h: float) -> dict[str, float]:
+def session_estimate(cfg: dict[str, Any], ttl_min: float, gpu_price_h: float,
+                     cpu_pod_price_h: float | None = None) -> dict[str, float]:
+    """USD at the full TTL + watchdog grace: the GPU pod and every client pod (``cpu_pod_price_h`` per client pod;
+    default the table's per-vCPU price)."""
     gpu = launch.estimate(gpu_price_h, "", ttl_min, volume_gb=cfg["volume_gb"], network_volume=False)
     cpu_usd = 0.0
     if cfg["client_vcpus"]:
-        cpu = launch.estimate(launch.CPU_VCPU_PRICE_H * cfg["client_vcpus"], "", ttl_min,
+        per_pod = cpu_pod_price_h if cpu_pod_price_h is not None else launch.CPU_VCPU_PRICE_H * cfg["client_vcpus"]
+        cpu = launch.estimate(per_pod, "", ttl_min,
                               volume_gb=cfg["client_disk_gb"], network_volume=False)
         cpu_usd = cpu.total_usd * len(session_clients(cfg))
     return {"gpu_usd": round(gpu.total_usd, 2), "cpu_usd": round(cpu_usd, 2),
@@ -302,8 +307,16 @@ def control(pod_id: str, token: str, path: str, *, method: str = "GET", body: by
         return 0, str(exc).encode()
 
 
+#: The GPUs ``check-key`` prices: the runbook's H100 / H200 and the cheaper 48 GB cards ``--gpu`` can pick.
+PRICED_GPUS = (H100, H200, "NVIDIA H100 PCIe", "NVIDIA H100 NVL", "NVIDIA L40S", "NVIDIA A40", "NVIDIA RTX A6000",
+               "NVIDIA GeForce RTX 4090")
+
+
 def cmd_check_key(args: argparse.Namespace, api: RunPodAPI) -> int:
     """Read-only: the key works, the balance and spend rate, the pods, the GPU prices this runbook uses."""
+    mode = getattr(api, "mode", None)
+    if mode:
+        print(f"API: {mode}" + (" (key only as ?api_key= on the GraphQL URL)" if mode == "graphql" else ""))
     try:
         acct = api.account()
         print(f"account: balance ${acct.get('clientBalance')}, spending ${acct.get('currentSpendPerHr')}/h now, "
@@ -316,9 +329,10 @@ def cmd_check_key(args: argparse.Namespace, api: RunPodAPI) -> int:
         print(f"  {p.get('id')} {p.get('name')} {p.get('desiredStatus')} {p.get('costPerHr')} $/h")
     try:
         prices = api.gpu_prices()
-        for g in (H100, H200, "NVIDIA H100 PCIe", "NVIDIA H100 NVL"):
+        for g in PRICED_GPUS:
             r = prices.get(g) or {}
-            print(f"price {g}: secure {r.get('securePrice')} / community {r.get('communityPrice')} $/h")
+            print(f"price {g} ({r.get('displayName', '?')}, {r.get('memoryInGb', '?')} GB): secure "
+                  f"{r.get('securePrice')} / community {r.get('communityPrice')} $/h")
     except RunPodError as exc:
         print(f"prices: not available ({exc})")
     return 0
@@ -328,19 +342,32 @@ def cmd_datacenters(args: argparse.Namespace, api: RunPodAPI) -> int:
     """Read-only: RunPod's data-centre catalog (id, name, region, whether H100 / CPU pods are listed available), to
     pick the ``wan`` session's GPU and client data centres (RUNBOOK.md section 6)."""
     try:
-        rows = api.datacenters(args.regions)
+        if getattr(api, "mode", "rest") == "graphql":
+            rows = api.datacenters(args.regions, cpu_instances=tuple(args.cpu_instance or ()))
+        else:
+            rows = api.datacenters(args.regions)
     except RunPodError as exc:
         print(f"catalog not available ({exc}); the key needs the catalog:read scope")
         return 1
-    print("| id | name | region | GPU types available | CPU available |")
-    print("|---|---|---|---|---|")
+    secure: dict[str, Any] = {}
+    if args.secure_gpu:
+        for r in rows:
+            try:
+                secure[str(r.get("id"))] = api.gpu_stock(args.secure_gpu, 1, str(r.get("id"))).get("stockStatus")
+            except RunPodError as exc:
+                secure[str(r.get("id"))] = f"? ({str(exc)[:40]})"
+    print("| id | name | region | GPU types available | CPU available |" + (" Secure stock |" if secure else ""))
+    print("|---|---|---|---|---|" + ("---|" if secure else ""))
     for r in sorted(rows, key=lambda r: str(r.get("id"))):
         gpus = r.get("gpuAvailability") or []
         cpus = r.get("cpuAvailability") or []
         gnames = sorted({str(g.get("gpuTypeId") or g.get("displayName") or g.get("id"))
                          for g in gpus if isinstance(g, dict) and (g.get("available", True) or g.get("stockStatus"))})
+        cpu_txt = ", ".join(f"{c['instanceId']} ({c.get('stockStatus')})" for c in cpus
+                            if isinstance(c, dict) and c.get("instanceId")) or ("yes" if cpus else "-")
         print(f"| {r.get('id')} | {r.get('name', '')} | {r.get('region', '')} | "
-              f"{', '.join(gnames[:6]) + (' ...' if len(gnames) > 6 else '') or '-'} | {'yes' if cpus else '-'} |")
+              f"{', '.join(gnames[:6]) + (' ...' if len(gnames) > 6 else '') or '-'} | {cpu_txt} |"
+              + (f" {secure.get(str(r.get('id'))) or '-'} |" if secure else ""))
     return 0
 
 
@@ -383,6 +410,8 @@ def cmd_launch(args: argparse.Namespace, api: RunPodAPI | None) -> int:
         cfg["gpu_count"] = args.gpu_count
     if args.no_client:
         cfg["client_vcpus"] = 0
+    if args.client_vcpus:
+        cfg["client_vcpus"] = args.client_vcpus
     if getattr(args, "clients", None):
         if not cfg.get("clients"):
             raise SystemExit("--clients: only for a multi-DC session (wan)")
@@ -398,18 +427,31 @@ def cmd_launch(args: argparse.Namespace, api: RunPodAPI | None) -> int:
             s["draft_head"] = f"extras/{extras[0].name}"
     for line in check_sdk_steps(cfg["steps"]):
         print(f"  {line}")
-    ttl =args.ttl_min or session_minutes(args.session, cfg)
+    ttl = args.ttl_min or session_minutes(args.session, cfg)
     if api is not None and args.price_per_hour is None:
         price_h, src = launch.gpu_price(cfg["gpu"], community=False, gpu_count=cfg["gpu_count"], api=api)
     elif args.price_per_hour is not None:
         price_h, src = args.price_per_hour * cfg["gpu_count"], "--price-per-hour"
     else:
         price_h, src = table_price(cfg["gpu"], cfg["gpu_count"]), "table"
-    est = session_estimate(cfg, ttl, price_h)
+    if not args.dry_run and src not in ("RunPod API", "--price-per-hour"):
+        raise SystemExit(f"refused: no live Secure price for {cfg['gpu']!r} (the table can be stale); pass "
+                         "--price-per-hour so the cost guards hold")
+    cpu_h: float | None = None
+    if cfg["client_vcpus"] and api is not None and hasattr(api, "cpu_specifics"):
+        try:  # the live Secure price of one client pod, in the GPU pod's data centre
+            row = api.cpu_specifics(args.cpu_flavor, cfg["client_vcpus"], args.dc)
+            if isinstance(row.get("securePrice"), int | float) and row["securePrice"] > 0:
+                cpu_h = float(row["securePrice"])
+        except RunPodError as exc:
+            print(f"  note: no live CPU pod price ({exc}); using the table", file=sys.stderr)
+    est = session_estimate(cfg, ttl, price_h, cpu_h)
     st = load_state()
     spent_cap = sum(s.get("est_usd", 0.0) for s in st["sessions"].values())
+    client = (f"{cfg['client_vcpus']} vCPU {args.cpu_flavor} "
+              + (f"({cpu_h:.2f} $/h, RunPod API)" if cpu_h else "(table)")) if cfg["client_vcpus"] else "none"
     print(f"session {args.session}: {cfg['gpu_count']} x {cfg['gpu']} ({price_h:.2f} $/h, {src}), client "
-          f"{cfg['client_vcpus']} vCPU, TTL {ttl:.0f} min, Secure Cloud, {args.dc}")
+          f"{client}, TTL {ttl:.0f} min, Secure Cloud, {args.dc}")
     print(f"  estimate ${est['total_usd']:.2f} (GPU {est['gpu_usd']:.2f} + client {est['cpu_usd']:.2f}); --max-usd "
           f"{args.max_usd:.2f}; sessions so far ${spent_cap:.2f} of --budget-usd {args.budget_usd:.2f}")
     if est["total_usd"] > args.max_usd:
@@ -417,6 +459,8 @@ def cmd_launch(args: argparse.Namespace, api: RunPodAPI | None) -> int:
     if spent_cap + est["total_usd"] > args.budget_usd:
         raise SystemExit(f"refused: ${spent_cap:.2f} already committed + ${est['total_usd']:.2f} exceeds "
                          f"--budget-usd {args.budget_usd:.2f}")
+    if api is not None and hasattr(api, "gpu_stock") and not args.skip_stock_check:
+        stock_check(api, cfg, args)
     if args.session in st["sessions"] and st["sessions"][args.session].get("active") and not args.dry_run:
         raise SystemExit(f"session {args.session} is recorded as active: stop it first (jobs.py stop {args.session})")
     if args.session in st["sessions"] and not args.dry_run:  # a rerun: the earlier run keeps counting in the budget
@@ -432,13 +476,25 @@ def cmd_launch(args: argparse.Namespace, api: RunPodAPI | None) -> int:
                  env={**common, "PGW_JOB_ROLE": "gpu",
                       "PGW_JOB_PAIR_TOKEN_SHA256": hashlib.sha256(pair_token.encode()).hexdigest()})
     print(f"  bundle {bundle} ({bundle.stat().st_size / 1e6:.1f} MB, sha256 {sha[:16]}...)")
+    kill_at = launch.runpod_terminate_at(stop_at)  # RunPod terminates it itself then (GraphQL terminateAfter)
     if args.dry_run:
         print(json.dumps({"create_gpu_pod": redacted(g)}, indent=1))
+        specs = [g]
         for cl in session_clients(cfg):
             c = cpu_spec(args.session, cfg, dc=cl.get("dc") or args.dc, stop_at=stop_at, flavor=args.cpu_flavor,
                          client=cl["name"], env={**common, **client_env(cfg, cl), "PGW_JOB_ROLE": "cpu",
                                                  "PGW_JOB_PAIR_TOKEN": pair_token, "PGW_JOB_PEER_POD": "<gpu pod id>"})
             print(json.dumps({"create_cpu_pod": redacted(c)}, indent=1))
+            specs.append(c)
+        if api is not None and getattr(api, "mode", "") == "graphql":
+            print(f"  GraphQL: terminateAfter {time.strftime('%H:%M:%S', time.localtime(kill_at))} (RunPod's own "
+                  "terminate, after the pod's TTL stop and the watchdog)")
+            for sp in specs:
+                try:
+                    errs = api.check_create(sp, terminate_after=kill_at)
+                except RunPodError as exc:
+                    errs = [str(exc)]
+                print(f"  GraphQL schema check of {sp['name']}: " + ("OK" if not errs else "; ".join(errs)[:400]))
         print("dry run: nothing created, nothing spent")
         return 0
     assert api is not None
@@ -447,7 +503,7 @@ def cmd_launch(args: argparse.Namespace, api: RunPodAPI | None) -> int:
                            "job_token": job_token, "bundle": str(bundle), "pods": {}}
     st["sessions"][args.session] = rec
     save_state(st)
-    gp = api.create_pod(g)
+    gp = api.create_pod(g, terminate_after=kill_at)
     gid = str(gp["id"])
     rec["pods"]["gpu"] = {"id": gid, "watchdog_pid": launch.spawn_watchdog(gid, stop_at, terminate=True)}
     save_state(st)
@@ -461,7 +517,7 @@ def cmd_launch(args: argparse.Namespace, api: RunPodAPI | None) -> int:
                      env={**common, **client_env(cfg, cl), "PGW_JOB_ROLE": "cpu", "PGW_JOB_PAIR_TOKEN": pair_token,
                           "PGW_JOB_PEER_POD": gid})
         try:
-            cp = api.create_pod(c)
+            cp = api.create_pod(c, terminate_after=kill_at)
         except RunPodError as exc:
             if multi:  # a remote DC without CPU capacity: measure the others (recorded)
                 print(f"client pod {cl['name']} in {dc} refused ({exc}); continuing without it", file=sys.stderr)
@@ -485,6 +541,32 @@ def cmd_launch(args: argparse.Namespace, api: RunPodAPI | None) -> int:
         save_state(st)
         return 1
     return upload(args.session, st, timeout_min=args.start_timeout_min)
+
+
+def stock_check(api: Any, cfg: dict[str, Any], args: argparse.Namespace) -> None:
+    """Read-only, before anything exists: the GPU (Secure Cloud) and the client pods' CPU instance are on offer in
+    their data centres. A real launch is refused when either is not (a GPU pod would bill while its client is
+    refused); a dry run only reports it. ``--skip-stock-check`` skips this."""
+    problems = []
+    try:
+        g = api.gpu_stock(cfg["gpu"], cfg["gpu_count"], args.dc)
+        print(f"  stock: {cfg['gpu_count']} x {cfg['gpu']} Secure in {args.dc}: {g.get('stockStatus') or 'none'}")
+        if not g.get("stockStatus"):
+            problems.append(f"no Secure {cfg['gpu']} in {args.dc}")
+        for cl in session_clients(cfg):
+            dc = cl.get("dc") or args.dc
+            c = api.cpu_specifics(args.cpu_flavor, cfg["client_vcpus"], dc)
+            print(f"  stock: client {cl['name'] or 'cpu'} {c['instanceId']} in {dc}: "
+                  f"{c.get('stockStatus') or 'none'}")
+            if not c.get("stockStatus") and not cfg.get("clients"):
+                problems.append(f"no {c['instanceId']} in {dc} (try --cpu-flavor cpu3c or --client-vcpus 16)")
+    except RunPodError as exc:
+        print(f"  stock: not available ({exc})", file=sys.stderr)
+        return
+    if problems and not args.dry_run:
+        raise SystemExit("refused before any pod: " + "; ".join(problems) + " (--skip-stock-check to try anyway)")
+    for p in problems:
+        print(f"  WARNING: {p}")
 
 
 def upload(session: str, st: dict[str, Any], *, timeout_min: float) -> int:
@@ -1080,11 +1162,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-usd", type=float, required=True, help="hard cap of this session (estimate at its TTL)")
     p.add_argument("--budget-usd", type=float, default=60.0, help="cap over every recorded session")
     p.add_argument("--ttl-min", type=float, default=None, help="default: the session's minutes + setup + margin")
-    p.add_argument("--gpu", default=None)
+    p.add_argument("--gpu", default=None, help=f"RunPod GPU type id (default the session's, {H100!r}); 48 GB: "
+                   "'NVIDIA L40S', 'NVIDIA A40', 'NVIDIA RTX A6000' (priced live: gpuTypes securePrice)")
     p.add_argument("--gpu-count", type=int, default=None)
     p.add_argument("--price-per-hour", type=float, default=None, help="USD per GPU-hour if the API has no price")
     p.add_argument("--cpu-flavor", default=launch.DEFAULT_CPU_FLAVOR)
     p.add_argument("--no-client", action="store_true")
+    p.add_argument("--client-vcpus", type=int, default=None, help="client pod vCPUs (default: the session's)")
+    p.add_argument("--skip-stock-check", action="store_true",
+                   help="launch although RunPod lists no Secure GPU / CPU stock in the data centre")
     p.add_argument("--clients", default=None,
                    help="multi-DC sessions (wan): name=DC[:tokens],... nearest first (empty DC = the GPU pod's)")
     p.add_argument("--extra", action="append", default=[], help="file shipped as extras/<name> (the draft head)")
@@ -1108,6 +1194,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--terminate", action="store_true")
     p = sub.add_parser("datacenters", help="read-only: RunPod's data-centre catalog (pick wan locations)")
     p.add_argument("--regions", default=None, help="e.g. NORTH_AMERICA,EUROPE")
+    p.add_argument("--cpu-instance", action="append", default=None,
+                   help="GraphQL mode: CPU instances whose stock to list per DC (e.g. cpu5c-16-32; repeatable)")
+    p.add_argument("--secure-gpu", default=None, help="also list this GPU's Secure Cloud stock per DC")
     sub.add_parser("teardown-check", help="exit 1 while any pod runs")
     sub.add_parser("pod", help=argparse.SUPPRESS)
     return ap
@@ -1126,7 +1215,14 @@ def main(argv: list[str] | None = None, *, api_factory: Any = RunPodAPI) -> int:
     if args.cmd == "upload":
         return upload(args.session, load_state(), timeout_min=args.start_timeout_min)
     if args.cmd == "launch" and args.dry_run:
-        return cmd_launch(args, None)
+        dry_api = None
+        if os.environ.get("RUNPOD_API_KEY"):  # live prices, stock and the schema check only: read-only
+            try:
+                dry_api = api_factory()
+                dry_api.read_only = True
+            except RunPodError as exc:
+                print(f"note: no API for the dry run ({exc}); table prices", file=sys.stderr)
+        return cmd_launch(args, dry_api)
     api = api_factory()
     if args.cmd == "check-key":
         return cmd_check_key(args, api)
