@@ -123,6 +123,19 @@ SESSIONS: dict[str, dict[str, Any]] = {
         "steps": [{"kind": "perf", "phases": "env,memory,device_time,maskgen", "models": "qwen2.5-72b",
                    "budget_min": 60}]},
 }
+#: ``l40s``: the production deployment check on a 48 GB card (7B fits; from a client outside the data center an
+#: H100 is no faster, the RTT dominates): the provider with the developer console on, the client library on the GPU
+#: pod itself through its public address (setup, TTFT, tok/s at N = 1 / 4, speculation off; no CPU pod needed),
+#: then the provider keeps serving until the TTL (``hold``) so an outside client can test with the second SDK key
+#: (``external_key``: ``external-sdk.json`` in the results; a test org on a pod terminated at the end).
+#: Stop it early with ``stop --terminate``.
+SESSIONS["l40s"] = {
+    "what": "production check on one L40S: provider + console, the client library at 7B on the GPU pod itself "
+            "(setup, TTFT, tok/s, N = 1 / 4, speculation off), then held for an outside client (second SDK key)",
+    "gpu": "NVIDIA L40S", "gpu_count": 1, "client_vcpus": 0, "volume_gb": 60, "client_disk_gb": 0, "minutes": 60,
+    "steps": [{"kind": "sdk", "model": "qwen2.5-7b-instruct", "spec": "off", "conc": "1,4", "tokens": 128,
+               "mask_store_gb": 6, "stages": "setup,conc", "external_key": True, "hold": True, "local_client": True,
+               "service_env": {"PGW_PLATFORM_ENABLED": "1"}}]}
 #: ``wan`` (docs/sdk/wan.md): one GPU provider, client pods in other data centres at increasing distance, measured one
 #: client at a time (turns handed out by the GPU pod, nearest first, so the low-RTT end is measured even if the TTL
 #: runs short and no client's maskgen or trips disturb another's). ``clients``: name, data centre (``None`` = the GPU
@@ -416,7 +429,8 @@ def cmd_launch(args: argparse.Namespace, api: RunPodAPI | None) -> int:
         if not cfg.get("clients"):
             raise SystemExit("--clients: only for a multi-DC session (wan)")
         cfg["clients"] = parse_clients(args.clients)
-    if any(s["kind"] in ("lane_nic", "sdk", "factory_e2e") for s in cfg["steps"]) and not cfg["client_vcpus"]:
+    if any(s["kind"] in ("lane_nic", "factory_e2e") or (s["kind"] == "sdk" and not s.get("local_client"))
+           for s in cfg["steps"]) and not cfg["client_vcpus"]:
         raise SystemExit("this session needs its client pod (lane_nic / sdk / factory_e2e steps)")
     extras = [Path(e).resolve() for e in args.extra]
     for e in extras:
@@ -1016,13 +1030,34 @@ def gpu_sdk(step: dict[str, Any], res: Path, py: str) -> int:
                                                                 "key_id": rec.get("key_id")}, indent=1))
         peer_put_local(f"sdk-{model}.json", json.dumps({"url": boot["service_url"], "ca_sha256": boot["ca_sha256"],
                                                         "key": key, "fingerprint": fp}).encode())
+        if step.get("external_key"):  # a second key for a client outside the data center (fetched with the results)
+            ext, _, _ = launch.bootstrap_sdk_key(url, admin, org="pgw-bench", key_name=f"external-{model}",
+                                                 models=[model])
+            p = res / "external-sdk.json"
+            p.write_text(json.dumps({"url": boot["service_url"], "ca_sha256": boot["ca_sha256"], "key": ext,
+                                     "fingerprint": fp}))
+            p.chmod(0o600)
         names = client_names()
+        if step.get("local_client"):  # the client on this pod (no CPU pod): through the public address
+            info = {"url": boot["service_url"], "ca_sha256": boot["ca_sha256"], "key": key, "fingerprint": fp}
+            rc = sdk_client_bench(step, res, py, info, local=True)
+            print(f"sdk {model}: local client rc={rc}", flush=True)
+            if step.get("hold"):
+                print(f"sdk {model}: holding the provider for outside clients ({minutes_left():.0f} min left)",
+                      flush=True)
+                while minutes_left() > 2 and prov.poll() is None:
+                    time.sleep(15)
+            return rc
         if names:  # multi-DC: one client at a time, nearest first
             turns = run_turns(f"sdk-{model}", names, budget_s=float(step.get("client_budget_min", 40)) * 60)
             (res / f"sdk-{model}-turns.json").write_text(json.dumps(turns))
             return 0 if turns and all(v == "done" for v in turns.values()) else 1
         ok = peer_wait_local(f"sdk-{model}.done", timeout_s=max(60.0, (minutes_left() - 3) * 60))
         print(f"sdk {model}: client {'done' if ok else 'did not finish before the TTL'}", flush=True)
+        if step.get("hold"):  # keep serving for an outside client until the TTL (or until the pod is stopped)
+            print(f"sdk {model}: holding the provider for outside clients ({minutes_left():.0f} min left)", flush=True)
+            while minutes_left() > 2 and prov.poll() is None:
+                time.sleep(15)
         return 0 if ok else 1
     finally:
         stop.set()
@@ -1045,7 +1080,14 @@ def cpu_sdk(step: dict[str, Any], res: Path, py: str) -> int:
         print(f"sdk {model}: the provider never published its key", flush=True)
         return 1
     info = json.loads(raw)
-    if client_name() and not wait_turn(f"sdk-{model}", timeout_s=max(60.0, (minutes_left() - 5) * 60)):
+    return sdk_client_bench(step, res, py, info)
+
+
+def sdk_client_bench(step: dict[str, Any], res: Path, py: str, info: dict[str, Any], *, local: bool = False) -> int:
+    """The client library against ``info`` (url, ca_sha256, key, fingerprint): from the CPU pod, or with ``local``
+    from the GPU pod itself (``local_client`` steps: same machine, through the pod's public address)."""
+    model = step["model"]
+    if not local and client_name() and not wait_turn(f"sdk-{model}", timeout_s=max(60.0, (minutes_left() - 5) * 60)):
         print(f"sdk {model}: no turn for {client_name()}", flush=True)
         return 1
     env = dict(os.environ, PGW_API_KEY=info["key"])
@@ -1081,6 +1123,8 @@ def cpu_sdk(step: dict[str, Any], res: Path, py: str) -> int:
                "--out", str(res / f"sdk-{model}-{rr['name']}")]
         rc |= _run(cmd, res / f"sdk-{model}-{rr['name']}.log", env={**env, **rr.get("env", {})},
                    timeout=max(60.0, (minutes_left() - 3) * 60))
+    if local:
+        return rc
     if client_name():
         turn_done(f"sdk-{model}", rc)
     else:
