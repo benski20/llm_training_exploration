@@ -62,6 +62,80 @@ def _pgw(*args: str, env: dict[str, str] | None = None) -> subprocess.CompletedP
                           timeout=600, check=False)
 
 
+def test_client_signs_up_with_one_link(prov: Provider, tmp_path_factory: pytest.TempPathFactory) -> None:
+    """The operator sends one link (``pgw service signup-link create``); the client opens it, names the organisation,
+    lands on the Keys page with the access token shown once, and creates an SDK key: at laptop and phone widths."""
+    shots = Path(os.environ.get("PGW_ONBOARDING_SCREENSHOTS") or tmp_path_factory.mktemp("signup-shots"))
+    shots.mkdir(parents=True, exist_ok=True)
+    db = str(prov.root / "secrets" / "accounts.db")
+    def one(width: int, height: int, org_name: str) -> None:
+        r = _pgw("service", "signup-link", "create", "--service-url", prov.url, "--accounts-db", db)
+        assert r.returncode == 0, r.stderr[-2000:]
+        link = r.stdout.strip()
+        assert re.fullmatch(re.escape(prov.url) + r"/platform/signup#pgws-[A-Za-z0-9_-]+", link), link
+        code = link.split("#", 1)[1]
+        errors: list[str] = []
+        urls: list[str] = []
+        with _playwright()() as pw:
+            browser = pw.chromium.launch()
+            ctx = browser.new_context(ignore_https_errors=True, viewport={"width": width, "height": height})
+            page = ctx.new_page()
+            page.on("console", lambda m: errors.append(f"console {m.type}: {m.text}") if m.type == "error" else None)
+            page.on("pageerror", lambda exc: errors.append(f"pageerror: {exc}"))
+            page.on("request", lambda req: urls.append(req.url))
+            page.on("response", lambda resp: errors.append(f"HTTP {resp.status} {resp.url}") if resp.status >= 400
+                    else None)
+
+            def overflow() -> int:
+                return int(page.evaluate(
+                    "document.documentElement.scrollWidth - document.documentElement.clientWidth"))
+
+            page.goto(link)
+            assert page.url == f"{prov.url}/platform/signup", "the code is removed from the address bar"
+            assert "Get started with PGW" in page.content() and overflow() <= 0
+            assert page.input_value("#signup-code") == code
+            page.screenshot(path=str(shots / f"10-signup-{width}.png"), full_page=True)
+            page.fill("#org-name", org_name)
+            with page.expect_navigation():
+                page.click("button[type=submit]")
+            page.wait_for_url(f"{prov.url}/platform/keys?welcome=1")
+            html = page.content()
+            assert org_name in html and "Save this access token now" in html and "Quickstart" in html
+            token = page.inner_text("#access-token").strip()
+            assert re.fullmatch(r"pgwa-[A-Za-z0-9_-]+", token)
+            assert overflow() <= 0, (width, overflow())
+            page.screenshot(path=str(shots / f"11-signup-keys-{width}.png"), full_page=True)
+
+            page.click("text=Create an API key")
+            page.wait_for_url(f"{prov.url}/platform/keys/new")
+            page.fill("#key-name", "backend")
+            with page.expect_navigation():
+                page.click("button[type=submit].btn-primary")
+            key = page.inner_text("#new-key").strip()
+            assert re.fullmatch(r"pgw_live_\S+", key)
+            assert overflow() <= 0, (width, overflow())
+            page.goto(f"{prov.url}/platform/keys")
+            assert token not in page.content() and key not in page.content()  # each shown once
+
+            # the same link again: used up, with a clear message (a fresh browser, no session)
+            ctx2 = browser.new_context(ignore_https_errors=True, viewport={"width": width, "height": height})
+            p2 = ctx2.new_page()
+            p2.goto(link)
+            p2.fill("#org-name", "Replay Co")
+            with p2.expect_navigation():
+                p2.click("button[type=submit]")
+            assert "already been used" in p2.content()
+            browser.close()
+        errors = [x for x in errors if "/platform/signup" not in x]  # the replay's 403 is expected
+        assert not errors, errors
+        assert not [u for u in urls if code in u or token in u or key in u]  # never sent in a URL
+        log = prov.tail(1 << 30)
+        assert code not in log and token not in log and key not in log
+
+    for width, height, org_name in ((1366, 768, "Laptop Co"), (390, 844, "Phone Co")):
+        one(width, height, org_name)
+
+
 def test_client_onboards_through_the_platform(prov: Provider, sdk_pack_dir: Path,
                                               tmp_path_factory: pytest.TempPathFactory) -> None:
     from pgw.modelpack import ModelPack

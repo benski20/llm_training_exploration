@@ -318,7 +318,77 @@ def admin_token_revoke(token_id: str, accounts_db: Path | None) -> None:
     echo_json(_store(accounts_db).revoke_admin_token(token_id, actor=_actor()))
 
 
+# ---- sign-up links ------------------------------------------------------------------------------------
+@click.group("signup-link")
+def signup_link() -> None:
+    """Sign-up links for the developer platform: a client opens the link, names their organisation and is signed in
+    (instead of an operator creating the organisation and sending an access token)."""
+
+
+@signup_link.command("create")
+@click.option("--max-uses", type=int, default=1, show_default=True, help="Organisations the link may create")
+@click.option("--expires-in", default="7d", show_default=True, help="Lifetime, e.g. 12h, 7d (at most 90d)")
+@click.option("--org-quota", type=int, default=None, help="Daily token quota of each organisation it creates")
+@click.option("--models", default="", help="Comma-separated models the organisations' keys may use (default: all)")
+@click.option("--service-url", default=None, help="Provider URL (default PGW_SERVICE_PUBLIC_URL)")
+@click.option("--platform-path", default=None, help="Platform mount path (default PGW_PLATFORM_PATH_PREFIX or "
+              "/platform)")
+@_db_opt
+@click.option("--json", "as_json", is_flag=True, help="Machine-readable output (includes the link)")
+@handle_errors
+def signup_link_create(max_uses: int, expires_in: str, org_quota: int | None, models: str, service_url: str | None,
+                       platform_path: str | None, accounts_db: Path | None, as_json: bool) -> None:
+    """Create a sign-up link (printed once; only a hash of its code is stored). Each use creates one organisation
+    and its access token, as ``admin-token create --name console --org ORG --create-org`` does."""
+    from pgw.enroll.code import validate_service_url
+
+    url = service_url or os.environ.get("PGW_SERVICE_PUBLIC_URL")
+    if not url:
+        raise ConfigError("no provider URL: pass --service-url or set PGW_SERVICE_PUBLIC_URL")
+    url = validate_service_url(url).rstrip("/")
+    path = "/" + (platform_path or os.environ.get("PGW_PLATFORM_PATH_PREFIX") or "/platform").strip("/")
+    code, rec = _store(accounts_db).create_signup_link(
+        max_uses=max_uses, expires_in_s=parse_duration(expires_in), org_quota=org_quota,
+        models=[m for m in models.split(",") if m.strip()], actor=_actor())
+    link = f"{url}{path}/signup#{code}"  # the code is in the fragment: browsers never send it to a server
+    if as_json:
+        echo_json({**rec, "url": link})
+        return
+    click.echo(link)
+    click.echo(f"\n{rec['link_id']}: {max_uses} use{'s' if max_uses != 1 else ''}, expires {_ts(rec['expires_at'])} "
+               "UTC" + (f", org quota {org_quota} tokens/day" if org_quota else "")
+               + (f", models {', '.join(rec['models'])}" if rec["models"] else "") + ".", err=True)
+    click.echo("The link is shown once. Send it to the client over a trusted channel; withdraw it with "
+               f"'pgw service signup-link revoke {rec['link_id']}'.", err=True)
+
+
+@signup_link.command("list")
+@_db_opt
+@click.option("--json", "as_json", is_flag=True, help="Machine-readable output")
+@handle_errors
+def signup_link_list(accounts_db: Path | None, as_json: bool) -> None:
+    """List sign-up links (state and use counts; never the code or its hash)."""
+    recs = _store(accounts_db).list_signup_links()
+    if as_json:
+        echo_json(recs)
+        return
+    if not recs:
+        click.echo("(no sign-up links)")
+    for r in recs:
+        click.echo(f"{r['link_id']}  {r['state']:<8} uses={r['uses']}/{r['max_uses']}  expires={_ts(r['expires_at'])}"
+                   f"  quota={r['org_quota'] or '-'}  models={','.join(r['models']) or '*'}")
+
+
+@signup_link.command("revoke")
+@click.argument("link_id")
+@_db_opt
+@handle_errors
+def signup_link_revoke(link_id: str, accounts_db: Path | None) -> None:
+    """Withdraw a sign-up link (organisations it already created are not affected)."""
+    echo_json(_store(accounts_db).revoke_signup_link(link_id, actor=_actor()))
+
+
 def register(service: click.Group) -> None:
     """Add the accounts commands to ``pgw service``."""
-    for cmd in (orgs, keys, usage, audit, admin_token):
+    for cmd in (orgs, keys, usage, audit, admin_token, signup_link):
         service.add_command(cmd)

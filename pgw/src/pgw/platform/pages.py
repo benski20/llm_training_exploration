@@ -221,11 +221,11 @@ def overview(ctx: Ctx, *, rng: str, usage: Sequence[UsageRow], prev: Sequence[Us
 # API keys
 # =====================================================================================================
 def keys_page(ctx: Ctx, *, keys: Sequence[SdkKey], created: CreatedKey | None = None,
-              flash: str | None = None) -> str:
+              flash: str | None = None, welcome: str = "") -> str:
     action = (f'<a class="btn btn-primary" href="{e(ctx.url("/keys/new"))}">{icon("plus", 14)}Create key</a>'
               if ctx.admin else "")
     head = page_head("API keys", "Keys authenticate the PGW client library. The full key is shown once, when it is "
-                     "created; PGW stores only a hash.", action)
+                     "created; PGW stores only a hash.", action) + welcome
     reveal = ""
     if created is not None:
         snippet = f'export PGW_API_KEY="{created.secret}"'
@@ -726,6 +726,63 @@ def login_page(*, prefix: str, token_enabled: bool, sso_label: str | None, error
         f'<div class="login-foot">{icon("lock", 14)}<span>This console shows metadata only. Prompts and completions '
         'are masked in your process and never stored by PGW.</span></div>'
         '</div></main>'
+    )
+
+
+def signup_page(*, prefix: str, error: str | None = None, code: str = "", org_name: str = "",
+                unavailable: str | None = None) -> str:
+    """Sign-up with a link ``<prefix>/signup#<code>``. The code is in the URL fragment, which browsers never send:
+    ``platform.js`` moves it into the form's hidden field and removes it from the address bar."""
+    from pgw.platform.ui import LOGO
+
+    err = callout(e(error), tone="bad") if error else ""
+    if unavailable:
+        body = callout(e(unavailable), tone="warn", title="Sign-up unavailable")
+    else:
+        body = (
+            f'<form class="login-form" method="post" action="{e(prefix)}/signup" id="signup-form">'
+            f'<input type="hidden" name="code" id="signup-code" value="{e(code)}">'
+            '<div class="field"><label class="field-label" for="org-name">Organisation name</label>'
+            f'<input class="input input-lg" id="org-name" name="org_name" required maxlength="64" autocomplete="organization" '
+            f'value="{e(org_name)}" autofocus aria-describedby="org-hint">'
+            '<p class="field-hint" id="org-hint">Your company or team, as your colleagues will recognise it.</p></div>'
+            '<button class="btn btn-primary login-submit" type="submit">Create organisation</button></form>'
+            '<p class="field-hint" id="signup-missing" hidden>This page needs the complete sign-up link you were sent '
+            '(the part after <code>#</code> is missing). Open the link again, or ask your PGW contact for a new one.</p>'
+            '<noscript><p class="field-hint">Sign-up needs JavaScript to read the code from your link. If you have an '
+            f'access token, <a href="{e(prefix)}/login">sign in</a> instead.</p></noscript>'
+        )
+    return (
+        '<main class="login" id="main">'
+        '<div class="login-card">'
+        f'<div class="login-brand">{LOGO}</div>'
+        '<h1 class="login-title">Get started with PGW</h1>'
+        '<p class="login-sub">Create your organisation. You can then create the API keys your code uses.</p>'
+        f'<div class="login-callout">{err}</div>{body}'
+        f'<div class="login-foot">{icon("lock", 14)}<span>Already have an access token? '
+        f'<a href="{e(prefix)}/login">Sign in</a>.</span></div>'
+        '</div></main>'
+    )
+
+
+def welcome_card(ctx: Ctx, *, token: str, org_name: str) -> str:
+    """The organisation access token a sign-up link created, shown once, and the first steps."""
+    steps = (
+        '<ol class="welcome-steps">'
+        f'<li><strong>Save the access token</strong> above in your password manager. You sign in with it at '
+        f'<code>{e(ctx.url("/login"))}</code>.</li>'
+        f'<li><a href="{e(ctx.url("/keys/new"))}">Create an API key</a> for your code (<code>pgw_…</code>).</li>'
+        f'<li>Follow the <a href="{e(ctx.url("/quickstart"))}">quickstart</a>: install the client, set the key and '
+        'make your first private call.</li></ol>'
+    )
+    return (
+        '<section class="card reveal" aria-labelledby="welcome-title">'
+        f'<div class="reveal-head">{icon("check", 16, "text-ok")}<div><h2 class="card-title" id="welcome-title">'
+        f'Welcome, {e(org_name)}</h2><p class="card-desc"><strong>Save this access token now.</strong> It is how you '
+        'sign in to this platform, and for your security it will not be shown again.</p></div></div>'
+        '<div class="secret"><code class="secret-value mono" id="access-token">'
+        f'{e(token)}</code>{copy_button("access-token", "Copy token", text=True)}</div>'
+        + steps + '</section>'
     )
 
 

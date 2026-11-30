@@ -34,6 +34,7 @@ from pgw.platform.client import (
     RequestPage,
     RequestRecord,
     SdkKey,
+    SignedUp,
     UsageRow,
 )
 from pgw.service.accounts import Accounts, directory_key_bytes, served_models
@@ -90,6 +91,16 @@ class ServiceAccountsClient:
 
         return self._call(go)  # type: ignore[no-any-return]
 
+    def signup(self, code: str, org_name: str, *, client: str) -> SignedUp:
+        """Redeem a sign-up code (:meth:`pgw.service.accounts.AccountsStore.redeem_signup_link`): a new organisation
+        and its access token, exactly what ``pgw service admin-token create --org ORG --create-org`` makes."""
+
+        def go() -> SignedUp:
+            d = self.store.redeem_signup_link(code, org_name, client=client[:64])
+            return SignedUp(Principal(org_id=d["org_id"], role="admin", name="console"), d["org_name"], d["token"])
+
+        return self._call(go)  # type: ignore[no-any-return]
+
     def principal_for_sso(self, *, sub: str, email: str | None, role: str) -> Principal | None:
         if not self.sso_org:
             return None
@@ -142,7 +153,8 @@ class ServiceAccountsClient:
         return RequestPage([RequestRecord.parse(r) for r in recs], nxt)
 
     def models(self, org_id: str) -> list[ModelInfo]:
-        return [ModelInfo.parse(m) for m in served_models(self.accounts)]
+        scope = self._call(lambda: self.store.get_org(org_id)).get("models") if org_id else None
+        return [ModelInfo.parse(m) for m in served_models(self.accounts) if not scope or m.get("id") in scope]
 
     def audit(self, org_id: str, *, limit: int = 50) -> list[AuditEvent]:
         return [AuditEvent.parse(ev) for ev in self._call(lambda: self.store.audit_events(org_id, limit=limit))]

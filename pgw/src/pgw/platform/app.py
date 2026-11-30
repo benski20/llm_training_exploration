@@ -1,6 +1,7 @@
 """The developer platform web app (FastAPI, server-rendered, mounted by the provider service).
 
-Pages (under the mount prefix, ``/platform`` by default): ``/login``, ``/`` (overview), ``/quickstart``,
+Pages (under the mount prefix, ``/platform`` by default): ``/login``, ``/signup`` (sign-up links), ``/`` (overview),
+``/quickstart``,
 ``/keys`` (+ ``/keys/new``, ``/keys/{id}/revoke``), ``/models``, ``/usage`` (+ ``/usage.csv``),
 ``/requests``, ``/settings``; static files under ``/assets/``.
 
@@ -9,6 +10,12 @@ Security model
       (OIDC, the console's relying party). Sessions are the console's in-memory store: random 256-bit
       cookie ``pgw_platform`` (HttpOnly, SameSite=Strict, Secure except plain-HTTP loopback), a CSRF token
       per session that every form echoes, idle and absolute expiry.
+    * Sign-up links (``/signup#<code>``, made with ``pgw service signup-link create``): the code is in the URL
+      fragment (never sent by the browser on navigation, never in a query string or a log); the page's script posts
+      it with the organisation name. One use creates one organisation and its access token (exactly what
+      ``pgw service admin-token create --org ORG --create-org`` makes), signs the visitor in and shows the token
+      once. Same-origin posts only; refused codes count against a per-address limit, and every sign-up attempt
+      against a second, wider one.
     * Every accounts call is scoped to the session's organisation; no organisation id is taken from a request.
     * Viewers are read-only (no key creation or revocation, enforced server side).
     * Strict CSP (no inline script or style, no external origin), ``no-store`` on every page.
@@ -36,7 +43,7 @@ from pgw.console.sessions import ConsoleSession, ConsoleSessions, LoginRateLimit
 from pgw.core.errors import ConfigError, PGWError, RateLimitedError
 from pgw.core.settings import PGWSettings
 from pgw.platform import pages
-from pgw.platform.client import AccountsClient, AccountsError, Principal
+from pgw.platform.client import AccountsClient, AccountsError, Principal, SignedUp
 from pgw.platform.ui import document, shell
 
 __all__ = ["COOKIE_NAME", "SECURITY_HEADERS", "PlatformSettings", "create_platform_app", "mount_platform"]
@@ -68,6 +75,7 @@ _ASSETS: dict[str, tuple[Path, str]] = {
 _MAX_FORM = 64 * 1024
 _KEY_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _PAGE_SIZE = 50
+_WELCOME_TTL_S = 600.0
 
 
 class PlatformSettings(PGWSettings):
@@ -190,6 +198,10 @@ def create_platform_app(accounts: AccountsClient | None, settings: PlatformSetti
     sessions = ConsoleSessions(None, idle_s=s.session_idle_s, max_age_s=s.session_max_age_s, clock=clock)
     limiter = LoginRateLimiter()
     sso_start_limiter = LoginRateLimiter(attempts=30)
+    signup_limiter = LoginRateLimiter()  # refused sign-up codes: 10 a minute per address
+    signup_cap = LoginRateLimiter(attempts=20, window_s=600.0)  # every sign-up attempt: 20 in 10 minutes per address
+    #: one-time display of the access token a sign-up created, by session (public id): popped by the Keys page
+    welcome: dict[str, tuple[float, SignedUp]] = {}
     app = FastAPI(title="PGW platform", docs_url=None, redoc_url=None, openapi_url=None)
     app.add_middleware(_Headers)
     app.state.platform_sessions = sessions
@@ -326,14 +338,77 @@ def create_platform_app(accounts: AccountsClient | None, settings: PlatformSetti
             return RedirectResponse(f"{prefix(request)}/", status_code=303)
         return login_view(request)
 
-    def start_session(request: Request, resp: Response, p: Principal, *, auth: str) -> None:
+    def start_session(request: Request, resp: Response, p: Principal, *, auth: str) -> ConsoleSession:
         old = request.cookies.get(COOKIE_NAME)
         if old:
             sessions.delete(old)
-        sid, _sess = sessions.create(p.role, auth=auth,  # type: ignore[arg-type]
-                                     user={"org": p.org_id, "name": p.name, "email": p.email, "sub": None})
+        sid, sess = sessions.create(p.role, auth=auth,  # type: ignore[arg-type]
+                                    user={"org": p.org_id, "name": p.name, "email": p.email, "sub": None})
         resp.set_cookie(COOKIE_NAME, sid, max_age=int(s.session_max_age_s), path=prefix(request) or "/",
                         httponly=True, samesite="strict", secure=secure(request))
+        return sess
+
+    # ---- sign-up links -----------------------------------------------------------------------------------
+    def signup_view(request: Request, *, error: str | None = None, code: str = "", org_name: str = "",
+                    status: int = 200) -> HTMLResponse:
+        msg = None
+        if accounts is None or getattr(accounts, "signup", None) is None:
+            msg = "Sign-up links are not available on this provider. Ask your PGW contact for an access token."
+        body = pages.signup_page(prefix=prefix(request), error=error, code=code, org_name=org_name, unavailable=msg)
+        return html(request, body, title="Get started", status=status)
+
+    @app.get("/signup", include_in_schema=False)
+    async def signup_get(request: Request) -> Any:
+        if request.query_params:  # a code belongs in the fragment only; never echo a query string
+            return RedirectResponse(f"{prefix(request)}/signup", status_code=303)
+        return signup_view(request)
+
+    @app.post("/signup", include_in_schema=False)
+    async def signup_post(request: Request) -> Any:
+        fn = getattr(accounts, "signup", None) if accounts is not None else None
+        if fn is None:
+            return signup_view(request, status=404)
+        if not same_origin(request):
+            return signup_view(request, error="Cross-origin sign-up refused.", status=403)
+        who = client(request)
+        try:
+            signup_cap.check(who)
+            with signup_limiter.attempt(who) as att:
+                try:
+                    f = await form(request)
+                except AccountsError as exc:
+                    att.fail()
+                    return signup_view(request, error=exc.message, status=400)
+                code = (f.get("code") or [""])[0].strip()
+                raw_name = (f.get("org_name") or [""])[0]
+                if not code or len(code) > 256:
+                    att.fail()
+                    return signup_view(request, error="This sign-up link is not valid. Check that you opened the "
+                                       "whole link you were sent.", status=400)
+                name = _clean_name(raw_name)
+                if name is None:  # not the code's fault: keep it in the form (body only, never a URL)
+                    return signup_view(request, error="Enter an organisation name of 1 to 64 printable characters.",
+                                       code=code, org_name=raw_name[:64], status=400)
+                try:
+                    done: SignedUp = await call(fn, code, name, client=who)
+                except AccountsError as exc:
+                    if exc.kind in ("denied", "invalid"):
+                        att.fail()
+                        return signup_view(request, error=exc.message, status=403 if exc.kind == "denied" else 400)
+                    raise
+        except RateLimitedError:
+            return signup_view(request, error="Too many sign-up attempts. Wait a few minutes and try again.",
+                               status=429)
+        except AccountsError:
+            return signup_view(request, error="The accounts service is unavailable. Try again in a moment.",
+                               status=503)
+        resp = RedirectResponse(f"{prefix(request)}/keys?welcome=1", status_code=303)
+        sess = start_session(request, resp, done.principal, auth="token")
+        now = clock()
+        for k in [k for k, (t, _) in welcome.items() if t <= now]:
+            welcome.pop(k, None)
+        welcome[sess.public_id] = (now + _WELCOME_TTL_S, done)
+        return resp
 
     @app.post("/login", include_in_schema=False)
     async def login_post(request: Request) -> Any:
@@ -467,7 +542,12 @@ def create_platform_app(accounts: AccountsClient | None, settings: PlatformSetti
     async def keys(request: Request, ctx: pages.Ctx, sess: ConsoleSession) -> Any:
         assert accounts is not None
         flash = "Key revoked." if request.query_params.get("revoked") else None
-        return pages.keys_page(ctx, keys=await call(accounts.list_keys, ctx.principal.org_id), flash=flash)
+        intro = ""
+        w = welcome.pop(sess.public_id, None)  # shown once, on the first Keys page after sign-up
+        if w is not None and w[0] > clock() and w[1].principal.org_id == ctx.principal.org_id:
+            intro = pages.welcome_card(ctx, token=w[1].token, org_name=ctx.org.name or w[1].org_name)
+        return pages.keys_page(ctx, keys=await call(accounts.list_keys, ctx.principal.org_id), flash=flash,
+                               welcome=intro)
 
     @page("keys", "Create API key")
     async def key_new(request: Request, ctx: pages.Ctx, sess: ConsoleSession) -> Any:

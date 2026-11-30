@@ -24,6 +24,7 @@ Tenants that do not start with ``sdk.`` (gateways enrolled with codes, hand-made
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import datetime as dt
 import hashlib
 import hmac
@@ -35,10 +36,11 @@ import secrets
 import sqlite3
 import threading
 import time
+import unicodedata
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 from pgw.core.errors import AuthError, ConfigError, ErrorCode, PGWError, RateLimitedError
 from pgw.enroll.sdk_key import SDKKey, SDKKeyError, format_key_id, parse_key_id, secret_digest
@@ -52,6 +54,7 @@ __all__ = [
     "AccountsStore",
     "KeyRecord",
     "KeyRejectedError",
+    "SignupLinkError",
     "add_admin_routes",
     "add_report_route",
     "add_sdk_routes",
@@ -69,6 +72,11 @@ SDK_REPORT_PATH = "/pgw/v1/sdk/report"
 ADMIN_PREFIX = "/pgw/v1/admin"
 SDK_TENANT_PREFIX = "sdk."
 ADMIN_TOKEN_PREFIX = "pgwa-"  # noqa: S105 - a prefix, not a secret
+SIGNUP_CODE_PREFIX = "pgws-"
+#: name of the organisation access token a sign-up link creates (the operator's onboarding command uses the same)
+SIGNUP_TOKEN_NAME = "console"  # noqa: S105 - a name, not a secret
+SIGNUP_MAX_TTL_S = 90 * 86400.0
+SIGNUP_MAX_USES = 1000
 ATTEST_DOMAIN = b"pgw-admin-attest-v1"
 _ORG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
 _NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -110,6 +118,10 @@ CREATE INDEX IF NOT EXISTS audit_org ON audit(org_id, id);
 CREATE TABLE IF NOT EXISTS admin_tokens (
     token_id TEXT PRIMARY KEY, org_id TEXT, name TEXT NOT NULL, digest BLOB NOT NULL UNIQUE, created_at REAL NOT NULL,
     revoked_at REAL);
+CREATE TABLE IF NOT EXISTS signup_links (
+    link_id TEXT PRIMARY KEY, digest BLOB NOT NULL UNIQUE, created_at REAL NOT NULL, expires_at REAL NOT NULL,
+    max_uses INTEGER NOT NULL, uses INTEGER NOT NULL DEFAULT 0, revoked_at REAL, org_quota INTEGER, models TEXT,
+    created_by TEXT, last_used_at REAL);
 """
 _SCHEMA_VERSION = "1"
 _USAGE_FIELDS = ("trips", "rows", "tokens", "maskgen_cols", "maskgen_requests", "bytes_in", "bytes_out",
@@ -271,6 +283,8 @@ class AccountsStore:
                 for f in _REPORT_FIELDS:  # schema 1 databases: the client-reported request counters
                     if f not in have:
                         c.execute(f"ALTER TABLE usage ADD COLUMN {f} INTEGER NOT NULL DEFAULT 0")
+                if "models" not in {r[1] for r in c.execute("PRAGMA table_info(orgs)")}:
+                    c.execute("ALTER TABLE orgs ADD COLUMN models TEXT")  # model scope of the organisation (JSON)
                 c.execute("INSERT OR IGNORE INTO meta (k, v) VALUES ('schema', ?)", (_SCHEMA_VERSION,))
             except sqlite3.Error as exc:
                 raise ConfigError(f"cannot open the accounts database {self.path}: {exc}") from exc
@@ -351,11 +365,11 @@ class AccountsStore:
             (self.clock(), org_id)).fetchone()
         if r is None:
             raise _not_found(f"no organisation {org_id!r}")
-        return dict(r)
+        return _org_view(r)
 
     def list_orgs(self) -> list[dict[str, Any]]:
         now = self.clock()
-        return [dict(r) for r in self._conn().execute(
+        return [_org_view(r) for r in self._conn().execute(
             "SELECT o.*, (SELECT COUNT(*) FROM sdk_keys k WHERE k.org_id = o.org_id AND k.revoked_at IS NULL "
             "AND (k.expires_at IS NULL OR k.expires_at > ?)) AS keys_active FROM orgs o ORDER BY o.org_id", (now,))]
 
@@ -401,9 +415,16 @@ class AccountsStore:
                         rows_per_s=None if rows_per_s is None else float(rows_per_s), burst_rows=burst_rows,
                         max_installations=max_installations)
         with self._tx() as c:
-            org = c.execute("SELECT disabled_at FROM orgs WHERE org_id = ?", (org_id,)).fetchone()
+            org = c.execute("SELECT disabled_at, models FROM orgs WHERE org_id = ?", (org_id,)).fetchone()
             if org is None:
                 raise _not_found(f"no organisation {org_id!r}")
+            org_models = json.loads(org["models"]) if org["models"] else None
+            if org_models:  # an organisation limited to some models (a sign-up link's --models): keys stay inside
+                if not models:
+                    models = sorted(org_models)
+                    rec = dataclasses.replace(rec, models=models)
+                elif not set(models) <= set(org_models):
+                    raise ConfigError("this organisation may only use the models " + ", ".join(sorted(org_models)))
             c.execute("INSERT INTO sdk_keys (key_id, org_id, name, env, digest, models, created_at, expires_at, "
                       "daily_token_quota, rows_per_s, burst_rows, max_installations) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
                       (rec.key_hex, org_id, name, env, key.digest, json.dumps(models), now, rec.expires_at,
@@ -665,6 +686,154 @@ class AccountsStore:
         if r is None or not hmac.compare_digest(bytes(r["digest"]), _admin_digest(token)):
             return None
         return {"token_id": r["token_id"], "org_id": r["org_id"], "name": r["name"]}
+
+
+    # ---- sign-up links ------------------------------------------------------------------------------
+    def create_signup_link(self, *, max_uses: int = 1, expires_in_s: float = 7 * 86400.0,
+                           org_quota: int | None = None, models: list[str] | None = None,
+                           actor: str | None = None) -> tuple[str, dict[str, Any]]:
+        """New sign-up code (``pgws-...``); returns ``(code, record)``. Only the code's SHA-256 is stored.
+
+        Each use creates one new organisation (``org_quota``: its daily token quota; ``models``: the only models its
+        keys may use) and one access token scoped to it, like ``pgw service admin-token create --org ORG
+        --create-org``: nothing more.
+        """
+        if not isinstance(max_uses, int) or isinstance(max_uses, bool) or not 1 <= max_uses <= SIGNUP_MAX_USES:
+            raise ConfigError(f"max_uses must be 1..{SIGNUP_MAX_USES}")
+        if not 0 < float(expires_in_s) <= SIGNUP_MAX_TTL_S:
+            raise ConfigError("expires_in_s must be positive and at most 90 days")
+        _check_quota(org_quota, "org_quota")
+        scope = sorted({m.strip() for m in (models or []) if m and m.strip()})
+        for m in scope:
+            if not _MODEL_RE.fullmatch(m):
+                raise ConfigError(f"invalid model name {m!r}")
+        code = SIGNUP_CODE_PREFIX + secrets.token_urlsafe(32)
+        lid = "sl_" + secrets.token_hex(6)
+        now = self.clock()
+        with self._tx() as c:
+            c.execute("INSERT INTO signup_links (link_id, digest, created_at, expires_at, max_uses, org_quota, models, "
+                      "created_by) VALUES (?,?,?,?,?,?,?,?)",
+                      (lid, _admin_digest(code), now, now + float(expires_in_s), max_uses, org_quota,
+                       json.dumps(scope) if scope else None, actor))
+            self.audit("signup_link.created", actor=actor, conn=c,
+                       detail={"link_id": lid, "max_uses": max_uses, "expires_at": now + float(expires_in_s),
+                               "org_quota": org_quota, "models": scope})
+        return code, self.get_signup_link(lid)
+
+    def _link_view(self, r: sqlite3.Row) -> dict[str, Any]:
+        d = {k: r[k] for k in ("link_id", "created_at", "expires_at", "max_uses", "uses", "revoked_at", "org_quota",
+                               "created_by", "last_used_at")}
+        d["models"] = json.loads(r["models"]) if r["models"] else []
+        d["state"] = ("revoked" if r["revoked_at"] is not None else "used" if r["uses"] >= r["max_uses"]
+                      else "expired" if r["expires_at"] <= self.clock() else "active")
+        return d
+
+    def get_signup_link(self, link_id: str) -> dict[str, Any]:
+        r = self._conn().execute("SELECT * FROM signup_links WHERE link_id = ?", (link_id,)).fetchone()
+        if r is None:
+            raise _not_found(f"no sign-up link {link_id!r}")
+        return self._link_view(r)
+
+    def list_signup_links(self) -> list[dict[str, Any]]:
+        """Sign-up links (never the code or its hash), oldest first."""
+        return [self._link_view(r) for r in self._conn().execute("SELECT * FROM signup_links ORDER BY created_at")]
+
+    def revoke_signup_link(self, link_id: str, *, actor: str | None = None) -> dict[str, Any]:
+        with self._tx() as c:
+            if c.execute("SELECT 1 FROM signup_links WHERE link_id = ?", (link_id,)).fetchone() is None:
+                raise _not_found(f"no sign-up link {link_id!r}")
+            c.execute("UPDATE signup_links SET revoked_at = COALESCE(revoked_at, ?) WHERE link_id = ?",
+                      (self.clock(), link_id))
+            self.audit("signup_link.revoked", actor=actor, conn=c, detail={"link_id": link_id})
+        return self.get_signup_link(link_id)
+
+    def redeem_signup_link(self, code: str, org_name: str, *, client: str | None = None) -> dict[str, Any]:
+        """Use a sign-up code once: create an organisation named ``org_name`` and its access token.
+
+        One transaction: the use count, the organisation and the token commit together, so a code is never used
+        more than ``max_uses`` times, also by concurrent requests.
+
+        Returns:
+            ``{"org_id", "org_name", "token", "token_id", "link_id"}``; ``token`` (``pgwa-...``) is shown once.
+
+        Raises:
+            SignupLinkError: unknown, revoked, expired or used-up code (``reason``); ConfigError: invalid name.
+        """
+        name = " ".join(str(org_name or "").split())
+        if not 1 <= len(name) <= 64 or not name.isprintable():
+            raise ConfigError("organisation name must be 1 to 64 printable characters")
+        if not isinstance(code, str) or not code.startswith(SIGNUP_CODE_PREFIX) or len(code) > 256:
+            raise SignupLinkError("invalid")
+        digest = _admin_digest(code)
+        token = ADMIN_TOKEN_PREFIX + secrets.token_urlsafe(32)
+        tid = "at_" + secrets.token_hex(6)
+        now = self.clock()
+        refused: tuple[str, str] | None = None
+        with self._tx() as c:
+            r = c.execute("SELECT * FROM signup_links WHERE digest = ?", (digest,)).fetchone()
+            if r is None or not hmac.compare_digest(bytes(r["digest"]), digest):
+                refused = ("invalid", "")
+            elif r["revoked_at"] is not None:
+                refused = ("revoked", r["link_id"])
+            elif r["uses"] >= r["max_uses"]:
+                refused = ("used", r["link_id"])
+            elif r["expires_at"] <= now:
+                refused = ("expired", r["link_id"])
+            else:
+                lid = r["link_id"]
+                c.execute("UPDATE signup_links SET uses = uses + 1, last_used_at = ? WHERE link_id = ? AND "
+                          "uses < max_uses", (now, lid))
+                org_id = _new_org_id(name, c)
+                c.execute("INSERT INTO orgs (org_id, name, created_at, daily_token_quota, models) VALUES (?,?,?,?,?)",
+                          (org_id, name, now, r["org_quota"], r["models"]))
+                c.execute("INSERT INTO admin_tokens (token_id, org_id, name, digest, created_at) VALUES (?,?,?,?,?)",
+                          (tid, org_id, SIGNUP_TOKEN_NAME, _admin_digest(token), now))
+                actor = f"signup:{lid}"
+                self.audit("org.created", org_id=org_id, actor=actor, client=client, conn=c,
+                           detail={"daily_token_quota": r["org_quota"], "link_id": lid})
+                self.audit("admin_token.created", org_id=org_id, actor=actor, client=client, conn=c,
+                           detail={"token_id": tid, "name": SIGNUP_TOKEN_NAME})
+                self.audit("signup_link.used", org_id=org_id, actor=actor, client=client, conn=c,
+                           detail={"link_id": lid, "use": r["uses"] + 1, "max_uses": r["max_uses"]})
+        if refused is not None:
+            self.audit("signup_link.refused", client=client,
+                       detail={"reason": refused[0], **({"link_id": refused[1]} if refused[1] else {})})
+            raise SignupLinkError(refused[0])
+        return {"org_id": org_id, "org_name": name, "token": token, "token_id": tid, "link_id": lid}
+
+
+class SignupLinkError(AuthError):
+    """A sign-up code was refused. :attr:`reason` is ``invalid``, ``revoked``, ``expired`` or ``used``; the message
+    is safe to show to the visitor (only someone holding the code learns its state)."""
+
+    MESSAGES: ClassVar[dict[str, str]] = {
+        "invalid": "This sign-up link is not valid. Check that you opened the whole link you were sent.",
+        "revoked": "This sign-up link has been withdrawn. Ask your PGW contact for a new one.",
+        "expired": "This sign-up link has expired. Ask your PGW contact for a new one.",
+        "used": "This sign-up link has already been used. Sign in with the access token you saved, or ask your "
+                "PGW contact for a new link.",
+    }
+
+    def __init__(self, reason: str):
+        super().__init__(self.MESSAGES.get(reason, self.MESSAGES["invalid"]))
+        self.reason = reason
+
+
+def _org_view(r: sqlite3.Row) -> dict[str, Any]:
+    d = dict(r)
+    d["models"] = json.loads(d["models"]) if d.get("models") else None  # None: every served model
+    return d
+
+
+def _new_org_id(name: str, c: sqlite3.Connection) -> str:
+    """An unused organisation id derived from a display name (``acme-ltd-3f9a1c``)."""
+    slug = re.sub(r"[^a-z0-9]+", "-", unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode().lower())
+    slug = slug.strip("-")[:32].strip("-") or "org"
+    for _ in range(20):
+        oid = f"{slug}-{secrets.token_hex(3)}"
+        if not c.execute("SELECT 1 FROM orgs WHERE org_id = ?", (oid,)).fetchone():
+            return oid
+    raise PGWError("cannot allocate an organisation id")  # pragma: no cover - 2^24 ids per name
 
 
 def _check_quota(v: Any, what: str) -> None:
@@ -1539,8 +1708,21 @@ def add_admin_routes(app: Any, accounts: Accounts) -> None:
         ca = accounts.ca_sha256 or bytes(32)
         return {"ca_sha256": ca.hex(), "macs": [attest_mac(h, bytes.fromhex(nonce), ca).hex() for h in boot]}
 
+    async def signup(request: Any) -> Any:
+        # the developer platform in a separate process redeems a visitor's sign-up code with its global token
+        who = await run(lambda: admin(request))
+        if who.get("org_id") is not None:
+            raise PGWError("only a global admin token can redeem sign-up links", code=ErrorCode.PERMISSION_DENIED)
+        b = await _read_json(request)
+        if not isinstance(b, dict) or not isinstance(b.get("code"), str) or not isinstance(b.get("org_name"), str):
+            raise PGWError("body must be {\"code\": str, \"org_name\": str}", code=ErrorCode.PROTOCOL)
+        client = b.get("client") if isinstance(b.get("client"), str) else None
+        return await run(lambda: store.redeem_signup_link(b["code"], b["org_name"],
+                                                          client=(client or client_ip(request))[:64]))
+
     p = ADMIN_PREFIX
     app.add_route(f"{p}/attest", _guard(attest), methods=["POST"], include_in_schema=False)
+    app.add_route(f"{p}/signup", _guard(signup), methods=["POST"], include_in_schema=False)
     app.add_route(f"{p}/orgs", _guard(orgs), methods=["GET", "POST"], include_in_schema=False)
     app.add_route(p + "/orgs/{org}", _guard(org), methods=["GET"], include_in_schema=False)
     app.add_route(p + "/orgs/{org}/keys", _guard(keys), methods=["GET", "POST"], include_in_schema=False)

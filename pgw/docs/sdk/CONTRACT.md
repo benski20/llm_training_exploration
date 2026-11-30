@@ -211,10 +211,11 @@ created with `--org` sees and changes only that organisation (403 otherwise); a 
 | `GET /pgw/v1/admin/orgs/{org}/audit` | `?limit=100&before=<id>` | `{"events": [event]}` |
 | `GET /pgw/v1/admin/orgs/{org}/requests` | `?limit=50&before=<id>&key_id=&model=&status=` | `{"requests": [request], "next_before": id or null}` (newest first) |
 | `GET /pgw/v1/admin/orgs/{org}/models` | | `{"models": [{"id", "name", "status", "context_length", "description"}]}` (what the service serves) |
+| `POST /pgw/v1/admin/signup` (global) | `{"code", "org_name", "client"?}` | `{"org_id", "org_name", "token", "token_id", "link_id"}`: redeems a sign-up link once (`pgw service signup-link create`; [console-api.md](../api/console-api.md)); refused code `401` |
 | `POST /pgw/v1/admin/attest` (no auth) | `{"nonce": "<64 hex>"}` | `{"ca_sha256": hex, "macs": [hex]}` |
 
 ```text
-org   = {"org_id", "name", "created_at", "disabled_at", "daily_token_quota", "keys_active"}
+org   = {"org_id", "name", "created_at", "disabled_at", "daily_token_quota", "models" (null: all), "keys_active"}
 key   = {"key_id", "org_id", "name", "env", "models", "created_at", "expires_at", "revoked_at", "last_used_at",
          "state": "active|revoked|expired", "limits": {...as in A2...}, "installations": int}
 inst  = {"installation_id", "key_id", "name", "tenant", "token_id", "cert_serial", "created_at", "revoked_at",

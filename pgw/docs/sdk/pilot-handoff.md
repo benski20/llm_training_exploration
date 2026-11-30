@@ -1,20 +1,25 @@
 # PGW pilot: getting started
 
-<!-- Sender: fill in every <angle-bracket> field before sending. Onboard the organisation with one command on the
-provider (developer platform on: PGW_PLATFORM_ENABLED=1):
-    pgw service admin-token create --name console --org <ORG ID> --create-org --org-name "<CLIENT NAME>" --out console.token
-Send the token in console.token separately, through a secret-sharing channel, never in the same message as this
-page (the same for an SDK key, if you create one for them with `pgw service keys create`). -->
+<!-- Sender: fill in every <angle-bracket> field before sending. Create the client's sign-up link on the provider
+(developer platform on: PGW_PLATFORM_ENABLED=1; one use, valid 7 days by default):
+    pgw service signup-link create [--expires-in 7d] [--org-quota TOKENS_PER_DAY] [--models qwen2.5-7b-instruct-fast,...]
+It prints <PROVIDER URL>/platform/signup#pgws-... Send that link separately, through a secret-sharing channel,
+never in the same message as this page: whoever opens it first creates the organisation. `pgw service
+signup-link list` shows whether it was used; `revoke` withdraws it. (The older route still works: `pgw service
+admin-token create --name console --org <ORG ID> --create-org --org-name "<CLIENT NAME>" --out console.token`
+and send the token instead.) -->
 
 Welcome to the PGW pilot. PGW lets your application use an open-weight LLM on our GPUs without our GPUs
 ever seeing your prompts or the answers. This page is all you need to start.
 
 ## What you get
 
-* **The developer platform** at **`<PROVIDER URL>/platform`** and an **access token** for it (starts with
-  `pgwa-`), sent to you separately. Sign in with the token to create and revoke your **SDK keys** (they start
-  with `pgw_`; each is shown once), follow the quickstart and see your usage and request log (metadata only).
-  Keys are personal to your organisation and can be revoked and reissued at any time.
+* **The developer platform** at **`<PROVIDER URL>/platform`** and a **sign-up link** for it, sent to you
+  separately. Open the link, enter your organisation's name, and you are signed in: the platform shows your
+  **access token** (starts with `pgwa-`) once; save it in your password manager, it is how you sign in later. The
+  link works once and expires after `<LINK VALIDITY, e.g. 7 days>`. In the platform you create and revoke your
+  **SDK keys** (they start with `pgw_`; each is shown once), follow the quickstart and see your usage and request
+  log (metadata only). Keys are personal to your organisation and can be revoked and reissued at any time.
 * **The client library** `pgw-sdk` for Python 3.11 to 3.13. Your code keeps the OpenAI client interface:
   change `from openai import OpenAI` to `from pgw import OpenAI`.
 * **Models:** Qwen2.5-Instruct 0.5B, 1.5B, 3B and 7B (`qwen2.5-7b-instruct` and so on); the default 7B is `qwen2.5-7b-instruct-fast` (faster, slightly different answers, below the usual quality bar by product decision: [Supported models](models.md)).
@@ -51,8 +56,8 @@ ever seeing your prompts or the answers. This page is all you need to start.
 
 3. **Check the machine:** `pgw doctor` must report no `FAIL` and `pgw_fast, pgw_ntt, pgw_pks loaded`.
    After step 4, `pgw sdk doctor --online` checks your key and reaches our service.
-4. **Create and set your key.** Open `<PROVIDER URL>/platform`, sign in with your access token, choose
-   **Create an API key** and copy the key (it is shown once). Then, on the CPU pod (do not store it in files you
+4. **Create and set your key.** Open your sign-up link (later: `<PROVIDER URL>/platform`, sign in with your
+   access token), choose **Create an API key** and copy the key (it is shown once). Then, on the CPU pod (do not store it in files you
    share, and never put it in a URL):
 
    ```bash

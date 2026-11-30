@@ -161,6 +161,7 @@ _NON_FIELD_ENV = {
     "PGW_PLATFORM_ACCOUNTS_TOKEN_FILE",
     "PGW_PLATFORM_OIDC",
     "PGW_PLATFORM_OIDC_ORG",
+    "PGW_PLATFORM_PATH_PREFIX",
     "PGW_TRIP_FAST",  # native trip / decode stack switches the SDK sets (pgw.sdk.engine.NATIVE_ENV)
     "PGW_TRIP_NATIVE",
     "PGW_TRIP_DRIVER",

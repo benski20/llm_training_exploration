@@ -88,6 +88,24 @@
   });
   syncChoices();
 
+  // ---- sign-up link ----------------------------------------------------------------------------
+  // The code travels in the URL fragment (/signup#pgws-...), which the browser never sends to a server or puts in a
+  // Referer. Move it into the form and remove it from the address bar and history.
+  var signupCode = document.getElementById("signup-code");
+  if (signupCode) {
+    var frag = window.location.hash ? window.location.hash.slice(1) : "";  // URL-safe characters only
+    if (frag) {
+      signupCode.value = frag;
+      try { window.history.replaceState(null, "", window.location.pathname + window.location.search); } catch (e) { /* keep */ }
+    }
+    if (!signupCode.value) {
+      var missing = document.getElementById("signup-missing");
+      var signupForm = document.getElementById("signup-form");
+      if (missing) missing.hidden = false;
+      if (signupForm) signupForm.hidden = true;
+    }
+  }
+
   // ---- filters ---------------------------------------------------------------------------------
   document.querySelectorAll("select[data-autosubmit]").forEach(function (s) {
     s.addEventListener("change", function () { if (s.form) s.form.submit(); });

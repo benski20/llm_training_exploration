@@ -181,3 +181,51 @@ is under `assets/` or its last segment contains a dot (then `404`); unknown `/co
 are JSON `404`s. Paths with `..`, hidden (dot) segments or backslashes never resolve outside the
 static directory. If the console has not been built (`src/pgw/console/static/index.html` missing),
 `/console/` and client routes answer `200` with a short page saying so.
+
+## Developer platform sign-up links (`/platform/signup`)
+
+The developer platform (`/platform`, `PGW_PLATFORM_ENABLED=1` on the provider service) can onboard a client with
+one link instead of an access token issued by hand.
+
+Operator (on the accounts database, like the other `pgw service` account commands):
+
+```bash
+pgw service signup-link create [--max-uses 1] [--expires-in 7d] [--org-quota TOKENS_PER_DAY] [--models a,b]
+# -> https://provider.example/platform/signup#pgws-...   (printed once; send it to the client)
+pgw service signup-link list                # link_id, state (active|used|expired|revoked), uses/max_uses, expiry
+pgw service signup-link revoke sl_...       # withdraw it; organisations it already created are not affected
+```
+
+The provider URL comes from `--service-url` or `PGW_SERVICE_PUBLIC_URL` (https, or plain http to loopback only),
+the mount path from `--platform-path` or `PGW_PLATFORM_PATH_PREFIX` (default `/platform`). `--expires-in` is at
+most 90 days, `--max-uses` 1 to 1000. Only the SHA-256 of the code is stored; it is looked up by hash and compared
+in constant time, as admin tokens are.
+
+| method | path | body / response |
+|---|---|---|
+| GET | `/platform/signup` | the sign-up page (no session needed). Any query string is answered with `303` to the bare path: the code is never read from, or echoed into, a query string |
+| POST | `/platform/signup` | form `code`, `org_name` (1 to 64 printable characters) -> `303 Location: /platform/keys?welcome=1` with a new `pgw_platform` session cookie; errors re-render the page: `400` (bad name or form), `403` (refused code, or a cross-origin post), `404` (the accounts service has no sign-up links), `429` (rate limit), `503` (accounts service unavailable) |
+| POST | `/pgw/v1/admin/signup` | admin API, **global** admin token only (a platform running as a separate process): `{"code", "org_name", "client"?}` -> `{"org_id", "org_name", "token", "token_id", "link_id"}`; a refused code is `401` with the visitor-facing message; an organisation token is `403` |
+
+- **The code travels in the URL fragment** (`#pgws-...`). Browsers do not send fragments to servers or put them
+  in `Referer`, so the code never reaches a request line, a proxy or an access log. The page's script
+  (`platform.js`, CSP `script-src 'self'`) copies it into a hidden form field and removes it from the address bar
+  and history (`history.replaceState`). Without JavaScript the page says that the link needs it.
+- **One use = one organisation and one access token**, in a single database transaction with the use count:
+  the organisation (id derived from the name plus 6 random hex digits; its daily token quota and model scope
+  from `--org-quota` / `--models`) and an admin token named `console` scoped to it: exactly what
+  `pgw service admin-token create --name console --org ORG --create-org` makes, nothing more. With `--models`,
+  every key of the organisation is limited to those models (a key created for "all models" gets them; a wider
+  scope is refused). Concurrent requests cannot use a code more than `max_uses` times.
+- **After sign-up** the visitor is signed in (same session rules as token sign-in) and lands on the Keys page,
+  which shows the access token **once** ("Save this access token now") with the first steps: create an API key,
+  follow the quickstart. The token is held in the platform's memory for at most 10 minutes until that page is
+  shown, then dropped; later sign-ins use the token on `/platform/login`.
+- **Refusals** say why, to whoever holds the code: not valid, already used, expired, or withdrawn. Audit events:
+  `signup_link.created`, `signup_link.used` (with `org.created` and `admin_token.created`, actor
+  `signup:<link_id>`), `signup_link.refused` (`reason`), `signup_link.revoked`. Neither the code nor the token is
+  ever logged or audited.
+- **Limits and origin rules:** refused codes (and malformed posts) count 10 per minute per client address (the
+  sign-in limiter's rules, global cap included); every sign-up post counts toward 20 per 10 minutes per address.
+  Posts must be same-origin (`Sec-Fetch-Site`, else `Origin`), like `/platform/login`; there is no session (and so
+  no CSRF token) before sign-up, and the session cookie is `SameSite=Strict`.

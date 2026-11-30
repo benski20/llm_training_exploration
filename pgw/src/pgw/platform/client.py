@@ -25,7 +25,7 @@ from pgw.core.errors import ErrorCode, PGWError
 __all__ = [
     "AccountsClient", "AccountsError", "AuditEvent", "CreatedKey", "HttpAccountsClient", "ModelInfo", "Org",
     "Principal",
-    "RequestPage", "RequestRecord", "SdkKey", "UsageRow",
+    "RequestPage", "RequestRecord", "SdkKey", "SignedUp", "UsageRow",
 ]
 
 Role = Literal["admin", "viewer"]
@@ -267,6 +267,15 @@ class AuditEvent:
                    reason=reason if re.fullmatch(r"[a-z0-9_.-]{1,64}", reason) else None)
 
 
+@dataclass(frozen=True)
+class SignedUp:
+    """The result of a sign-up link: a new organisation and its access token (``pgwa-...``, shown once)."""
+
+    principal: Principal
+    org_name: str
+    token: str = field(repr=False)
+
+
 @runtime_checkable
 class AccountsClient(Protocol):
     """What the platform needs from the accounts service (all calls org-scoped by the caller).
@@ -298,6 +307,8 @@ class AccountsClient(Protocol):
     def models(self, org_id: str) -> list[ModelInfo]: ...
 
     # Optional: ``audit(org_id, *, limit) -> list[AuditEvent]`` (shown on Settings when present).
+    # Optional: ``signup(code, org_name, *, client) -> SignedUp`` (sign-up links, ``/signup``): redeems a sign-up
+    # code once; a refused code raises ``AccountsError(kind="denied")`` with a message safe to show.
 
 
 class HttpAccountsClient:
@@ -418,6 +429,35 @@ class HttpAccountsClient:
                 return []
             raise
         return [ModelInfo.parse(m) for m in d.get("models", []) if isinstance(m, dict)]
+
+    def signup(self, code: str, org_name: str, *, client: str) -> SignedUp:
+        """Redeem a sign-up code (``POST /signup`` with the platform's global admin token)."""
+        import httpx
+
+        try:
+            r = self._http.post("/signup", json={"code": code, "org_name": org_name, "client": client})
+        except httpx.HTTPError as exc:
+            raise AccountsError("the accounts service is unreachable", kind="unavailable") from exc
+        if r.status_code == 404:
+            raise AccountsError("sign-up links are not available on this provider", kind="unsupported")
+        try:
+            body = r.json()
+        except ValueError:
+            body = {}
+        if r.status_code >= 500 or not isinstance(body, dict):
+            raise AccountsError("the accounts service failed the request", kind="unavailable")
+        if r.status_code >= 400:
+            if r.status_code == 403:  # the platform's own token may not redeem codes: not the visitor's fault
+                raise AccountsError("sign-up links are not available on this provider", kind="unavailable")
+            raw = body.get("error")
+            err: dict[str, Any] = raw if isinstance(raw, dict) else {}
+            msg = _s(err.get("message"), "the sign-up link was refused")
+            raise AccountsError(msg[:200], kind="denied" if err.get("code") == "unauthenticated" else "invalid")
+        org_id, token = _s(body.get("org_id")), _s(body.get("token"))
+        if not org_id or not token.startswith("pgwa-"):
+            raise AccountsError("the accounts service failed the request", kind="unavailable")
+        return SignedUp(Principal(org_id=org_id, role="admin", name="console"), _s(body.get("org_name"), org_id),
+                        token)
 
     def audit(self, org_id: str, *, limit: int = 50) -> list[AuditEvent]:
         d = self._call("GET", f"/orgs/{org_id}/audit", params={"limit": limit})
