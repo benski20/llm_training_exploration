@@ -113,3 +113,34 @@ Qwen2.5-7B-Instruct target, Qwen2.5-0.5B-Instruct draft, greedy, 20 GSM8K and 20
 - **Mask cost.** Mask rows per token rise by spec_rows / (tokens per pass), about 1.3–1.8×.
 - **Next.** Community EAGLE-3 heads exist for Qwen2.5-7B-Instruct (`thoughtworks/Qwen2.5-7B-Instruct-Eagle3`) and
   could do better still.
+
+## Live findings (2026-11-30, three combined runs, A40 in Stockholm)
+
+**Measured:**
+
+- Endpoints and platform up; the operator sign-in token works.
+- Round trip 26 ms from Amsterdam.
+- A 4 vCPU / 8 GB client:
+  - ready in 7 min (6.5 GB download in under 3 min, tables 241 s, 8.6 GB on disk);
+  - peak RSS 7.2 GB;
+  - first answer at 28 min.
+
+**Bugs found and fixed (`139cb9f`, the provision fix):**
+
+- An SDK key scoped to a model variant was refused on the variant's trip lane.
+- The variant's provider hint ran on the provider's CPU (17 min) instead of its GPU.
+
+**Not measured live:** decode tokens/s and the speculation gain.
+
+- On 4 vCPU, the client's mask stock filled too slowly to finish a decode stage within the session.
+- A 16 vCPU retry lost its client pod to a RunPod connectivity failure.
+
+**Consequence:**
+
+- Recommend 8+ cores for the 7B client.
+- `speculation="draft"` stays opt-in until a live run confirms it.
+
+**Next:**
+
+- One run on an 8–16 vCPU client, with the two fixes, to measure decode.
+- Client mask-generation throughput is now the laptop bottleneck, ahead of round trips.

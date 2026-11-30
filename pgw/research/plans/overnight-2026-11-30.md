@@ -101,3 +101,19 @@ skips those checks.
 
 **Draft engine.** The llama.cpp q8_0 draft is about 5x faster than the torch draft with about 3x less RAM
 (`5ed7a42`). The speculation agent is wiring it in.
+
+## Status at 09:55 UTC
+
+**Merged and tested:**
+
+- All workstreams: A–H, the llama.cpp draft, client speed (AVX2 kernels, mask pipeline) and client memory (shared mapped tables, bf16/int8 KV).
+- Lint and mypy are clean.
+- Every test that ran on the merged code passes, including the reruns after a full disk. Two tests from the agents' reports remain unverified (out of memory, and a full disk).
+
+**Live runs (RunPod spend $10.38 of $12; 0 pods):**
+
+- Two real bugs found and fixed: the variant key scope, and the variant hint running on the CPU.
+- Setup and first answer measured.
+- Decode token rates not measured live (see the architecture decision, "Live findings").
+
+**Client document:** the Claude Docs guide (onboarding, security, measured setup, estimated speed, limits).
