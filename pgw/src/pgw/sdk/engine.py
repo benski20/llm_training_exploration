@@ -981,7 +981,7 @@ class Engine:
             "local_linears": "off", "float_ops": "native",
             "head_mode": "provider_int8" if h.masked_head else "gateway",
             "prefix_cache": "conversation" if self._prefix_on(h) else "off",
-            "kv_cache": o.kv_cache,
+            "kv_cache": "int8" if o.kv_cache == "int8" else "exact",
         }
         if h.schedule == "fused":
             if lane != "tls" and not (o.extra or {}).get("fused_lane_uds"):
@@ -995,6 +995,8 @@ class Engine:
                 kw.update({"fused2_variant_path": prov.variant_path, "fused2_variant_fingerprint": prov.fingerprint,
                            "fingerprint": str(prov.base_fingerprint)})
             kw["fused2_tables_cache_dir"] = self._tables_dir(prov)
+        if o.kv_cache == "bf16":  # the native formulation with bfloat16 KV storage (native drivers kept)
+            kw["float_ops"] = "native-bf16kv"
         kw.update(self._spec_config(h.name))
         return GatewayModelConfig(**kw)
 

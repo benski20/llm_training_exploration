@@ -500,7 +500,7 @@ def test_factory_env_shared_tables_and_memory_options(tmp_path: Path, monkeypatc
     assert "PGW_FACTORY_FUSED2_TABLES_CACHE_DIR" not in factory_env(_plan(tmp_path, "plain"))
     o = SDKOptions()
     assert o.kv_cache == "exact" and o.shared_tables is True
-    assert SDKOptions(kv_cache="int8").kv_cache == "int8"
+    assert SDKOptions(kv_cache="int8").kv_cache == "int8" and SDKOptions(kv_cache="bf16").kv_cache == "bf16"
     with pytest.raises(ValueError, match="kv_cache"):
         SDKOptions(kv_cache="int4").validate()  # type: ignore[arg-type]
 

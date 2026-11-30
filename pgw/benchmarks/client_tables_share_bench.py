@@ -88,6 +88,7 @@ def main() -> int:
     ap.add_argument("--workers", type=int, default=1)
     ap.add_argument("--cache", default=None)
     ap.add_argument("--stagger-s", type=float, default=0.0, help="start the factory roles this long after the gateway")
+    ap.add_argument("--after-gateway", action="store_true", help="start the factory roles once the gateway is ready")
     ap.add_argument("--make-sigmas", default=None, help="record the variant's sigma table into this directory, exit")
     a = ap.parse_args()
     if a.make_sigmas:
@@ -117,6 +118,15 @@ def main() -> int:
                                            ready, done), daemon=True)
         p.start()
         procs.append((k, p, ready))
+        if k == "gateway" and a.after_gateway:  # as the SDK does: the factory starts once the model is ready
+            while not ready.is_set():
+                if p.exitcode not in (None, 0):
+                    raise SystemExit("the gateway role failed")
+                m = mem(p.pid or 0)
+                if m:
+                    for f in m:
+                        peaks[k][f] = max(peaks[k][f], m[f])
+                time.sleep(0.1)
         if k == "gateway" and a.stagger_s:
             end = time.monotonic() + a.stagger_s
             while time.monotonic() < end:

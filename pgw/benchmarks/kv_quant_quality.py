@@ -75,6 +75,8 @@ def main() -> int:
     ap.add_argument("--gsm-tokens", type=int, default=384)
     ap.add_argument("--chat", type=int, default=len(CHAT))
     ap.add_argument("--float-ops", default="native")
+    ap.add_argument("--quant", choices=["int8", "bf16"], default="int8",
+                    help="the cache compared with the exact one: int8 (kv_cache='int8') or bf16 (native-bf16kv)")
     ap.add_argument("--backend", choices=["plain", "float"], default="float",
                     help="plain: the exact integer products (the masked path's reference; slow on CPU); float: the "
                     "dequantized weights (fast; the KV cache's effect is the same kind of change)")
@@ -94,8 +96,11 @@ def main() -> int:
     be = PlainBackend(pack, ring) if a.backend == "plain" else FloatBackend(pack, ring, batch_rows=True)
     for mode in ("exact", "int8"):  # one backend (weights) for both: they differ only in the KV cache
         m = TransformerModel(pack, be, device="cpu")
-        m.set_float_ops(a.float_ops)
-        m.kv_cache_mode = mode
+        if mode == "int8" and a.quant == "bf16":  # the "int8" engine is the bfloat16 KV formulation instead
+            m.set_float_ops(a.float_ops + "-bf16kv")
+        else:
+            m.set_float_ops(a.float_ops)
+            m.kv_cache_mode = mode
         models[mode] = m
     tok = ChatTokenizer.from_pack(pack)
     eos = set(tok.eos_token_ids)
@@ -156,7 +161,8 @@ def main() -> int:
             active = nxt
         return toks
 
-    res: dict[str, Any] = {"pack": pack.name, "float_ops": a.float_ops, "backend": a.backend, "tokens": a.tokens,
+    res: dict[str, Any] = {"pack": pack.name, "float_ops": a.float_ops, "backend": a.backend, "quant": a.quant,
+                           "tokens": a.tokens,
                            "prompts": []}
     max_diff = 0.0
     kls: list[float] = []
