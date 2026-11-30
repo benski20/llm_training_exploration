@@ -180,11 +180,11 @@ SESSIONS["combined"] = {
 #: PGW Chat. The laptop makes no masks.
 SESSIONS["maskbox"] = {
     "what": "onboarding for real: sign-up link, customer CPU mask box, laptop-class client, decode speed, PGW Chat",
-    "gpu": "NVIDIA A40", "gpu_count": 1, "client_vcpus": 4, "volume_gb": 40, "client_disk_gb": 60, "minutes": 105,
+    "gpu": "NVIDIA A40", "gpu_count": 1, "client_vcpus": 4, "volume_gb": 40, "client_disk_gb": 40, "minutes": 105,
     "clients": [{"name": "laptop", "dc": "EU-NL-1", "tokens": 64},
                 {"name": "box", "dc": "EU-RO-1", "vcpus": 16, "disk_gb": 60, "tcp_ports": [8470]}],
     "steps": [{"kind": "sdk", "model": "qwen2.5-7b-instruct-fast", "spec": "off,draft", "spec_rows": 4,
-               "conc": "1", "tokens": 64, "mask_store_gb": 6, "stages": "setup,spec,conc", "client_budget_min": 85,
+               "conc": "1", "tokens": 64, "mask_store_gb": 5, "stages": "setup,spec,conc", "client_budget_min": 85,
                "chat_check": True, "signup": True, "box_client": "box", "box_stock_slots": 128,
                "box_segment_slots": 256, "service_env": {"PGW_PLATFORM_ENABLED": "1"},
                # the same laptop with no box, on the standard model (masks about 30x cheaper than the fast
@@ -192,7 +192,7 @@ SESSIONS["maskbox"] = {
                # runs on what the laptop makes while it decodes.
                "reruns": [{"name": "laptop-only-standard", "model": "qwen2.5-7b-instruct", "no_box": True,
                            "stages": "setup,spec,conc", "conc": "1",
-                           "args": ["--max-fill-slots", "128", "--runs", "2"]}]}]}
+                           "args": ["--max-fill-slots", "128", "--runs", "2", "--mask-store-gb", "4"]}]}]}
 #: ``live``: a provider for clients to use (no measurement): the default 7B with the developer platform on, one
 #: sign-in token per ``operator_orgs`` entry in the fetched ``operator.json``, serving until the TTL (``--ttl-min``).
 SESSIONS["live"] = {
