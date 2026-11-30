@@ -209,8 +209,10 @@ def overview(ctx: Ctx, *, rng: str, usage: Sequence[UsageRow], prev: Sequence[Us
         notice = callout(", ".join(f"<strong>{e(m.name)}</strong> is {e(m.status)}" for m in down) + ".", tone="warn")
     start = ""
     if not keys:
-        start = callout(f'Create an API key and follow the <a href="{e(ctx.url("/quickstart"))}">quickstart</a> to '
-                        "make your first private request.", tone="info", title="Get started")
+        first = (f'<a href="{e(ctx.url("/keys/new"))}">Create an API key</a>' if ctx.admin
+                 else "Ask an admin of your organisation for an API key")
+        start = callout(f'{first}, then follow the <a href="{e(ctx.url("/quickstart"))}">quickstart</a>: install, '
+                        "one-time model setup and your first private request.", tone="info", title="Get started")
     return (head + notice + start + posture + stats + chart
             + f'<div class="grid-2 grid-wide-left">{recent_card}{top_card}</div>')
 
@@ -508,19 +510,82 @@ def models_page(ctx: Ctx, *, models: Sequence[ModelInfo]) -> str:
 # =====================================================================================================
 # Quickstart
 # =====================================================================================================
+#: The model the quickstart uses when the provider serves it (the client library's default 7B first).
+DEFAULT_MODELS = ("qwen2.5-7b-instruct-fast", "qwen2.5-7b-instruct")
+INSTALL = ("python3 -m venv .venv && . .venv/bin/activate\n"
+           "pip install --upgrade pip\n"
+           "pip install pgw-sdk --extra-index-url https://download.pytorch.org/whl/cpu\n"
+           "pgw doctor")
+
+
+def quickstart_model(models: Sequence[ModelInfo]) -> str:
+    """The model id the quickstart's commands and code use: the library's default 7B when served, else the first
+    available model of the catalogue."""
+    ids = [m.id for m in models if m.status != "unavailable"] or [m.id for m in models]
+    return next((m for m in DEFAULT_MODELS if m in ids), ids[0] if ids else DEFAULT_MODELS[0])
+
+
+def _setup_expectation(model: str) -> str:
+    if "7b" in model:
+        return ("For a 7B model: about 13 GB of public model data to download, checked against the fingerprint the "
+                "library pins, and a mask setup built on your CPU: about 20 to 30 minutes on 4 vCPUs (we measured "
+                "21 minutes), less with more cores, longer on CPUs without AMX or AVX-512 VNNI. Smaller models take a "
+                "few minutes.")
+    return ("A download of the public model data (checked against the fingerprint the library pins) and a mask "
+            "setup on your CPU: a few minutes for the small models, 20 to 30 minutes for a 7B model on 4 vCPUs.")
+
+
 def quickstart_page(ctx: Ctx, *, models: Sequence[ModelInfo], has_keys: bool) -> str:
-    model = models[0].id if models else "qwen2.5-7b-instruct"
-    head = page_head("Quickstart", "Three lines from zero to private inference. The PGW client is a drop-in for the "
-                     "OpenAI SDK; the private gateway runs inside your process.")
+    model = quickstart_model(models)
+    ids = {m.id for m in models}
+    head = page_head("Quickstart", "From an empty machine to a first private completion. The PGW client is a drop-in "
+                     "for the OpenAI Python SDK: masking and result checks run inside your process.")
     key_hint = (f'<a href="{e(ctx.url("/keys/new"))}">Create a key</a>' if ctx.admin
                 else "Ask an admin of your organisation for a key")
+    placement = callout(
+        "Run the process that imports <code>pgw</code> in the <strong>same data center as our GPU service</strong>. "
+        "Every generated token needs about a hundred round trips to it, so a machine in another region is many times "
+        "slower. Your users can be anywhere; only that process must be close. <code>pgw sdk netcheck</code> (step 3) "
+        "measures the line and tells you whether it is close enough.", tone="warn", title="Where to run it")
+    variant_note = ""
+    if model == "qwen2.5-7b-instruct-fast":
+        variant_note = (" <code>qwen2.5-7b-instruct-fast</code> is the default 7B: faster, with slightly different "
+                        "answers than the original."
+                        + (" Use <code>qwen2.5-7b-instruct</code> for the exact original model."
+                           if "qwen2.5-7b-instruct" in ids else ""))
     steps = [
-        ("Install the client", "Python 3.12 or newer. Runs on CPU: no GPU and no model setup on your side.",
-         code_block("pip install pgw", lang="shell", block_id="qs-install", title="Terminal")),
-        ("Import it", "Replace the OpenAI import; everything else in your code stays the same.",
-         code_block("from pgw import OpenAI", lang="python", block_id="qs-import", title="Python")),
-        ("Add your key", f"{key_hint}, then pass it in or set <code>PGW_API_KEY</code>.",
-         code_block('client = OpenAI(api_key="pgw_live_…")', lang="python", block_id="qs-key", title="Python")),
+        ("Pick the machine",
+         "A CPU machine in our data center: Linux x86_64 or aarch64 (glibc 2.28 or newer) or macOS on Apple silicon, "
+         "Python 3.11 to 3.13. No GPU. For a 7B model plan 16 vCPUs, 32 GB of memory and 30 GB of free disk.", ""),
+        ("Install the client",
+         "In a virtual environment. The CPU build of PyTorch keeps the install to about 1.3 GB; on macOS "
+         "<code>pip install pgw-sdk</code> is enough. The package is <code>pgw-sdk</code> (the <code>pgw</code> "
+         "project on PyPI is unrelated). <code>pgw doctor</code> must report no <code>FAIL</code>.",
+         code_block(INSTALL, lang="shell", block_id="qs-install", title="Terminal")),
+        ("Set your key and check the line",
+         f"{key_hint}, then put it in the environment. Keep it out of code, URLs, logs and version control. The key "
+         "also tells the client where this service is and pins its certificate: there is no <code>base_url</code> to "
+         "set.",
+         code_block("export PGW_API_KEY='pgw_live_…'   # paste your key\n"
+                    "pgw sdk doctor --online             # checks the key and reaches this service\n"
+                    "pgw sdk netcheck                    # round-trip time to this service: is it close enough?",
+                    lang="shell", block_id="qs-key", title="Terminal")),
+        ("Prepare the model once",
+         _setup_expectation(model) + " Everything is cached: later starts take seconds. Run it before real traffic "
+         "(for example while you deploy); without it the first request waits for the setup. <code>pgw sdk status"
+         "</code> shows the progress.",
+         code_block(f"pgw sdk prepare --model {model}", lang="shell", block_id="qs-prepare", title="Terminal")),
+        ("Make the first call",
+         "Replace <code>from openai import OpenAI</code>; the rest of your code stays the same." + variant_note,
+         code_block("from pgw import OpenAI\n\n"
+                    "client = OpenAI()  # reads PGW_API_KEY\n"
+                    "resp = client.chat.completions.create(\n"
+                    f'    model="{model}",\n'
+                    '    messages=[{"role": "user", "content": "Say hello in one short sentence."}],\n'
+                    "    max_tokens=64,\n"
+                    ")\n"
+                    "print(resp.choices[0].message.content)\n",
+                    lang="python", block_id="qs-first", title="first_call.py")),
     ]
     step_html = "".join(
         f'<li class="qs-step"><span class="step-n" aria-hidden="true">{i}</span><div class="qs-step-body">'
@@ -528,14 +593,15 @@ def quickstart_page(ctx: Ctx, *, models: Sequence[ModelInfo], has_keys: bool) ->
         for i, (t, d, c) in enumerate(steps, 1))
     full = (
         "from pgw import OpenAI\n\n"
-        "client = OpenAI()  # reads PGW_API_KEY\n\n"
+        "client = OpenAI()  # reads PGW_API_KEY; create one client per process and reuse it\n\n"
         "stream = client.chat.completions.create(\n"
         f'    model="{model}",\n'
         '    messages=[{"role": "user", "content": "Summarise this contract in three bullet points."}],\n'
         "    stream=True,\n"
         ")\n"
         "for chunk in stream:\n"
-        '    print(chunk.choices[0].delta.content or "", end="")\n'
+        "    if chunk.choices and chunk.choices[0].delta.content:\n"
+        '        print(chunk.choices[0].delta.content, end="", flush=True)\n'
     )
     how = (
         '<ul class="how">'
@@ -546,12 +612,13 @@ def quickstart_page(ctx: Ctx, *, models: Sequence[ModelInfo], has_keys: bool) ->
         f'<li>{icon("check", 14)}<span><strong>Nothing stored.</strong> The platform logs metadata only: time, key, '
         'model, token counts and timing.</span></li></ul>'
     )
-    keys_note = "" if has_keys else callout(f"You have no API keys yet. {key_hint} to run this example.", tone="info")
-    return (head + keys_note + f'<div class="qs-layout"><ol class="qs-steps">{step_html}</ol>'
+    keys_note = "" if has_keys else callout(f"You have no API keys yet. {key_hint} to run these steps.", tone="info")
+    return (head + keys_note + placement + f'<div class="qs-layout"><ol class="qs-steps">{step_html}</ol>'
             f'<aside class="qs-side">{card(how, title="How it works")}</aside></div>'
             + card(code_block(full, lang="python", block_id="qs-full", title="example.py"),
-                   title="A complete example", desc="Streaming works as with the OpenAI SDK; so do async clients "
-                   "(<code>from pgw import AsyncOpenAI</code>)."))
+                   title="Streaming", desc="Works as with the OpenAI SDK; so do async clients "
+                   "(<code>from pgw import AsyncOpenAI</code>). Requests from one process share its client and are "
+                   "batched together."))
 
 
 # =====================================================================================================
@@ -643,7 +710,10 @@ def login_page(*, prefix: str, token_enabled: bool, sso_label: str | None, error
                 f'<form class="login-form" method="post" action="{e(prefix)}/login">'
                 '<div class="field"><label class="field-label" for="token">Access token</label>'
                 '<input class="input input-lg" id="token" name="token" type="password" required autocomplete="off" '
-                'spellcheck="false" autofocus></div>'
+                'spellcheck="false" autofocus aria-describedby="token-hint">'
+                '<p class="field-hint" id="token-hint">The organisation access token (<code>pgwa-…</code>) your PGW '
+                'contact sent you. Here you create the SDK keys (<code>pgw_…</code>) your code uses. No token yet? '
+                'Ask your PGW contact for one.</p></div>'
                 '<button class="btn btn-primary login-submit" type="submit">Sign in</button></form>'
             )
     return (

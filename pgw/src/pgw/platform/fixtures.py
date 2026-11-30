@@ -37,7 +37,9 @@ DEMO_ORG_ID = "org_northwind"
 _DAY = 86_400.0
 
 _MODELS = [
-    ModelInfo("qwen2.5-7b-instruct", "Qwen2.5 7B Instruct", "available", "7.6B", 32_768,
+    ModelInfo("qwen2.5-7b-instruct-fast", "Qwen2.5 7B Instruct (fast)", "available", "7.6B", 32_768,
+              "The default 7B: faster, with slightly different answers than the original.", 280.0, 48.0),
+    ModelInfo("qwen2.5-7b-instruct","Qwen2.5 7B Instruct", "available", "7.6B", 32_768,
               "General-purpose assistant; the strongest model of this release.", 310.0, 41.0),
     ModelInfo("qwen2.5-3b-instruct", "Qwen2.5 3B Instruct", "available", "3.1B", 32_768,
               "Balanced quality and latency for chat and extraction.", 190.0, 68.0),
@@ -73,7 +75,7 @@ class FixtureAccounts:
         now = clock()
         self._org = Org(DEMO_ORG_ID, "Northwind Labs", created_at=now - 140 * _DAY, plan="Enterprise",
                         region="eu-west", retention_days=30)
-        m7, m3, m15, m05 = (m.id for m in _MODELS)
+        _m7f, m7, m3, m15, m05 = (m.id for m in _MODELS)
         self._keys: dict[str, SdkKey] = {}
         for k in [
             SdkKey("key_prod01", "Production backend", "pgw_live_…7QXA", "live", None, now - 96 * _DAY,

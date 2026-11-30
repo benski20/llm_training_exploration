@@ -128,12 +128,37 @@ def test_overview_content(client: TestClient) -> None:
         assert s in html
 
 
-def test_quickstart_has_the_three_lines_with_copy_buttons(client: TestClient) -> None:
+def test_quickstart_has_install_setup_placement_and_first_call(client: TestClient) -> None:
     html = client.get("/platform/quickstart").text
-    for line in ("pip install pgw", "from pgw import OpenAI", "client = OpenAI(api_key=&quot;pgw_live_…&quot;)"):
-        assert line in html
-    for block in ("qs-install", "qs-import", "qs-key", "qs-full"):
+    for line in ("pip install pgw-sdk --extra-index-url https://download.pytorch.org/whl/cpu", "pgw doctor",
+                 "from pgw import OpenAI", "export PGW_API_KEY=&#x27;pgw_live_…&#x27;", "pgw sdk doctor --online",
+                 "pgw sdk netcheck", "pgw sdk prepare --model qwen2.5-7b-instruct-fast",
+                 "model=&quot;qwen2.5-7b-instruct-fast&quot;", "same data center as our GPU service",
+                 "20 to 30 minutes", "<code>qwen2.5-7b-instruct</code> for the exact original model"):
+        assert line in html, line
+    assert "pip install pgw\n" not in html and "pip install pgw<" not in html  # the unrelated PyPI project
+    for block in ("qs-install", "qs-key", "qs-prepare", "qs-first", "qs-full"):
         assert f'data-copy="#{block}"' in html
+
+
+def test_quickstart_model_follows_the_catalogue() -> None:
+    from pgw.platform.client import ModelInfo
+    from pgw.platform.pages import quickstart_model
+
+    def m(i: str, status: str = "available") -> ModelInfo:
+        return ModelInfo.parse({"id": i, "name": i, "status": status})
+
+    assert quickstart_model([m("qwen2.5-0.5b-instruct"), m("qwen2.5-7b-instruct"),
+                             m("qwen2.5-7b-instruct-fast")]) == "qwen2.5-7b-instruct-fast"
+    assert quickstart_model([m("qwen2.5-0.5b-instruct"), m("qwen2.5-7b-instruct")]) == "qwen2.5-7b-instruct"
+    assert quickstart_model([m("qwen2.5-7b-instruct-fast", "unavailable"),
+                             m("qwen2.5-3b-instruct")]) == "qwen2.5-3b-instruct"
+    assert quickstart_model([]) == "qwen2.5-7b-instruct-fast"
+
+
+def test_login_page_says_where_the_token_comes_from() -> None:
+    html = make().get("/platform/login").text
+    assert "pgwa-…" in html and "your PGW contact" in html and 'aria-describedby="token-hint"' in html
 
 
 def test_models_page(client: TestClient) -> None:

@@ -461,6 +461,10 @@
   }
 }
 @media (max-width: 640px) {
+  /* the phone header has no room for the title (the 720px rule above brings it back for tablets only) */
+  .topbar-title {
+    display: none;
+  }
   .radio-cards,
   .radio-cards-3 {
     grid-template-columns: minmax(0, 1fr);
@@ -476,4 +480,11 @@
   .pager {
     padding: var(--space-3) var(--space-4);
   }
+}
+
+/* Commands and code keep their lines (scroll sideways on narrow screens): a wrapped shell comment reads like a
+   second command. */
+.code-pre {
+  white-space: pre;
+  overflow-wrap: normal;
 }

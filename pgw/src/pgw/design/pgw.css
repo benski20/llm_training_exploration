@@ -1699,8 +1699,9 @@ input[type="number"].input::-webkit-inner-spin-button {
 .login {
   min-height: 100vh;
   display: grid;
+  grid-template-columns: minmax(0, 1fr); /* the card shrinks to narrow screens instead of overflowing */
   place-items: center;
-  padding: var(--space-6);
+  padding: var(--space-6) var(--space-4);
   background: var(--bg);
 }
 .login-theme {
