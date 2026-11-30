@@ -338,7 +338,9 @@ class Fused2NativeDecode:
                 code, info, stats, sampled, recorded = res
                 if scache is not None and code == _DONE:
                     scache._hi = max(scache._hi, start + t)
-                self._book(stats, t, time.perf_counter() - t0, logical=bool(flags[-1] & 2) or end == total)
+                # a "logical" call ends at a sampled trip, the pass's end or a refusal (not at a pipeline piece)
+                logical = bool(flags[-1] & 2) or end == total or code != _DONE
+                self._book(stats, t, time.perf_counter() - t0, logical=logical)
                 if self.record is not None:
                     self.record.extend((int(p), bytes(b)) for p, b in recorded)
                 self._sampled(sampled)
@@ -425,7 +427,7 @@ class Fused2NativeDecode:
         prov.calls += trips
         prov.bytes_up += up
         prov.bytes_down += down
-        if logical:  # a call that ended at a sampled trip or the pass's end (pipeline pieces count once)
+        if logical:  # a call that ended at a sampled trip, the pass's end or a refusal (pieces count once)
             self.totals[1] += 1
         self.driver_calls += 1
         self.totals[2] += trips
