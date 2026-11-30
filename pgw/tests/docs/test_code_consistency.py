@@ -110,6 +110,7 @@ _NON_FIELD_ENV = {
     "PGW_HEMASK_HINT_PREFETCH",  # env switch read by pgw.hemask.devmm (double-buffered hint stream)
     "PGW_HEMASK_GPU_HINT_STALE_S",  # env knob read by pgw.hemask.devmm (hint cache keeps hints in use)
     "PGW_API_KEY",  # SDK key read by the client library (pgw.sdk, docs/sdk)
+    "PGW_SERVICE_VARIANTS",  # env list read by pgw.service.fused2_lane (model variant dirs), not a ServiceSettings field
     "PGW_CACHE_DIR",  # client library options (pgw.sdk.options.SDKOptions / pgw.sdk.cache), docs/sdk
     "PGW_STATE_DIR",
     "PGW_HINT",
