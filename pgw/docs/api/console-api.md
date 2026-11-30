@@ -191,7 +191,7 @@ Operator (on the accounts database, like the other `pgw service` account command
 
 ```bash
 pgw service signup-link create [--max-uses 1] [--expires-in 7d] [--org-quota TOKENS_PER_DAY] [--models a,b]
-# -> https://provider.example/platform/signup#pgws-...   (printed once; send it to the client)
+# -> https://provider.example.com/platform/signup#pgws-...   (printed once; send it to the client)
 pgw service signup-link list                # link_id, state (active|used|expired|revoked), uses/max_uses, expiry
 pgw service signup-link revoke sl_...       # withdraw it; organisations it already created are not affected
 ```
