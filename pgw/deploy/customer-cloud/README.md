@@ -1,5 +1,11 @@
 # PGW in the customer's own cloud account (standard deployment)
 
+> **Laptop topology.** When the users run the client library on their own laptops (`pgw chat`, `OpenAI()`), the
+> plaintext gateway stays on each laptop and only the mask supply moves to your cloud: one **mask box** VM
+> (`pgw maskbox serve`; CPU-only by default, the encrypted factory with the provider's GPUs; or the GPU mask
+> service's arithmetic with `--source plain`) makes every laptop's masks. See [../maskbox](../maskbox/README.md)
+> and [docs/sdk/mask-box.md](../../docs/sdk/mask-box.md). This page describes the server-side gateway topology.
+
 The standard deployment runs everything that touches plaintext or mask secrets **in the customer's own cloud
 account**, in the same region (and zone) as the provider's compute service:
 

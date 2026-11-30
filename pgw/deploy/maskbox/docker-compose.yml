@@ -1,0 +1,67 @@
+# PGW customer mask box in a container. Uses the factory image, which carries everything `pgw maskbox` needs.
+# Default: the encrypted source on CPUs (no GPU), with your SDK key as a Docker secret:
+#
+#   docker build -f deploy/docker/factory.Dockerfile -t pgw-factory .
+#   printf %s "$PGW_API_KEY" > sdk-key && chmod 600 sdk-key
+#   docker compose -f deploy/maskbox/docker-compose.yml up -d maskbox
+#   docker compose -f deploy/maskbox/docker-compose.yml exec maskbox pgw maskbox pairing-code --max-uses 50
+#
+# GPU box (opt-in, plain W8 r; no SDK key): build deploy/docker/factory-cuda.Dockerfile as pgw-factory-cuda and run
+# the `maskbox-gpu` service instead (profile "gpu"), with PGW_PACK_DIR pointing at the model pack.
+#
+# The state volume holds the box's TLS key, signing key, provider enrollment, registry and the per-laptop outboxes
+# (keep it: the certificate's SHA-256 is what laptops pin). It is mounted on the image's private data directory
+# (0700, uid 10001), whose ownership a new named volume takes over.
+services:
+  maskbox:
+    image: pgw-factory
+    command: ["pgw", "maskbox", "serve", "--api-key-file", "/run/secrets/sdk-key", "--listen", "0.0.0.0:8470",
+              "--advertise", "${PGW_MASKBOX_ADVERTISE:-maskbox.corp.example.internal:8470}"]
+    environment:
+      PGW_MASKBOX_STATE: /var/lib/pgw/masks
+      PGW_LOG_JSON: "true"
+    secrets: [sdk-key]
+    ports:
+      - "8470:8470"
+    volumes:
+      - maskbox-state:/var/lib/pgw/masks
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    tmpfs:
+      - /tmp
+
+  maskbox-gpu:
+    profiles: [gpu]
+    image: pgw-factory-cuda
+    command: ["pgw", "maskbox", "serve", "--source", "plain", "--pack", "/var/lib/pgw/packs/model", "--device", "cuda",
+              "--listen", "0.0.0.0:8470", "--advertise", "${PGW_MASKBOX_ADVERTISE:-maskbox.corp.example.internal:8470}"]
+    environment:
+      PGW_MASKBOX_STATE: /var/lib/pgw/masks
+      PGW_LOG_JSON: "true"
+    ports:
+      - "8470:8470"
+    volumes:
+      - maskbox-state:/var/lib/pgw/masks
+      - ${PGW_PACK_DIR:-./pack}:/var/lib/pgw/packs/model:ro
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    tmpfs:
+      - /tmp
+
+secrets:
+  sdk-key:
+    file: ./sdk-key
+
+volumes:
+  maskbox-state:

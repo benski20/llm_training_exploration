@@ -3,6 +3,27 @@
 All notable changes to the PGW client library (`pgw-sdk`). Versions follow semantic versioning; while the
 major version is 0, minor versions may change interfaces, and such changes are listed here.
 
+## Unreleased: customer mask box
+
+* **New: the customer mask box.** One machine your organisation owns (on premises or in your own cloud account)
+  makes the one-time masks for every laptop. Laptops then run no mask factory. The administrator runs
+  `pgw maskbox serve` and `pgw maskbox pairing-code`; each user runs `pgw sdk join-mask-box <string>` once (or sets
+  `PGW_MASK_BOX`). The box needs CPUs, not a GPU: by default it runs the laptops' own encrypted pks-v3 factory
+  (our GPUs compute on ciphertexts; the box enrolls with your SDK key), standard and fused schedules.
+  `--source plain` computes `W8 r` in plaintext on the box's own GPU instead (bit-exact start-up check; a CPU only
+  with `--allow-cpu`). Segments are sealed to each laptop's store,
+  signed by the box and bound to that store. Laptops pin the box's certificate, pull over HTTPS and **audit every
+  segment** with randomness the box never sees (`u W` recomputed, `W r` by a secret Freivalds vector) before
+  import. A box that sends a wrong mask is quarantined. See [Mask box](mask-box.md).
+* With a mask box, speculation is on by default: `speculation="draft"`, `spec_rows=4` (bit-identical answers; an
+  explicit `speculation` wins; not for `qwen2.5-0.5b-instruct`). The box keeps every laptop's outbox full ahead of
+  time (sized for its masks per token) and fills the lowest stock first; laptops pull whenever their stock is below
+  the `mask_store_gb` target. Stock levels and rates show in `client.status()`, `pgw sdk status` and
+  `pgw maskbox status`.
+* New options `mask_box`, `mask_box_fallback` (`"none"`: a clear `APIConnectionError` when the box cannot deliver
+  and the stock is empty; `"local"`: start the local factory) and `mask_box_audit` (`"full"` / `"sample"`).
+  `client.status()["mask_box"]` and `pgw sdk status` show the box.
+
 ## Unreleased: client memory (laptop-class clients)
 
 * **Fused schedule and model variants: shared tables.** The public fused tables are derived once into the model

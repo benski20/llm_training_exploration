@@ -1,0 +1,58 @@
+# PGW customer mask box (docs/sdk/mask-box.md): makes the one-time masks of every paired laptop and serves them
+# over HTTPS on 8470 (self-signed certificate, pinned by the laptops). Default source: the encrypted pks-v3 factory
+# (no GPU; outbound HTTPS to the provider's API and maskgen with your SDK key). With --source plain on a GPU box it
+# needs no route to the provider. Inbound: 8470 from the laptops' network only.
+[Unit]
+Description=PGW customer mask box
+After=network-online.target local-fs.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+User=pgw
+Group=pgw
+EnvironmentFile=-/etc/pgw/maskbox.env
+# Your organisation's SDK key (file 0600 root:root); a plain GPU box needs none: drop this line and the option below
+LoadCredential=sdk-key:/etc/pgw/secrets/sdk-key
+# glibc malloc: keep large per-call buffers on the heap (same values pgw.core.proc_tuning sets)
+Environment=MALLOC_TRIM_THRESHOLD_=268435456
+Environment=MALLOC_TOP_PAD_=67108864
+Environment=MALLOC_MMAP_THRESHOLD_=33554432
+StateDirectory=pgw pgw/maskbox
+StateDirectoryMode=0700
+ExecStart=/opt/pgw/bin/pgw maskbox serve --state /var/lib/pgw/maskbox \
+    --api-key-file ${CREDENTIALS_DIRECTORY}/sdk-key $PGW_MASKBOX_ARGS
+KillSignal=SIGTERM
+TimeoutStopSec=120
+Restart=on-failure
+RestartSec=30
+
+# Hardening (the box listens on the network; it needs no other outbound traffic once the pack is on disk)
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+UMask=0077
+ReadWritePaths=/var/lib/pgw
+ReadOnlyPaths=-/var/lib/pgw/packs
+# GPU boxes: /dev/nvidia* must be visible, so PrivateDevices stays off; on a CPU box set PrivateDevices=yes.
+PrivateDevices=no
+
+[Install]
+WantedBy=multi-user.target

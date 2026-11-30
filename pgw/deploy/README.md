@@ -12,6 +12,7 @@ factory needs no network, and the gateway may talk only to the compute service.
 | [compose/](compose/README.md) | docker-compose demo: pack -> factory -> service -> gateway on one machine | evaluation, development |
 | [helm/](helm/README.md) | charts `pgw-gateway`, `pgw-factory`, `pgw-service` | Kubernetes (customer cluster, our cluster) |
 | [systemd/](systemd/) | hardened units, env examples, `install.sh` | VMs and bare metal; base of the OVA/AMI images |
+| [maskbox/](maskbox/README.md) | customer mask box: systemd unit, env example, compose (CPU encrypted default, GPU plain opt-in), sizing | one machine of the customer's makes every laptop's masks (gateway stays on the laptops) |
 | [vmware/](vmware/README.md) | Packer template, OVF properties, first-boot script, OVA notes | on-prem appliance (Topology A) |
 | [marketplace/aws](marketplace/aws/README.md), [marketplace/azure](marketplace/azure/README.md) | listing and packaging notes | cloud marketplaces (Topology B) |
 
