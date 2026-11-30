@@ -106,7 +106,7 @@ class SegmentAuditor:
         if self._weights is not None:
             return self._weights
         from pgw.factory.config import FactorySettings
-        from pgw.factory.runtime import build_generators, open_packs
+        from pgw.factory.runtime import open_packs
 
         spec = self.spec
         kw: dict[str, Any] = {"pack_path": self.pack_path, "ring": spec.ring, "rings": (spec.ring,), "device": "cpu",
@@ -118,16 +118,33 @@ class SegmentAuditor:
         else:
             kw.update({"check_field": spec.check_field, "masked_head": spec.masked_head})
         s = FactorySettings(**kw)
-        packs = open_packs(s)
         out: dict[str, tuple[torch.Tensor, Any]] = {}
         if spec.schedule == "fused2":
-            gen: Any = next(iter(build_generators(s, packs).values()))
-            if str(gen.fingerprint) != spec.fingerprint:
+            # the public fused tables, memory-mapped from the shared cache the gateway already derived: no mask
+            # generator (its start-up self-check keeps float copies of large matrices, GBs at 7B, in the laptop's
+            # own process: the 8 GB laptop of the 2026-11-30 live run was killed for memory)
+            from pgw.engine.fused2 import migration_multipliers
+            from pgw.modelpack import ModelPack
+            from pgw.service.fused2_lane import fused2_fingerprint
+
+            pack = ModelPack.open(self.pack_path, verify="fingerprint", components=None,
+                                  expected_fingerprint=spec.pack_fingerprint)
+            if self.variant_path is not None:
+                from pgw.modelpack.variant import hybrid_weights, load_variant
+
+                _v, sur = load_variant(self.variant_path, base_fingerprint=str(pack.fingerprint))
+                w = hybrid_weights(pack, sur, head=True, bits=8, sigma=False, cache_dir=self.tables_cache_dir)
+            else:
+                from pgw.modelpack.fused2_weights import derive_fused2_weights
+
+                w = derive_fused2_weights(pack, multipliers=migration_multipliers(pack, 8, head=True), sigma=False,
+                                          head=True, cache_dir=self.tables_cache_dir)
+            if fused2_fingerprint(w, spec.ring) != spec.fingerprint:
                 raise ConfigError("the laptop's fused tables do not give the lane's fingerprint")
-            for key, lin in gen.lins.items():
-                out[str(key)] = (lin.w8, lin.hmul)
+            for lin in w.all_linears():
+                out[str(lin.key)] = (lin.w8, lin.hmul)
         else:
-            pack = packs[0]
+            pack = open_packs(s)[0]
             if str(pack.fingerprint) != spec.fingerprint:
                 raise ConfigError(f"the laptop's pack gives fingerprint {str(pack.fingerprint)[:12]}, not the lane's "
                                   f"{spec.fingerprint[:12]}")
