@@ -53,7 +53,8 @@ from pgw.provision.pack import (
     write_safetensors_layout,
 )
 
-__all__ = ["ProvisionedModel", "StreamedWeights", "find_prepared_hint", "provision", "stream_weights", "weight_source"]
+__all__ = ["ProvisionedModel", "StreamedWeights", "ensure_provider_hint", "find_prepared_hint", "provision",
+           "stream_weights", "weight_source"]
 
 log = logging.getLogger(__name__)
 
@@ -838,6 +839,85 @@ def _build_store(kind: str, hint_root: Path, ffp: str, mac_key: bytes, specs: di
     except BaseException:
         os.close(fd)
         raise
+
+
+class _ArrayWeights:
+    """``get(key) -> int8 ndarray`` over a mapping of tensors / arrays (the factory's public fused2 weights)."""
+
+    def __init__(self, weights: Any):
+        self._w = weights
+
+    def get(self, key: str) -> np.ndarray:
+        w = self._w[key]
+        return np.ascontiguousarray(w.numpy() if hasattr(w, "numpy") else np.asarray(w))
+
+
+def ensure_provider_hint(hint_root: Path, fingerprint: str, specs: dict[str, tuple[int, int]], weights: Any,
+                         session: Any, *, mac_key: bytes, progress: Progress = None) -> dict[str, float]:
+    """A complete pks-v3 hint store for ``fingerprint`` under ``hint_root``, built from the provider's ``H`` when
+    none exists (the background factory of the fused schedule: ``FactorySettings.he_hint_source = "provider"``).
+
+    Same procedure and checks as ``provision(hint="provider")`` (:func:`_build_store`): this process draws both
+    seeds, sends only the public upload seed, accepts each linear's ``H = W8 A mod 2^56`` only after the 2-adic
+    Freivalds check against its own ``weights`` (``{key: int8 (m, n)}``, public), and computes the switch and the
+    key switch itself; ``meta.json`` is HMAC'd under ``mac_key``. The store exists before any reply secret does
+    (the factory opens it only after this returns). ``fingerprint`` names the provider's weights (a fused2 lane
+    fingerprint) and the store. Several workers may call this at once: the first builds under the store's
+    exclusive lock, the others wait for it and find the store. Returns public statistics.
+
+    Raises:
+        IntegrityError: a linear failed the check (nothing is stored).
+        PGWError / ConfigError: the provider does not serve the hint route for ``fingerprint``.
+    """
+    from pgw.core.prng import new_seed
+    from pgw.hemask import pks
+    from pgw.hemask.pks_backend import PKSHintStore
+    from pgw.provision.hintcheck import CHALLENGE_COLS, SOUNDNESS_BITS
+
+    stats = {"verify_s": 0.0, "h_bytes": 0.0, "built": 0.0, "seconds": 0.0}
+    hint_root = Path(hint_root)
+    hint_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    keys = set(specs)
+
+    def complete() -> bool:
+        st = PKSHintStore.open(hint_root, fingerprint, mac_key=mac_key)
+        if st is None:
+            return False
+        try:
+            return keys <= set(st.meta["row_norms"])
+        finally:
+            st.close()
+
+    fd = os.open(PKSHintStore.lock_path(hint_root, fingerprint), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH)  # waits for a peer's build
+        if complete():
+            return stats
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        if complete():  # a peer built it meanwhile
+            return stats
+        t0 = time.perf_counter()
+        a_seed, ks_seed = pks.upload_seed(str(fingerprint)), new_seed()
+        ph = _ProviderH(session, fingerprint, a_seed, False, list(specs))
+        try:
+            st = PKSHintStore.write(
+                hint_root, fingerprint, a_seed, ks_seed,
+                _provider_items(specs, cast(Any, _ArrayWeights(weights)), a_seed, ph, progress, stats),
+                mac_key=mac_key, extra_meta={"source": "provider-verified", "check": {
+                    "form": "h56", "challenge_cols": CHALLENGE_COLS, "soundness_bits": SOUNDNESS_BITS}})
+            st.close()
+        finally:
+            stats["h_bytes"] += ph.bytes
+            ph.close()
+        stats["built"] = 1.0
+        stats["seconds"] = time.perf_counter() - t0
+        log.info("pks-v3 hint for %s from the provider's verified H: %d linears, %.2f GB of H, check %.1f s, "
+                 "%.1f s in total", fingerprint[:12], len(specs), stats["h_bytes"] / 1e9, stats["verify_s"],
+                 stats["seconds"])
+        return stats
+    finally:
+        os.close(fd)
 
 
 class _LocalHint:

@@ -288,6 +288,13 @@ class ModelHandle:
         return out
 
 
+def _hint_source(hint: str, fused: bool, scheme: str) -> str:
+    """Where the factory takes a missing pks-v3 hint from (``SDKOptions.hint``): ``"auto"`` is ``"provider"`` on
+    the fused schedule (the provider's verified ``H``: no local GEMM), ``"local"`` on the standard one (whose
+    provider hint, if any, comes from provisioning)."""
+    return "provider" if scheme == "pks-v3" and fused and hint in ("auto", "provider") else "local"
+
+
 class Engine:
     """The in-process gateway of one SDK key (thread-safe; see the module docstring).
 
@@ -1089,6 +1096,7 @@ class Engine:
             variant_path=getattr(prov, "variant_path", None),
             hf_revision=prov.hf_revision, check_stock_segments=int(o.check_stock_segments),
             hint_work=self._hint_work(rt) if scheme == "pks-v3" else (),
+            hint_source=_hint_source(o.hint, fused, scheme),
             store_fingerprint=getattr(rt, "fingerprint", None) or None, schedule="fused2" if fused else "standard",
             # one private set per worker start and per failed or aborted segment
             check_stock_private=max(8, 2 * int(o.workers) + 2))

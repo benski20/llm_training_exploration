@@ -116,6 +116,9 @@ class FactoryPlan:
     #: a model variant (``schedule = "fused2"``): its verified directory; the masks are for its hybrid tables, under
     #: its own lane fingerprint (never the base's)
     variant_path: Path | None = None
+    #: pks-v3: where a missing hint store's expensive part comes from (``SDKOptions.hint``; the fused schedule's
+    #: ``"auto"`` is ``"provider"``): ``"provider"`` = the provider's ``H``, verified by the factory before use
+    hint_source: str = "local"
 
 
 #: pks-v3 encrypts in groups of 256 slots and amortises the upload's public NTTs over the groups of one request:
@@ -194,6 +197,8 @@ def factory_env(plan: FactoryPlan) -> dict[str, str]:
             env["PGW_FACTORY_HE_PKS_ACK"] = PKS_V3_ACK
             if plan.hint_key_file is not None:
                 env["PGW_FACTORY_HE_HINT_KEY_FILE"] = str(plan.hint_key_file)
+            if plan.hint_source == "provider":
+                env["PGW_FACTORY_HE_HINT_SOURCE"] = "provider"
     if plan.pack_fingerprint is not None:
         env["PGW_FACTORY_PACK_FINGERPRINT"] = plan.pack_fingerprint
     if plan.factory_weights == "stream":

@@ -228,10 +228,16 @@ class SDKOptions:
         prefix_cache_scope: Which requests may reuse each other's prefixes: ``"user"`` (default: the same OpenAI
             ``user``, so one application user's timing cannot reveal another's prompts) or ``"client"`` (every
             request of this client: a system prompt shared by all users is computed once).
-        hint: How the pks-v3 hint is obtained on first use of a model [``PGW_HINT``]: ``"local"`` (default; the
-            background factory builds it from the fingerprint-checked public weights: one-time, about 20-30 min of
-            CPU at 7B on 4 cores, then cached) or ``"provider"`` (opt-in; the provider computes the expensive part
-            and the client verifies it with a >= 40-bit check; streams about 44 GB at 7B).
+        hint: How the pks-v3 hint is obtained on first use of a model [``PGW_HINT``]: ``"auto"`` (default):
+            ``"provider"`` on the fused schedule (model variants such as ``qwen2.5-7b-instruct-fast``, and
+            ``schedule="fused"``), ``"local"`` on the standard schedule. ``"local"``: the background factory builds it
+            from the fingerprint-checked public weights (one-time, about 10-16 CPU-minutes at 7B with AMX / AVX-512
+            VNNI, 1.5-2 CPU-hours with AVX2 only, then cached). ``"provider"``: the provider computes the expensive
+            part (``H = W8 A``) for seeds this process draws, and each linear is accepted only after a 2-adic
+            Freivalds check against the same pinned weights (soundness 2^-41; ``research/reviews/
+            pks-v3-provider-hint.md``); the client computes the rest. It saves the GEMM (most of the CPU on a small
+            or AVX2-only machine) for bandwidth: ``H`` is streamed once, about 40 GB at 7B (never stored). A
+            provider that cannot serve it fails the factory's start-up with a clear error (no silent fallback).
         factory_weights: Where the background factory's check material comes from [``PGW_FACTORY_WEIGHTS``].
             ``"pack"`` (default): the int8 weights (the factory pack: 6.5 / 31 / 70 GB at 7B / 32B / 72B) stay in the
             cache. ``"stream"`` (opt-in; ``mask_scheme="pks-v3"``): no int8 weights at rest. Each refill pass streams
@@ -324,7 +330,7 @@ class SDKOptions:
     prefix_cache_mb: float = 1024.0
     prefix_cache_ttl_s: float = 600.0
     prefix_cache_scope: Literal["user", "client"] = "user"
-    hint: Literal["local", "provider"] = "local"
+    hint: Literal["auto", "local", "provider"] = "auto"
     factory_weights: Literal["pack", "stream"] = "pack"
     factory_weights_source: Literal["provider", "hf"] = "provider"
     check_stock_segments: int = 64
@@ -412,8 +418,8 @@ class SDKOptions:
             raise ValueError("prefix_cache_ttl_s must be between 1 and 604800 seconds")
         if self.prefix_cache_scope not in ("user", "client"):
             raise ValueError("prefix_cache_scope must be 'user' or 'client'")
-        if self.hint not in ("local", "provider"):
-            raise ValueError("hint must be 'local' or 'provider'")
+        if self.hint not in ("auto", "local", "provider"):
+            raise ValueError("hint must be 'auto', 'local' or 'provider'")
         if self.factory_weights not in ("pack", "stream"):
             raise ValueError("factory_weights must be 'pack' or 'stream'")
         if self.factory_weights_source not in ("provider", "hf"):

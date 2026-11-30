@@ -456,6 +456,13 @@ class Fused2MaskgenModel:
     def linear_dims(self) -> dict[str, tuple[int, int]]:
         return {k: (int(w.shape[0]), int(w.shape[1])) for k, w in self._w.items()}
 
+    def weight(self, linear: str) -> np.ndarray:
+        """The public int8 weight of a fused2 linear (CPU copy; the provisioning hint job's ``H = W8 A``)."""
+        w = self._w.get(linear)
+        if w is None:
+            raise ProtocolError(f"unknown fused2 linear {linear!r}")
+        return np.ascontiguousarray(w.detach().cpu().numpy())
+
     def kernel(self, linear: str) -> Any:
         from types import SimpleNamespace
 
