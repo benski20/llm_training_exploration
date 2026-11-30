@@ -39,6 +39,7 @@ import json
 import os
 import secrets
 import shlex
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -158,6 +159,14 @@ SESSIONS["wan"] = {
                "mask_store_gb": 8, "stages": "setup,spec", "runs": 2, "mask_scheme": "plain"},
               {"kind": "sdk", "model": "qwen2.5-7b-instruct", "spec": "off,draft_head", "conc": "1", "tokens": 64,
                "mask_store_gb": 16, "stages": "setup,spec", "runs": 2, "mask_scheme": "plain"}]}
+#: ``live``: a provider for clients to use (no measurement): the default 7B with the developer platform on, one
+#: sign-in token per ``operator_orgs`` entry in the fetched ``operator.json``, serving until the TTL (``--ttl-min``).
+SESSIONS["live"] = {
+    "what": "a live provider with the developer platform for client onboarding (fetch operator.json for the link "
+            "and sign-in tokens); serves until the TTL",
+    "gpu": "NVIDIA A40", "gpu_count": 1, "client_vcpus": 0, "volume_gb": 40, "minutes": 120,
+    "steps": [{"kind": "sdk", "model": "qwen2.5-7b-instruct-fast", "operator_orgs": ["pilot"], "hold": True,
+               "service_env": {"PGW_PLATFORM_ENABLED": "1"}}]}
 #: ``sigmas``: the precomputed spectral-norm tables the client library ships (pgw.modelpack.sigmas) for the default
 #: 7B and its fast variant: pack, rebuild the variant, derive the gateway's fused weights with the SVDs on the GPU.
 SESSIONS["sigmas"] = {
@@ -1123,6 +1132,38 @@ def maskgen_progress_sampler(stem: Path, stop: threading.Event, *, interval_s: f
         stem.with_suffix(".json").write_text(json.dumps(worst, indent=1))
 
 
+def operator_tokens(orgs: list[str], data: Path, res: Path, py: str, boot: dict[str, Any]) -> None:
+    """``pgw service admin-token create --org ORG --create-org`` per org, as the service user (the accounts database
+    is its file), into ``res/operator.json`` (0600; fetched with the results, never printed): the platform URL, the
+    CA fingerprint and each org's sign-in token for the developer platform."""
+    import tempfile
+
+    out: dict[str, Any] = {"platform_url": boot["service_url"].rstrip("/") + "/platform/",
+                           "ca_sha256": boot["ca_sha256"], "tokens": {}}
+    tmp = Path(tempfile.mkdtemp(prefix="pgw-operator-"))
+    uid = pod_boot.SERVICE_UID if os.geteuid() == 0 else None
+    if uid is not None:
+        os.chown(tmp, uid, pod_boot.SERVICE_GID)
+    try:
+        for org in orgs:
+            f = tmp / f"{org}.token"
+            r = subprocess.run([py, "-m", "pgw.cli", "service", "admin-token", "create", "--name", "console", "--org",  # noqa: S603
+                                org, "--create-org", "--org-name", org, "--out", str(f), "--accounts-db",
+                                str(data / "state" / "accounts.db")], preexec_fn=pod_boot._demote(uid),
+                               capture_output=True, timeout=120, cwd=PGW, check=False)
+            if r.returncode != 0 or not f.is_file():
+                print(f"operator token for {org}: failed ({r.stderr.decode(errors='replace')[-200:]})", flush=True)
+                continue
+            out["tokens"][org] = f.read_text().strip()
+            print(f"operator token for {org}: created (in operator.json)", flush=True)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    p = res / "operator.json"
+    p.write_text(json.dumps(out, indent=1))
+    p.chmod(0o600)
+    print(f"platform: {out['platform_url']} (CA sha256 {str(out['ca_sha256'])[:16]}...)", flush=True)
+
+
 def gpu_sdk(step: dict[str, Any], res: Path, py: str) -> int:
     """The provider (pod_boot) serving one model; a test org + SDK key created here over loopback (attested, pinned);
     the client pod gets URL, CA fingerprint, key and pack fingerprint through the pair-token peer channel."""
@@ -1180,6 +1221,8 @@ def gpu_sdk(step: dict[str, Any], res: Path, py: str) -> int:
             p.write_text(json.dumps({"url": boot["service_url"], "ca_sha256": boot["ca_sha256"], "key": ext,
                                      "fingerprint": fp}))
             p.chmod(0o600)
+        if step.get("operator_orgs"):  # a live provider: each client org's sign-in token for /platform
+            operator_tokens(step["operator_orgs"], data, res, py, boot)
         names = client_names()
         if step.get("local_client"):  # the client on this pod (no CPU pod): through the public address
             info = {"url": boot["service_url"], "ca_sha256": boot["ca_sha256"], "key": key, "fingerprint": fp}
