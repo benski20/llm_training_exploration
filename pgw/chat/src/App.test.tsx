@@ -49,6 +49,15 @@ describe("App (mock server)", () => {
     expect((screen.getByLabelText("Send message") as HTMLButtonElement).disabled).toBe(true);
   });
 
+  it("says \"Preparing masks\" once, not as heading and again as its first words", async () => {
+    window.history.replaceState(null, "", "/?state=preparing");
+    installMock(globalThis as unknown as Window & typeof globalThis);
+    sessionStorage.setItem("pgw-chat-token", TOKEN);
+    render(<App />);
+    await screen.findByText("The background mask factory is making the next batch.");
+    expect(screen.getAllByText(/Preparing masks/)).toHaveLength(1);
+  });
+
   it("shows the stalled provider state", async () => {
     window.history.replaceState(null, "", "/?state=stalled");
     installMock(globalThis as unknown as Window & typeof globalThis);

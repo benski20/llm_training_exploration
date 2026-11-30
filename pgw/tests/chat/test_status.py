@@ -54,6 +54,11 @@ def test_error_views() -> None:
     assert error_view(E.RateLimitError("x"))["retryable"] is True
     v = error_view(E.IntegrityError("freivalds"))
     assert v["kind"] == "integrity" and v["retryable"] is False and "security event" in v["message"]
+    v = error_view(E.AuthenticationError("invalid bearer token"))
+    assert v["kind"] == "auth" and "PGW_API_KEY" in v["message"] and "(invalid bearer token)" in v["message"]
+    v = error_view(E.NotReadyError("compute service transport error (ConnectError)"))
+    assert v["kind"] == "connection" and v["title"] == "Provider unreachable" and v["retryable"] is True
+    assert error_view(E.NotReadyError("no masks in stock after 120s"))["kind"] == "not_ready"
     v = error_view(RuntimeError("secret prompt text"))
     assert v["kind"] == "internal" and "secret prompt text" not in v["message"]
 
