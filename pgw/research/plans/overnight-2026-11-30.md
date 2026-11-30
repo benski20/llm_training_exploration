@@ -11,7 +11,7 @@ Owner's goals, verbatim intent:
 
 Constraints:
 
-- Total RunPod spend is capped at $12; real spend was $8.41 at 02:31 UTC.
+- Total RunPod spend is capped at $12; real spend was $8.46 at 02:45 UTC, 0 pods.
 - Run as few live tests as possible: one combined live run after all features merge.
 - The live link is only for testing. An always-on deployment waits for the owner's go-ahead.
 - No training tasks; use free Kaggle GPUs for prototypes.
@@ -21,7 +21,7 @@ Constraints:
 
 | # | Work | How | Status (02:40 UTC) |
 |---|---|---|---|
-| A | Precomputed spectral-norm tables, so the client skips its 25-min float64 SVDs and OOM | `modelpack/sigmas`, computed on an A40 (`jobs.py launch sigmas`) | code `7d3a4e8`; base table done, variant table computing |
+| A | Precomputed spectral-norm tables, so the client skips its 25-min float64 SVDs and OOM | `modelpack/sigmas`, computed on an A40 (`jobs.py launch sigmas`) | **done** `e1ec7f5` (lane fingerprints match live providers); live check in the combined run |
 | B | Platform onboarding: link, sign-in token, key, quickstart, first completion | agent, local browser e2e | merged `e39e9d0..4a8e5a5`; live TLS still needs a domain or proxy |
 | C | Live provider session with per-org sign-in tokens | `jobs.py launch live` | code `7568ec3`, not run |
 | D | Laptop-light masks (provider-side encrypted maskgen) for fused/variant | agent, worktree | in progress, due ~04:45 |
