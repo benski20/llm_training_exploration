@@ -132,6 +132,9 @@ class ProvisionService:
         for e in self._base_entries().values():
             if fp is None or e["fingerprint"] == fp:
                 devs |= e["devices"]
+        if not devs and fp is not None:  # a fused2 lane entry (a model variant's lane fingerprint): no base entry
+            for e in self._base_entries().values():  # matches it; its tables live on the service's devices
+                devs |= e["devices"]
         want = self._h_device or next((d for d in sorted(devs) if d.startswith("cuda")), "cpu")
         return want if want.startswith("cuda") and self._gpu_ok(want) else "cpu"
 

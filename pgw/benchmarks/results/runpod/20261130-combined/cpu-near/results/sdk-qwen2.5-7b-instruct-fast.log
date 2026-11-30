@@ -2,3 +2,8 @@
 [08:28:16] setup 60s: {"state": "provisioning", "progress": "weights: 767.0 / 6525.3 MB", "error": null}
 [08:29:16] setup 120s: {"state": "provisioning", "progress": "weights: 5127.0 / 6525.3 MB", "error": null}
 [08:30:16] setup 180s: {"state": "connecting", "progress": "model variant tables: surrogate.safetensors", "error": null}
+[08:31:16] setup 240s: {"state": "connecting", "progress": "model variant tables: surrogate.safetensors", "error": null}
+[08:32:16] setup 300s: {"state": "connecting", "progress": "model variant tables: surrogate.safetensors", "error": null}
+[08:33:16] setup 360s: {"state": "connecting", "progress": "model variant tables: surrogate.safetensors", "error": null}
+[08:34:16] setup 420s: {"state": "connecting", "progress": "model variant tables: surrogate.safetensors", "error": null}
+[08:55:46] stage spec off

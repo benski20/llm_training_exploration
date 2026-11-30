@@ -603,3 +603,20 @@ def test_key_scope_names_a_fused2_lane_entry_by_its_model_name(tmp_path: Path) -
         acc.admit(tenant, "ef" * 32, 0)
     with pytest.raises(PGWError):
         acc.admit(tenant, "ab" * 32, 0)
+
+
+def test_hint_device_of_a_lane_fingerprint_is_the_services_gpu() -> None:
+    """A model variant's hint job runs under its lane fingerprint, which matches no base pack: it must still use the
+    service's GPU (live 2026-11-30: 17 min on the provider's CPU before the first mask)."""
+    from types import SimpleNamespace
+
+    from pgw.service.provision import ProvisionService
+
+    m = SimpleNamespace(name="base", fingerprint="aa" * 32, base_fingerprint=None, pack_path=None,
+                        devices=lambda: {"cuda:0"})
+    ps = ProvisionService(SimpleNamespace(models=lambda: [m]))
+    ps._gpu_ok = lambda dev: True  # type: ignore[method-assign]
+    assert ps.device("aa" * 32) == "cuda:0"
+    assert ps.device("bb" * 32) == "cuda:0"  # a lane fingerprint: the service's devices, not the CPU
+    ps._gpu_ok = lambda dev: False  # type: ignore[method-assign]
+    assert ps.device("bb" * 32) == "cpu"

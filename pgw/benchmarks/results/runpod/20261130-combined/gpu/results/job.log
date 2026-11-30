@@ -144,3 +144,5 @@ setup: done in 195 s
   waiting for the provider (ConnectError, 0.5 min; the first boot packs the models)
 operator token for pilot: created (in operator.json)
 platform: https://194.68.245.49:22184/platform/ (CA sha256 9736f1a050654cff...)
+sdk-qwen2.5-7b-instruct-fast: client near done
+step 0-sdk: rc 0 in 72.8 min

@@ -152,3 +152,14 @@ packed qwen2.5-7b-instruct fingerprint f7c6fb4f5f8fbc5e4149972c07afdc749de8e5f9a
 {"ts": "2026-11-30T08:27:16.713Z", "level": "INFO", "logger": "pgw.service.accounts", "msg": "accounts sdk.enroll.ok org=pgw-bench key=sk_a458669942d9a80a actor=None {\"cert_serial\": \"26b957f96b3918239d007de4b6aaac961ac7e4c4\", \"installation_id\": \"in_046637883eff\", \"models\": [\"qwen2.5-7b-instruct\", \"qwen2.5-7b-instruct-fast\"], \"name\": \"e2276ef108c8\", \"token_id\": \"tk_41649037e96e\"}"}
 {"ts": "2026-11-30T08:27:16.922Z", "level": "INFO", "logger": "pgw.service.auth", "msg": "tokens file reloaded: 1 token(s)"}
 {"ts": "2026-11-30T08:27:17.122Z", "level": "INFO", "logger": "pgw.modelpack.loader", "msg": "opened model pack qwen2.5-7b-instruct fp=f7c6fb4f5f8f components=linears verify=fingerprint"}
+{"ts": "2026-11-30T08:34:56.453Z", "level": "INFO", "logger": "pgw.service.provision", "msg": "provision: hint job for 0c709ec90c22 (99 linears, tenant sdk.a458669942d9a80a, cpu)"}
+{"ts": "2026-11-30T08:51:51.359Z", "level": "INFO", "logger": "pgw.service.pks_provider", "msg": "maskgen v3: provider hint recomputed per item on cuda:0 (self-test passed)"}
+{"ts": "2026-11-30T09:18:20.285Z", "level": "INFO", "logger": "pgw.service.app", "msg": "compute service draining: no new requests admitted"}
+{"ts": "2026-11-30T09:18:20.285Z", "level": "INFO", "logger": "pgw.service.server", "msg": "shutdown requested; draining"}
+{"ts": "2026-11-30T09:18:20.323Z", "level": "INFO", "logger": "uvicorn.error", "msg": "Shutting down"}
+{"ts": "2026-11-30T09:18:20.423Z", "level": "INFO", "logger": "uvicorn.error", "msg": "Waiting for application shutdown."}
+{"ts": "2026-11-30T09:18:20.637Z", "level": "INFO", "logger": "pgw.service.batcher", "msg": "batch scheduler stopped (drain=True, batches=0, mean_rows=0.0)"}
+{"ts": "2026-11-30T09:18:20.639Z", "level": "INFO", "logger": "pgw.service.app", "msg": "compute service stopped"}
+{"ts": "2026-11-30T09:18:20.639Z", "level": "INFO", "logger": "uvicorn.error", "msg": "Application shutdown complete."}
+{"ts": "2026-11-30T09:18:20.639Z", "level": "INFO", "logger": "uvicorn.error", "msg": "Finished server process [8639]", "color_message": "Finished server process [\u001b[36m%d\u001b[0m]"}
+[pgw-runpod 09:19:05] service exited with status 0
