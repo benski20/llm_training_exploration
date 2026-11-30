@@ -45,7 +45,7 @@ SETUP_MODEL_OPTION_KEYS: frozenset[str] = frozenset({
     "spec_tokens", "inline_max_rows", "schedule", "ring", "fused2_migrate_bits", "fused2_decode_native",
     "fused2_local_qkv0",
     "batch_lm_head", "engine_pingpong", "max_concurrent_sessions", "draft_pack_path", "draft_device",
-    "draft_backend", "spec_pipeline_steps", "head_mode", "draft_head_path",
+    "draft_backend", "spec_pipeline_steps", "head_mode", "draft_head_path", "spec_tree",
     # public fused2 tables precomputed from the same pack (base fingerprint checked at load; the lane fingerprint
     # binds w8 / hmul to the service's): a deployment's cache of the derivation, not a check or privacy setting
     "fused2_weights_path",
@@ -315,6 +315,14 @@ class GatewayModelConfig(BaseModel):
         "reserves prompt + max_tokens + (max_tokens - 1) * (spec_rows - 1) mask slots. None (default) = today's "
         "variable-row speculation (1 + the drafts of that pass) when spec_lookup / draft_pack_path is set",
     )
+    spec_tree: list[tuple[int, int]] | None = Field(
+        None, description="Token-tree strict speculation (pgw.engine.generate.tree_topology): (parent, rank) per draft "
+        "node, spec_rows - 1 nodes (node 0 is the pending token; rank r = the draft's (r+1)-th choice), e.g. "
+        "[[0, 0], [1, 0], [0, 1]]: a public fixed shape verified in one pass with tree attention (computed on the "
+        "gateway in plaintext), spec_rows rows per pass as for a chain; outputs bit-identical to plain decoding. "
+        "Needs spec_rows, spec_strict_passes and a tree drafter: draft_pack_path without spec_lookup, or the draft "
+        "head (draft_head_path). Works on the standard and the fused2 / variant schedules. None (default) = a chain",
+    )
     spec_mask_rows: float | None = Field(
         None, ge=1, le=8, description="Padded strict speculation with a public mask charge (L3; needs spec_rows and "
         "spec_strict_passes): filler rows and dummy passes are padding rows (ChaCha20 ring elements like a mask's r, "
@@ -518,6 +526,21 @@ class GatewayModelConfig(BaseModel):
                 raise ValueError(f"model {self.name!r}: draft_head_path excludes draft_pack_path and "
                                  "spec_pipeline_steps (spec_lookup combines: a full-chain lookup match replaces "
                                  "the head's drafts)")
+        if self.spec_tree is not None:
+            if self.spec_rows is None or not self.spec_strict_passes:
+                raise ValueError(f"model {self.name!r}: spec_tree needs spec_rows and spec_strict_passes")
+            if len(self.spec_tree) != self.spec_rows - 1:
+                raise ValueError(f"model {self.name!r}: spec_tree needs spec_rows - 1 draft nodes")
+            if not ((self.draft_pack_path is not None and self.spec_lookup == 0
+                     and self.spec_pipeline_steps is None) or self.draft_head_path is not None):
+                raise ValueError(f"model {self.name!r}: spec_tree needs a tree drafter: draft_pack_path without "
+                                 "spec_lookup / spec_pipeline_steps, or draft_head_path")
+            from pgw.engine.generate import tree_topology
+
+            try:
+                tree_topology(self.spec_tree)
+            except Exception as exc:
+                raise ValueError(f"model {self.name!r}: {getattr(exc, 'message', exc)}") from exc
         if self.spec_mask_credit is not None and self.spec_mask_rows is None:
             raise ValueError(f"model {self.name!r}: spec_mask_credit needs spec_mask_rows")
         if self.speculates and self.device.split(":", 1)[0].strip().lower() != "cpu":

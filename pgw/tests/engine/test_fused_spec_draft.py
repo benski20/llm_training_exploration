@@ -1,5 +1,5 @@
 """Strict speculation with a local draft MODEL on the fused schedules (fused2 with the folded head, and the hybrid
-schedule of a model variant with stale-attention layers).
+schedule of a model variant with stale-attention layers): chains and token trees.
 
 Proven on tiny Qwen2 / Llama packs: the answer is bit-identical to plain decoding on the same schedule (greedy and
 seeded sampling, logprobs too), the masked path equals the plain one, and the provider sees exactly ``spec_rows``
@@ -12,6 +12,7 @@ from __future__ import annotations
 from typing import Any
 
 import pytest
+import torch
 
 from pgw.core import DEFAULT_RING
 from pgw.core.ring import RingParams
@@ -36,7 +37,7 @@ PARAMS = [
     SamplingParams(max_tokens=14, temperature=0.9, top_p=0.95, seed=7, ignore_eos=True, logprobs=0),
 ]
 #: (parent, rank) per draft node; node 0 is the pending token
-TREES: dict[str, Any] = {"chain": None}
+TREES = {"chain": None, "fork4": ((0, 0), (1, 0), (0, 1)), "tree6": ((0, 0), (1, 0), (0, 1), (2, 0), (3, 0))}
 
 
 def _fused2(pack: InMemoryPack, masked: bool) -> tuple[TransformerModel, Any]:
@@ -116,3 +117,37 @@ def test_strict_draft_speculation_on_fused_schedules_is_exact(pack4: InMemoryPac
                 assert passes[0] == len(prompt), (k, n)
                 assert all(x == rows for x in passes[1:]), (k, n)  # fixed rows on every decode pass
                 assert len(passes) == out.completion_tokens  # strict: one pass per generated token
+
+
+def test_tree_on_the_stale_hybrid_cache_follows_the_kept_path(pack4: InMemoryPack, tiny_tokenizer: ChatTokenizer  # noqa: F811
+                                                              ) -> None:
+    """A tree pass on the hybrid schedule moves the accepted path in the stale KV cache too: a long greedy answer
+    with a draft that disagrees often (another seed's weights) still matches plain decoding."""
+    from .conftest import save_tiny_variant
+
+    model, _ = _hybrid(pack4, False)
+    params = SamplingParams(max_tokens=24, temperature=0.0, ignore_eos=True)
+    ref = Generator(_hybrid(pack4, False)[0], tiny_tokenizer).generate(LONG, params)
+    other = InMemoryPack.from_hf(save_tiny_variant(_tmp(), "qwen2", 23, num_hidden_layers=2), name="d")
+    gen = Generator(model, tiny_tokenizer, spec_rows=4, spec_strict=True, draft=_draft(other),
+                    spec_tree=((0, 0), (0, 1), (1, 0)))
+    out = gen.generate(LONG, params)
+    assert out.token_ids == ref.token_ids
+    assert gen.spec_stats["spec_passes"] > 0
+
+
+def _tmp() -> Any:
+    import tempfile
+    from pathlib import Path
+
+    return Path(tempfile.mkdtemp(prefix="pgw-draft-"))
+
+
+def test_mixed_schedule_still_refuses_trees() -> None:
+    from pgw.engine.fused_mixed import MixedFusedSchedule
+
+    assert not getattr(MixedFusedSchedule, "supports_tree", False)
+    from pgw.engine.fused2 import Fused2Schedule
+
+    assert Fused2Schedule.supports_tree
+    assert torch is not None

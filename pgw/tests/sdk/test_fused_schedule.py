@@ -292,14 +292,15 @@ def test_status_json_is_public(plain_client: Any) -> None:
     json.dumps(st)  # serializable, no tensors
 
 
-def test_draft_model_speculation_on_the_fused_schedule(fprovider: Provider, tmp_path_factory: pytest.TempPathFactory
-                                                       ) -> None:
+@pytest.mark.parametrize("mode", ["draft", "tree"])
+def test_draft_model_speculation_on_the_fused_schedule(fprovider: Provider, tmp_path_factory: pytest.TempPathFactory,
+                                                       mode: str) -> None:
     """``speculation="draft"`` on the fused schedule: a local draft model (the test pack, same tokenizer) drafts in
     plaintext on the client; the answer is bit for bit the fused reference (greedy and seeded), drafts are accepted,
     and the provider sees ``spec_rows`` rows per trip on every decode pass."""
     msgs = [{"role": "user", "content": "Count: one two three four five six seven"}]
-    c = _client(fprovider, fprovider.new_key("fused-draft"), tmp_path_factory.mktemp("sdk-fused-draft"),
-                speculation="draft", spec_rows=4, draft_pack_path=fprovider.pack_dir, mask_target_slots=800,
+    c = _client(fprovider, fprovider.new_key(f"fused-{mode}"), tmp_path_factory.mktemp(f"sdk-fused-{mode}"),
+                speculation=mode, spec_rows=4, draft_pack_path=fprovider.pack_dir, mask_target_slots=800,
                 mask_low_water_slots=400)
     try:
         for body in ({**GREEDY, "max_tokens": 10}, SAMPLED):
@@ -308,6 +309,7 @@ def test_draft_model_speculation_on_the_fused_schedule(fprovider: Provider, tmp_
             assert _lpc(r) == ref["choices"][0]["logprobs"]["content"]
         rt = c._engine.models[MODEL].runtime  # type: ignore[attr-defined]
         assert rt.draft_model is not None and rt.generator.spec_rows == 4
+        assert (rt.generator.spec_tree is not None) == (mode == "tree")
         assert rt.generator.spec_stats["spec_accepted"] > 0
         prov = rt.backend.provider
         prov.record = []

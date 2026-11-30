@@ -33,9 +33,9 @@ SUPPORTED_MODELS: tuple[str, ...] = (
 
 #: ``SDKOptions.speculation`` values; the ones that run a local draft model; the ones a model variant runs with
 #: (strict speculation on its hybrid fused schedule; the shipped draft heads are trained on the base models).
-SPECULATION_MODES: tuple[str, ...] = ("off", "lookup", "draft_head", "draft")
-DRAFT_MODEL_MODES: tuple[str, ...] = ("draft",)
-VARIANT_SPECULATION: tuple[str, ...] = ("off", "lookup", "draft")
+SPECULATION_MODES: tuple[str, ...] = ("off", "lookup", "draft_head", "draft", "tree")
+DRAFT_MODEL_MODES: tuple[str, ...] = ("draft", "tree")
+VARIANT_SPECULATION: tuple[str, ...] = ("off", "lookup", "draft", "tree")
 
 #: Model **variants** of this release: ``{variant name: base model}``. A variant is the base model with some layers
 #: converted to one provider trip by closed-form tables (``pgw.modelpack.variant``): fewer round trips per token,
@@ -276,12 +276,15 @@ class SDKOptions:
             draft model of the same tokenizer, Qwen2.5-0.5B-Instruct, run on this machine's CPU in plaintext on
             your own data: ``spec_rows - 1`` draft steps per pass; works on the fused schedule and on model
             variants. Its pack is derived once from the pinned public checkpoint and checked against the release
-            pin (``pgw.sdk.draft_models``); the provider is not involved; ``draft_pack_path`` replaces it).
+            pin (``pgw.sdk.draft_models``); the provider is not involved; ``draft_pack_path`` replaces it) or
+            ``"tree"`` (the same draft model proposing a token tree: its top-2 at the first position, then greedy
+            chains, ``spec_rows - 1`` nodes verified in one pass with tree attention on this machine; the longest
+            path the target itself samples is kept; same fixed rows per pass, same exactness).
         spec_rows: Rows per verify pass with ``speculation`` (2-8; default 3: up to 2 drafts per pass).
         draft_head_path: Your own draft head file for ``speculation="draft_head"`` (default: the pinned head
             shipped for the model).
         draft_pack_path: Your own draft model pack (a pgw pack directory of the target's tokenizer) for
-            ``speculation="draft"`` (default: the pinned Qwen2.5-0.5B-Instruct pack).
+            ``speculation="draft"`` / ``"tree"`` (default: the pinned Qwen2.5-0.5B-Instruct pack).
         spec_pass_gap_ms: With ``speculation``: the least time from the end of one pass to the start of the next
             (default 8 ms; 0 = off). The client work between passes (sampling, drafting, handing tokens to the
             application, and the application waking up when the answer is complete) differs a little between the
@@ -343,7 +346,7 @@ class SDKOptions:
     model_fingerprints: dict[str, str] = field(default_factory=dict)
     usage_reports: bool = True
     max_concurrent: int = 8
-    speculation: Literal["off", "lookup", "draft_head", "draft"] = "off"
+    speculation: Literal["off", "lookup", "draft_head", "draft", "tree"] = "off"
     spec_rows: int = 3
     draft_head_path: Path | None = None
     draft_pack_path: Path | None = None
@@ -456,7 +459,7 @@ class SDKOptions:
         if self.draft_head_path is not None and self.speculation != "draft_head":
             raise ValueError("draft_head_path is used only with speculation='draft_head'")
         if self.draft_pack_path is not None and self.speculation not in DRAFT_MODEL_MODES:
-            raise ValueError("draft_pack_path is used only with speculation='draft'")
+            raise ValueError("draft_pack_path is used only with speculation='draft' or 'tree'")
         if not 0.0 <= float(self.spec_pass_gap_ms) <= 1000.0:
             raise ValueError("spec_pass_gap_ms must be between 0 and 1000")
         if not 1.0 <= float(self.factory_stall_s) <= 86400.0:

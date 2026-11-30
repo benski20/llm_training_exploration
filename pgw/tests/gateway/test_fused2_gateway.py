@@ -269,6 +269,19 @@ def test_fused2_takes_a_draft_model_in_strict_mode_only() -> None:
             _cfg(**{**F2, "lane": "auto", **strict, **bad})
 
 
+def test_spec_tree_config() -> None:
+    strict = {"spec_rows": 4, "spec_strict_passes": True, "spec_tokens": 3, "head_mode": "provider_int8",
+              "draft_pack_path": Path("/draft"), "spec_tree": [(0, 0), (1, 0), (0, 1)]}
+    ok = _cfg(**{**F2, "lane": "auto", **strict})
+    assert ok.spec_tree == [(0, 0), (1, 0), (0, 1)]
+    for bad, match in (({"spec_tree": [(0, 0), (1, 0)]}, "spec_rows - 1"),
+                       ({"spec_tree": [(0, 0), (0, 0), (1, 0)]}, "duplicate"),
+                       ({"spec_lookup": 3}, "tree drafter"),
+                       ({"spec_rows": None, "spec_strict_passes": False, "spec_tokens": 3}, "spec_rows")):
+        with pytest.raises(ValidationError, match=match):
+            _cfg(**{**F2, "lane": "auto", **strict, **bad})
+
+
 def test_fused2_refuses_the_mask_ring(tmp_path: Path) -> None:
     from pgw.core.errors import ConfigError
     from pgw.gateway import GatewaySettings

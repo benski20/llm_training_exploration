@@ -257,6 +257,8 @@ class MixedFusedSchedule(Fused2Schedule):
     (parallel), plus layer 0's input trip; the layer map is :attr:`layer_map`."""
 
     name = "fused_mixed"
+    #: no tree attention here (sliding-window / NoPE layers are not verified with tree rows)
+    supports_tree = False
     #: Runs Cohere packs (LayerNorm, cohere2's sliding-window / NoPE layers; :class:`pgw.engine.model.TransformerModel`
     #: refuses them under any schedule without this flag).
     cohere_features = True

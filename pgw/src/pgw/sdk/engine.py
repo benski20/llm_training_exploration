@@ -782,7 +782,7 @@ class Engine:
             h.ring = self._pick_ring(entry)
         apply_native_env(self.options.native)
         session = await self._route(h, session, prov.fingerprint)
-        if self.options.speculation == "draft":  # the draft pack (first use: derived and checked) off the loop
+        if self.options.speculation in ("draft", "tree"):  # the draft pack, off the loop
             await asyncio.to_thread(self._draft_pack, h.name)
         cfg = self._model_config(h, session, prov)
         self._settings.validate_policy([cfg])
@@ -1012,8 +1012,12 @@ class Engine:
                               "spec_min_tokens": r - 1}
         if o.speculation == "lookup":
             kw.update(spec_lookup=4, spec_lookup_min_n=2)
-        elif o.speculation == "draft":
+        elif o.speculation in ("draft", "tree"):
             kw.update(self._draft_model_config(model))
+            if o.speculation == "tree":
+                from pgw.sdk.draft_models import default_tree
+
+                kw["spec_tree"] = default_tree(r)
         else:
             path = o.draft_head_path
             if path is None:
@@ -1026,9 +1030,9 @@ class Engine:
         return kw
 
     def _draft_model_config(self, model: str | None) -> dict[str, Any]:
-        """``speculation="draft"``: the local draft model (``pgw.sdk.draft_models``: ``draft_pack_path``, else the
-        pinned Qwen2.5-0.5B pack, derived once from its public checkpoint and fingerprint-checked). Fails at start-up
-        with a clear error; never falls back to another mode."""
+        """``speculation="draft"`` / ``"tree"``: the local draft model (``pgw.sdk.draft_models``: ``draft_pack_path``,
+        else the pinned Qwen2.5-0.5B pack, derived once from its public checkpoint and fingerprint-checked). Fails at
+        start-up with a clear error; never falls back to another mode."""
         return {"draft_pack_path": self._draft_pack(str(model)), "draft_backend": "auto"}
 
     def _draft_pack(self, model: str) -> Path:

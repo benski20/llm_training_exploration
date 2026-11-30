@@ -1226,8 +1226,9 @@ class TransformerModel:
         for si, s in enumerate(seqs):
             if getattr(s, "tree_parents", None) is None:
                 continue
-            if self.schedule is not None:
-                raise ConfigError("tree attention needs the standard layer schedule")
+            if self.schedule is not None and not getattr(self.schedule, "supports_tree", False):
+                raise ConfigError("tree attention needs the standard layer schedule or a schedule with tree "
+                                  "attention (supports_tree: fused2, the hybrid / parallel fused schedules)")
             base = starts[si] if s.tree_base < 0 else int(s.tree_base)
             tr = _tree_plan(cast(Sequence[int], s.tree_parents), base, starts[si], int(ids[si].numel()))
             trees[si] = tr
@@ -1491,6 +1492,10 @@ class TransformerModel:
             q, k = qk[:, :nh], qk[:, nh:]
             if not q.is_contiguous():
                 q = q.contiguous()
+            tr = st.trees[si] if getattr(st, "trees", None) else None
+            if tr is not None:  # token-tree verify rows: each row as one-row decoding of its root-to-node path
+                attn_out.append(self._tree_attention(ops, tr, caches[si], layer, q, k, v))
+                continue
             k_all, v_all = caches[si].append(layer, k, v)
             tail = min(int(seqs[si].serial_tail), rows)
             if layer in self.sliding_layers and starts[si] + rows > self.sliding_window:

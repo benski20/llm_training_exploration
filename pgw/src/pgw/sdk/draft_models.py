@@ -25,10 +25,26 @@ from pgw.core.errors import ConfigError, FingerprintMismatchError
 
 log = logging.getLogger(__name__)
 
-__all__ = ["DRAFT_MODELS", "draft_model_for", "resolve_draft_pack"]
+__all__ = ["DRAFT_MODELS", "default_tree", "draft_model_for", "resolve_draft_pack"]
 
 #: Target model family prefix -> draft model (a pinned model of the same tokenizer).
 DRAFT_MODELS: dict[str, str] = {"qwen2.5-": "qwen2.5-0.5b-instruct"}
+
+
+def default_tree(rows: int) -> list[tuple[int, int]]:
+    """The public tree of ``speculation="tree"`` for ``rows`` rows per pass (``(parent, rank)`` per draft node, node 0
+    the pending token): the draft's top-1 chain of ``ceil((rows - 1) / 2)`` tokens and, from the pending token, its
+    second choice followed by a top-1 chain of ``floor((rows - 1) / 2)`` tokens. rows 4: [(0, 0), (1, 0), (0, 1)];
+    rows 6: [(0, 0), (1, 0), (2, 0), (0, 1), (4, 0)]."""
+    if not 3 <= int(rows) <= 8:
+        raise ConfigError("speculation='tree' needs spec_rows between 3 and 8")
+    n = int(rows) - 1
+    alt = n // 2
+    main = n - alt
+    nodes = [(0, 0)] + [(i, 0) for i in range(1, main)]
+    nodes.append((0, 1))
+    nodes += [(main + 1 + j, 0) for j in range(alt - 1)]
+    return nodes
 
 
 def draft_model_for(model: str) -> str:

@@ -1226,7 +1226,8 @@ class ModelRuntime:
         spec: dict[str, Any] = {}
         if c.spec_rows is not None:
             spec = {"spec_rows": c.spec_rows, "spec_strict": c.spec_strict_passes,
-                    "spec_mask_rows": c.spec_mask_rows, "spec_mask_credit": c.spec_mask_credit}
+                    "spec_mask_rows": c.spec_mask_rows, "spec_mask_credit": c.spec_mask_credit,
+                    "spec_tree": c.spec_tree}
             if c.spec_pipeline_steps is not None and self.draft_model is not None:
                 from pgw.engine.generate import PipelinedDrafter
 
@@ -1882,7 +1883,7 @@ class ModelRuntime:
             "float_threads": getattr(self.model, "float_threads", None),
             "float_ops": getattr(getattr(self.model, "float_ops", None), "name", "torch"),
             "spec_rows": c.spec_rows, "spec_strict_passes": c.spec_strict_passes, "spec_mask_rows": c.spec_mask_rows,
-            "spec_mask_credit": c.spec_mask_credit, "prefix_cache": c.prefix_cache,
+            "spec_mask_credit": c.spec_mask_credit, "spec_tree": c.spec_tree, "prefix_cache": c.prefix_cache,
         }
         if self.prefix_cache is not None:  # counts and sizes only (no keys, no tokens)
             out["prefix_cache_stats"] = self.prefix_cache.status()

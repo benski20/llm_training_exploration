@@ -258,6 +258,10 @@ class Fused2Schedule:
     """
 
     name = "fused2"
+    #: Token-tree verify passes (``SequenceInput.tree_parents``): attention runs on the gateway in plaintext
+    #: (:meth:`pgw.engine.model.TransformerModel._fused2_attention`) and every trip's arithmetic is per row, so a
+    #: tree row is exactly one-row decoding of its path; the provider sees only the (fixed) row count.
+    supports_tree = True
 
     def __init__(self, weights: Fused2Weights, ring: RingParams, *, head_fold: bool = False,
                  local_qkv0: bool = False):

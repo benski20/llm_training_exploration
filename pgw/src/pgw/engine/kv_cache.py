@@ -152,6 +152,9 @@ class KVCache:
             n = int(nodes[e]) if e < len(nodes) else min(e, top - 1 - base)
             self._k[:, base + e] = self._k[:, base + n]
             self._v[:, base + e] = self._v[:, base + n]
+        stale = getattr(self, "_pgw_stale_kv", None)  # the hybrid fused schedule's stale KV cache follows this one
+        if stale is not None and max(stale._hi, stale._len) > base:
+            stale.keep_path(base, nodes, copies)
 
     def advance(self, tokens: int) -> None:
         """Commit ``tokens`` new positions after all layers appended."""

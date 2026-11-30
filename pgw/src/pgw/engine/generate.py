@@ -1544,8 +1544,9 @@ class Generator:
                 raise ConfigError("spec_tree needs a drafter that drafts trees (the builtin draft model)")
             if type(self._drafter) is BuiltinDrafter and (self._drafter.model is None or self._drafter.lookup):
                 raise ConfigError("spec_tree needs the draft model without prompt lookup")
-            if getattr(model, "schedule", None) is not None:
-                raise ConfigError("spec_tree needs the standard layer schedule")
+            sched = getattr(model, "schedule", None)
+            if sched is not None and not getattr(sched, "supports_tree", False):
+                raise ConfigError("spec_tree needs the standard layer schedule or a schedule with tree attention")
             self.spec_tree = topo
         #: The drafter reads the target's final hidden state (``FeatureHeadDrafter``).
         self._features = bool(getattr(self._drafter, "uses_features", False)) and self.spec_rows is not None

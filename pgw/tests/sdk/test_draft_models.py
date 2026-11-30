@@ -103,6 +103,18 @@ def test_missing_or_foreign_copy_is_derived_and_checked(tiny_pack_dir: Path, tmp
     assert not (got.parent / "derive").exists()
 
 
+def test_default_tree() -> None:
+    from pgw.engine.generate import tree_topology
+    from pgw.sdk.draft_models import default_tree
+
+    assert default_tree(4) == [(0, 0), (1, 0), (0, 1)]
+    assert default_tree(6) == [(0, 0), (1, 0), (2, 0), (0, 1), (4, 0)]
+    for r in range(3, 9):
+        assert tree_topology(default_tree(r)).size == r  # exactly spec_rows rows per pass
+    with pytest.raises(ConfigError):
+        default_tree(2)
+
+
 def test_options() -> None:
     from pgw.sdk.options import SDKOptions, check_variant_options
 
@@ -114,6 +126,8 @@ def test_options() -> None:
     with pytest.raises(ValueError, match="speculation must be"):
         SDKOptions(speculation="nope").validate()  # type: ignore[arg-type]
     check_variant_options(SDKOptions(speculation="draft"), "qwen2.5-7b-instruct-fast")
+    check_variant_options(SDKOptions(speculation="tree"), "qwen2.5-7b-instruct-fast")
+    SDKOptions(speculation="tree", draft_pack_path=Path("/x")).validate()
     check_variant_options(SDKOptions(speculation="lookup"), "qwen2.5-7b-instruct-fast")
     with pytest.raises(ConfigError, match="draft_head"):
         check_variant_options(SDKOptions(speculation="draft_head"), "qwen2.5-7b-instruct-fast")
