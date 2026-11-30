@@ -1,0 +1,25 @@
+PGW Chat on http://127.0.0.1:41573/  (Ctrl-C to stop)
+Open: http://127.0.0.1:41573/#token=<redacted>
+2026-11-30 19:14:24,388 INFO pgw.sdk.engine: provisioning qwen2.5-7b-instruct: catalog
+2026-11-30 19:14:24,625 INFO pgw.modelpack.loader: opened model pack qwen2.5-7b-instruct fp=f7c6fb4f5f8f components=linears,plain,tokenizer verify=fingerprint
+2026-11-30 19:14:24,626 INFO pgw.sdk.engine: provisioning qwen2.5-7b-instruct: done: 1 / 1 models
+2026-11-30 19:14:24,627 INFO pgw.provision.client: provisioned qwen2.5-7b-instruct (fp f7c6fb4f5f8f): artifacts 2.20 GB, hint 0.00 GB (None), 0 s
+2026-11-30 19:14:24,663 INFO pgw.maskstore.store: opened mask store /workspace/pgw-client/c/sessions/fe410659cec49d2b/masks (store e3e9ef00, generation 3)
+2026-11-30 19:14:24,675 INFO pgw.maskstore.store: crypto-erased consumed segment fb69230df79b43109dcbed124cada4ac (398.4 MB)
+2026-11-30 19:14:24,680 INFO pgw.sdk.engine: model qwen2.5-7b-instruct: schedule standard (auto: the provider does not serve the fused schedule)
+2026-11-30 19:14:27,761 INFO pgw.modelpack.loader: verified 1 file(s) of model pack qwen2.5-7b-instruct (plain,tokenizer)
+2026-11-30 19:14:29,519 INFO pgw.wire.client: pgw wire connected
+2026-11-30 19:14:29,567 INFO pgw.gateway.runtime: model qwen2.5-7b-instruct: trip lane open (tcp, up to 8 rows per trip)
+2026-11-30 19:14:29,568 INFO pgw.gateway.runtime: model qwen2.5-7b-instruct: prime-field (p31) check segments accepted (prime_check auto)
+2026-11-30 19:14:38,621 INFO pgw.gateway.runtime: model qwen2.5-7b-instruct: weight norms ready in 9.1 s
+2026-11-30 19:14:38,624 INFO pgw.gateway.runtime: model qwen2.5-7b-instruct: reservations need masks for 113 of 113 linears
+2026-11-30 19:14:39,325 INFO pgw.engine.model: attention: SDPA enable_gqa (bit-identical to repeat_interleave; 4 threads)
+2026-11-30 19:14:39,841 INFO pgw.engine.model: attention: is_causal SDPA for whole prompt blocks (bit-identical to the mask; 4 threads)
+2026-11-30 19:14:39,841 INFO pgw.engine.model: engine model ready: arch=qwen2 layers=28 hidden=3584 heads=28/4 vocab=152064 backend=MaskedBackend
+2026-11-30 19:14:39,842 INFO pgw.engine.model: float ops: native pinned formulation (RMSNorm, RoPE, attention, SiLU in pgw_fast)
+2026-11-30 19:14:40,907 INFO pgw.engine.model: float threads: passes of up to 8 rows per sequence run their float ops on 1 torch threads (bit-identical to 4; self-checked)
+2026-11-30 19:14:40,907 INFO pgw.gateway.runtime: model runtime started
+2026-11-30 19:14:40,909 INFO pgw.sdk.factory: mask factory for qwen2.5-7b-instruct started (pid 66806, 1 worker(s), scheme pks-v3)
+2026-11-30 19:15:37,758 INFO pgw.maskstore.store: crypto-erased consumed segment 56ac224dc08b4fa7a01fc3195f117e10 (398.4 MB)
+stopping PGW Chat
+2026-11-30 19:16:54,119 INFO pgw.gateway.runtime: model runtime stopped

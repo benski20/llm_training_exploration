@@ -1,0 +1,171 @@
+{
+  "ok": true,
+  "checks": {
+    "pgw_installed": {
+      "ok": true,
+      "detail": null
+    },
+    "playwright_installed": {
+      "ok": true,
+      "detail": null
+    },
+    "app_started": {
+      "ok": true,
+      "detail": null
+    },
+    "ready": {
+      "ok": true,
+      "detail": "after 20s"
+    },
+    "token_left_address_bar": {
+      "ok": true,
+      "detail": "http://127.0.0.1:41573/"
+    },
+    "page_loaded": {
+      "ok": true,
+      "detail": null
+    },
+    "turn1_streamed": {
+      "ok": true,
+      "detail": "2 incremental text updates, first after 34.30s, done after 54.48s"
+    },
+    "turn2_streamed": {
+      "ok": true,
+      "detail": "2 incremental text updates, first after 40.80s, done after 70.72s"
+    },
+    "conversation_rendered": {
+      "ok": true,
+      "detail": "2 user / 2 assistant messages"
+    },
+    "answers_verified_and_stored": {
+      "ok": true,
+      "detail": [
+        {
+          "role": "user",
+          "verified": null,
+          "chars": 32,
+          "tokens": null
+        },
+        {
+          "role": "assistant",
+          "verified": true,
+          "chars": 6,
+          "tokens": 3
+        },
+        {
+          "role": "user",
+          "verified": null,
+          "chars": 21,
+          "tokens": null
+        },
+        {
+          "role": "assistant",
+          "verified": true,
+          "chars": 8,
+          "tokens": 3
+        }
+      ]
+    },
+    "computed_privately_tags": {
+      "ok": true,
+      "detail": null
+    },
+    "status_after_chat": {
+      "ok": true,
+      "detail": {
+        "phase": "ready",
+        "verified_requests": 2,
+        "integrity_failures": 0,
+        "masked_head": true,
+        "mask_scheme": "pks-v3",
+        "lane": "open"
+      }
+    },
+    "no_horizontal_overflow": {
+      "ok": true,
+      "detail": {
+        "desktop 1280x900": 0,
+        "laptop-1366 1366x768": 0,
+        "laptop-1440 1440x900": 0,
+        "phone 390x844": 0
+      }
+    },
+    "composer_usable_at_every_width": {
+      "ok": true,
+      "detail": {
+        "desktop 1280x900": true,
+        "laptop-1366 1366x768": true,
+        "laptop-1440 1440x900": true,
+        "phone 390x844": true
+      }
+    },
+    "key_not_in_page": {
+      "ok": true,
+      "detail": "73 responses, 85 URLs checked"
+    },
+    "no_csp_violations": {
+      "ok": true,
+      "detail": null
+    },
+    "nothing_external": {
+      "ok": true,
+      "detail": null
+    },
+    "no_console_errors": {
+      "ok": true,
+      "detail": null
+    },
+    "key_not_in_app_log": {
+      "ok": true,
+      "detail": "25 lines checked"
+    }
+  },
+  "timings": {
+    "install_s": 278.578,
+    "app_link_s": 1.601,
+    "ready_s": 19.803,
+    "page_load_s": 0.693,
+    "turn1_ttft_s": 34.297,
+    "turn1_total_s": 54.484,
+    "turn2_ttft_s": 40.802,
+    "turn2_total_s": 70.724,
+    "total_s": 433.071
+  },
+  "console_errors": [],
+  "started_at": "2026-11-30T19:09:42Z",
+  "model": "qwen2.5-7b-instruct",
+  "max_tokens": 32,
+  "prompts": [
+    "Say hello in one short sentence.",
+    "Now say it in French."
+  ],
+  "host": {
+    "cpus": 192,
+    "python": "3.12.16",
+    "pgw": "0.1.0",
+    "memory_gb": 755.2
+  },
+  "setup_phases": [
+    "provisioning",
+    "connecting",
+    "ready"
+  ],
+  "turns": [
+    {
+      "ttft_s": 34.297,
+      "total_s": 54.484,
+      "text_updates": 2
+    },
+    {
+      "ttft_s": 40.802,
+      "total_s": 70.724,
+      "text_updates": 2
+    }
+  ],
+  "answers": [
+    "Hello!",
+    "Bonjour!"
+  ],
+  "peak_rss_mb": 6923.9,
+  "chat_exit_code": 0
+}

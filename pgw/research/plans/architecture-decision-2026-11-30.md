@@ -179,3 +179,27 @@ A40 provider (EU-SE-1), 4 vCPU / 8 GB laptop (EU-NL-1, RTT 26 ms), 16 vCPU CPU-o
 **Implication:** at 26 ms RTT, decode on the fast model is round-trip bound (about 1.8 s per token), not mask bound,
 once a stock exists. Speculation, which needs spec_rows masks per pass, is the lever for that. It is not yet
 measured live.
+
+## Live findings, laptop alone on the standard 7B (2026-11-30, `benchmarks/results/runpod/20261130-laptop`)
+
+A40 provider (EU-SE-1) and a 4 vCPU / 8 GB laptop (EU-NL-1), with no mask box: the laptop makes its own pks-v3
+masks.
+
+**Measured:**
+
+- Setup: 214 s.
+- First answer: 1677 s. TTFT was 1398 s, mostly the local hint build and the first masks; 7 more tokens took about
+  65 s.
+- **PGW Chat in a real browser: every check passes.** Verified answers, the "computed privately" tags, no key in
+  the page or the log, and no overflow at phone or laptop widths.
+  - Turn 1: TTFT 34 s, 3 tokens in 54 s.
+  - Turn 2: TTFT 41 s, 3 tokens in 71 s.
+  - Status after: 2 verified requests, 0 integrity failures.
+
+**Not measured:** speculation (draft). The bench step reached its time limit right after the first answer.
+
+**Conclusion:**
+
+- A 4-core laptop alone works and is correct, but it is far from API-like: about 7-10 s per token while it makes
+  its own masks.
+- The live mask rate is far below what the 35-46 ms per slot single-core benchmark suggests. Why is not yet known.

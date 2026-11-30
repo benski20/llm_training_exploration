@@ -1,0 +1,36 @@
+[chat_check     1.3s] PASS pgw_installed
+[chat_check     1.3s] installing: pip install --no-input --progress-bar off playwright (up to 360s)
+[chat_check    31.3s]   still installing (330s left)
+[chat_check    38.3s] installing: playwright install --with-deps chromium (up to 323s)
+[chat_check    68.3s]   still installing (293s left)
+[chat_check    98.3s]   still installing (263s left)
+[chat_check   128.3s]   still installing (233s left)
+[chat_check   158.3s]   still installing (203s left)
+[chat_check   188.3s]   still installing (173s left)
+[chat_check   218.3s]   still installing (143s left)
+[chat_check   248.3s]   still installing (113s left)
+[chat_check   278.3s]   still installing (83s left)
+[chat_check   279.9s] PASS playwright_installed
+[chat_check   279.9s] starting: /opt/pgw/bin/python -m pgw.cli chat --no-browser --no-history --model qwen2.5-7b-instruct --port 41573 --max-tokens 32
+[chat_check   281.5s] PASS app_started
+[chat_check   281.5s] status: provisioning (Downloading the public model files)
+[chat_check   285.7s] status: connecting (Connecting to the provider)
+[chat_check   299.7s] status: ready (Ready)
+[chat_check   299.7s] PASS ready: after 20s
+[chat_check   300.9s] PASS token_left_address_bar: http://127.0.0.1:41573/
+[chat_check   300.9s] PASS page_loaded
+[chat_check   355.4s] PASS turn1_streamed: 2 incremental text updates, first after 34.30s, done after 54.48s
+[chat_check   426.3s] PASS turn2_streamed: 2 incremental text updates, first after 40.80s, done after 70.72s
+[chat_check   426.3s] PASS conversation_rendered: 2 user / 2 assistant messages
+[chat_check   426.3s] PASS answers_verified_and_stored: [{'role': 'user', 'verified': None, 'chars': 32, 'tokens': None}, {'role': 'assistant', 'verified': True, 'chars': 6, 'tokens': 3}, {'role': 'user', 'verified': None, 'chars': 21, 'tokens': None}, {'role': 'assistant', 'verified': True, 'chars': 8, 'tokens': 3}]
+[chat_check   426.3s] PASS computed_privately_tags
+[chat_check   426.3s] PASS status_after_chat: {'phase': 'ready', 'verified_requests': 2, 'integrity_failures': 0, 'masked_head': True, 'mask_scheme': 'pks-v3', 'lane': 'open'}
+[chat_check   428.2s] PASS no_horizontal_overflow: {'desktop 1280x900': 0, 'laptop-1366 1366x768': 0, 'laptop-1440 1440x900': 0, 'phone 390x844': 0}
+[chat_check   428.2s] PASS composer_usable_at_every_width: {'desktop 1280x900': True, 'laptop-1366 1366x768': True, 'laptop-1440 1440x900': True, 'phone 390x844': True}
+[chat_check   428.2s] PASS key_not_in_page: 73 responses, 85 URLs checked
+[chat_check   428.2s] PASS no_csp_violations
+[chat_check   428.2s] PASS nothing_external
+[chat_check   428.2s] PASS no_console_errors
+[chat_check   433.1s] pgw chat stopped (exit 0); peak RSS of its process tree 6924 MB
+[chat_check   433.1s] PASS key_not_in_app_log: 25 lines checked
+[chat_check   433.1s] ALL CHECKS PASSED: 19/19 checks; results in /workspace/job/results/chat-qwen2.5-7b-instruct/results.json

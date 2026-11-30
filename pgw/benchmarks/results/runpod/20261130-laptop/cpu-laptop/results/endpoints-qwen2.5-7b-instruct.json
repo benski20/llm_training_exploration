@@ -1,0 +1,40 @@
+{
+ "url": "https://194.68.245.208:22182",
+ "t": 1796063945.78507,
+ "/healthz": {
+  "status": 200,
+  "bytes": 2,
+  "ms": 111.7,
+  "head": "ok"
+ },
+ "/readyz": {
+  "status": 200,
+  "bytes": 472,
+  "ms": 115.2,
+  "head": "{\"ready\":true,\"loaded\":true,\"draining\":false,\"models\":[{\"name\":\"qwen2.5-7b-instruct\",\"fp\":\"f7c6fb4f5f8f\",\"rings\":[\"K32A1"
+ },
+ "/pgw/v1/models": {
+  "status": 401,
+  "ms": 120.3
+ },
+ "/platform/": {
+  "status": 404,
+  "ms": 121.0
+ },
+ "line_check": {
+  "host": "194.68.245.208",
+  "port": 22182,
+  "interface": "unknown",
+  "idle_rtt_ms": 26.02878911420703,
+  "loaded_down_rtt_ms": 25.81575303338468,
+  "loaded_up_rtt_ms": 25.854215025901794,
+  "down_mbit": 636.208091385536,
+  "up_mbit": 173.46112225280805,
+  "grade": "A",
+  "probe_endpoint": true,
+  "advice": [
+   "idle RTT 26 ms is far for 57 trips per token: a GPU site in your metro would give est. +0.7 tok/s"
+  ],
+  "model_tok_s": 0.5270036608728167
+ }
+}
