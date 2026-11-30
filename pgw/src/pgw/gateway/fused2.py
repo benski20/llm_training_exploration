@@ -46,6 +46,16 @@ _TICKET_LEN = 32
 _MAX_TICKET_BODY = 1 << 20
 
 
+def _packaged_sigmas(pack: Any, variant_fingerprint: str | None, bits: int, head: bool) -> Any:
+    """The library's precomputed spectral norms for this derivation (skips the float64 SVDs: ~25 CPU-minutes
+    at 7B), or a no-op when none is packaged (then they are computed here, as before)."""
+    from pgw.modelpack.fused2_weights import find_sigma_table, use_sigmas
+
+    tab = find_sigma_table(str(pack.fingerprint), variant_fingerprint, bits=bits, head=head)
+    log.info("fused2 spectral norms: %s", "packaged table" if tab is not None else "computed here (no table)")
+    return use_sigmas(tab)
+
+
 def load_fused2_weights(pack: Any, config: Any) -> Any:
     """The public fused2 weights of ``pack`` (full: ``w8`` included; the caller reduces them to gateway tables
     after computing the lane fingerprint)."""
@@ -60,7 +70,9 @@ def load_fused2_weights(pack: Any, config: Any) -> Any:
         v, s = load_variant(vpath, base_fingerprint=str(pack.fingerprint),
                             expected_fingerprint=getattr(config, "fused2_variant_fingerprint", None))
         t0 = time.perf_counter()
-        w = hybrid_weights(pack, s, head=head, bits=int(getattr(config, "fused2_migrate_bits", 8)))
+        bits = int(getattr(config, "fused2_migrate_bits", 8))
+        with _packaged_sigmas(pack, v.fingerprint, bits, head):
+            w = hybrid_weights(pack, s, head=head, bits=bits)
         w.variant = v
         log.info("model variant %s (%s) on pack %s: %d converted layers, %d trips per pass, tables in %.1f s",
                  v.name, v.fingerprint[:12], str(pack.fingerprint)[:12], len(v.parallel),
@@ -82,8 +94,9 @@ def load_fused2_weights(pack: Any, config: Any) -> Any:
         return w
     bits = int(getattr(config, "fused2_migrate_bits", 8))
     t0 = time.perf_counter()
-    w = Fused2Weights(pack, None, multipliers=migration_multipliers(pack, bits, head=head) if bits else None,
-                      head=head)
+    with _packaged_sigmas(pack, None, bits, head):
+        w = Fused2Weights(pack, None, multipliers=migration_multipliers(pack, bits, head=head) if bits else None,
+                          head=head)
     log.info("fused2 weights derived from pack %s (migration %d bits) in %.1f s", str(pack.fingerprint)[:12], bits,
              time.perf_counter() - t0)
     return w

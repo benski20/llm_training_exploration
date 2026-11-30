@@ -158,6 +158,12 @@ SESSIONS["wan"] = {
                "mask_store_gb": 8, "stages": "setup,spec", "runs": 2, "mask_scheme": "plain"},
               {"kind": "sdk", "model": "qwen2.5-7b-instruct", "spec": "off,draft_head", "conc": "1", "tokens": 64,
                "mask_store_gb": 16, "stages": "setup,spec", "runs": 2, "mask_scheme": "plain"}]}
+#: ``sigmas``: the precomputed spectral-norm tables the client library ships (pgw.modelpack.sigmas) for the default
+#: 7B and its fast variant: pack, rebuild the variant, derive the gateway's fused weights with the SVDs on the GPU.
+SESSIONS["sigmas"] = {
+    "what": "spectral-norm tables of qwen2.5-7b-instruct and its fast variant (GPU pod only, no client)",
+    "gpu": "NVIDIA A40", "gpu_count": 1, "client_vcpus": 0, "volume_gb": 40, "minutes": 30,
+    "steps": [{"kind": "sigmas", "model": "qwen2.5-7b-instruct-fast"}]}
 SETUP_MIN = 15
 MARGIN_MIN = 10
 
@@ -445,7 +451,7 @@ def variant_large_files(steps: list[dict[str, Any]]) -> dict[str, Path]:
     d = Path(os.environ.get("PGW_VARIANT_TABLES_DIR") or VARIANT_TABLES_DIR)
     out: dict[str, Path] = {}
     for s in steps:
-        if s["kind"] == "sdk" and s["model"] in pod_boot.VARIANTS:
+        if s["kind"] in ("sdk", "sigmas") and s["model"] in pod_boot.VARIANTS:
             name = f"{s['model']}.f16.safetensors"
             if not (d / name).is_file():
                 raise SystemExit(f"sdk step {s['model']}: no variant tables {d / name} (set PGW_VARIANT_TABLES_DIR; "
@@ -982,6 +988,12 @@ def gpu_perf(step: dict[str, Any], res: Path, py: str) -> int:
                 res / "perf.log")
 
 
+def gpu_sigmas(step: dict[str, Any], res: Path, py: str) -> int:
+    """The precomputed spectral-norm tables of ``step["model"]`` (and its base) into ``res/sigmas``."""
+    return _run([py, "deploy/runpod/sigma_tables.py", "--model", step["model"], "--out", str(res / "sigmas")],
+                res / "sigmas.log", timeout=max(60.0, (minutes_left() - 3) * 60))
+
+
 def gpu_lane_nic(step: dict[str, Any], res: Path, py: str) -> int:
     out = res / "perf"
     out.mkdir(parents=True, exist_ok=True)
@@ -1297,7 +1309,8 @@ def _cpu_model() -> str:
 
 
 POD_STEPS = {("gpu", "perf"): gpu_perf, ("gpu", "lane_nic"): gpu_lane_nic, ("cpu", "lane_nic"): cpu_lane_nic,
-             ("gpu", "sdk"): gpu_sdk, ("cpu", "sdk"): cpu_sdk, ("cpu", "factory_e2e"): cpu_factory_e2e}
+             ("gpu", "sdk"): gpu_sdk, ("gpu", "sigmas"): gpu_sigmas,
+             ("cpu", "sdk"): cpu_sdk, ("cpu", "factory_e2e"): cpu_factory_e2e}
 
 
 def cmd_pod(args: argparse.Namespace) -> int:

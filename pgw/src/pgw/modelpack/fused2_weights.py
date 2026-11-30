@@ -11,9 +11,13 @@ the gateway engine, exactly as the masked LM head's derivation lives in :mod:`pg
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import dataclasses
+import hashlib
+import json
 import os
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, cast
 
@@ -27,6 +31,82 @@ __all__ = ["F2Linear", "Fused2Weights", "hf_float_linears", "migration_multiplie
 
 #: Relative margin on the float64 spectral norm (SVD backward error is ~n * 2^-52 relative).
 _SIGMA_MARGIN = 1.0 + 1e-6
+
+# ---- spectral norms: precomputed tables ----------------------------------------------------------------
+# The spectral norms (``sigma``) are public numbers of public weights, used only as upper bounds in the Z check.
+# Computing them takes full float64 SVDs of every matrix: ~25 CPU-minutes and several GB at 7B on a client.
+# A table computed once (:func:`record_sigmas`) and shipped with the library (:func:`find_sigma_table`) replaces
+# them; a key the table lacks is computed as before.
+_SIGMA_TABLE: contextvars.ContextVar[Mapping[str, float] | None] = contextvars.ContextVar(
+    "pgw_sigma_table", default=None)
+_SIGMA_RECORD: contextvars.ContextVar[dict[str, float] | None] = contextvars.ContextVar(
+    "pgw_sigma_record", default=None)
+#: Packaged tables: ``sigmas/<name>.json`` next to this module.
+SIGMA_DIR = os.path.join(os.path.dirname(__file__), "sigmas")
+
+
+def _spectral(key: str, w64: torch.Tensor) -> float:
+    tab = _SIGMA_TABLE.get()
+    if tab is not None and key in tab:
+        return float(tab[key])
+    v = float(torch.linalg.matrix_norm(w64, ord=2)) * _SIGMA_MARGIN
+    rec = _SIGMA_RECORD.get()
+    if rec is not None:
+        rec[key] = v
+    return v
+
+
+@contextlib.contextmanager
+def use_sigmas(table: Mapping[str, float] | None) -> Iterator[None]:
+    """Derivations inside take ``sigma`` values from ``table`` (keys :func:`_make_linear` / :func:`_sigma_rows`)."""
+    tok = _SIGMA_TABLE.set(table)
+    try:
+        yield
+    finally:
+        _SIGMA_TABLE.reset(tok)
+
+
+@contextlib.contextmanager
+def record_sigmas() -> Iterator[dict[str, float]]:
+    """Collect every ``sigma`` computed inside (to write a table with :func:`sigma_table_doc`)."""
+    out: dict[str, float] = {}
+    tok = _SIGMA_RECORD.set(out)
+    try:
+        yield out
+    finally:
+        _SIGMA_RECORD.reset(tok)
+
+
+def sigma_table_name(base_fingerprint: str, variant_fingerprint: str | None, *, bits: int, head: bool) -> str:
+    v = (variant_fingerprint or "base")[:16]
+    return f"{str(base_fingerprint)[:16]}-{v}-b{int(bits)}-{'head' if head else 'nohead'}"
+
+
+def sigma_table_doc(sigmas: Mapping[str, float], *, base_fingerprint: str, variant_fingerprint: str | None,
+                    bits: int, head: bool) -> dict[str, Any]:
+    return {"format": "pgw-sigmas-v1", "base_fingerprint": str(base_fingerprint),
+            "variant_fingerprint": variant_fingerprint, "bits": int(bits), "head": bool(head),
+            "margin": _SIGMA_MARGIN, "sigmas": {k: float(v) for k, v in sorted(sigmas.items())}}
+
+
+def find_sigma_table(base_fingerprint: str, variant_fingerprint: str | None, *, bits: int, head: bool,
+                     directory: str | None = None) -> dict[str, float] | None:
+    """The packaged table for this derivation, or None. A file whose header names another derivation is ignored."""
+    path = os.path.join(directory or SIGMA_DIR, sigma_table_name(base_fingerprint, variant_fingerprint, bits=bits,
+                                                                 head=head) + ".json")
+    try:
+        with open(path, encoding="utf-8") as f:
+            doc = json.load(f)
+    except (OSError, ValueError):
+        return None
+    if (doc.get("format") != "pgw-sigmas-v1" or doc.get("base_fingerprint") != str(base_fingerprint)
+            or doc.get("variant_fingerprint") != variant_fingerprint or int(doc.get("bits", -1)) != int(bits)
+            or bool(doc.get("head")) != bool(head)):
+        return None
+    sig = doc.get("sigmas") or {}
+    if not all(isinstance(v, (int, float)) and v > 0 for v in sig.values()):
+        return None
+    return {str(k): float(v) for k, v in sig.items()}
 
 # ---- public weights ----------------------------------------------------------------------------------
 @dataclass(frozen=True)
@@ -110,17 +190,22 @@ def _make_linear(key: str, w8: torch.Tensor, sw: torch.Tensor, bias: torch.Tenso
         else:
             w64 = w64 * hmul.to(torch.float64)[:, None]
     wnorm = float(w64.pow(2).sum(dim=1).sqrt().max())
-    sig = float(torch.linalg.matrix_norm(w64, ord=2)) * _SIGMA_MARGIN if sigma else 0.0
+    sig = _spectral(key, w64) if sigma else 0.0
     return F2Linear(key, w8, sw.to(torch.float32).to(torch.float64), None if bias is None
                     else bias.to(torch.float32).to(torch.float64), wnorm, sig, hmul=hmul)
 
 
 def _sigma_rows(lin: F2Linear, keep: torch.Tensor) -> float:
     """Spectral norm bound of ``diag(hmul) w8`` restricted to the rows in ``keep``."""
+    k = torch.as_tensor(keep)
+    key = f"{lin.key}#rows:{hashlib.sha256(k.to(torch.int64).numpy().tobytes()).hexdigest()[:16]}"
+    tab = _SIGMA_TABLE.get()
+    if tab is not None and key in tab:
+        return float(tab[key])
     w64 = lin.w8.to(torch.float64)
     if lin.hmul is not None:
         w64 = w64 * lin.hmul.to(torch.float64)[:, None]
-    return float(torch.linalg.matrix_norm(w64[keep], ord=2)) * _SIGMA_MARGIN
+    return _spectral(key, w64[keep])
 
 
 def _quantize_rows_bits(w: torch.Tensor, bits: int) -> tuple[torch.Tensor, torch.Tensor]:
