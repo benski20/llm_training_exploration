@@ -277,11 +277,14 @@ def test_live_signup_script_makes_a_key(prov: Provider, tmp_path_factory: pytest
     lf = out / "link"
     lf.write_text(link)
     p = subprocess.run([sys.executable, str(ROOT / "deploy" / "runpod" / "signup_check.py"), "--link-file", str(lf),  # noqa: S603
-                        "--org-name", "Live Co", "--out", str(out), "--key-out", str(key_file)],
+                        "--org-name", "Live Co", "--out", str(out), "--key-out", str(key_file),
+                        "--box-key-out", str(out / "box.key")],
                        capture_output=True, text=True, timeout=600, check=False)
     assert p.returncode == 0, (p.stdout + p.stderr)[-3000:]
     key = key_file.read_text().strip()
     assert re.fullmatch(r"pgw_\S+", key) and (key_file.stat().st_mode & 0o777) == 0o600
+    box_key = (out / "box.key").read_text().strip()  # the organisation's second key, for its mask box
+    assert re.fullmatch(r"pgw_\S+", box_key) and box_key != key
     res = json.loads((out / "results.json").read_text())
     assert res["ok"] and res["tls_warning_expected"] is True
     text = (out / "results.json").read_text() + p.stdout + p.stderr

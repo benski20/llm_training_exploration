@@ -195,7 +195,7 @@ def stage_setup(args: argparse.Namespace) -> None:
 
 
 def stage_spec(args: argparse.Namespace, mode: str, refs: dict[str, Any]) -> None:
-    over: dict[str, Any] = {}
+    over: dict[str, Any] = {"speculation": "off"}  # explicit: with a mask box the library's default is "draft"
     if mode != "off":
         over.update(speculation=mode, spec_rows=args.spec_rows)
     if mode == "draft_head" and args.draft_head:  # else the head the library ships pinned for the model

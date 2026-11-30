@@ -20,13 +20,24 @@ import re
 import sys
 import time
 from pathlib import Path
+from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from chat_check import Results, Secrets, ensure_playwright, say
 
 
-def flow(link: str, org: str, out: Path, res: Results) -> str | None:
+def _make_key(page: Any, base: str, name: str, res: Results) -> str:
+    page.goto(f"{base}/keys/new")
+    page.fill("#key-name", name)
+    with page.expect_navigation(timeout=120_000):
+        page.click("button[type=submit].btn-primary")
+    key = page.inner_text("#new-key").strip()
+    res.secrets.add(key)
+    return key
+
+
+def flow(link: str, org: str, out: Path, res: Results, box_key: bool = False) -> tuple[str | None, str | None]:
     from playwright.sync_api import sync_playwright
 
     base = link.split("#", 1)[0].rsplit("/signup", 1)[0]
@@ -65,6 +76,10 @@ def flow(link: str, org: str, out: Path, res: Results) -> str | None:
         res.secrets.add(key)
         res.check("sdk_key_created", bool(re.fullmatch(r"pgw_\S+", key)), "")
         res.data["signup_to_key_s"] = round(time.perf_counter() - t0, 1)
+        key2 = None
+        if box_key:  # the organisation's second key, for its mask box (an admin makes it the same way)
+            key2 = _make_key(page, base, "maskbox", res)
+            res.check("mask_box_key_created", bool(re.fullmatch(r"pgw_\S+", key2)), "")
         page.goto(f"{base}/keys")
         res.check("key_and_token_not_shown_again", key not in page.content() and token not in page.content(), "")
         page.screenshot(path=str(out / "12-keys.png"), full_page=True)
@@ -72,7 +87,7 @@ def flow(link: str, org: str, out: Path, res: Results) -> str | None:
     secrets = [s for s in (code, token, key) if s]
     res.check("no_secret_in_any_url", not [u for u in urls if any(s in u for s in secrets)], "")
     res.check("no_page_errors", not errors, "; ".join(errors)[:300])
-    return key if key and re.fullmatch(r"pgw_\S+", key) else None
+    return (key if key and re.fullmatch(r"pgw_\S+", key) else None), key2
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -84,6 +99,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--out", required=True)
     ap.add_argument("--key-out", required=True)
     ap.add_argument("--install-timeout", type=float, default=900.0)
+    ap.add_argument("--box-key-out", help="also create a key named 'maskbox' for the mask box, into this file (0600)")
     args = ap.parse_args(argv)
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -95,16 +111,17 @@ def main(argv: list[str] | None = None) -> int:
     else:
         try:
             link = args.link or Path(args.link_file).read_text().strip()
-            key = flow(link, args.org_name, out, res)
+            key, key2 = flow(link, args.org_name, out, res, box_key=bool(args.box_key_out))
         except Exception as exc:  # recorded: the run's other steps still go on without a customer-made key
             res.check("signup_flow", False, f"{type(exc).__name__}: {str(exc)[:300]}")
-            key = None
-        if key:
-            p = Path(args.key_out)
-            p.parent.mkdir(parents=True, exist_ok=True)
-            fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            with os.fdopen(fd, "w") as f:
-                f.write(key)
+            key, key2 = None, None
+        for value, dest in ((key, args.key_out), (key2, args.box_key_out)):
+            if value and dest:
+                p = Path(dest)
+                p.parent.mkdir(parents=True, exist_ok=True)
+                fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                with os.fdopen(fd, "w") as f:
+                    f.write(value)
     res.write()
     ok = bool(res.data["ok"])
     say(f"signup check: {'PASS' if ok else 'FAIL'}")

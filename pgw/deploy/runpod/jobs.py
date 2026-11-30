@@ -174,6 +174,19 @@ SESSIONS["combined"] = {
                "tokens": 64, "mask_store_gb": 6, "stages": "setup,spec,conc", "client_budget_min": 55,
                "chat_check": True, "operator_orgs": ["pilot"],
                "service_env": {"PGW_PLATFORM_ENABLED": "1"}}]}
+#: ``maskbox``: onboarding for real with a customer mask box (2026-11-30): a laptop-class client signs up through a
+#: link in a browser, makes two keys (its own and the box's), pairs with a CPU-only mask box (encrypted pks-v3 masks,
+#: the provider's GPU on ciphertexts), then measures SDK setup, decode speed (speculation off vs the box default) and
+#: PGW Chat. The laptop makes no masks.
+SESSIONS["maskbox"] = {
+    "what": "onboarding for real: sign-up link, customer CPU mask box, laptop-class client, decode speed, PGW Chat",
+    "gpu": "NVIDIA A40", "gpu_count": 1, "client_vcpus": 4, "volume_gb": 40, "client_disk_gb": 40, "minutes": 90,
+    "clients": [{"name": "laptop", "dc": "EU-NL-1", "tokens": 64},
+                {"name": "box", "dc": "EU-RO-1", "vcpus": 16, "disk_gb": 60, "tcp_ports": [8470]}],
+    "steps": [{"kind": "sdk", "model": "qwen2.5-7b-instruct-fast", "spec": "off,draft", "spec_rows": 4,
+               "conc": "1,4", "tokens": 64, "mask_store_gb": 6, "stages": "setup,spec,conc", "client_budget_min": 70,
+               "chat_check": True, "signup": True, "box_client": "box", "box_stock_slots": 128,
+               "box_segment_slots": 256, "service_env": {"PGW_PLATFORM_ENABLED": "1"}}]}
 #: ``live``: a provider for clients to use (no measurement): the default 7B with the developer platform on, one
 #: sign-in token per ``operator_orgs`` entry in the fetched ``operator.json``, serving until the TTL (``--ttl-min``).
 SESSIONS["live"] = {
@@ -307,11 +320,13 @@ def gpu_spec(name: str, cfg: dict[str, Any], *, dc: str, stop_at: float, env: di
 
 def cpu_spec(name: str, cfg: dict[str, Any], *, dc: str, stop_at: float, env: dict[str, str],
              flavor: str, client: str = "") -> dict[str, Any]:
+    cl = next((c for c in cfg.get("clients") or [] if c["name"] == client), {})  # per-client size, disk, ports
     return {"name": f"pgw-job-{name}-cpu" + (f"-{client}" if client else ""), "imageName": CPU_IMAGE,
             "computeType": "CPU", "cpuFlavorIds": [flavor],
-            "vcpuCount": cfg["client_vcpus"], "dataCenterIds": [dc], "containerDiskInGb": cfg["client_disk_gb"],
-            "ports": [f"{CONTROL_PORT}/http"], "supportPublicIp": True, "dockerStartCmd": ["bash", "-c", BOOT_CMD],
-            "env": {**env, "PGW_JOB_STOP_AT": str(int(stop_at))}}
+            "vcpuCount": int(cl.get("vcpus") or cfg["client_vcpus"]), "dataCenterIds": [dc],
+            "containerDiskInGb": int(cl.get("disk_gb") or cfg["client_disk_gb"]),
+            "ports": [f"{CONTROL_PORT}/http", *[f"{p}/tcp" for p in cl.get("tcp_ports", [])]], "supportPublicIp": True,
+            "dockerStartCmd": ["bash", "-c", BOOT_CMD], "env": {**env, "PGW_JOB_STOP_AT": str(int(stop_at))}}
 
 
 def client_env(cfg: dict[str, Any], cl: dict[str, Any]) -> dict[str, str]:
@@ -1269,6 +1284,7 @@ def gpu_sdk(step: dict[str, Any], res: Path, py: str) -> int:
                 while minutes_left() > 2 and prov.poll() is None:
                     time.sleep(15)
             return rc
+        names = [n for n in names if n != step.get("box_client")]  # the mask box is a service, not a measured client
         if names:  # multi-DC: one client at a time, nearest first
             turns = run_turns(f"sdk-{model}", names, budget_s=float(step.get("client_budget_min", 40)) * 60)
             (res / f"sdk-{model}-turns.json").write_text(json.dumps(turns))
@@ -1294,8 +1310,80 @@ def gpu_sdk(step: dict[str, Any], res: Path, py: str) -> int:
                 (res / f"{model}-{name}").write_bytes(p.read_bytes()[-20_000_000:])
 
 
+MASKBOX_PORT = 8470
+
+
+def box_role(step: dict[str, Any], res: Path, py: str) -> int:
+    """The customer's mask box (a CPU pod, no GPU): wait for an SDK key of the customer's organisation (made by the
+    laptop through the platform), serve masks (``pgw maskbox serve``, encrypted pks-v3 with the provider's GPUs on
+    ciphertexts), hand the laptop a pairing string through the peer channel, run until the laptop is done."""
+    model = step["model"]
+    raw = peer_get(f"maskbox-key-{model}", timeout_s=max(60.0, (minutes_left() - 10) * 60))
+    if raw is None:
+        print("maskbox: no key from the laptop", flush=True)
+        return 1
+    state = Path("/workspace/maskbox")
+    state.mkdir(parents=True, exist_ok=True)
+    kf = state / "sdk.key"
+    fd = os.open(kf, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(raw.strip())
+    host = os.environ.get("RUNPOD_PUBLIC_IP", "").strip()
+    port = os.environ.get(f"RUNPOD_TCP_PORT_{MASKBOX_PORT}", "").strip()
+    if not host or not port:
+        print(f"maskbox: no public address (RUNPOD_PUBLIC_IP / RUNPOD_TCP_PORT_{MASKBOX_PORT} unset)", flush=True)
+        return 1
+    addr = f"{host}:{port}"
+    env = {k: v for k, v in os.environ.items() if not k.startswith("PGW_JOB_")}
+    stock = str(int(step.get("box_stock_slots", 256)))
+    cmd = [py, "-m", "pgw.cli", "maskbox", "serve", "--api-key-file", str(kf), "--listen", f"0.0.0.0:{MASKBOX_PORT}",
+           "--advertise", addr, "--stock-slots", stock, "--segment-slots", str(int(step.get("box_segment_slots", 256))),
+           "--state", str(state)]
+    print("$ " + " ".join(shlex.quote(c) for c in cmd), flush=True)
+    logf = (res / f"maskbox-{model}.log").open("ab")
+    box = subprocess.Popen(cmd, cwd=PGW, env=env, stdout=logf, stderr=subprocess.STDOUT)  # noqa: S603
+    t0 = time.time()
+    code = None
+    try:
+        while time.time() - t0 < 900 and box.poll() is None:  # the first start enrolls and makes its certificate
+            r = subprocess.run([py, "-m", "pgw.cli", "maskbox", "pairing-code", "--state", str(state),  # noqa: S603
+                                "--address", addr, "--expires-in", "12h", "--note", "live laptop"],
+                               capture_output=True, text=True, timeout=120, cwd=PGW, env=env, check=False)
+            out = r.stdout.strip().splitlines()
+            code = next((x.strip() for x in out if x.strip().startswith("pgwmb1:")), None)
+            if code:
+                break
+            time.sleep(10)
+        if not code:
+            print(f"maskbox: no pairing code (serve rc={box.poll()})", flush=True)
+            return 1
+        peer_put_remote(f"maskbox-pairing-{model}", code.encode())
+        print(f"maskbox: serving at {addr}; pairing code sent to the laptop ({time.time() - t0:.0f} s)", flush=True)
+        done = None
+        while minutes_left() > 3 and box.poll() is None:  # until the laptop's turn is over
+            names = [n for n in client_names() if n != client_name()]
+            done = next((n for n in names if peer_get(f"sdk-{model}.{n}.done", timeout_s=1.0) is not None), None)
+            if done:
+                break
+            st = subprocess.run([py, "-m", "pgw.cli", "maskbox", "status", "--state", str(state)],  # noqa: S603
+                                capture_output=True, text=True, timeout=60, cwd=PGW, env=env, check=False)
+            with (res / f"maskbox-status-{model}.log").open("a") as f:
+                f.write(time.strftime("%H:%M:%S ") + st.stdout[-4000:] + "\n")
+            time.sleep(60)
+        print(f"maskbox: laptop {'done' if done else 'not done'}; serve rc={box.poll()}", flush=True)
+        return 0 if done else 1
+    finally:
+        box.terminate()
+        try:
+            box.wait(timeout=60)
+        except subprocess.TimeoutExpired:
+            box.kill()
+
+
 def cpu_sdk(step: dict[str, Any], res: Path, py: str) -> int:
     model = step["model"]
+    if step.get("box_client") and client_name() == step["box_client"]:
+        return box_role(step, res, py)
     raw = peer_get(f"sdk-{model}.json", timeout_s=max(60.0, (minutes_left() - 10) * 60))
     if raw is None:
         print(f"sdk {model}: the provider never published its key", flush=True)
@@ -1324,7 +1412,8 @@ def sdk_client_bench(step: dict[str, Any], res: Path, py: str, info: dict[str, A
             with os.fdopen(fd, "w") as f:
                 f.write(json.loads(raw)["link"])
             src = _run([py, "deploy/runpod/signup_check.py", "--link-file", str(lf), "--org-name", "Pilot Co",
-                        "--out", str(res / f"signup-{model}"), "--key-out", str(kf)],
+                        "--out", str(res / f"signup-{model}"), "--key-out", str(kf),
+                        *(["--box-key-out", f"{kf}.maskbox"] if step.get("box_client") else [])],
                        res / f"signup-{model}.log", env=env, timeout=1500)
             print(f"signup check {model}: rc {src}", flush=True)
         if kf.is_file():
@@ -1332,6 +1421,15 @@ def sdk_client_bench(step: dict[str, Any], res: Path, py: str, info: dict[str, A
             print(f"sdk {model}: using the key made through the sign-up link", flush=True)
         else:
             print(f"sdk {model}: WARNING no sign-up key; using the provider's test key", flush=True)
+        bk = Path("/workspace/pgw-client/signup.key.maskbox")
+        if step.get("box_client") and bk.is_file():  # the organisation's second key, for its mask box
+            peer_put_remote(f"maskbox-key-{model}", bk.read_bytes())
+            pairing = peer_get(f"maskbox-pairing-{model}", timeout_s=1800.0)
+            if pairing:
+                env["PGW_MASK_BOX"] = pairing.decode().strip()
+                print(f"sdk {model}: paired with the customer's mask box", flush=True)
+            else:
+                print(f"sdk {model}: WARNING the mask box sent no pairing code; local masks", flush=True)
     _run([py, "deploy/runpod/rtt_probe.py", info["url"], "--ca-sha256", info["ca_sha256"], "-n", "200"],
          res / f"rtt-{model}.log", env=env, timeout=300)
     _run([py, "deploy/runpod/endpoint_probe.py", info["url"], "--ca-sha256", info["ca_sha256"],
