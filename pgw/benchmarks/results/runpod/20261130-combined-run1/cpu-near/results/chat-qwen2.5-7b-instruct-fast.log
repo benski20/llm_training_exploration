@@ -1,0 +1,22 @@
+[chat_check     1.1s] PASS pgw_installed
+[chat_check     1.1s] installing: pip install --no-input --progress-bar off playwright (up to 360s)
+[chat_check     3.1s] installing: playwright install --with-deps chromium (up to 358s)
+[chat_check    33.1s]   still installing (328s left)
+[chat_check    35.7s] PASS playwright_installed
+[chat_check    35.7s] starting: /opt/pgw/bin/python -m pgw.cli chat --no-browser --no-history --model qwen2.5-7b-instruct-fast --port 41573 --max-tokens 32
+[chat_check    37.3s] PASS app_started
+[chat_check    37.3s] status: enrolling (Connecting your key)
+[chat_check    41.6s] status: provisioning (Downloading the public model files)
+[chat_check    97.7s] waiting for ready, 1 min: provisioning: Downloading the public model files - weights: 1233.1 / 6525.3 MB (peak RSS 733 MB)
+[chat_check   157.9s] waiting for ready, 2 min: provisioning: Downloading the public model files - weights: 5661.0 / 6525.3 MB (peak RSS 733 MB)
+[chat_check   194.0s] status: connecting (Connecting to the provider)
+[chat_check   218.1s] waiting for ready, 3 min: connecting: Connecting to the provider (peak RSS 3143 MB)
+[chat_check   278.3s] waiting for ready, 4 min: connecting: Connecting to the provider (peak RSS 5431 MB)
+[chat_check   338.5s] waiting for ready, 5 min: connecting: Connecting to the provider (peak RSS 6424 MB)
+[chat_check   398.8s] waiting for ready, 6 min: connecting: Connecting to the provider (peak RSS 6424 MB)
+[chat_check   459.9s] waiting for ready, 7 min: connecting: Connecting to the provider (peak RSS 7152 MB)
+[chat_check   520.0s] waiting for ready, 8 min: connecting: Connecting to the provider (peak RSS 7152 MB)
+[chat_check   580.0s] waiting for ready, 9 min: connecting: Connecting to the provider (peak RSS 7152 MB)
+[chat_check   640.1s] waiting for ready, 10 min: connecting: Connecting to the provider (peak RSS 7152 MB)
+[chat_check   700.2s] waiting for ready, 11 min: connecting: Connecting to the provider (peak RSS 7152 MB)
+[chat_check   760.2s] waiting for ready, 12 min: connecting: Connecting to the provider (peak RSS 7152 MB)
