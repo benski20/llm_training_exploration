@@ -168,7 +168,9 @@ SESSIONS["combined"] = {
             "off/draft/tree, concurrency 1/4, PGW Chat in a headless browser",
     "gpu": "NVIDIA A40", "gpu_count": 1, "client_vcpus": 4, "volume_gb": 40, "client_disk_gb": 40, "minutes": 75,
     "clients": [{"name": "near", "dc": "EU-NL-1", "tokens": 64}],
-    "steps": [{"kind": "sdk", "model": "qwen2.5-7b-instruct-fast", "spec": "off,draft,tree", "conc": "1,4",
+    # spec_rows 6: 5 drafted tokens per pass (measured on Kaggle: 4.8 tokens/pass on GSM8K, 3.4 on chat at 7B)
+    "steps": [{"kind": "sdk", "model": "qwen2.5-7b-instruct-fast", "spec": "off,draft,tree", "spec_rows": 6,
+               "conc": "1,4",
                "tokens": 64, "mask_store_gb": 6, "stages": "setup,spec,conc", "client_budget_min": 55,
                "chat_check": True, "operator_orgs": ["pilot"],
                "service_env": {"PGW_PLATFORM_ENABLED": "1"}}]}
@@ -1307,6 +1309,7 @@ def sdk_client_bench(step: dict[str, Any], res: Path, py: str, info: dict[str, A
         else step.get("tokens", 128)
     base = [py, "deploy/runpod/sdk_remote_bench.py", "--model", model, "--tokens", str(tokens),
             *(["--runs", str(step["runs"])] if step.get("runs") else []),
+            *(["--spec-rows", str(step["spec_rows"])] if step.get("spec_rows") else []),
             *(["--mask-scheme", step["mask_scheme"]] if step.get("mask_scheme") else []),
             "--mask-store-gb", str(step.get("mask_store_gb", 24)), "--cache", "/workspace/pgw-client"]
     if step.get("draft_head"):  # an override (--extra); else the head the library ships pinned for the model
