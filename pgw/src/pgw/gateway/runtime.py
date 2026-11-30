@@ -1045,10 +1045,13 @@ class ModelRuntime:
         from pgw.service.fused2_lane import fused2_fingerprint
 
         c = self.config
-        w = load_fused2_weights(pack, self.config)
-        self.fingerprint = fused2_fingerprint(w, self.ring)
-        self._f2_weights = w
-        self._f2_tables = gateway_tables(w, keep_qkv0=bool(c.fused2_local_qkv0))
+        if c.fused2_tables_path is not None:  # precomputed, pinned tables: the int8 pack is never opened
+            w = self._pinned_fused2_tables(pack)
+        else:
+            w = load_fused2_weights(pack, self.config)
+            self.fingerprint = fused2_fingerprint(w, self.ring)
+            self._f2_weights = w
+            self._f2_tables = gateway_tables(w, keep_qkv0=bool(c.fused2_local_qkv0))
         head = w.head is not None
         variant = getattr(w, "variant", None)
         if variant is not None:  # a model variant (hybrid schedule): 1 trip per converted layer
@@ -1064,6 +1067,31 @@ class ModelRuntime:
         if variant is not None:
             self.fused2_info.update({"variant": variant.name, "variant_fingerprint": variant.fingerprint,
                                      "variant_converted_layers": len(variant.parallel), "variant_label": variant.label})
+
+    def _pinned_fused2_tables(self, pack: Any) -> Any:
+        """fused2 tables from ``fused2_tables_path`` (SHA-256 and header checked; a mismatch fails start-up)."""
+        from pgw.gateway.fused2_tables import load_gateway_tables, tables_header
+
+        c = self.config
+        vfp = c.fused2_variant_fingerprint if c.fused2_variant_path is not None else None
+        if c.fused2_variant_path is not None:  # the variant's own pin, as the derivation checks it
+            from pgw.modelpack.variant import load_variant
+
+            v, _ = load_variant(c.fused2_variant_path, base_fingerprint=str(pack.fingerprint),
+                                expected_fingerprint=vfp)
+            vfp = v.fingerprint
+        hdr = tables_header(base_fingerprint=str(pack.fingerprint), variant_fingerprint=vfp, ring=self.ring,
+                            bits=int(c.fused2_migrate_bits), head=c.head_mode == "provider_int8",
+                            local_qkv0=bool(c.fused2_local_qkv0))
+        t0 = time.perf_counter()
+        assert c.fused2_tables_path is not None
+        tab, lane_fp = load_gateway_tables(c.fused2_tables_path, sha256=str(c.fused2_tables_sha256), expected=hdr)
+        log.info("model %s: pinned fused2 gateway tables %s loaded in %.2f s (no int8 pack)", self.name,
+                 lane_fp[:12], time.perf_counter() - t0)
+        self.fingerprint = lane_fp
+        self._f2_weights = tab  # item names and shapes for the lane ticket; no int8 matrix
+        self._f2_tables = tab
+        return tab
 
     def mask_linears_needed(self) -> list[str]:
         """Linears this model's reservations must cover: every linear it may send to the service. A kind

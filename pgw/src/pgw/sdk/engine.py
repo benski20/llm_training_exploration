@@ -1000,6 +1000,10 @@ class Engine:
             if getattr(prov, "variant_path", None) is not None:  # a model variant: its verified tables, its pin
                 kw.update({"fused2_variant_path": prov.variant_path, "fused2_variant_fingerprint": prov.fingerprint,
                            "fingerprint": str(prov.base_fingerprint)})
+            tables = (o.extra or {}).get("fused2_tables")
+            if tables:  # precomputed, pinned gateway tables: the gateway never opens the int8 pack
+                kw.update({"pack_path": prov.pack_path, "fused2_tables_path": Path(tables["path"]),
+                           "fused2_tables_sha256": str(tables["sha256"])})
         kw.update(self._spec_config(h.name))
         return GatewayModelConfig(**kw)
 

@@ -273,3 +273,76 @@ def test_wrong_operand_is_refused_and_missing_route_fails_clearly(
             _provider_hint(settings, unknown, root / "neg2", b"k" * 32, {key0})  # type: ignore[arg-type]
     finally:
         c.close()
+
+
+def _build_tables(pack_dir: Path, vdir: Path | None, v: Any, out: Path) -> dict[str, Any]:
+    from types import SimpleNamespace
+
+    from pgw.core.ring import RingParams
+    from pgw.gateway.fused2_tables import build_gateway_tables
+    from pgw.modelpack import ModelPack
+    from pgw.sdk.schedule import FUSED_RING
+
+    cfg = SimpleNamespace(head_mode="provider_int8", fused2_migrate_bits=8, fused2_variant_path=vdir,
+                          fused2_variant_fingerprint=None if v is None else v.fingerprint, fused2_weights_path=None,
+                          fused2_local_qkv0=True)
+    p = ModelPack.open(pack_dir, verify="fingerprint")
+    try:
+        return build_gateway_tables(p, cfg, RingParams.from_name(FUSED_RING), out)
+    finally:
+        p.close()
+
+
+def test_pinned_tables_refuse_a_wrong_digest_or_configuration(
+        pack288: Path, variant288: tuple[Path, Any], tmp_path: Path) -> None:
+    """A table file is accepted only under its pinned SHA-256 and for the configuration it was built for; it holds
+    no int8 matrix but layer 0's folded qkv, and its lane fingerprint equals the gateway's derivation."""
+    from pgw.core.errors import ConfigError
+    from pgw.gateway.fused2_tables import load_gateway_tables
+
+    vdir, v = variant288
+    info = _build_tables(pack288, vdir, v, tmp_path / "t.pt")
+    hdr = {k: info[k] for k in ("version", "base_fingerprint", "variant_fingerprint", "ring", "migrate_bits",
+                                "head_fold", "local_qkv0")}
+    tab, fp = load_gateway_tables(tmp_path / "t.pt", sha256=info["sha256"], expected=hdr)
+    assert fp == info["lane_fingerprint"] and len(fp) == 64
+    assert all(lin.w8.stride() == (0, 0) for lin in tab.first)  # weight-free
+    assert tab.second[0].w8.stride() != (0, 0)  # local_qkv0's matrix kept
+    with pytest.raises(ConfigError, match="SHA-256"):
+        load_gateway_tables(tmp_path / "t.pt", sha256="0" * 64, expected=hdr)
+    with pytest.raises(ConfigError, match="another configuration"):
+        load_gateway_tables(tmp_path / "t.pt", sha256=info["sha256"], expected={**hdr, "migrate_bits": 7})
+    raw = bytearray((tmp_path / "t.pt").read_bytes())
+    raw[-100] ^= 1
+    (tmp_path / "bad.pt").write_bytes(bytes(raw))
+    with pytest.raises(ConfigError, match="SHA-256"):
+        load_gateway_tables(tmp_path / "bad.pt", sha256=info["sha256"], expected=hdr)
+
+
+def test_variant_with_pinned_gateway_tables_never_derives_them(
+        ph_provider: Provider, variant288: tuple[Path, Any], tmp_path_factory: pytest.TempPathFactory) -> None:
+    """The laptop-light gateway: pinned precomputed tables (no int8 pack, no derivation) give bit-identical
+    answers; a wrong pin fails start-up with a clear error."""
+    from tests.sdk.test_model_variant import variant_reference
+
+    vdir, v = variant288
+    root = tmp_path_factory.mktemp("sdk-ph-tables")
+    info = _build_tables(ph_provider.pack_dir, vdir, v, root / "tables.pt")
+    c = _client(ph_provider, root, vdir, "ph-tables",
+                extra={"fused2_tables": {"path": str(root / "tables.pt"), "sha256": info["sha256"]}})
+    try:
+        r = c.chat.completions.create(model=VARIANT, messages=PROMPT, **GREEDY)
+        ref = variant_reference(ph_provider.pack_dir, vdir, GREEDY)
+        assert _lpc(r) == ref["choices"][0]["logprobs"]["content"]  # bit for bit
+        st = c.status()["models"][VARIANT]
+        assert st["schedule"] == "fused" and st["integrity_failures"] == 0
+    finally:
+        c.close()
+    root2 = tmp_path_factory.mktemp("sdk-ph-tables-bad")
+    c = _client(ph_provider, root2, vdir, "ph-tables-bad", ready_timeout_s=120,
+                extra={"fused2_tables": {"path": str(root / "tables.pt"), "sha256": "1" * 64}})
+    try:
+        with pytest.raises(Exception, match=r"SHA-256|pinned digest"):
+            c.chat.completions.create(model=VARIANT, messages=PROMPT, **GREEDY)
+    finally:
+        c.close()
