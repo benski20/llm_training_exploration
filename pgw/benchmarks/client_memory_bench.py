@@ -161,6 +161,7 @@ def main() -> int:
     ap.add_argument("--work", type=Path, default=None)
     ap.add_argument("--out", type=Path, default=None)
     ap.add_argument("--extra", default="{}", help="JSON of extra client options")
+    ap.add_argument("--provider-env", default="{}", help="JSON of extra provider environment (e.g. a smaller backend)")
     args = ap.parse_args()
     os.environ.setdefault("PGW_FACTORY_MIN_FREE_BYTES", str(300 << 20))  # small sandbox disks
 
@@ -198,7 +199,7 @@ def main() -> int:
     sdk_options.SUPPORTED_MODELS = (*sdk_options.SUPPORTED_MODELS, variant)
     provisioning.PINNED_MODELS[variant] = provisioning.ModelPin("test/variant", "0" * 40, v.fingerprint,
                                                                 variant_of=MODEL, label="fast")
-    env = {**FUSED_ENV, "PGW_SERVICE_VARIANTS": str(vdir)}
+    env = {**FUSED_ENV, "PGW_SERVICE_VARIANTS": str(vdir), **json.loads(args.provider_env)}
     shutil.rmtree(work / "prov", ignore_errors=True)
     (work / "prov").mkdir()
     prov = start_provider(work / "prov", pack, pki, extra_env=env, ready_timeout_s=900)
