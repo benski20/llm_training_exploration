@@ -84,37 +84,94 @@ const NONFINITE: u8 = 7;
 /// started from `-0.0` as numpy does: `np.add.reduce` / `sum(axis=-1)` give exactly this value (and `mean` this
 /// value divided by `n`).
 pub fn pairwise_sum(a: &[f64]) -> f64 {
-    let n = a.len();
-    if n < 8 {
-        let mut r = -0.0f64;
-        for &v in a {
-            r += v;
-        }
-        r
-    } else if n <= 128 {
-        let mut r = [0f64; 8];
-        r.copy_from_slice(&a[..8]);
-        let mut i = 8;
-        while i < n - (n % 8) {
-            for j in 0..8 {
-                r[j] += a[i + j];
-            }
-            i += 8;
-        }
-        let mut res = ((r[0] + r[1]) + (r[2] + r[3])) + ((r[4] + r[5]) + (r[6] + r[7]));
-        while i < n {
-            res += a[i];
-            i += 1;
-        }
-        res
-    } else {
-        let mut n2 = n / 2;
-        n2 -= n2 % 8;
-        pairwise_sum(&a[..n2]) + pairwise_sum(&a[n2..])
+    #[cfg(target_arch = "x86_64")]
+    if avx2() {
+        // SAFETY: AVX2 is available (checked at run time).
+        return unsafe { pairwise_sum_avx2(a) };
     }
+    pairwise_sum_base(a)
+}
+
+/// The body of [`pairwise_sum`]: `$rec` is the recursion (the same function, so a feature-specific copy stays
+/// in its own code). Lane-wise vector adds of the eight partial sums are the same IEEE additions in the same
+/// order, so every copy gives the same bits.
+macro_rules! pairwise_body {
+    ($a:expr, $rec:ident) => {{
+        let a: &[f64] = $a;
+        let n = a.len();
+        if n < 8 {
+            let mut r = -0.0f64;
+            for &v in a {
+                r += v;
+            }
+            r
+        } else if n <= 128 {
+            let mut r = [0f64; 8];
+            r.copy_from_slice(&a[..8]);
+            let mut i = 8;
+            while i < n - (n % 8) {
+                for j in 0..8 {
+                    r[j] += a[i + j];
+                }
+                i += 8;
+            }
+            let mut res = ((r[0] + r[1]) + (r[2] + r[3])) + ((r[4] + r[5]) + (r[6] + r[7]));
+            while i < n {
+                res += a[i];
+                i += 1;
+            }
+            res
+        } else {
+            let mut n2 = n / 2;
+            n2 -= n2 % 8;
+            $rec(&a[..n2]) + $rec(&a[n2..])
+        }
+    }};
+}
+
+fn pairwise_sum_base(a: &[f64]) -> f64 {
+    pairwise_body!(a, pairwise_sum_base)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn pairwise_sum_avx2(a: &[f64]) -> f64 {
+    pairwise_body!(a, pairwise_sum_avx2)
+}
+
+/// Whether the driver's AVX2 code copies run: the CPU has AVX2 and ``PGW_FUSED2_AVX2`` is not ``0`` (read once).
+/// They compute the same bits as the baseline copies (the same IEEE operations in the same order, element-wise
+/// vectorized, no FMA contraction; exact integer arithmetic): only the instructions differ.
+#[cfg(target_arch = "x86_64")]
+fn avx2() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::is_x86_feature_detected!("avx2")
+            && std::env::var("PGW_FUSED2_AVX2").map(|v| v.trim() != "0").unwrap_or(true)
+    })
+}
+
+/// `max_j |x[j]|` folded from 0 (`x.iter().fold(0, |m, v| m.max(v.abs()))`) over eight independent lanes: `max`
+/// of non-NaN values is associative and commutative and `f64::max` skips NaN in any grouping, so the value is the
+/// same; the lanes only break the dependency chain.
+#[inline(always)]
+fn amax(x: &[f64]) -> f64 {
+    let mut m = [0f64; 8];
+    let mut ch = x.chunks_exact(8);
+    for c in &mut ch {
+        for j in 0..8 {
+            m[j] = m[j].max(c[j].abs());
+        }
+    }
+    let mut r = ch.remainder().iter().fold(0f64, |a, v| a.max(v.abs()));
+    for v in m {
+        r = r.max(v);
+    }
+    r
 }
 
 /// `np.sum(x * x)` of one row (numpy: the product array, then the pairwise reduction).
+#[inline(always)]
 fn sum_sq(x: &[f64], tmp: &mut Vec<f64>) -> f64 {
     tmp.clear();
     tmp.extend(x.iter().map(|v| v * v));
@@ -122,9 +179,10 @@ fn sum_sq(x: &[f64], tmp: &mut Vec<f64>) -> f64 {
 }
 
 /// One row of `fused2._quant_rows`: `(q, s)` with `s = amax / qmax` (1 for a zero row), `q = clip(rint(x / s))`.
+#[inline(always)]
 fn quant_row(x: &[f64], bits: u32, q: &mut [f64]) -> f64 {
     let qmax = ((1i64 << (bits - 1)) - 1) as f64;
-    let amax = x.iter().fold(0f64, |m, v| m.max(v.abs()));
+    let amax = amax(x);
     let s = if amax > 0.0 { amax / qmax } else { 1.0 };
     for (o, &v) in q.iter_mut().zip(x) {
         o.clone_from(&(v / s).round_ties_even().clamp(-qmax, qmax));
@@ -235,6 +293,9 @@ struct Pass {
     stale: Vec<f32>,
     attn: Vec<f32>,
     hfull: Vec<f64>,
+    /// local_qkv0: the int16 inputs and the pooled partial products of the exact local product (scratch).
+    x16: Vec<i16>,
+    lparts: Vec<i64>,
 }
 
 impl Pass {
@@ -257,6 +318,8 @@ impl Pass {
         wipe(&mut self.stale);
         wipe(&mut self.attn);
         wipe(&mut self.hfull);
+        wipe(&mut self.x16);
+        wipe(&mut self.lparts);
         self.active = false;
     }
 }
@@ -318,7 +381,8 @@ struct View<'a> {
     trips: &'a [TripCfg],
     /// head_fold (item table v2): the last trip is the pair (last down, folded head); logits into `Pass::logits`.
     head_fold: bool,
-    /// local_qkv0: layer 0's public folded qkv int8 matrix `(m, n)` row-major; trip 0 is computed here exactly.
+    /// local_qkv0: layer 0's public folded qkv int8 matrix, transposed (`(n, m)` row-major); trip 0 is computed
+    /// here exactly.
     local0: Option<&'a [i8]>,
     /// A hybrid program (one entry per trip) instead of fused2's fixed `2L + 1` trips.
     prog: Option<&'a [Prog]>,
@@ -326,8 +390,39 @@ struct View<'a> {
     stale_exact: bool,
 }
 
-/// `y = W8 xq` exactly for one row (`|w| <= 127`, `|x| <= 2^C`: every product and sum fits int64): the integers
-/// the provider would return for trip 0 (local_qkv0). Rows of `W` in fixed ranges on the pool for wide outputs.
+/// `y (t, m) = xq (t, n) @ W8^T` exactly (local_qkv0: the integers the provider would return for trip 0), with
+/// `W8` held transposed (`w8t`, `(n, m)` row-major, set by `set_local_qkv0`). The quantizer bounds every input
+/// by `|x| <= 2^(A-1) - 1`, so for `A <= 15` the inputs fit int16 and the product is
+/// [`crate::local::gemv`]'s (AVX2 `vpmaddwd`, int32 partial sums flushed into int64 before they can overflow,
+/// feature blocks on the pool): exact integers, so the result is the same in any order or split. Inputs wider
+/// than that (A > 15, or a bound the quantizer did not keep) take the exact int64 loop.
+fn local_product_t(w8t: &[i8], xq: &[i64], t: usize, n: usize, m: usize, a_bits: u32, y: &mut [i64],
+                   x16: &mut Vec<i16>, parts: &mut Vec<i64>) -> bool {
+    let lim = if a_bits <= 15 { 1i64 << (a_bits - 1) } else { 0 };
+    let xs = &xq[..t * n];
+    let ys = &mut y[..t * m];
+    if lim > 0 && xs.iter().all(|&v| v > -lim && v < lim) {
+        x16.clear();
+        x16.extend(xs.iter().map(|&v| v as i16));
+        let ok = crate::local::gemv(x16, t, n, w8t, m, a_bits, ys, 0, parts);
+        wipe(x16);
+        return ok;
+    }
+    ys.fill(0);
+    for i in 0..n {
+        let wr = &w8t[i * m..(i + 1) * m];
+        for r in 0..t {
+            let xi = xs[r * n + i];
+            for (yv, &wv) in ys[r * m..(r + 1) * m].iter_mut().zip(wr) {
+                *yv += i64::from(wv) * xi; // |w| <= 127, |x| <= 2^C: fits int64
+            }
+        }
+    }
+    true
+}
+
+/// The previous formulation of [`local_product_t`] (row-major `W8 (m, n)`, one row): the tests' reference.
+#[cfg(test)]
 fn local_product(w: &[i8], xq: &[i64], n: usize, m: usize, y: &mut [i64]) -> bool {
     // |x| <= 2^C fits i32 only for small inputs: the quantized embedding row has |x| < 2^(A-1) <= 2^23, but the
     // i32 dot path below needs |x| < 2^15 (i16) with blocks of 2048 terms (|sum| < 127 * 2^15 * 2048 < 2^31);
@@ -375,6 +470,7 @@ fn ns(d: Duration) -> u64 {
 }
 
 /// `fused2.quantize_single` of one row: most bits `<= A` with `wnorm ||q|| <= 2^C`.
+#[inline(always)]
 fn quantize_single_row(x: &[f64], wnorm: f64, a_bits: u32, c_bits: u32, q: &mut [f64], tmp: &mut Vec<f64>) -> Option<f64> {
     let limit = (1u64 << c_bits) as f64;
     for bits in (2..=a_bits).rev() {
@@ -389,6 +485,7 @@ fn quantize_single_row(x: &[f64], wnorm: f64, a_bits: u32, c_bits: u32, q: &mut 
 
 /// `fused2.quantize_pair` of one row: `(s, bits)` and `q`, `rr` (the residual on `l1`'s grid).
 #[allow(clippy::too_many_arguments)]
+#[inline(always)]
 fn quantize_pair_row(a: &[f64], h: &[f64], l1: &Lin, l2: Option<&Lin>, a_bits: u32, c_bits: u32, q: &mut [f64],
                      rr: &mut [f64], tmp: &mut Vec<f64>) -> Option<f64> {
     let limit = (1u64 << c_bits) as f64;
@@ -398,7 +495,7 @@ fn quantize_pair_row(a: &[f64], h: &[f64], l1: &Lin, l2: Option<&Lin>, a_bits: u
             *o = (hv / (g * sb)).round_ties_even();
         }
         let na = sum_sq(q, tmp).sqrt();
-        let rmax = rr.iter().fold(0f64, |m, v| m.max(v.abs()));
+        let rmax = amax(rr);
         let b_h = rmax + l1.wnorm * na;
         let mut fits = b_h * SLACK <= limit;
         if let Some(l2) = l2 {
@@ -413,11 +510,13 @@ fn quantize_pair_row(a: &[f64], h: &[f64], l1: &Lin, l2: Option<&Lin>, a_bits: u
 }
 
 /// `1 / sqrt(mean(h^2) + eps)` (`fused2.rinv_rows`).
+#[inline(always)]
 fn rinv_row(h: &[f64], eps: f64, tmp: &mut Vec<f64>) -> f64 {
     1.0 / (sum_sq(h, tmp) / h.len() as f64 + eps).sqrt()
 }
 
 /// `fused2.normed_output` of one row (no gateway columns): `((Z * scale) * (s * rinv) + bias) as f32`.
+#[inline(always)]
 fn normed_row(z: &[i64], lin: &Lin, s: f64, rinv: f64, out: &mut [f32]) {
     let f = s * rinv;
     for (j, (o, &zv)) in out.iter_mut().zip(z).enumerate() {
@@ -430,6 +529,7 @@ fn normed_row(z: &[i64], lin: &Lin, s: f64, rinv: f64, out: &mut [f32]) {
 }
 
 /// `fused2.residual_from` of one row: `(H * grid) * s` (float64).
+#[inline(always)]
 fn residual_row(hq: &[i64], lin: &Lin, s: f64, out: &mut [f64]) {
     for ((o, &v), &g) in out.iter_mut().zip(hq).zip(&lin.grid) {
         *o = (v as f64 * g) * s;
@@ -482,6 +582,7 @@ impl<T> SendPtr<T> {
     }
 }
 
+#[inline(always)]
 fn pack_into(vals: impl Iterator<Item = u64>, nb: usize, out: &mut [u8]) {
     // the same bytes as `chunk.copy_from_slice(&v.to_le_bytes()[..nb])` per element, with one 8-byte store per
     // element while 8 bytes fit (the spill into the next element is overwritten by it: elements go in order)
@@ -509,6 +610,7 @@ fn unpack_at(b: &[u8], nb: usize, i: usize) -> u64 {
     u64::from_le_bytes(w)
 }
 
+#[inline(always)]
 fn center(v: u64, k: u32) -> i64 {
     let mask = if k == 64 { u64::MAX } else { (1u64 << k) - 1 };
     let v = v & mask;
@@ -519,9 +621,85 @@ fn center(v: u64, k: u32) -> i64 {
     }
 }
 
-/// Run trips `p.pos .. end` (GIL released).
+/// `out[e] = center(unpack_at(b, nb, off + e) - mask[e], k)` for every `e < out.len()`: the unmask of one
+/// reply part. Elements whose 8-byte load stays inside `b` take one unaligned load and a branch-free sign
+/// extension of the low `k` bits (the low `k <= 8 nb` bits of a difference depend only on the operands' low `k`
+/// bits, so the next element's bytes in the load cannot change them): the same values as the reference loop,
+/// which the rest take.
+#[inline(always)]
+fn unmask_into(b: &[u8], nb: usize, off: usize, mask: &[i64], k: u32, out: &mut [i64]) {
+    let len = out.len();
+    assert!(mask.len() >= len && (off + len) * nb <= b.len() && (1..=8).contains(&nb) && k <= 8 * nb as u32);
+    let fast = if b.len() >= 8 { ((b.len() - 8) / nb + 1).saturating_sub(off).min(len) } else { 0 };
+    let sh = 64 - k;
+    let base = &b[off * nb..];
+    for (e, (o, &mv)) in out[..fast].iter_mut().zip(&mask[..fast]).enumerate() {
+        // SAFETY: e < fast, so (off + e) * nb + 8 <= b.len(): the 8 bytes at e * nb of `base` are inside `b`.
+        let w = u64::from_le(unsafe { base.as_ptr().add(e * nb).cast::<u64>().read_unaligned() });
+        *o = ((w.wrapping_sub(mv as u64) << sh) as i64) >> sh;
+    }
+    for e in fast..len {
+        out[e] = center(unpack_at(b, nb, off + e).wrapping_sub(mask[e] as u64), k);
+    }
+}
+
+/// Run trips `p.pos .. end` (GIL released): [`run_loop_body`] in its AVX2 copy when [`avx2`] (the same bits),
+/// else the baseline one.
 #[allow(clippy::too_many_arguments)]
 fn run_loop<T: Kv>(
+    cfg: &View<'_>,
+    p: &mut Pass,
+    masks: &[MaskIn<'_>],
+    flags: &[u8],
+    rids: &[[u8; 16]],
+    end: usize,
+    lane: &LaneIn<'_>,
+    dup_hist: Option<&DupHistory>,
+    kc: &mut [T],
+    vc: &mut [T],
+    skv: Option<(&mut [T], &mut [T])>,
+    cos: &[f32],
+    sin: &[f32],
+    sampled: &mut Vec<(usize, Vec<i64>, Vec<i64>)>,
+    recorded: &mut Vec<(usize, Vec<u8>)>,
+    st: &mut Stats,
+) -> Outcome {
+    #[cfg(target_arch = "x86_64")]
+    if avx2() {
+        // SAFETY: AVX2 is available (checked at run time).
+        return unsafe { run_loop_avx2(cfg, p, masks, flags, rids, end, lane, dup_hist, kc, vc, skv, cos, sin, sampled, recorded, st) };
+    }
+    run_loop_body(cfg, p, masks, flags, rids, end, lane, dup_hist, kc, vc, skv, cos, sin, sampled, recorded, st)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn run_loop_avx2<T: Kv>(
+    cfg: &View<'_>,
+    p: &mut Pass,
+    masks: &[MaskIn<'_>],
+    flags: &[u8],
+    rids: &[[u8; 16]],
+    end: usize,
+    lane: &LaneIn<'_>,
+    dup_hist: Option<&DupHistory>,
+    kc: &mut [T],
+    vc: &mut [T],
+    skv: Option<(&mut [T], &mut [T])>,
+    cos: &[f32],
+    sin: &[f32],
+    sampled: &mut Vec<(usize, Vec<i64>, Vec<i64>)>,
+    recorded: &mut Vec<(usize, Vec<u8>)>,
+    st: &mut Stats,
+) -> Outcome {
+    run_loop_body(cfg, p, masks, flags, rids, end, lane, dup_hist, kc, vc, skv, cos, sin, sampled, recorded, st)
+}
+
+/// The trip loop (see [`run_loop`]); inlined into each copy, with the element-wise helpers it calls.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn run_loop_body<T: Kv>(
     cfg: &View<'_>,
     p: &mut Pass,
     masks: &[MaskIn<'_>],
@@ -645,11 +823,8 @@ fn run_loop<T: Kv>(
             // local_qkv0: the exact integers of the provider's product, computed here (no mask, no trip, no check)
             let w = cfg.local0.expect("local");
             p.y.resize(t * m1, 0);
-            for r in 0..t {
-                let (xs, ys) = (&p.xq[r * n1..(r + 1) * n1], &mut p.y[r * m1..(r + 1) * m1]);
-                if !local_product(w, xs, n1, m1, ys) {
-                    return Outcome::Overflow("fused2: internal error in a local product task".into());
-                }
+            if !local_product_t(w, &p.xq, t, n1, m1, cfg.a_bits, &mut p.y, &mut p.x16, &mut p.lparts) {
+                return Outcome::Overflow("fused2: internal error in a local product task".into());
             }
             t2 = Instant::now();
             st.local_ns += ns(t2 - t0);
@@ -666,10 +841,12 @@ fn run_loop<T: Kv>(
             if pair {
                 let (v, hm) = (mk.v.expect("pair masks"), l1.hmul.as_deref());
                 let rq = &p.rq[..t * m1];
-                let it = (0..t * m1).map(|e| {
+                // (row, column) by iteration, not `e % m1` (a division per element)
+                let cols = (0..t).flat_map(|_| 0..m1);
+                let it = (0..t * m1).zip(cols).map(|(e, j)| {
                     let wr = mk.wr_x[e] as u64;
                     let wr = match hm {
-                        Some(h) => wr.wrapping_mul(h[e % m1]) & kmask,
+                        Some(h) => wr.wrapping_mul(h[j]) & kmask,
                         None => wr,
                     };
                     let r_r = (v[e] as u64).wrapping_sub(wr) & kmask; // r_R = v - hmul * W1 r_x
@@ -764,12 +941,7 @@ fn run_loop<T: Kv>(
         if pair {
             let v = mk.v.expect("pair masks");
             let wv = mk.wv.expect("pair masks");
-            for r in 0..t {
-                for j in 0..m1 {
-                    let e = r * m1 + j;
-                    p.y[e] = center(unpack_at(rb, nb, e).wrapping_sub(v[e] as u64), k); // reply: pack(H) || pack(Z)
-                }
-            }
+            unmask_into(rb, nb, 0, &v[..t * m1], k, &mut p.y[..t * m1]); // reply: pack(H) || pack(Z)
             p.z.resize(t * m2, 0);
             let parts = split_parts(t * m2);
             if parts >= 2 {
@@ -778,27 +950,20 @@ fn run_loop<T: Kv>(
                 let off = t * m1;
                 let ok = crate::prepare::pool::global().run(parts, &|i| {
                     let (a, b) = range_of(t * m2, parts, i);
-                    for e in a..b {
-                        let v = center(unpack_at(rb, nb, off + e).wrapping_sub(wv[e] as u64), k);
-                        // SAFETY: element e is written by this task only; p.z outlives the run.
-                        unsafe { *zp.get().add(e) = v };
+                    if a < b {
+                        // SAFETY: elements [a, b) are written by this task only; p.z outlives the run.
+                        let zs = unsafe { std::slice::from_raw_parts_mut(zp.get().add(a), b - a) };
+                        unmask_into(rb, nb, off + a, &wv[a..b], k, zs);
                     }
                 });
                 if !ok {
                     return Outcome::Overflow("fused2: internal error in an unmask task".into());
                 }
             } else {
-                for r in 0..t {
-                    for j in 0..m2 {
-                        let e = r * m2 + j;
-                        p.z[e] = center(unpack_at(rb, nb, t * m1 + e).wrapping_sub(wv[e] as u64), k);
-                    }
-                }
+                unmask_into(rb, nb, t * m1, &wv[..t * m2], k, &mut p.z[..t * m2]);
             }
         } else {
-            for e in 0..t * m1 {
-                p.y[e] = center(unpack_at(rb, nb, e).wrapping_sub(mk.wr_x[e] as u64), k);
-            }
+            unmask_into(rb, nb, 0, &mk.wr_x[..t * m1], k, &mut p.y[..t * m1]);
         }
         let tc0 = Instant::now();
         f2_phase_add(9 + kind, ns(tc0 - tu));
@@ -950,6 +1115,7 @@ fn run_loop<T: Kv>(
 
 /// `HybridFusedSchedule._outputs` of one row: `(((Z * scale) * s) * mult + bias) as f32` (numpy's order: the
 /// row factor `s` first, then the per-block norm factor).
+#[inline(always)]
 fn hy_row(z: &[i64], lin: &Lin, s: f64, mult: &[f64], out: &mut [f32]) {
     for (j, o) in out.iter_mut().enumerate() {
         let mut v = ((z[j] as f64 * lin.scale[j]) * s) * mult[j];
@@ -965,6 +1131,7 @@ fn hy_row(z: &[i64], lin: &Lin, s: f64, mult: &[f64], out: &mut [f32]) {
 /// attention and (converted layer) the SiLU; for trip A the normed gate_up and SiLU. Leaves the next trip's
 /// `x` / residual in `p.xin` / `p.hin`.
 #[allow(clippy::too_many_arguments)]
+#[inline(always)]
 fn hy_post<T: Kv>(cfg: &View<'_>, p: &mut Pass, pg: &Prog, pos: usize, l1: &Lin, l2: Option<&Lin>, svals: &[f64],
                   next_n1: usize, next_m1: usize, kc: &mut [T], vc: &mut [T], skv: &mut Option<(&mut [T], &mut [T])>,
                   cos: &[f32], sin: &[f32], tmp: &mut Vec<f64>) -> Result<(), Outcome> {
@@ -1265,7 +1432,14 @@ impl Fused2Driver {
         if ro.shape() != [m, n] {
             return Err(verr("w8 must be (qkv, hidden)"));
         }
-        self.local0 = Some(ro.as_slice().map_err(|_| verr("w8 must be C-contiguous"))?.to_vec());
+        let w = ro.as_slice().map_err(|_| verr("w8 must be C-contiguous"))?;
+        let mut wt = vec![0i8; m * n]; // transposed (n, m): the layout of the exact local GEMV kernel
+        for j in 0..m {
+            for (i, &v) in w[j * n..(j + 1) * n].iter().enumerate() {
+                wt[i * m + j] = v;
+            }
+        }
+        self.local0 = Some(wt);
         Ok(())
     }
 
@@ -1744,6 +1918,96 @@ fn f2_quantize<'py>(py: Python<'py>, a: &Bound<'py, PyArray1<f64>>, h: Option<&B
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn avx2_copies_and_amax_match_baseline_bits() {
+        let mut s = 3u64;
+        let mut rnd = move || {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((s >> 11) as f64 / (1u64 << 53) as f64 - 0.5) * 1e3
+        };
+        for n in [0usize, 1, 7, 8, 9, 127, 128, 129, 1000, 18944] {
+            let mut a: Vec<f64> = (0..n).map(|_| rnd()).collect();
+            if n > 3 {
+                a[1] = -0.0;
+                a[2] = 1e-300;
+            }
+            let base = pairwise_sum_base(&a);
+            assert_eq!(pairwise_sum(&a).to_bits(), base.to_bits(), "n={n}");
+            #[cfg(target_arch = "x86_64")]
+            if std::is_x86_feature_detected!("avx2") {
+                // SAFETY: AVX2 checked above.
+                assert_eq!(unsafe { pairwise_sum_avx2(&a) }.to_bits(), base.to_bits(), "n={n}");
+            }
+            let fold = a.iter().fold(0f64, |m, v| m.max(v.abs()));
+            assert_eq!(amax(&a).to_bits(), fold.to_bits(), "n={n}");
+            if n > 9 {
+                a[5] = f64::NAN; // f64::max skips NaN in any grouping
+                let fold = a.iter().fold(0f64, |m, v| m.max(v.abs()));
+                assert_eq!(amax(&a).to_bits(), fold.to_bits(), "n={n} NaN");
+            }
+        }
+    }
+
+    #[test]
+    fn unmask_into_matches_reference() {
+        let mut s = 99u64;
+        let mut rnd = move || {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            s
+        };
+        for nb in [4usize, 5, 6, 7, 8] {
+            let k = 8 * nb as u32;
+            for total in [1usize, 2, 3, 9, 100, 1001] {
+                let b: Vec<u8> = (0..total * nb).map(|_| (rnd() >> 24) as u8).collect();
+                let mask: Vec<i64> = (0..total).map(|i| if i % 7 == 0 { -1 } else { rnd() as i64 }).collect();
+                for off in [0usize, 1, total / 2, total - 1] {
+                    if off >= total {
+                        continue;
+                    }
+                    let len = total - off;
+                    let want: Vec<i64> =
+                        (0..len).map(|e| center(unpack_at(&b, nb, off + e).wrapping_sub(mask[off + e] as u64), k)).collect();
+                    let mut got = vec![0i64; len];
+                    unmask_into(&b, nb, off, &mask[off..], k, &mut got);
+                    assert_eq!(got, want, "nb={nb} total={total} off={off}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn local_product_t_matches_row_major_reference() {
+        let mut s = 0x1234_5678_9abc_def0u64;
+        let mut rnd = move || {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            s >> 11
+        };
+        // (t, n, m, a_bits): odd widths, column tails, the pool split (n * m >= 2^18), A = 12 / 15 / 20
+        for &(t, n, m, a) in &[(1usize, 37usize, 19usize, 12u32), (1, 896, 1152, 12), (3, 1024, 640, 15),
+                               (8, 515, 333, 12), (1, 3584, 600, 12), (2, 300, 77, 20)] {
+            let w: Vec<i8> = (0..m * n).map(|e| if e % 97 == 0 { -128 } else { (rnd() % 255) as i64 as i8 }).collect();
+            let qmax = (1i64 << (a.min(40) - 1)) - 1;
+            let xq: Vec<i64> = (0..t * n)
+                .map(|e| match e % 53 { 0 => qmax, 1 => -qmax, _ => (rnd() % (2 * qmax as u64 + 1)) as i64 - qmax })
+                .collect();
+            let mut want = vec![0i64; t * m];
+            for r in 0..t {
+                assert!(local_product(&w, &xq[r * n..(r + 1) * n], n, m, &mut want[r * m..(r + 1) * m]));
+            }
+            let mut wt = vec![0i8; m * n];
+            for j in 0..m {
+                for i in 0..n {
+                    wt[i * m + j] = w[j * n + i];
+                }
+            }
+            let (mut x16, mut parts) = (Vec::new(), Vec::new());
+            let mut got = vec![7i64; t * m];
+            assert!(local_product_t(&wt, &xq, t, n, m, a, &mut got, &mut x16, &mut parts));
+            assert_eq!(got, want, "t={t} n={n} m={m} a={a}");
+            assert!(x16.iter().all(|&v| v == 0) && parts.iter().all(|&v| v == 0), "scratch wiped");
+        }
+    }
 
     #[test]
     fn pairwise_matches_definition_small() {

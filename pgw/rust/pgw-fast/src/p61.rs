@@ -66,17 +66,44 @@ fn dot<F: Fn(usize) -> u64>(a: &[u64], b: F) -> u64 {
 
 /// `sum_j a[j] * b(j) mod p` with `a` in `[0, p)` and `|b(j)| < 2^63`: eight signed 64x64 -> 128-bit products
 /// (each `< 2^124`) summed in an `i128`, then reduced (no per-element reduction).
+#[cfg(test)]
 #[inline]
 fn dot_signed<F: Fn(usize) -> i64>(a: &[u64], b: F) -> u64 {
+    dot_bits(a, b, 63)
+}
+
+/// Bits `w` with `v < 2^w` (at least 1).
+#[inline]
+fn bits_of(v: u64) -> u32 {
+    (64 - v.leading_zeros()).max(1)
+}
+
+/// [`dot_signed`] when every `|b(j)| < 2^bbits` (`bbits <= 63`): blocks of `2^(66 - bbits)` products (each
+/// `< 2^(61 + bbits)`, so a block's sum is `< 2^127`: no `i128` overflow) before each reduction. The same field
+/// element as [`dot_signed`] (exact integer sums, reduced mod p), with far fewer reductions for narrow `b`
+/// (`|b| < 2^54`: 4096 products per reduction instead of 8).
+#[inline]
+fn dot_bits<F: Fn(usize) -> i64>(a: &[u64], b: F, bbits: u32) -> u64 {
+    debug_assert!(bbits <= 63);
+    let blk = 1usize << (66 - bbits.min(63)).min(12);
     let mut acc: u64 = 0;
     let mut j = 0;
     while j < a.len() {
-        let end = (j + 8).min(a.len());
-        let mut s: i128 = 0;
-        for (k, &av) in a[j..end].iter().enumerate() {
-            s += (av as i64 as i128) * (b(j + k) as i128); // av < 2^61: the i64 cast is exact
+        let end = (j + blk).min(a.len());
+        // two accumulators (ILP); each holds at most blk / 2 products, so neither can overflow
+        let (mut s0, mut s1): (i128, i128) = (0, 0);
+        let mut k = j;
+        while k + 1 < end {
+            // av < 2^61: the i64 cast is exact; |b| < 2^bbits: the block bound above
+            s0 = s0.wrapping_add((a[k] as i64 as i128).wrapping_mul(b(k) as i128));
+            s1 = s1.wrapping_add((a[k + 1] as i64 as i128).wrapping_mul(b(k + 1) as i128));
+            k += 2;
         }
-        acc = fold128(acc as u128 + red(s) as u128);
+        if k < end {
+            s0 = s0.wrapping_add((a[k] as i64 as i128).wrapping_mul(b(k) as i128));
+        }
+        acc = fold128(acc as u128 + red(s0) as u128);
+        acc = fold128(acc as u128 + red(s1) as u128);
         j = end;
     }
     acc
@@ -94,16 +121,23 @@ pub fn check(y: &[i64], offset: Option<&[i64]>, u: &[u64], x: &[i64], uw: &[u64]
     // the caller's own operands (residual, inputs) are bounded by the same cap (the Python binding refuses
     // anything wider), so the differences and products below cannot overflow
     debug_assert!(bound < 1 << 61);
+    // operand widths (public bounds or this call's maxima): only the block size of the exact sums depends on them
+    let ybits = bits_of(bound as u64).min(63);
+    let xbits = bits_of(x.iter().fold(0u64, |a, &v| a.max(v.unsigned_abs()))).min(63);
     for t in 0..rows {
         let yr = &y[t * m..(t + 1) * m];
         let orow = offset.map(|o| &o[t * m..(t + 1) * m]);
         let xr = &x[t * n..(t + 1) * n];
         for ci in 0..c {
             let lhs = match orow {
-                Some(o) => dot_signed(&u[ci * m..(ci + 1) * m], |j| yr[j] - o[j]), // both <= 2^61: no overflow
-                None => dot_signed(&u[ci * m..(ci + 1) * m], |j| yr[j]),
+                Some(o) => {
+                    // both <= 2^61: no overflow; |y - o| <= bound + max |o|
+                    let ob = o.iter().fold(0u64, |a, &v| a.max(v.unsigned_abs()));
+                    dot_bits(&u[ci * m..(ci + 1) * m], |j| yr[j] - o[j], bits_of(bound as u64 + ob).min(63))
+                }
+                None => dot_bits(&u[ci * m..(ci + 1) * m], |j| yr[j], ybits),
             };
-            let rhs = dot_signed(&uw[ci * n..(ci + 1) * n], |i| xr[i]);
+            let rhs = dot_bits(&uw[ci * n..(ci + 1) * n], |i| xr[i], xbits);
             if lhs != rhs {
                 return 1;
             }
@@ -130,7 +164,9 @@ pub fn check_split(y: &[i64], u: &[u64], x: &[i64], uw: &[u64], m: usize, n: usi
             out_of_range.store(true, std::sync::atomic::Ordering::Relaxed);
         }
         let ys = &y[a..b];
-        partial[i].store(dot_signed(&u[a..b], |j| ys[j]), std::sync::atomic::Ordering::Relaxed);
+        // |y| <= bound unless the range check above failed, which discards this sum (wrapping sums: no panic)
+        let ybits = bits_of(bound as u64).min(63);
+        partial[i].store(dot_bits(&u[a..b], |j| ys[j], ybits), std::sync::atomic::Ordering::Relaxed);
     });
     if !ok || out_of_range.load(std::sync::atomic::Ordering::Acquire) {
         return 2;
@@ -139,7 +175,8 @@ pub fn check_split(y: &[i64], u: &[u64], x: &[i64], uw: &[u64], m: usize, n: usi
     for v in &partial {
         acc = fold128(acc as u128 + v.load(std::sync::atomic::Ordering::Acquire) as u128);
     }
-    let rhs = dot_signed(uw, |i| x[i]);
+    let xbits = bits_of(x.iter().fold(0u64, |a, &v| a.max(v.unsigned_abs()))).min(63);
+    let rhs = dot_bits(uw, |i| x[i], xbits);
     u8::from(acc != rhs)
 }
 
@@ -267,6 +304,27 @@ mod tests {
             let b62: Vec<i64> = b.iter().map(|&v| (v >> 1) as i64).collect();
             let b62w: Vec<i128> = b62.iter().map(|&v| v as i128).collect();
             assert_eq!(dot_signed(&a, |j| b62[j]), ref_dot(&a, &b62w));
+        }
+    }
+
+    #[test]
+    fn dot_bits_matches_reference_at_every_width() {
+        let mut s = 13u64;
+        for bbits in [1u32, 2, 12, 27, 53, 54, 55, 61, 62, 63] {
+            for len in [1usize, 2, 7, 8, 9, 4095, 4096, 4097, 9001] {
+                let a: Vec<u64> = (0..len).map(|i| if i % 5 == 0 { P - 1 } else { lcg(&mut s) % P }).collect();
+                let hi = if bbits == 63 { i64::MAX } else { (1i64 << bbits) - 1 };
+                let b: Vec<i64> = (0..len)
+                    .map(|i| match i % 3 {
+                        0 => hi,
+                        1 => -hi,
+                        _ => ((lcg(&mut s) >> 1) as i64) % (hi.max(1)),
+                    })
+                    .collect();
+                let bw: Vec<i128> = b.iter().map(|&v| v as i128).collect();
+                assert_eq!(dot_bits(&a, |j| b[j], bbits), ref_dot(&a, &bw), "bbits={bbits} len={len}");
+                assert_eq!(dot_bits(&a, |j| b[j], bbits), dot_signed(&a, |j| b[j]));
+            }
         }
     }
 

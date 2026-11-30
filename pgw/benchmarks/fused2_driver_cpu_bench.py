@@ -153,6 +153,10 @@ def main() -> None:
                               **({"unmask_us": round(ph[9 + i] / 1e3 / n, 1),
                                   "checks_us": round(ph[12 + i] / 1e3 / n, 1),
                                   "float_us": round(ph[15 + i] / 1e3 / n, 1)} if len(ph) >= 18 else {})}
+    if hf and not ph[6]:  # layer 0's qkv computed locally (no lane trip): its product, then its attention
+        np_ = passes - 3
+        per_kind["local qkv0 (per pass)"] = {"before_lane_us": round(ph[0] / 1e3 / np_, 1),
+                                             "float_us": round(ph[15] / 1e3 / np_, 1)}
     L = args.layers
     full = PRESETS[args.preset]["full_layers"]
     a = per_kind.get(kinds[1], {}).get("local_us", 0.0)
