@@ -7,6 +7,7 @@ includes content (the library's statuses and error messages carry none by design
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 __all__ = ["error_view", "summarize"]
@@ -111,6 +112,10 @@ _KINDS: dict[str, tuple[str, str, bool]] = {
 }
 
 
+#: a NotReadyError whose message says the provider could not be reached (the wire client's transport errors)
+_UNREACHABLE = re.compile(r"transport error|connecterror|connection (?:failed|refused|reset)|unreachable", re.I)
+
+
 def error_view(exc: BaseException) -> dict[str, Any]:
     """``{"kind", "title", "message", "code", "retryable"}`` for one exception (unknown ones become ``internal``
     with a generic message: their text could carry anything)."""
@@ -124,9 +129,15 @@ def error_view(exc: BaseException) -> dict[str, Any]:
     else:
         kind, title, retry = "internal", "Something went wrong", True
     msg = err.message if isinstance(err.message, str) else ""
+    if kind == "not_ready" and _UNREACHABLE.search(msg):
+        # the library reports a provider it cannot reach as "unavailable" (NotReadyError): not a local setup state
+        kind, title, retry = _KINDS["APIConnectionError"]
     if kind == "integrity":
         msg = ("A result from the provider failed its integrity check, so it was discarded and nothing unverified "
                "was shown. The model pauses until the cool-down ends. Treat this as a security event and report "
                "it to the provider." + (f" ({msg})" if msg else ""))
+    elif kind == "auth":  # the provider's own words ("invalid bearer token") do not say what to do
+        msg = ("The key is wrong, revoked or expired. Set a new key in PGW_API_KEY and restart pgw chat; your "
+               "conversations are kept." + (f" ({msg})" if msg else ""))
     return {"kind": kind, "title": title, "message": msg[:600], "code": str(err.code),
             "retryable": retry}
