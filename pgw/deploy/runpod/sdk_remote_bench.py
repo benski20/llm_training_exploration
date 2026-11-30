@@ -157,9 +157,20 @@ def _stock(c: Any, model: str) -> int:
     return 0
 
 
-def wait_stock(c: Any, model: str, slots: int, timeout_s: float) -> float:
+def wait_stock(c: Any, model: str, slots: int, timeout_s: float, plateau_s: float = 180.0) -> float:
+    """Wait until the stock holds ``slots``, or stops growing for ``plateau_s`` (a full store: its capacity can be
+    below the target, as on a laptop's small store), or ``timeout_s``."""
     t0 = time.monotonic()
-    while _stock(c, model) < slots and time.monotonic() - t0 < timeout_s:
+    best, t_best = -1, t0
+    while time.monotonic() - t0 < timeout_s:
+        n = _stock(c, model)
+        if n >= slots:
+            break
+        if n > best:
+            best, t_best = n, time.monotonic()
+        elif best > 0 and time.monotonic() - t_best > plateau_s:
+            log(f"stock {n} has not grown for {plateau_s:.0f} s (store full?); going on below the {slots} target")
+            break
         time.sleep(1.0)
     return round(time.monotonic() - t0, 1)
 
