@@ -390,6 +390,7 @@ def create_app(
                         e.ring.name for e in f2.values() if int(e.items_version) >= 2}
 
             acc.fused_hint = _fused_hint
+            acc.variants = lambda: [v for v, _ in served_variants(state)]  # the console's catalogue lists them
             state.accounts = acc
             state.handler.accounts = acc
             if state.handler.authenticator is not None:

@@ -97,6 +97,18 @@ async def test_enroll_reply_lane_and_masked_head_then_reports_reach_usage_log_an
         assert len(f["requests"]) == 1
         models = (await _call(app, "GET", "/pgw/v1/admin/orgs/acme/models", token=ADMIN)).json()["models"]
         assert [m["id"] for m in models] == ["tiny-qwen2"]
+        # a model variant served from that pack is listed under its own name (keys can be scoped to it); one of
+        # another pack is not
+        from types import SimpleNamespace
+
+        base_fp = app.state.pgw.registry.models()[0]
+        base_fp = base_fp.base_fingerprint or base_fp.fingerprint
+        acc.variants = lambda: [SimpleNamespace(name="tiny-qwen2-fast", base_fingerprint=base_fp, label="faster"),
+                                SimpleNamespace(name="other-fast", base_fingerprint="0" * 64, label="x")]
+        models = (await _call(app, "GET", "/pgw/v1/admin/orgs/acme/models", token=ADMIN)).json()["models"]
+        assert [m["id"] for m in models] == ["tiny-qwen2", "tiny-qwen2-fast"]
+        assert models[1]["description"] == "tiny-qwen2 variant: faster"
+        acc.variants = None
         # the in-process console client sees the same
         from pgw.service.platform_accounts import ServiceAccountsClient
 

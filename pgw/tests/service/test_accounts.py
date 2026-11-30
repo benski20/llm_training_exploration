@@ -426,6 +426,15 @@ def test_cli_keys_lifecycle_and_usage(tmp_path: Path) -> None:
     r = runner.invoke(cli, ["service", "admin-token", "create", "--name", "console", "--org", "acme",
                             "--accounts-db", str(db)])
     assert r.exit_code == 0 and json.loads(r.stdout)["token"].startswith("pgwa-")
+    # onboarding a new client to the developer platform is one command (organisation + its sign-in token)
+    r = runner.invoke(cli, ["service", "admin-token", "create", "--name", "console", "--org", "newco", "--create-org",
+                            "--org-name", "NewCo Ltd", "--out", str(tmp_path / "newco.token"), "--accounts-db", str(db)])
+    assert r.exit_code == 0, r.output
+    assert "pgwa-" not in r.stdout and json.loads(r.stdout)["org_id"] == "newco"
+    assert AccountsStore(db).get_org("newco")["name"] == "NewCo Ltd"
+    assert stat.S_IMODE((tmp_path / "newco.token").stat().st_mode) == 0o600
+    r = runner.invoke(cli, ["service", "admin-token", "create", "--name", "x", "--create-org", "--accounts-db", str(db)])
+    assert r.exit_code != 0 and "--create-org needs --org" in r.output
     r = runner.invoke(cli, ["service", "audit", "--accounts-db", str(db), "--org", "acme"])
     assert r.exit_code == 0 and out["key"] not in r.stdout
 

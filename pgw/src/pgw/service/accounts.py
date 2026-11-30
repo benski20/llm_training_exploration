@@ -762,6 +762,9 @@ class Accounts:
         #: ``{base pack fingerprint: fused2 ring}`` of the packs whose head-fold fused2 lane entry (item table v2:
         #: the client library's ``schedule = "fused"``) this service serves (empty: none)
         self.fused_hint: Callable[[], dict[str, str]] | None = None
+        #: ``() -> [ModelVariant]``: the model variants this service serves (``PGW_SERVICE_VARIANTS``; listed in the
+        #: console's catalogue under their own name, like enrollment does); set by the app
+        self.variants: Callable[[], list[Any]] | None = None
         #: content-free request log and session reports (``pgw.service.requestlog``); set by the app
         self.request_log: Any = None
         self._lock = threading.RLock()
@@ -1540,8 +1543,10 @@ def add_admin_routes(app: Any, accounts: Accounts) -> None:
 
 
 def served_models(accounts: Accounts) -> list[dict[str, Any]]:
-    """The console's model catalogue: the models this service serves (one entry per base pack)."""
+    """The console's model catalogue: the models this service serves (one entry per base pack, then one per model
+    variant under its own name, as enrollment lists them, so keys can be scoped to a variant)."""
     out: dict[str, dict[str, Any]] = {}
+    by_fp: dict[str, dict[str, Any]] = {}
     reg = accounts.registry
     for m in (reg.models() if reg is not None else []):
         name = str(m.name)
@@ -1551,6 +1556,20 @@ def served_models(accounts: Accounts) -> list[dict[str, Any]]:
         out[name] = {"id": name, "name": name, "status": "available",
                      "context_length": getattr(arch, "max_position_embeddings", None),
                      "description": "Qwen2.5 Instruct, int8 linears (masked on the provider)"}
+        by_fp[str(getattr(m, "base_fingerprint", None) or m.fingerprint)] = out[name]
+    try:
+        variants = list(accounts.variants()) if accounts.variants is not None else []
+    except Exception:  # the catalogue must not fail a console page
+        log.warning("model variants unavailable for the console catalogue", exc_info=True)
+        variants = []
+    for v in variants:
+        name = str(v.name)
+        base = by_fp.get(str(v.base_fingerprint))
+        if name in out or base is None:  # served from a base pack of this service only
+            continue
+        label = getattr(v, "label", None) or "faster, slightly different answers"
+        out[name] = {"id": name, "name": name, "status": "available", "context_length": base["context_length"],
+                     "description": f"{base['name']} variant: {label}"}
     return list(out.values())
 
 

@@ -275,15 +275,25 @@ def admin_token() -> None:
 @admin_token.command("create")
 @click.option("--name", required=True)
 @click.option("--org", "org_id", default=None, help="Limit the token to one organisation (default: global)")
+@click.option("--create-org", is_flag=True, help="Create the organisation if it does not exist (with --org)")
+@click.option("--org-name", default=None, help="Display name of an organisation --create-org creates")
 @click.option("--out", "out_file", type=click.Path(path_type=Path, dir_okay=False), default=None,
               help="Write the token to this file (0600) instead of stdout")
 @_db_opt
 @handle_errors
-def admin_token_create(name: str, org_id: str | None, out_file: Path | None, accounts_db: Path | None) -> None:
-    """Create an admin token (shown once)."""
+def admin_token_create(name: str, org_id: str | None, create_org: bool, org_name: str | None, out_file: Path | None,
+                       accounts_db: Path | None) -> None:
+    """Create an admin token (shown once). With --org it is that organisation's sign-in token for the developer
+    platform (/platform): onboarding a client is ``admin-token create --name console --org ORG --create-org``."""
     from pgw.core.fileio import write_private
 
-    token, rec = _store(accounts_db).create_admin_token(name, org_id, actor=_actor())
+    st = _store(accounts_db)
+    if create_org:
+        if not org_id:
+            raise ConfigError("--create-org needs --org")
+        if not any(o["org_id"] == org_id for o in st.list_orgs()):
+            st.create_org(org_id, org_name, actor=_actor())
+    token, rec = st.create_admin_token(name, org_id, actor=_actor())
     if out_file is not None:
         write_private(out_file, token + "\n", append=False)
         echo_json({**rec, "token_file": str(out_file)})
