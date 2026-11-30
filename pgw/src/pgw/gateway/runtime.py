@@ -1175,8 +1175,15 @@ class ModelRuntime:
 
     def _finish_engine(self, pack: Any, tokenizer: ChatTokenizer) -> None:
         c = self.config
+        if self.fused2 and c.head_mode == "provider_int8":
+            # the folded head (the last trip's second stage) gives every logit: the float head is never read, so it
+            # is never loaded (2.18 GB of float32 at 7B, then 1.09 GB of bfloat16 held)
+            from pgw.gateway.fused2 import NoFloatHeadPack
+
+            pack = NoFloatHeadPack(pack)
         self.model = TransformerModel(pack, self.backend, device=c.device)
         self.model.inline_max_rows = c.inline_max_rows
+        self.model.kv_cache_mode = c.kv_cache  # "int8": opt-in, not bit-exact (pgw.engine.kv_cache.QuantKVCache)
         if os.environ.get("PGW_PREFILL_PROFILE", "").strip() == "1":  # prompt-pass timings (gateway-local)
             self.model.prefill_profile = {}
         head_dev = os.environ.get("PGW_LM_HEAD_DEVICE", "").strip().lower() or c.lm_head_device

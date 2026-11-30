@@ -92,8 +92,14 @@ class HintLinear:
 
 
 def row_norm(w: np.ndarray) -> float:
-    """The store's ``row_norms`` entry: ``max_j ||W8_j||_2`` in float64 (exactly as the original build)."""
-    return float(np.sqrt((np.asarray(w).astype(np.float64) ** 2).sum(1)).max())
+    """The store's ``row_norms`` entry: ``max_j ||W8_j||_2`` in float64 (exactly as the original build), in row blocks
+    of ~64 MB of float64 (a 7B head's whole-matrix copy and its square were ~9 GB; int8 rows' float64 sums of squares
+    are exact integers, so the blocks give the same value bit for bit)."""
+    a = np.asarray(w)
+    if a.ndim != 2 or a.shape[0] == 0 or a.dtype != np.int8:
+        return float(np.sqrt((a.astype(np.float64) ** 2).sum(1)).max())
+    step = max(1, (1 << 23) // max(1, int(a.shape[1])))
+    return max(float(np.sqrt((a[r:r + step].astype(np.float64) ** 2).sum(1)).max()) for r in range(0, a.shape[0], step))
 
 
 def switch_hint_fast(h: np.ndarray, threads: int | None = None) -> np.ndarray:

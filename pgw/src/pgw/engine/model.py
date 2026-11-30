@@ -1011,6 +1011,11 @@ class TransformerModel:
     def new_cache(self, max_len: int | None = None) -> KVCache:
         """Empty KV cache sized for this model (``max_len`` defaults to the model context length)."""
         cap = max_len if max_len is not None else self.arch.max_position_embeddings
+        if getattr(self, "kv_cache_mode", "exact") == "int8":  # opt-in, not bit-exact (QuantKVCache)
+            from pgw.engine.kv_cache import QuantKVCache
+
+            return QuantKVCache(self.num_layers, self.num_kv_heads, self.head_dim, cap, device=self.device,
+                                initial_len=min(cap, 256))
         ops = self.float_ops
         dtype = ops.kv_dtype if isinstance(ops, NativeFloatOps) else self.dtype
         return KVCache(self.num_layers, self.num_kv_heads, self.head_dim, cap, dtype, self.device,
@@ -1251,7 +1256,9 @@ class TransformerModel:
                               "pgw.engine.fused_mixed")
         pads = self._pad_plan(seqs, ids)
         first_layer = 0
-        if (pads is None and sched is None and not capture and getattr(self.backend, "decode_native", False)
+        if getattr(self, "kv_cache_mode", "exact") != "exact":  # the native drivers write float KV storage
+            pass
+        elif (pads is None and sched is None and not capture and getattr(self.backend, "decode_native", False)
                 and getattr(_decode_native.sync_pass, "on", False)):
             nd = _decode_native.driver_for(self)
             if nd is not None and nd.eligible(st):  # PGW_DECODE_NATIVE: every layer in the native driver
@@ -1551,6 +1558,10 @@ class TransformerModel:
         if rope_np is None:
             rope_np = st.rope_np = [(_np32(c), _np32(s)) for c, s in st.rope]
         attn_out = []
+        if getattr(self, "kv_cache_mode", "exact") != "exact":  # int8 KV (opt-in): RoPE + append + native attention
+            if any(tr is not None for tr in st.trees):
+                raise ConfigError("kv_cache = 'int8' does not support token-tree speculation")
+            qkv, attn_out = [], self._fused2_attention(layer, st, [y.to(f32) for y in qkv])
         for si, y in enumerate(qkv):
             rows = int(y.shape[0])
             out = torch.empty((rows, nh * self.head_dim), dtype=f32)
@@ -1877,6 +1888,9 @@ class TransformerModel:
     #: plaintext thread is idle, instead of handing it to that thread: two thread switches less per
     #: round trip. The step that computes the LM head always runs on the thread. 0 disables.
     inline_max_rows = 8
+    #: KV caches :meth:`new_cache` makes: ``"exact"`` (default, the reference) or ``"int8"`` (opt-in, not bit-exact:
+    #: :class:`pgw.engine.kv_cache.QuantKVCache`; attention through the Python paths, no native decode driver).
+    kv_cache_mode = "exact"
 
     def _inline_safe(self, seqs: Sequence[SequenceInput], backend: Any) -> bool:
         """True when no mask operation of this pass can block for long, so its small hops may run on

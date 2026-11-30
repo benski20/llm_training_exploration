@@ -17,7 +17,7 @@ import dataclasses
 import hashlib
 import json
 import os
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, cast
 
@@ -26,6 +26,7 @@ import torch
 from pgw.core.errors import ConfigError
 from pgw.core.ring import quantize_weight_rows
 from pgw.core.types import LinearId, LinearKind
+from pgw.modelpack.table_cache import kept
 
 __all__ = ["F2Linear", "Fused2Weights", "hf_float_linears", "migration_multipliers", "select_gateway_columns"]
 
@@ -45,10 +46,12 @@ _SIGMA_RECORD: contextvars.ContextVar[dict[str, float] | None] = contextvars.Con
 SIGMA_DIR = os.path.join(os.path.dirname(__file__), "sigmas")
 
 
-def _spectral(key: str, w64: torch.Tensor) -> float:
+def _spectral(key: str, w64: torch.Tensor | Callable[[], torch.Tensor]) -> float:
     tab = _SIGMA_TABLE.get()
     if tab is not None and key in tab:
         return float(tab[key])
+    if callable(w64):  # the float64 matrix, built only when no table has the value
+        w64 = w64()
     v = float(torch.linalg.matrix_norm(w64, ord=2)) * _SIGMA_MARGIN
     rec = _SIGMA_RECORD.get()
     if rec is not None:
@@ -177,20 +180,87 @@ class F2Linear:
         return int(self.w8.shape[1])
 
 
+#: Elements per row block of the derivations' float64 temporaries (128 MB each, whatever the matrix size: a 7B head
+#: or gate_up never gets a whole-matrix float64 copy). Every row's values depend only on that row, so the blocked
+#: derivations are bit-identical to whole-matrix ones (tests/modelpack/test_table_cache.py).
+_BLOCK_ELEMS = 1 << 24
+
+
+def _row_step(n: int) -> int:
+    return max(1, _BLOCK_ELEMS // max(1, int(n)))
+
+
+class RowSource:
+    """A float64 ``(m, n)`` matrix produced one row block at a time (``rows(a, b)``: rows ``a:b``, float64)."""
+
+    def __init__(self, m: int, n: int, rows: Callable[[int, int], torch.Tensor]):
+        self.m, self.n, self._rows = int(m), int(n), rows
+
+    @property
+    def shape(self) -> tuple[int, int]:
+        return self.m, self.n
+
+    def rows(self, a: int, b: int) -> torch.Tensor:
+        return self._rows(a, b)
+
+    def full(self) -> torch.Tensor:
+        return self._rows(0, self.m)
+
+    def map(self, fn: Callable[[torch.Tensor], torch.Tensor], n: int | None = None) -> RowSource:
+        """Row-wise ``fn`` (each block of rows on its own)."""
+        return RowSource(self.m, self.n if n is None else n, lambda a, b: fn(self._rows(a, b)))
+
+    @staticmethod
+    def of(w: torch.Tensor | RowSource) -> RowSource:
+        """A tensor (any float dtype, e.g. a memory-mapped bfloat16 head: each block widened to float64 exactly)."""
+        if isinstance(w, RowSource):
+            return w
+        return RowSource(int(w.shape[0]), int(w.shape[1]), lambda a, b: w[a:b].to(torch.float64))
+
+    @staticmethod
+    def hcat(*parts: RowSource) -> RowSource:
+        """``torch.cat([p.full() ...], dim=1)`` row block by row block."""
+        return RowSource(parts[0].m, sum(p.n for p in parts),
+                         lambda a, b: torch.cat([p.rows(a, b) for p in parts], dim=1))
+
+
+def quantize_rows_blocked(w: torch.Tensor | RowSource) -> tuple[torch.Tensor, torch.Tensor]:
+    """:func:`quantize_weight_rows` in row blocks (bit-identical: per-row max, division and rounding)."""
+    src = RowSource.of(w)
+    m, n = src.shape
+    if m == 0:
+        return quantize_weight_rows(src.full())
+    w8 = torch.empty((m, n), dtype=torch.int8)
+    sw = torch.empty(m, dtype=torch.float32)
+    step = _row_step(n)
+    for a in range(0, m, step):
+        b = min(m, a + step)
+        w8[a:b], sw[a:b] = quantize_weight_rows(src.rows(a, b))
+    return w8, sw
+
+
 def _make_linear(key: str, w8: torch.Tensor, sw: torch.Tensor, bias: torch.Tensor | None,
                  sigma: bool = False, hmul: torch.Tensor | None = None) -> F2Linear:
     w8 = w8.to(torch.int8).contiguous()
-    w64 = w8.to(torch.float64)
     if hmul is not None:
         hmul = torch.as_tensor(hmul, dtype=torch.int64).contiguous()
         if hmul.shape != (w8.shape[0],) or int(hmul.min()) < 1 or int(hmul.max()) >= 1 << 20:
             raise ConfigError(f"fused2 {key}: multipliers must be integers in [1, 2^20), one per row")
         if int(hmul.max()) == 1:
             hmul = None
-        else:
-            w64 = w64 * hmul.to(torch.float64)[:, None]
-    wnorm = float(w64.pow(2).sum(dim=1).sqrt().max())
-    sig = _spectral(key, w64) if sigma else 0.0
+    hm = hmul
+
+    def w64_rows(a: int, b: int) -> torch.Tensor:
+        w64 = w8[a:b].to(torch.float64)
+        return w64 if hm is None else w64 * hm[a:b].to(torch.float64)[:, None]
+
+    m = int(w8.shape[0])
+    if m == 0 or int(w8.shape[1]) == 0:
+        wnorm = float(w64_rows(0, m).pow(2).sum(dim=1).sqrt().max())
+    else:  # per-row sums in row blocks (each row's float64 sum is the same in any block)
+        step = _row_step(int(w8.shape[1]))
+        wnorm = max(float(w64_rows(a, min(m, a + step)).pow(2).sum(dim=1).sqrt().max()) for a in range(0, m, step))
+    sig = _spectral(key, lambda: w64_rows(0, m)) if sigma else 0.0
     return F2Linear(key, w8, sw.to(torch.float32).to(torch.float64), None if bias is None
                     else bias.to(torch.float32).to(torch.float64), wnorm, sig, hmul=hmul)
 
@@ -218,17 +288,20 @@ def _quantize_rows_bits(w: torch.Tensor, bits: int) -> tuple[torch.Tensor, torch
     return q, sw
 
 
-def _fold(key: str, w: torch.Tensor, d: torch.Tensor, bias: torch.Tensor | None,
+def _fold(key: str, w: torch.Tensor | RowSource, d: torch.Tensor, bias: torch.Tensor | None,
           gcols: torch.Tensor | None = None, gbits: int = 16) -> F2Linear:
-    """int8 per-row quantization of ``w diag(d)`` (float64 product, then :func:`quantize_weight_rows`).
+    """int8 per-row quantization of ``w diag(d)`` (float64 product, then :func:`quantize_weight_rows`; in row
+    blocks: ``w`` may be a :class:`RowSource` and is never widened whole).
 
     With ``gcols`` those columns are cut out of the int8 matrix before its row scales are taken (they are
     zero in ``w8``) and quantized on their own, per row, to ``gbits``-bit integers for the gateway.
     """
-    wf = w.to(torch.float64) * d.to(torch.float64)[None, :]
+    d64 = d.to(torch.float64)
+    src = RowSource.of(w).map(lambda r: r * d64[None, :])
     if gcols is None or not len(gcols):
-        w8, sw = quantize_weight_rows(wf)
+        w8, sw = quantize_rows_blocked(src)
         return _make_linear(key, w8, sw, bias)
+    wf = src.full()
     gcols = torch.as_tensor(gcols, dtype=torch.int64).unique(sorted=True)  # type: ignore[no-untyped-call]
     main = wf.clone()
     main[:, gcols] = 0.0
@@ -248,6 +321,28 @@ def select_gateway_columns(w: torch.Tensor, g: torch.Tensor, count: int) -> torc
         return torch.zeros(0, dtype=torch.int64)
     score = (w.to(torch.float64).abs() * g.to(torch.float64).abs()[None, :]).amax(dim=0)
     return score.topk(min(count, int(score.numel()))).indices.sort().values
+
+
+def dequantized_rows(lw: Any) -> RowSource:
+    """``w8 * scale[:, None]`` in float64 of a pack linear, row block by row block (the memory-mapped ``w8``)."""
+    w8, sc = lw.w8, lw.scale
+    return RowSource(int(w8.shape[0]), int(w8.shape[1]),
+                     lambda a, b: w8[a:b].to(torch.float64) * sc[a:b].to(torch.float64)[:, None])
+
+
+def plain_head(pack: Any) -> torch.Tensor:
+    """The pack's float LM head (``embed_tokens`` when tied) as stored: the memory-mapped tensor (bfloat16 /
+    float16 / float32; every value widens to float64 exactly, as through ``load_plain``'s float32), so a
+    derivation never makes a float32 copy of the whole head. Packs without raw tensors: ``load_plain``."""
+    from pgw.modelpack.loader import ModelPack
+
+    a = pack.arch
+    name = "embed_tokens" if getattr(a, "tie_word_embeddings", False) else "lm_head"
+    if isinstance(pack, ModelPack) and name in pack.manifest.tensors:  # (wrappers keep their own load_plain)
+        t = pack.load_tensor(name)
+        if t.dtype in (torch.bfloat16, torch.float16, torch.float32):
+            return t
+    return cast(torch.Tensor, pack.load_plain(name, dtype=torch.float32))
 
 
 class _LazyFloat(Mapping[str, torch.Tensor]):
@@ -357,21 +452,21 @@ class Fused2Weights:
         def lin(layer: int, kind: LinearKind) -> Any:
             return pack.load_linear(LinearId(layer, kind), device="cpu")
 
-        def float_w(layer: int, kind: LinearKind) -> torch.Tensor:
+        def float_w(layer: int, kind: LinearKind) -> torch.Tensor | RowSource:
             if float_linears is not None:
                 return float_linears[f"{layer}.{kind.value}"]
-            lw = lin(layer, kind)
-            return cast(torch.Tensor, lw.w8.to(torch.float64) * lw.scale.to(torch.float64)[:, None])
+            return dequantized_rows(lin(layer, kind))
 
         for i in range(self.num_layers):
             lo, ld = lin(i, LinearKind.O), lin(i, LinearKind.DOWN)
-            self.o.append(_make_linear(f"{i}.o", lo.w8, lo.scale, lo.bias, sigma=sigma, hmul=mults.get(f"{i}.o")))
-            self.down.append(_make_linear(f"{i}.down", ld.w8, ld.scale, ld.bias, sigma=sigma,
-                                          hmul=mults.get(f"{i}.down")))
-        def cols(key: str, wf: torch.Tensor, g: torch.Tensor) -> torch.Tensor | None:
+            self.o.append(kept(_make_linear(f"{i}.o", lo.w8, lo.scale, lo.bias, sigma=sigma,
+                                            hmul=mults.get(f"{i}.o"))))
+            self.down.append(kept(_make_linear(f"{i}.down", ld.w8, ld.scale, ld.bias, sigma=sigma,
+                                               hmul=mults.get(f"{i}.down"))))
+        def cols(key: str, wf: torch.Tensor | RowSource, g: torch.Tensor) -> torch.Tensor | None:
             gc = self.gateway_columns
             if isinstance(gc, int):
-                return select_gateway_columns(wf, g, gc) if gc > 0 else None
+                return select_gateway_columns(RowSource.of(wf).full(), g, gc) if gc > 0 else None
             sel = gc.get(key)
             return None if sel is None else torch.as_tensor(list(sel), dtype=torch.int64)
 
@@ -380,23 +475,21 @@ class Fused2Weights:
             c_in = g_in[i].to(torch.float64) * (self.down[i - 1].grid if i else 1.0)
             wq = float_w(i, LinearKind.QKV)
             key = f"{i}.qkv/f2"
-            self.qkv.append(_fold(key, wq, c_in, lq.bias, cols(key, wq, g_in[i]), self.gateway_bits))
+            self.qkv.append(kept(_fold(key, wq, c_in, lq.bias, cols(key, wq, g_in[i]), self.gateway_bits)))
             del wq
             c_post = g_post[i].to(torch.float64) * self.o[i].grid
             wg = float_w(i, LinearKind.GATE_UP)
             key = f"{i}.gate_up/f2"
-            self.gu.append(_fold(key, wg, c_post, lg.bias, cols(key, wg, g_post[i]), self.gateway_bits))
+            self.gu.append(kept(_fold(key, wg, c_post, lg.bias, cols(key, wg, g_post[i]), self.gateway_bits)))
             del wg
         if head:
             # the head as the second stage of the last trip (down + head): the final norm folded like the
             # layers' norms. Float source: ``float_head`` (the checkpoint's head; the tied embedding when tied),
             # else the pack's plain head (``lm_head``, or ``embed_tokens`` when tied).
-            if float_head is None:
-                name = "embed_tokens" if getattr(a, "tie_word_embeddings", False) else "lm_head"
-                float_head = pack.load_plain(name, dtype=torch.float32)
+            head_src: torch.Tensor = float_head if float_head is not None else plain_head(pack)
             g_fin = pack.load_plain("final_norm", dtype=torch.float32).to(torch.float64)
             nl = self.num_layers
-            self.head = _fold(f"{nl}.lm_head/f2", float_head, g_fin * self.down[nl - 1].grid, None)
+            self.head = kept(_fold(f"{nl}.lm_head/f2", head_src, g_fin * self.down[nl - 1].grid, None))
         # tighter Z bounds for split folds: only the provider's channels of H enter Z
         for i in range(self.num_layers):
             pairs = [(self.o[i], self.gu, i)] + ([(self.down[i], self.qkv, i + 1)] if i + 1 < self.num_layers else [])
@@ -500,3 +593,47 @@ def migration_multipliers(pack: Any, bits: int = 8, *, sw: Mapping[str, torch.Te
             kappa = float(c.max()) / 2.0 ** bits
             out[key] = (torch.floor(c / kappa).clamp(min=1.0) if kappa > 0 else torch.ones_like(c)).to(torch.int64)
     return out
+
+
+# ---- shared, memory-mapped tables (pgw.modelpack.table_cache) -----------------------------------------------
+def sigma_source(sigma: bool) -> bool | str:
+    """The table cache's ``sigma`` argument: False, or where the bounds come from (the active packaged table, by
+    its SHA-256, or ``"computed"``)."""
+    if not sigma:
+        return False
+    tab = _SIGMA_TABLE.get()
+    if tab is None:
+        return "computed"
+    return "table:" + hashlib.sha256(json.dumps(dict(sorted(tab.items()))).encode()).hexdigest()
+
+
+def _tensor_key(t: Any) -> str:
+    x = torch.as_tensor(t).detach().contiguous()
+    return f"{x.dtype}{list(x.shape)}:" + hashlib.sha256(x.numpy().tobytes()).hexdigest()
+
+
+def derivation_code_digest() -> str:
+    """SHA-256 of the derivation code (another release derives its tables again)."""
+    import sys
+
+    from pgw.core import ring
+    from pgw.modelpack import table_cache
+
+    return table_cache.source_digest(sys.modules[__name__], ring, table_cache)
+
+
+def derive_fused2_weights(pack: Any, *, multipliers: Mapping[str, Any] | None = None, sigma: bool = True,
+                          head: bool = False, cache_dir: str | os.PathLike[str] | None = None) -> Fused2Weights:
+    """``Fused2Weights(pack, None, multipliers=..., sigma=..., head=...)``; with ``cache_dir`` derived once there and
+    memory-mapped by every process (:func:`pgw.modelpack.table_cache.cached_tables`; the same tensors)."""
+    from pgw.modelpack.table_cache import cached_tables
+
+    def build() -> Fused2Weights:
+        return Fused2Weights(pack, None, multipliers=multipliers, sigma=sigma, head=head)
+
+    if cache_dir is None:
+        return build()
+    key = {"kind": "fused2", "base": str(getattr(pack, "fingerprint", "")), "head": bool(head),
+           "multipliers": {k: _tensor_key(v) for k, v in sorted((multipliers or {}).items())},
+           "code": derivation_code_digest()}
+    return cast(Fused2Weights, cached_tables(cache_dir, key, Fused2Weights, build, sigma=sigma_source(sigma)))

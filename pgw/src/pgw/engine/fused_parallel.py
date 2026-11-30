@@ -55,7 +55,15 @@ from pgw.engine.fused2 import (
     residual_from,
     rinv_rows,
 )
-from pgw.modelpack.fused2_weights import _fold, _make_linear
+from pgw.modelpack.fused2_weights import (
+    RowSource,
+    _fold,
+    _make_linear,
+    dequantized_rows,
+    plain_head,
+    quantize_rows_blocked,
+)
+from pgw.modelpack.table_cache import kept
 
 __all__ = ["HybridFusedSchedule", "HybridWeights", "ParallelFusedSchedule", "ParallelWeights", "enable_fused_hybrid",
            "enable_fused_parallel", "hybrid_float_reference", "parallel_float_reference"]
@@ -282,6 +290,20 @@ def _migration(sw: torch.Tensor, gain: torch.Tensor | None, bits: int) -> torch.
     return torch.floor(c / kappa).clamp(min=1.0).to(torch.int64) if kappa > 0 else None
 
 
+def _float_rows(pack: Any, layer: int, kind: LinearKind) -> tuple[RowSource, torch.Tensor | None]:
+    """:func:`_float_linear` as a :class:`RowSource` (row blocks of the memory-mapped int8 weight; same values)."""
+    lw = pack.load_linear(LinearId(layer, kind), device="cpu")
+    return dequantized_rows(lw), lw.bias
+
+
+def _blockdiag8(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """``_blockdiag`` of two int8 matrices, in int8 (the same integers, no float64 copy)."""
+    out = torch.zeros(a.shape[0] + b.shape[0], a.shape[1] + b.shape[1], dtype=torch.int8)
+    out[: a.shape[0], : a.shape[1]] = a
+    out[a.shape[0] :, a.shape[1] :] = b
+    return out
+
+
 def _blockdiag(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     out = torch.zeros(a.shape[0] + b.shape[0], a.shape[1] + b.shape[1], dtype=torch.float64)
     out[: a.shape[0], : a.shape[1]] = a
@@ -353,8 +375,8 @@ class HybridWeights:
         g_in = [load(f"layers.{i}.input_norm", dtype=torch.float32).to(torch.float64) for i in range(nl)]
         g_post = [load(f"layers.{i}.post_attn_norm", dtype=torch.float32).to(torch.float64) for i in range(nl)]
         g_fin = load("final_norm", dtype=torch.float32).to(torch.float64)
-        self.qkv_rows = int(_float_linear(pack, 0, LinearKind.QKV)[0].shape[0])
-        self.attn_width = int(_float_linear(pack, 0, LinearKind.O)[0].shape[1])
+        self.qkv_rows = int(_float_rows(pack, 0, LinearKind.QKV)[0].m)
+        self.attn_width = int(_float_rows(pack, 0, LinearKind.O)[0].n)
 
         def next_gain(i: int) -> torch.Tensor | None:
             if i + 1 < nl:
@@ -370,56 +392,64 @@ class HybridWeights:
         self.blocks: list[dict[str, tuple[int, int] | None]] = []
         self.head: F2Linear | None = None
         for i in range(nl):
-            wo, bo = _float_linear(pack, i, LinearKind.O)
-            wd, bd = _float_linear(pack, i, LinearKind.DOWN)
+            wo, bo = _float_rows(pack, i, LinearKind.O)
+            wd, bd = _float_rows(pack, i, LinearKind.DOWN)
             if bo is not None or bd is not None:
                 raise ConfigError("hybrid weights: o / down biases are not supported")
             ts = tabs.get(i)
             refit = ts is not None and ts.down is not None
             if refit:
-                wd = cast(Any, ts).down.to(torch.float64)
+                wd = RowSource.of(cast(Any, ts).down)
             if self.kinds[i] == "par":
-                w1, key = torch.cat([wo, wd], dim=1), f"{i}.o+down/" + ("s" if refit else "p")
+                w1, key = RowSource.hcat(wo, wd), f"{i}.o+down/" + ("s" if refit else "p")
             else:
-                w8, sw = quantize_weight_rows(wo)
-                o = _make_linear(f"{i}.o/h", w8, sw, None, sigma=sigma, hmul=_migration(sw, g_post[i].abs(), bits))
-                wg, bg = _float_linear(pack, i, LinearKind.GATE_UP)
+                w8, sw = quantize_rows_blocked(wo)
+                o = kept(_make_linear(f"{i}.o/h", w8, sw, None, sigma=sigma,
+                                      hmul=_migration(sw, g_post[i].abs(), bits)))
+                wg, bg = _float_rows(pack, i, LinearKind.GATE_UP)
                 self.o[i] = o
-                self.gu[i] = _fold(f"{i}.gate_up/h", wg, g_post[i] * o.grid, bg)
+                self.gu[i] = kept(_fold(f"{i}.gate_up/h", wg, g_post[i] * o.grid, bg))
                 w1, key = wd, f"{i}.down/" + ("s" if refit else "h")
-            w8, sw = quantize_weight_rows(w1)
+            w8, sw = quantize_rows_blocked(w1)
             hmul = _migration(sw, next_gain(i), bits)
             if i + 1 < nl and self.stale[i + 1]:  # extended by W_o of the next layer on the stale attention output
-                wo2 = _float_linear(pack, i + 1, LinearKind.O)[0]
-                w8e, swe = quantize_weight_rows(wo2)
+                wo2 = _float_rows(pack, i + 1, LinearKind.O)[0]
+                w8e, swe = quantize_rows_blocked(wo2)
                 he = _migration(swe, g_post[i + 1].abs(), bits)
                 ones = torch.ones(int(w8.shape[0]), dtype=torch.int64)
                 hm = None
                 if hmul is not None or he is not None:
                     hm = torch.cat([hmul if hmul is not None else ones,
                                     he if he is not None else torch.ones(int(w8e.shape[0]), dtype=torch.int64)])
-                w8 = _blockdiag(w8.to(torch.float64), w8e.to(torch.float64)).to(torch.int8)
+                w8 = _blockdiag8(w8, w8e)
                 sw, hmul, key = torch.cat([sw, swe]), hm, key + "+sa"
-            self.first.append(_make_linear(key, w8, sw, None, sigma=sigma, hmul=hmul))
+            self.first.append(kept(_make_linear(key, w8, sw, None, sigma=sigma, hmul=hmul)))
         for i in range(nl):
             grid = self.first[i - 1].grid if i else torch.ones(d, dtype=torch.float64)
             ext = i > 0 and self.stale[i]
             gh, ge = grid[:d], (grid[d:] if ext else None)
             zeros_e = torch.zeros(0, dtype=torch.float64) if not ext else torch.zeros(d, dtype=torch.float64)
 
-            def cols(w: torch.Tensor, scale_h: torch.Tensor, scale_e: torch.Tensor | None = None,
-                     ext: bool = ext) -> torch.Tensor:
-                """``[w diag(scale_h) | w diag(scale_e) or 0]`` (the e half only for a stale layer's input)."""
-                left = w.to(torch.float64) * scale_h[None, :]
-                if not ext:
-                    return left
-                right = w.to(torch.float64) * scale_e[None, :] if scale_e is not None else \
-                    torch.zeros(w.shape[0], d, dtype=torch.float64)
-                return torch.cat([left, right], dim=1)
+            def cols(w: torch.Tensor | RowSource, scale_h: torch.Tensor, scale_e: torch.Tensor | None = None,
+                     ext: bool = ext) -> RowSource:
+                """``[w diag(scale_h) | w diag(scale_e) or 0]`` (the e half only for a stale layer's input), row
+                block by row block."""
+                src = RowSource.of(w)
+
+                def rows(a: int, b: int) -> torch.Tensor:
+                    r = src.rows(a, b)
+                    left = r * scale_h[None, :]
+                    if not ext:
+                        return left
+                    right = r * scale_e[None, :] if scale_e is not None else \
+                        torch.zeros(r.shape[0], d, dtype=torch.float64)
+                    return torch.cat([left, right], dim=1)
+
+                return RowSource(src.m, src.n + (d if ext else 0), rows)
 
             ones_n = torch.ones(d + int(zeros_e.numel()), dtype=torch.float64)
             parts: list[tuple[str, F2Linear]] = []
-            wq, bq = _float_linear(pack, i, LinearKind.QKV)
+            wq, bq = _float_rows(pack, i, LinearKind.QKV)
             parts.append(("qkv", _fold(f"{i}.qkv", cols(wq, g_in[i] * gh), ones_n, bq)))
             if self.kinds[i] == "par":
                 ts = tabs.get(i)
@@ -427,12 +457,12 @@ class HybridWeights:
                     fg = _fold(f"{i}.gate_up/s", cols(ts.gate_up, gh), ones_n,
                                None if ts.gate_up_bias is None else ts.gate_up_bias.to(torch.float64))
                 else:
-                    wg, bg = _float_linear(pack, i, LinearKind.GATE_UP)
+                    wg, bg = _float_rows(pack, i, LinearKind.GATE_UP)
                     fg = _fold(f"{i}.gate_up/" + ("t" if ext else "p"),
                                cols(wg, g_post[i] * gh, g_post[i] * ge if ext else None), ones_n, bg)
                 parts.append(("gu", fg))
             if i + 1 < nl and self.stale[i + 1]:
-                wq2, bq2 = _float_linear(pack, i + 1, LinearKind.QKV)
+                wq2, bq2 = _float_rows(pack, i + 1, LinearKind.QKV)
                 parts.append(("sqkv", _fold(f"{i + 1}.sqkv", cols(wq2, g_in[i + 1] * gh), ones_n, bq2)))
             blocks: dict[str, tuple[int, int] | None] = {"qkv": None, "gu": None, "sqkv": None}
             at = 0
@@ -442,8 +472,8 @@ class HybridWeights:
             self.blocks.append(blocks)
             if len(parts) == 1:
                 lin = parts[0][1]
-                self.second.append(F2Linear(f"{i}.qkv/h" if self.kinds[i] == "seq" else lin.key, lin.w8, lin.scale,
-                                            lin.bias, lin.wnorm, lin.sigma))
+                self.second.append(kept(F2Linear(f"{i}.qkv/h" if self.kinds[i] == "seq" else lin.key, lin.w8,
+                                                 lin.scale, lin.bias, lin.wnorm, lin.sigma)))
                 continue
             bias = None
             if any(lin.bias is not None for _, lin in parts):
@@ -452,11 +482,10 @@ class HybridWeights:
             sc = torch.cat([lin.scale for _, lin in parts])
             key = f"{i}." + "+".join(lin.key.split(".", 1)[1] for _, lin in parts)
             st = _make_linear(key, torch.cat([lin.w8 for _, lin in parts], dim=0), sc.to(torch.float32), bias)
-            self.second.append(F2Linear(st.key, st.w8, sc, bias, st.wnorm, st.sigma))
+            self.second.append(kept(F2Linear(st.key, st.w8, sc, bias, st.wnorm, st.sigma)))
+            del parts, st
         if head:
-            name = "embed_tokens" if getattr(a, "tie_word_embeddings", False) else "lm_head"
-            fh = load(name, dtype=torch.float32)
-            self.head = _fold(f"{nl}.lm_head/p", fh, g_fin * self.first[-1].grid, None)
+            self.head = kept(_fold(f"{nl}.lm_head/p", plain_head(pack), g_fin * self.first[-1].grid, None))
 
     def trips_per_pass(self, *, local_qkv0: bool = False) -> int:
         """Provider trips of one pass with the head folded: ``1 + L + sequential layers`` (``local_qkv0``: one

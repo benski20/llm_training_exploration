@@ -353,6 +353,13 @@ class GatewayModelConfig(BaseModel):
         "PGW_ATTN_THREADS; the same bits for any thread count). '-bf16kv': the KV cache stored as bfloat16 (half "
         "the bytes). Each is its own reference. Unset: PGW_FLOAT_OPS or 'torch'",
     )
+    kv_cache: Literal["exact", "int8"] = Field(
+        "exact", description="The gateway's KV cache: 'exact' (default; the float reference) or 'int8' (opt-in: keys "
+        "and values as int8 in blocks of 32 with one float32 scale each (q8_0), 3.56x less memory per conversation; "
+        "NOT bit-exact: answers differ slightly from the reference). Only the gateway's own plaintext attention "
+        "changes (no native decode driver, no token trees); masks and every check of the provider's results are "
+        "untouched",
+    )
     prefill_chunk_rows: int | None = Field(
         None, ge=0, le=1 << 20, description="Chunked prefill (default off): a prompt pass in which a sequence has "
         "more than this many rows runs as consecutive sub-passes of at most this many rows each through every "
@@ -415,6 +422,12 @@ class GatewayModelConfig(BaseModel):
     fused2_variant_fingerprint: str | None = Field(
         None, description="schedule = 'fused2' with fused2_variant_path: the pinned variant fingerprint (the variant "
         "directory is refused unless it reproduces it)",
+    )
+    fused2_tables_cache_dir: Path | None = Field(
+        None, description="schedule = 'fused2': derive the public fused2 tables once into this directory and "
+        "memory-map them from it (pgw.modelpack.table_cache: written as derived, so the derivation never holds all "
+        "of them; shared through the page cache with mask factories using the same directory). The same tensors bit "
+        "for bit; None (default): derived in memory as before",
     )
     fused2_decode_native: Literal["auto", "on", "off"] = Field(
         "auto", description="schedule = 'fused2': the native fused2 decode driver (pgw_fast.Fused2Driver: a whole "
