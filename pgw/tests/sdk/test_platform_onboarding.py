@@ -1,0 +1,190 @@
+"""A new client's onboarding through the developer platform, end to end on CPU, in a real browser.
+
+One real provider process (tiny model, TLS, accounts, provisioning, the console at ``/platform``), then:
+
+1. the operator onboards the client with one command (``pgw service admin-token create --org ORG --create-org``);
+2. the client opens the platform link in headless Chromium (Playwright), is sent to the sign-in page, signs in with
+   that token, follows "Create an API key", and copies the key from the one-time reveal;
+3. the quickstart shows this provider's install, key, line-check, one-time setup and first-call steps for a model
+   it serves;
+4. with that key and nothing else, ``pgw sdk doctor --online`` and ``pgw sdk netcheck`` (the quickstart's commands)
+   reach the provider, and ``from pgw import OpenAI`` enrolls, provisions and answers a chat completion;
+5. the request appears in the platform's request log, without content.
+
+Throughout: no console error or failed asset on any page, no horizontal scrolling at phone width, and the key never
+appears in a URL or in the provider's log. Screenshots go to ``PGW_ONBOARDING_SCREENSHOTS`` (default: the test's temp
+directory; the path is printed).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import sys
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from tests.sdk.conftest import MODEL, ROOT, Provider, start_provider, stop_provider
+
+pytestmark = [pytest.mark.slow, pytest.mark.e2e, pytest.mark.timeout(1800)]
+
+ORG = "newco"
+PROMPT = [{"role": "user", "content": "Say hello. Onboarding-marker-91c2."}]
+
+
+def _playwright() -> Any:
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:  # pragma: no cover - optional dev tool
+        pytest.skip("playwright is not installed")
+    return sync_playwright
+
+
+@pytest.fixture(scope="module")
+def prov(sdk_pack_dir: Path, pki: dict[str, Any], tmp_path_factory: pytest.TempPathFactory) -> Iterator[Provider]:
+    p = start_provider(tmp_path_factory.mktemp("onboarding-provider"), sdk_pack_dir, pki, create_org=False)
+    try:
+        yield p
+    finally:
+        stop_provider(p)
+
+
+def _pgw(*args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    e = {k: v for k, v in os.environ.items() if not k.startswith("PGW_")}
+    e["PYTHONPATH"] = os.pathsep.join([str(ROOT / "src"), str(ROOT), e.get("PYTHONPATH", "")])
+    e.update(env or {})
+    return subprocess.run([sys.executable, "-m", "pgw.cli", *args], env=e, capture_output=True, text=True,  # noqa: S603
+                          timeout=600, check=False)
+
+
+def test_client_onboards_through_the_platform(prov: Provider, sdk_pack_dir: Path,
+                                              tmp_path_factory: pytest.TempPathFactory) -> None:
+    from pgw.modelpack import ModelPack
+
+    shots = Path(os.environ.get("PGW_ONBOARDING_SCREENSHOTS") or tmp_path_factory.mktemp("onboarding-shots"))
+    shots.mkdir(parents=True, exist_ok=True)
+    print(f"\nonboarding screenshots: {shots}")
+    root = tmp_path_factory.mktemp("onboarding-client")
+
+    # 1. the operator: one command creates the organisation and its platform sign-in token (written to a 0600 file)
+    token_file = root / "console.token"
+    r = _pgw("service", "admin-token", "create", "--name", "console", "--org", ORG, "--create-org",
+             "--org-name", "NewCo Ltd", "--out", str(token_file), "--accounts-db",
+             str(prov.root / "secrets" / "accounts.db"))
+    assert r.returncode == 0, r.stderr[-2000:]
+    assert "pgwa-" not in r.stdout + r.stderr  # the token goes to the file only
+    token = token_file.read_text().strip()
+
+    # 2.-3. the client, in a browser
+    key = ""
+    errors: list[str] = []
+    urls: list[str] = []
+    with _playwright()() as pw:
+        browser = pw.chromium.launch()
+        ctx = browser.new_context(ignore_https_errors=True, viewport={"width": 1280, "height": 900})
+        page = ctx.new_page()
+        page.on("console", lambda m: errors.append(f"console {m.type}: {m.text}") if m.type == "error" else None)
+        page.on("pageerror", lambda exc: errors.append(f"pageerror: {exc}"))
+        page.on("request", lambda req: urls.append(req.url))
+        page.on("response", lambda resp: errors.append(f"HTTP {resp.status} {resp.url}") if resp.status >= 400
+                else None)
+
+        def shot(name: str) -> None:
+            page.wait_for_load_state("networkidle")
+            page.screenshot(path=str(shots / f"{name}.png"), full_page=True)
+
+        def submit(selector: str) -> None:
+            with page.expect_navigation():
+                page.click(selector)
+
+        page.goto(f"{prov.url}/platform")  # the link a client is given
+        assert page.url.endswith("/platform/login")
+        assert "Sign in to PGW" in page.content() and "your PGW contact" in page.content()
+        shot("01-login")
+        page.fill("#token", "pgwa-wrong-token")
+        submit("button[type=submit]")
+        assert "That token was not recognised." in page.content()
+        errors.clear()  # the 401 of the wrong token is expected
+        page.fill("#token", token)
+        submit("button[type=submit]")
+        page.wait_for_url(f"{prov.url}/platform/")
+        assert "NewCo Ltd" in page.content() and "Get started" in page.content()
+        shot("02-overview-new-org")
+
+        submit("text=Create an API key")
+        page.wait_for_url(f"{prov.url}/platform/keys/new")
+        assert MODEL in page.content()  # the served model is offered for scoping
+        page.fill("#key-name", "backend")
+        submit("button[type=submit].btn-primary")
+        key = page.inner_text("#new-key").strip()
+        assert re.fullmatch(r"pgw_live_\S+", key), "the one-time reveal shows the key"
+        assert "will not be shown again" in page.content()
+        shot("03-key-created")
+        page.goto(f"{prov.url}/platform/keys")
+        assert key not in page.content() and "backend" in page.content()  # shown once only
+
+        page.goto(f"{prov.url}/platform/quickstart")
+        html = page.content()
+        for s in ("pip install pgw-sdk --extra-index-url https://download.pytorch.org/whl/cpu",
+                  "export PGW_API_KEY=", "pgw sdk doctor --online", "pgw sdk netcheck",
+                  f"pgw sdk prepare --model {MODEL}", f'model="{MODEL}"', "from pgw import OpenAI",
+                  "same data center as our GPU service"):
+            assert s in html.replace("&quot;", '"'), s
+        shot("04-quickstart")
+
+        # phone width: nothing scrolls sideways
+        page.set_viewport_size({"width": 390, "height": 844})
+        for path in ("/platform/quickstart", "/platform/keys", "/platform/", "/platform/models"):
+            page.goto(prov.url + path)
+            over = page.evaluate("document.documentElement.scrollWidth - document.documentElement.clientWidth")
+            assert over <= 0, (path, over)
+        shot("05-quickstart-phone")
+        page.set_viewport_size({"width": 1280, "height": 900})
+
+        # 4. the quickstart's commands and the first call, with only the key
+        env = {"PGW_API_KEY": key}
+        doc = _pgw("sdk", "doctor", "--online", "--cache-dir", str(root / "cache"), "--state-dir", str(root / "state"),
+                   env=env)
+        assert "reachable; CA matches the key's pin" in doc.stdout, doc.stdout + doc.stderr
+        net = _pgw("sdk", "netcheck", "--seconds", "0.5", "--json", env=env)
+        assert net.returncode == 0, net.stderr[-2000:]
+        assert json.loads(net.stdout)["probe_endpoint"] is True, net.stdout
+        assert key not in doc.stdout + doc.stderr + net.stdout + net.stderr
+
+        from pgw import OpenAI
+
+        with ModelPack.open(sdk_pack_dir) as pk:
+            fp = pk.fingerprint
+        # The tiny test model is not a release model: pin it explicitly (release models are pinned by the library).
+        # mask_scheme="plain" keeps the test fast on CPU (pks-v3 needs a real model's LM head shape).
+        client = OpenAI(api_key=key, cache_dir=root / "cache", state_dir=root / "state", mask_scheme="plain",
+                        mask_workers=1, mask_target_slots=256, mask_low_water_slots=128, mask_segment_slots=64,
+                        timeout=900, ready_timeout_s=1800, model_fingerprints={MODEL: fp})
+        try:
+            resp = client.chat.completions.create(model=MODEL, messages=PROMPT, max_tokens=8, temperature=0)
+        finally:
+            client.close()
+        assert resp.model == MODEL and isinstance(resp.choices[0].message.content, str)
+        assert resp.usage.completion_tokens > 0
+        print(f"first completion ({MODEL}, tiny random weights): {resp.choices[0].message.content!r}")
+
+        # 5. the request in the platform's log, without content
+        page.goto(f"{prov.url}/platform/requests")
+        for _ in range(60):
+            if MODEL in page.content():
+                break
+            page.wait_for_timeout(500)
+            page.reload()
+        assert MODEL in page.content() and "Onboarding-marker-91c2" not in page.content()
+        shot("06-requests")
+        browser.close()
+
+    assert not errors, errors
+    assert not [u for u in urls if key in u or token in u]  # never in a URL
+    log = prov.tail(1 << 30)
+    assert key not in log and token not in log and "Onboarding-marker-91c2" not in log
