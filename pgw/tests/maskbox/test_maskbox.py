@@ -63,7 +63,8 @@ def test_pairing_code_is_hashed_at_rest_and_single_use(tmp_path: Path) -> None:
     with pytest.raises(AuthError):  # used up
         reg.pair(code.secret, store_id="cd" * 16, recipient_public=_recipient_pub())
     assert reg.authenticate(f"Bearer {token}")[0] == lid
-    for bad in (None, "", "Bearer x", f"Bearer {token}x", f"Bearer {token[:-1]}A", "Basic abc"):
+    other = "B" if token.endswith("A") else "A"  # a token that differs in its last character
+    for bad in (None, "", "Bearer x", f"Bearer {token}x", f"Bearer {token[:-1]}{other}", "Basic abc"):
         with pytest.raises(AuthError):
             reg.authenticate(bad)
 

@@ -441,6 +441,9 @@ class ExportSink:
             segment, so a delivered segment always has its signature next to it; deliver both files.
         destination_store_id: Store id of the customer store the segments are for. Recorded in each
             (signed) header; customer stores refuse segments without it or meant for another store.
+        staging_dir: The private staging store (default ``<export_dir>/.staging``). Several processes may
+            publish into one outbox, each with its OWN staging directory (the mask box's workers): a staging
+            store and its crash recovery belong to one writer process.
     """
 
     kind = "export"
@@ -453,6 +456,7 @@ class ExportSink:
         store_factory: Callable[[Path, Any], Any] | None = None,
         signing_key: Any = None,
         destination_store_id: str | None = None,
+        staging_dir: str | Path | None = None,
     ):
         self.export_dir = Path(export_dir)
         self.signing_key = signing_key
@@ -468,7 +472,7 @@ class ExportSink:
                 "segments (set PGW_FACTORY_PARTNER_SIGNING_KEY_FILE)"
             )
         self.outbox = self.export_dir / "outbox"
-        self.staging_root = self.export_dir / ".staging"
+        self.staging_root = Path(staging_dir) if staging_dir is not None else self.export_dir / ".staging"
         self.outbox.mkdir(parents=True, exist_ok=True)
         self.staging_root.mkdir(parents=True, exist_ok=True)
         self.provider = RecipientWrapProvider(recipient_public)

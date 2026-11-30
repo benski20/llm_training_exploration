@@ -2,7 +2,11 @@
 
 Production
     One generator per *lane* (model x masked head x schedule x ring x check format; :class:`pgw.maskbox.common.
-    LaneSpec`), built on first demand by :func:`pgw.factory.runtime.build_generators`. ``source = "encrypted"``
+    LaneSpec`), built on first demand by :func:`pgw.factory.runtime.build_generators` in a background thread (a
+    lane that builds, e.g. a first start provisioning a model and its pks-v3 hint, never stalls the other lanes).
+    Segments are made by ``workers`` worker processes (:mod:`pgw.maskbox.workers`; default for the encrypted
+    source: one per available CPU, one thread each), each given one (laptop, lane, slots) job at a time; ``workers
+    = 0`` makes them in the box process. ``source = "encrypted"``
     (default; no GPU here): the laptops' own pks-v3 factory plan with the provider's maskgen on ciphertexts
     (:mod:`pgw.maskbox.encrypted`). ``source = "plain"`` (opt-in): ``W8 r`` with ``mask_service = true``, the GPU
     mask service's guards (the bit-exact start-up check against an independent CPU reference, per-chunk output
@@ -11,7 +15,9 @@ Production
     laptop's store recipient key, Ed25519-signed with the box's key, bound to that store id), so a segment can be
     imported by exactly one laptop. Back-pressure: a laptop's outbox holds at most ``stock_slots`` per lane; among
     the (laptop, lane) pairs below that, the box makes the next segment for the one with the lowest stock (its
-    outbox plus the store stock it reported on its last poll).
+    outbox, the segments being made for it right now and the store stock it reported on its last poll). A laptop
+    with little stock gets small segments first (64 slots, doubling with its stock up to ``segment_slots``), so its
+    first masks arrive within one small segment's time instead of a full one's.
 
 API (``https://<box>:8470/pgw/v1/maskbox``; self-signed certificate, pinned by laptops)
     ``GET /hello`` (no auth): the box id. ``POST /pair`` (pairing secret in the body): registers the laptop and
@@ -47,6 +53,10 @@ log = logging.getLogger(__name__)
 
 _LANE_RETRY_S = 300.0
 _REPORT_FRESH_S = 120.0
+#: a lane whose segment failed is skipped for this long (the other lanes go on)
+_LANE_PAUSE_S = 5.0
+#: the smallest segment of the ramp (64 fused slots fill exactly one 256-row pks-v3 group with the top-digit plan)
+_RAMP_SLOTS = 64
 
 
 @dataclass
@@ -72,9 +82,13 @@ class BoxConfig:
     #: ``"encrypted"`` (default: pks-v3 with the provider's GPUs; no GPU here; :mod:`pgw.maskbox.encrypted`) or
     #: ``"plain"`` (``W8 r`` on this machine's GPU, or its CPU with ``allow_cpu``; :mod:`pgw.factory.mask_service`)
     source: str = "encrypted"
-    #: ``source="encrypted"``: the customer's SDK key, the hint choice, torch threads, a test provisioner
+    #: ``source="encrypted"``: the customer's SDK key, the hint choice, a test provisioner
     api_key: str | None = None
     hint: str = "auto"
+    #: worker processes making segments (None: one per available CPU for the encrypted source, 0 for the plain one;
+    #: 0: in the box process)
+    workers: int | None = None
+    #: CPU threads per worker process (0: available CPUs // workers, at least 1; in-process: every CPU)
     threads: int = 0
     provisioner: Any = None
     enroll_transport: Any = None
@@ -93,13 +107,49 @@ class _Lane:
     built_s: float = 0.0
     generation: int = 0  # the provider session the encrypted generator was built with
     laptops: set[str] = field(default_factory=set)
+    build: int = 0  # bumped on every (re)build: workers rebuild their generator when it changes
+    settings_json: str | None = None  # the FactorySettings workers build the lane's generator from
+    paused_until: float = 0.0
+    building: bool = False
+    clock: _BusyClock = field(default_factory=lambda: _BusyClock())
+    bytes_up: int = 0
+    bytes_down: int = 0
 
     def public(self) -> dict[str, Any]:
-        rate = self.slots / self.seconds if self.seconds > 0 else None
+        busy = self.clock.seconds()
+        rate = self.slots / busy if busy > 0 else None
         return {"lane": self.spec.key, "model": self.spec.model, "fingerprint": self.spec.fingerprint,
                 "ring": self.spec.ring, "schedule": self.spec.schedule, "status": self.status, "error": self.error,
                 "segments": self.segments, "slots": self.slots, "slots_per_s": rate,
+                "worker_seconds": round(self.seconds, 3), "provider_bytes_up": self.bytes_up,
+                "provider_bytes_down": self.bytes_down,
                 "device": str(getattr(self.gen, "device", "")) or None, "build_s": self.built_s or None}
+
+
+class _BusyClock:
+    """Wall time during which at least one segment was being made (the rate denominator with parallel workers)."""
+
+    def __init__(self) -> None:
+        self._mu = threading.Lock()
+        self._open = 0
+        self._since = 0.0
+        self._total = 0.0
+
+    def start(self) -> None:
+        with self._mu:
+            if self._open == 0:
+                self._since = time.perf_counter()
+            self._open += 1
+
+    def stop(self) -> None:
+        with self._mu:
+            self._open = max(0, self._open - 1)
+            if self._open == 0:
+                self._total += time.perf_counter() - self._since
+
+    def seconds(self) -> float:
+        with self._mu:
+            return self._total + (time.perf_counter() - self._since if self._open else 0.0)
 
 
 class _Server(ThreadingHTTPServer):
@@ -137,6 +187,16 @@ class MaskBox:
             raise ConfigError("mask box source must be 'encrypted' or 'plain'")
         self.packs = self._index_packs(cfg.packs)
         self.variants = self._index_variants(cfg.variants)
+        from pgw.core.cpus import available_cpus
+
+        cpus = available_cpus()
+        self.workers = int(cfg.workers) if cfg.workers is not None else (cpus if cfg.source == "encrypted" else 0)
+        if self.workers < 0:
+            raise ConfigError("mask box workers must be >= 0")
+        #: CPU threads of each worker process (in-process: of the box's own segment work)
+        self.threads = int(cfg.threads) if cfg.threads > 0 else (max(1, cpus // self.workers) if self.workers
+                                                                  else cpus)
+        self.pool: Any = None
         self.provider: Any = None
         if cfg.source == "encrypted":
             if not cfg.api_key:
@@ -145,7 +205,7 @@ class MaskBox:
             from pgw.maskbox.encrypted import ProviderSource
 
             self.provider = ProviderSource(cfg.api_key, self.state, hint=cfg.hint, provisioner=cfg.provisioner,
-                                           threads=cfg.threads, enroll_transport=cfg.enroll_transport).start()
+                                           threads=self.threads, enroll_transport=cfg.enroll_transport).start()
         self.lanes: dict[str, _Lane] = {}
         self._sinks: dict[str, Any] = {}
         #: per (laptop, lane): what the laptop last reported (store stock, its target, mask slots per token, time)
@@ -153,15 +213,22 @@ class MaskBox:
         #: per (laptop, lane): slots made for it; production totals (busy seconds) of the whole box
         self._made: dict[tuple[str, str], int] = {}
         self.slots_made = 0
-        self.busy_s = 0.0
+        self.busy_s = 0.0  # worker-seconds (summed over workers)
+        self._clock = _BusyClock()  # wall time with at least one segment in progress
         self._served_at: dict[tuple[str, str], float] = {}
+        #: segments being made: job id -> (laptop, lane key, slots); slots in flight per (laptop, lane)
+        self._jobs: dict[int, tuple[str, str, int]] = {}
+        self._inflight: dict[tuple[str, str], int] = {}
+        self._job_seq = 0
         self._mu = threading.RLock()
         self._gen_mu = threading.Lock()
+        self._build_mu = threading.Lock()  # one lane build at a time (each may provision and build a hint)
         self.wake = threading.Event()
         self.stop_event = threading.Event()
         self._httpd: ThreadingHTTPServer | None = None
         self._threads: list[threading.Thread] = []
         self._status_at = 0.0
+        self._status_mu = threading.Lock()
         self.started_at = time.time()
 
     # ---- packs ------------------------------------------------------------------------------------------------
@@ -239,6 +306,25 @@ class MaskBox:
             kw.update({"check_field": spec.check_field, "masked_head": bool(spec.masked_head)})
         return FactorySettings(**kw)
 
+    def _start_build(self, ln: _Lane) -> None:
+        """Build ``ln`` in a background thread (one build at a time; production of ready lanes goes on)."""
+        with self._mu:
+            if ln.building:
+                return
+            ln.building, ln.status, ln.error = True, "building", None
+
+        def run() -> None:
+            try:
+                with self._build_mu:
+                    if not self.stop_event.is_set():
+                        self._build(ln)
+            finally:
+                ln.building = False
+                self.write_status()
+                self.wake.set()
+
+        threading.Thread(target=run, name=f"pgw-maskbox-build-{ln.spec.key}", daemon=True).start()
+
     def _build(self, ln: _Lane) -> None:
         from pgw.factory.runtime import build_generators, open_packs
 
@@ -263,11 +349,18 @@ class MaskBox:
                     f"this box derives fingerprint {str(gen.fingerprint)[:12]} for {spec.model or 'the lane'}, but "
                     f"the laptop reserves masks under {spec.fingerprint[:12]} (another pack, head or variant "
                     "setting): refusing to make masks it cannot use")
-            ln.gen, ln.status = gen, "ready"
+            old, ln.gen = ln.gen, gen
+            ln.settings_json = s.model_dump_json()
+            ln.build += 1
+            ln.status = "ready"
             ln.built_s = time.perf_counter() - t0
+            if old is not None:
+                with contextlib.suppress(Exception):
+                    old.close()
             log.info("mask box: lane %s (%s %s %s) ready on %s in %.1fs", spec.key, spec.model, spec.schedule,
                      spec.ring, getattr(gen, "device", "?"), ln.built_s)
         except Exception as exc:
+            ln.gen = None
             ln.status = "failed"
             ln.error = getattr(exc, "message", None) or f"{type(exc).__name__}: {exc}"
             ln.retry_at = time.time() + _LANE_RETRY_S
@@ -336,75 +429,174 @@ class MaskBox:
                 out.append((lid, rec, ln))
         return out
 
-    def _pick(self, active: list[tuple[str, dict[str, Any], _Lane]]) -> tuple[str, dict[str, Any], _Lane] | None:
+    def _stock(self, lid: str, rec: dict[str, Any], ln: _Lane) -> tuple[int, float, int, dict[str, float] | None]:
+        """``(outbox + in-flight slots, the laptop's fresh reported stock, cap, its fresh report)`` of one laptop and
+        lane.
+
+        Raises:
+            PGWError: the laptop's outbox is unusable.
+        """
         from pgw.core.ring import RingParams
 
+        queued = self.sink(lid, rec).available_slots(ln.spec.fingerprint, RingParams.from_name(ln.spec.ring))
+        queued += self._inflight.get((lid, ln.spec.key), 0)
+        rep = self._reported.get((lid, ln.spec.key))
+        fresh = rep is not None and time.time() - rep["at"] < _REPORT_FRESH_S
+        return (queued, rep["have"] if rep is not None and fresh else 0.0, self.cap(lid, ln.spec.key),
+                rep if fresh else None)
+
+    def _pick(self, active: list[tuple[str, dict[str, Any], _Lane]]) -> tuple[str, dict[str, Any], _Lane] | None:
+        """The (laptop, lane) to make the next segment for: lowest stock first (outbox + in flight + reported),
+        ties to the one served longest ago; ``None`` when every laptop is full."""
         best: tuple[tuple[float, float], tuple[str, dict[str, Any], _Lane]] | None = None
         now = time.time()
         for lid, rec, ln in active:
-            if ln.status != "ready":
+            if ln.status != "ready" or ln.paused_until > now:
                 continue
             try:
-                sink = self.sink(lid, rec)
-                queued = sink.available_slots(ln.spec.fingerprint, RingParams.from_name(ln.spec.ring))
+                queued, have, cap, rep = self._stock(lid, rec, ln)
             except PGWError as exc:
                 log.warning("mask box: outbox of laptop %s unusable: %s", lid, exc.message)
                 continue
-            cap = self.cap(lid, ln.spec.key)
-            rep = self._reported.get((lid, ln.spec.key))
-            fresh = rep is not None and now - rep["at"] < _REPORT_FRESH_S
-            have = rep["have"] if rep is not None and fresh else 0.0
             # ahead of time: fill while the outbox has room and (outbox + the laptop's own stock) is below the
             # laptop's target plus the outbox; a laptop that does not report (asleep, offline) gets its outbox full
-            if queued + 1 > cap or (fresh and rep is not None and queued + have >= rep["target"] + cap):
+            if queued + 1 > cap or (rep is not None and queued + have >= rep["target"] + cap):
                 continue
             prio = (float(queued + have), self._served_at.get((lid, ln.spec.key), 0.0))
             if best is None or prio < best[0]:
                 best = (prio, (lid, rec, ln))
         return best[1] if best is not None else None
 
-    def produce_once(self) -> bool:
-        """Build one pending lane or make one segment for the neediest laptop; ``False`` when there was nothing to
-        do."""
-        active = self._sync()
+    def _segment_slots(self, lid: str, rec: dict[str, Any], ln: _Lane) -> int:
+        """The next segment's size: ``segment_slots`` (at most ``stock_slots``), smaller while the laptop has little
+        stock (a ramp from 64 slots, doubling with its stock), and no more than its outbox has room for."""
+        full = max(16, min(int(self.cfg.segment_slots), int(self.cfg.stock_slots)))
+        with contextlib.suppress(Exception):
+            full = min(full, int(ln.gen.max_segment_slots()))
+        queued, have, cap, _rep = self._stock(lid, rec, ln)
+        slots = min(full, max(_RAMP_SLOTS, int(queued + have)), max(16, cap - queued))
+        return max(16, slots)
+
+    def _schedule_builds(self, active: list[tuple[str, dict[str, Any], _Lane]]) -> None:
         now = time.time()
         for ln in {id(x[2]): x[2] for x in active}.values():
+            if ln.building:
+                continue
             if (self.provider is not None and ln.status == "ready"
                     and ln.generation != self.provider.generation):
-                ln.status, ln.gen = "pending", None  # enrolled again: new token and certificate for the factory
+                ln.status = "pending"  # enrolled again: new token and certificate for the factory
             if ln.status == "pending" or (ln.status == "failed" and now >= ln.retry_at):
-                self._build(ln)
-                self.write_status()
-                return True
+                self._start_build(ln)
+
+    def produce_once(self) -> bool:
+        """Start the builds of pending lanes (in the background) and hand the neediest laptops' next segments to
+        idle workers (or, without workers, make one here); ``False`` when there was nothing to do."""
+        active = self._sync()
+        self._schedule_builds(active)
+        if self.pool is None:
+            return self._produce_inline(active)
+        busy = False
+        for k in self.pool.idle():
+            job = self._pick(active)
+            if job is None:
+                break
+            self._dispatch(k, *job)
+            busy = True
+        return busy
+
+    def _begin(self, lid: str, ln: _Lane, slots: int) -> int:
+        with self._mu:
+            self._job_seq += 1
+            jid = self._job_seq
+            self._jobs[jid] = (lid, ln.spec.key, slots)
+            self._inflight[(lid, ln.spec.key)] = self._inflight.get((lid, ln.spec.key), 0) + slots
+        self._clock.start()
+        ln.clock.start()
+        return jid
+
+    def _end(self, jid: int, *, seg: str | None, seconds: float, error: str | None = None,
+             nbytes: tuple[int, int] = (0, 0)) -> None:
+        with self._mu:
+            job = self._jobs.pop(jid, None)
+            if job is None:
+                return
+            lid, key, slots = job
+            left = self._inflight.get((lid, key), 0) - slots
+            if left > 0:
+                self._inflight[(lid, key)] = left
+            else:
+                self._inflight.pop((lid, key), None)
+            ln = self.lanes[key]
+            self._clock.stop()
+            ln.clock.stop()
+            ln.seconds += seconds
+            self.busy_s += seconds
+            if error is None:
+                ln.segments += 1
+                ln.slots += slots
+                ln.bytes_up += nbytes[0]
+                ln.bytes_down += nbytes[1]
+                self._made[(lid, key)] = self._made.get((lid, key), 0) + slots
+                self.slots_made += slots
+                ln.error = None
+                self._served_at[(lid, key)] = time.time()
+            else:
+                ln.error = error
+                ln.paused_until = time.time() + _LANE_PAUSE_S
+        if error is not None:
+            log.error("mask box: segment for laptop %s lane %s failed: %s", lid, key, error)
+        else:
+            log.info("mask box: segment %s for laptop %s (%s): %d slots in %.2fs (%.1f slots/s)", seg, lid,
+                     ln.spec.model or key, slots, seconds, slots / max(seconds, 1e-9))
+
+    def _dispatch(self, k: int, lid: str, rec: dict[str, Any], ln: _Lane) -> None:
+        slots = self._segment_slots(lid, rec, ln)
+        jid = self._begin(lid, ln, slots)
+        job = {"id": jid, "lane": ln.spec.key, "build": ln.build, "settings": ln.settings_json,
+               "fingerprint": ln.spec.fingerprint, "laptop": lid, "export_dir": str(self.laptop_dir(lid) / "export"),
+               "store_id": str(rec["store_id"]), "recipient": str(rec["recipient_public"]), "slots": slots,
+               "chunk_slots": self.cfg.chunk_slots, "factory_id": f"maskbox-{self.box_id}-w{k}"}
+        try:
+            self.pool.submit(k, job)
+        except Exception as exc:  # pragma: no cover - a worker that just died
+            self._end(jid, seg=None, seconds=0.0, error=f"{type(exc).__name__}: {exc}")
+
+    def _on_result(self, msg: dict[str, Any]) -> None:
+        """A worker's answer (from the pool's reader thread)."""
+        if msg.get("t") == "done":
+            self._end(int(msg["id"]), seg=str(msg.get("segment")), seconds=float(msg.get("seconds", 0.0)),
+                      nbytes=(int(msg.get("bytes_up", 0)), int(msg.get("bytes_down", 0))))
+        elif msg.get("t") == "error":
+            self._end(int(msg["id"]), seg=None, seconds=float(msg.get("seconds", 0.0)),
+                      error=str(msg.get("message") or "worker error"))
+        else:
+            return
+        self.write_status(throttle=True, every_s=1.0)
+        self.wake.set()
+
+    def _produce_inline(self, active: list[tuple[str, dict[str, Any], _Lane]]) -> bool:
+        """``workers = 0``: make one segment in this process."""
+        from pgw.maskbox.workers import remote_bytes
+
         job = self._pick(active)
         if job is None:
             return False
         lid, rec, ln = job
         sink = self.sink(lid, rec)
-        slots = max(16, min(int(self.cfg.segment_slots), int(self.cfg.stock_slots)))
-        with contextlib.suppress(Exception):
-            slots = min(slots, int(ln.gen.max_segment_slots()))
+        slots = self._segment_slots(lid, rec, ln)
+        jid = self._begin(lid, ln, slots)
         t0 = time.perf_counter()
         try:
             with self._gen_mu:
+                up0, down0 = remote_bytes(ln.gen)
                 seg = ln.gen.generate_into_store(sink, slots, chunk_slots=self.cfg.chunk_slots,
                                                  factory_id=f"maskbox-{self.box_id}")
+                up1, down1 = remote_bytes(ln.gen)
         except Exception as exc:
-            ln.error = getattr(exc, "message", None) or f"{type(exc).__name__}: {exc}"
-            log.error("mask box: segment for laptop %s lane %s failed: %s", lid, ln.spec.key, ln.error)
-            self.stop_event.wait(5.0)
+            self._end(jid, seg=None, seconds=time.perf_counter() - t0,
+                      error=getattr(exc, "message", None) or f"{type(exc).__name__}: {exc}")
             return True
-        dt = time.perf_counter() - t0
-        ln.segments += 1
-        ln.slots += slots
-        ln.seconds += dt
-        self._made[(lid, ln.spec.key)] = self._made.get((lid, ln.spec.key), 0) + slots
-        self.slots_made += slots
-        self.busy_s += dt
-        ln.error = None
-        self._served_at[(lid, ln.spec.key)] = time.time()
-        log.info("mask box: segment %s for laptop %s (%s): %d slots in %.2fs (%.1f slots/s)", seg, lid,
-                 ln.spec.model or ln.spec.key, slots, dt, slots / max(dt, 1e-9))
+        self._end(jid, seg=str(seg), seconds=time.perf_counter() - t0, nbytes=(up1 - up0, down1 - down0))
         self.write_status()
         return True
 
@@ -448,18 +640,21 @@ class MaskBox:
         return {"box_id": self.box_id, "advertise": self.advertise, "cert_pin": self.cert_sha256[:PIN_HEX],
                 "signing_key_id": self.signing_key.key_id, "started_at": self.started_at, "updated_at": time.time(),
                 "source": self.cfg.source, "device": self.cfg.device, "stock_slots": self.cfg.stock_slots,
-                "slots_made": self.slots_made, "busy_s": round(self.busy_s, 3),
-                "slots_per_s": self.slots_made / self.busy_s if self.busy_s > 0 else None,
+                "slots_made": self.slots_made, "worker_s": round(self.busy_s, 3),
+                "busy_s": round(self._clock.seconds(), 3),
+                "slots_per_s": self.slots_made / self._clock.seconds() if self._clock.seconds() > 0 else None,
+                "workers": self.pool.status() if self.pool is not None else {"workers": 0,
+                                                                             "threads": self.threads},
                 "packs": {fp[:16]: str(p) for fp, p in self.packs.items()},
                 "lanes": {k: ln.public() for k, ln in self.lanes.items()}, "laptops": laptops}
 
-    def write_status(self, throttle: bool = False) -> None:
-        if throttle and time.time() - self._status_at < 5.0:
+    def write_status(self, throttle: bool = False, every_s: float = 5.0) -> None:
+        if throttle and time.time() - self._status_at < every_s:
             return
         self._status_at = time.time()
         from pgw.maskstore.counters import atomic_write
 
-        with contextlib.suppress(Exception):
+        with self._status_mu, contextlib.suppress(Exception):
             atomic_write(self.state / "status.json", json.dumps(self.status(), indent=1, default=str).encode(),
                          fsync=False, mode=0o600)
 
@@ -641,13 +836,41 @@ class MaskBox:
         if int(self.cfg.port) == 0 and self.cfg.advertise is None:  # an ephemeral port (tests): advertise the real one
             self.advertise = f"{self.advertise.rsplit(':', 1)[0]}:{self.port}"
         self._write_box_json()
+        if self.workers > 0:
+            self._recover_worker_staging()
+            from pgw.maskbox.workers import WorkerPool
+
+            self.pool = WorkerPool(self.workers, threads=self.threads, signing_key_file=self.state / "signing.key",
+                                   on_result=self._on_result).start()
         for target, name in ((httpd.serve_forever, "pgw-maskbox-http"), (self.run_production, "pgw-maskbox-prod")):
             t = threading.Thread(target=target, name=name, daemon=True)
             t.start()
             self._threads.append(t)
-        log.info("mask box %s serving on %s:%d (advertised %s, certificate pin %s)", self.box_id, self.cfg.host,
-                 self.port, self.advertise, self.cert_sha256[:PIN_HEX])
+        log.info("mask box %s serving on %s:%d (advertised %s, certificate pin %s); %s", self.box_id, self.cfg.host,
+                 self.port, self.advertise, self.cert_sha256[:PIN_HEX],
+                 f"{self.workers} worker process(es) x {self.threads} thread(s)" if self.workers
+                 else f"segments made in this process ({self.threads} thread(s))")
         return self
+
+    def _recover_worker_staging(self) -> None:
+        """Before any worker runs: publish segments that a previous run's workers committed in their staging stores
+        but did not move to the outbox (they are sealed to their laptop and unused), from every ``.staging-w<k>``
+        (also those of workers this run does not have)."""
+        from pgw.factory.sinks import ExportSink
+        from pgw.maskbox.workers import STAGING_PREFIX
+
+        laptops = self.registry.laptops()
+        for d in sorted(self.state.glob(f"laptops/*/export/{STAGING_PREFIX}*")):
+            rec = laptops.get(d.parent.parent.name)
+            if rec is None or not d.is_dir():
+                continue
+            try:
+                s = ExportSink(d.parent, base64.b64decode(rec["recipient_public"]), signing_key=self.signing_key,
+                               destination_store_id=str(rec["store_id"]), staging_dir=d)
+                s.recover()
+                s._staging.close()
+            except PGWError as exc:
+                log.warning("mask box: staging %s not recovered: %s", d, exc.message)
 
     def _write_box_json(self) -> None:
         """``<state>/box.json``: what ``pgw maskbox pairing-code`` needs (address, certificate SHA-256; public)."""
@@ -666,6 +889,8 @@ class MaskBox:
     def stop(self) -> None:
         self.stop_event.set()
         self.wake.set()
+        if self.pool is not None:
+            self.pool.stop()
         if self.provider is not None:
             self.provider.stop()
         if self._httpd is not None:

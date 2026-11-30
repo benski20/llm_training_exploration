@@ -4,7 +4,7 @@ This is exactly what a laptop's background factory does (:mod:`pgw.sdk.factory`:
 -> :func:`pgw.factory.runtime.build_generators`), run on the box for many laptops: the box enrolls with the
 provider as a client of the customer's own SDK key (its own installation: ``<state>/provider-cache``, its own client
 certificate), provisions each model it is asked for with the library's provisioner (pinned fingerprints, the
-factory pack, the pks-v3 hint built locally or, on the fused schedule, from the provider's verified ``H``), and
+factory pack, the pks-v3 hint: see :func:`box_hint_source`), and
 makes ``pks-v3`` masks: the box encrypts ``r`` and the provider's GPUs compute the heavy products on ciphertexts
 (``/pgw/v1/maskgen``); the box decrypts, self-checks every product against private check vectors and writes the
 segment. The provider sees only ciphertexts; the box holds the pks-v3 secret keys and the masks.
@@ -26,11 +26,31 @@ from typing import Any
 from pgw.core.errors import ConfigError
 from pgw.maskbox.common import LaneSpec
 
-__all__ = ["ProviderSource"]
+__all__ = ["ProviderSource", "box_hint_source"]
 
 log = logging.getLogger(__name__)
 
 _ENV_LOCK = threading.Lock()
+
+
+def box_hint_source(hint: str, fused: bool) -> str:
+    """Where the box takes a missing pks-v3 hint from: ``"local"`` or ``"provider"``.
+
+    ``hint="auto"`` on the fused schedule is the SDK's ``"provider"`` (the provider's verified ``H``) for laptops,
+    whose CPUs are weak. A mask box is a multi-core CPU machine, and on a CPU with an exact int8 GEMM (AMX / VNNI:
+    :func:`pgw.core.ringmm.cpu_int8_available`) the local ``W8 A`` GEMM costs about as much CPU as the client-side
+    check of the provider's ``H`` (``benchmarks/provision_hint_bench.py`` at 7B on an AMX box: GEMM 447 CPU-s, the
+    check of ``H`` 610 CPU-s, the same switch and key switch after either) while the provider path also streams
+    44 GB of ``H`` to the box (the live 16-vCPU box spent 15 of its 20 first-start minutes on that stream). So the
+    box builds locally there and asks the provider only on CPUs without an exact int8 GEMM, where the local GEMM is
+    many times the check. ``"local"`` / ``"provider"`` force the choice."""
+    from pgw.sdk.engine import _hint_source
+
+    if hint == "auto" and fused:
+        from pgw.core.ringmm import cpu_int8_available
+
+        return "local" if cpu_int8_available() else "provider"
+    return _hint_source(hint, fused, "pks-v3")
 
 
 class ProviderSource:
@@ -42,7 +62,7 @@ class ProviderSource:
         hint: As the client's ``hint`` option (``auto``: local on the standard schedule, the provider's verified
             ``H`` on the fused one).
         provisioner: Tests: a :class:`pgw.sdk.provisioning.Provisioner` instead of the provider's.
-        threads: torch threads of the factory work (0: torch's default).
+        threads: CPU threads of each process making segments (the factory plan's ``threads``).
     """
 
     def __init__(self, api_key: str, state_dir: Path, *, hint: str = "auto", provisioner: Any = None,
@@ -129,7 +149,7 @@ class ProviderSource:
         """Provision ``spec.model`` and return the :class:`pgw.factory.config.FactorySettings` of its encrypted
         factory: the laptop's own factory plan (:func:`pgw.sdk.factory.factory_env`) with the box's paths."""
         from pgw.factory.config import FactorySettings
-        from pgw.sdk.engine import _accepts, _hint_source, fused_pack_path
+        from pgw.sdk.engine import _accepts, fused_pack_path
         from pgw.sdk.factory import FactoryPlan, factory_env
         from pgw.sdk.provisioning import ProviderProvisioner, adapt
 
@@ -176,7 +196,7 @@ class ProviderSource:
             tables_cache_dir=(self.layout.models_dir / str(getattr(prov, "base_fingerprint", None)
                                                             or prov.fingerprint)[:16] / "fused-tables"
                               if fused else None),
-            hint_source=_hint_source(self.hint, fused, "pks-v3"), store_fingerprint=spec.fingerprint,
+            hint_source=box_hint_source(self.hint, fused), store_fingerprint=spec.fingerprint,
             schedule="fused2" if fused else "standard")
         env = {k: v for k, v in factory_env(plan).items() if k.startswith("PGW_FACTORY_")}
         env["PGW_FACTORY_FACTORY_ID"] = factory_id

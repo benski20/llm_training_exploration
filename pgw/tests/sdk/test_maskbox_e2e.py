@@ -15,6 +15,7 @@ A client whose box is unreachable fails clearly and never falls back silently.
 
 from __future__ import annotations
 
+import json
 import time
 from collections.abc import Iterator
 from pathlib import Path
@@ -47,11 +48,13 @@ def box(sdk_pack_dir: Path, tmp_path_factory: pytest.TempPathFactory) -> Iterato
         b.stop()
 
 
-def _encrypted_box(provider: Provider, root: Path) -> Any:
+def _encrypted_box(provider: Provider, root: Path, **kw: Any) -> Any:
+    """An encrypted box with two worker processes (segments made outside the box process)."""
     from pgw.sdk import LocalPackProvisioner
 
+    kw.setdefault("workers", 2)
     return _start_box(root, source="encrypted", api_key=provider.new_key("maskbox"),
-                      provisioner=LocalPackProvisioner({MODEL: provider.pack_dir}))
+                      provisioner=LocalPackProvisioner({MODEL: provider.pack_dir}), **kw)
 
 
 @pytest.fixture(scope="module")
@@ -112,8 +115,8 @@ def test_encrypted_box_completion_is_bit_identical(provider: Provider, ebox: Any
         assert lane.spec.check_field == "p31" and not lane.spec.masked_head
         # bytes per slot: the box <-> provider pks-v3 traffic (what each laptop moved before) vs the sealed
         # segment the laptop now pulls from the box (printed for the report; tiny shapes)
-        rem = getattr(lane.gen.remote, "remote", None)
-        up, down = int(getattr(rem, "bytes_up", 0)), int(getattr(rem, "bytes_down", 0))
+        assert ebox.workers == 2 and ebox.status()["workers"]["workers"] == 2  # made by the worker processes
+        up, down = lane.bytes_up, lane.bytes_down  # the workers' provider traffic
         assert up > 0 and down > 0
         print(f"\nmask box bytes per slot (tiny model): provider pks-v3 up {up / lane.slots:.0f} + down "
               f"{down / lane.slots:.0f}; laptop <- box sealed {lane.gen.bytes_per_slot}")
@@ -250,11 +253,33 @@ def test_fused_schedule_from_plain_box_is_bit_identical(fprovider: Provider, box
 def test_fused_schedule_from_encrypted_box_is_bit_identical(pks_provider: Provider,  # noqa: F811
                                                             tmp_path_factory: pytest.TempPathFactory) -> None:
     """The laptops' default (the fused schedule of qwen2.5-7b-instruct-fast) on the default encrypted box: K56 pair
-    masks by the top-digit plan from ordinary K32 maskgen items, the hint from the provider's verified ``H``."""
-    b = _encrypted_box(pks_provider, tmp_path_factory.mktemp("mbox-enc-fused"))
+    masks by the top-digit plan from ordinary K32 maskgen items, the hint from the provider's verified ``H``
+    (forced: on a CPU with an int8 GEMM ``auto`` builds it on the box, :func:`pgw.maskbox.encrypted.box_hint_source`;
+    the next test)."""
+    b = _encrypted_box(pks_provider, tmp_path_factory.mktemp("mbox-enc-fused"), hint="provider")
     try:
         _fused(pks_provider, b, tmp_path_factory.mktemp("mb-enc-fused"))
         lane = next(iter(b.lanes.values()))
         assert getattr(lane.gen, "he", None) is not None  # the encrypted digit-split products
+        metas = list((b.state / "provider-cache" / "models").glob("*/hint-fused/*/meta.json"))
+        assert metas and json.loads(metas[0].read_text()).get("source") == "provider-verified"
+    finally:
+        b.stop()
+
+
+def test_fused_schedule_encrypted_box_hint_auto(pks_provider: Provider,  # noqa: F811
+                                                tmp_path_factory: pytest.TempPathFactory) -> None:
+    """``hint="auto"`` (the box's default): on a CPU with an exact int8 GEMM the box builds the fused pks-v3 hint
+    itself (no 44 GB stream of the provider's ``H`` at 7B), else it takes the provider's verified ``H``; masks are
+    exact either way. One worker process."""
+    from pgw.maskbox.encrypted import box_hint_source
+
+    want = box_hint_source("auto", True)
+    b = _encrypted_box(pks_provider, tmp_path_factory.mktemp("mbox-enc-fused-auto"), workers=1)
+    try:
+        _fused(pks_provider, b, tmp_path_factory.mktemp("mb-enc-fused-auto"))
+        metas = list((b.state / "provider-cache" / "models").glob("*/hint-fused/*/meta.json"))
+        assert metas
+        assert (json.loads(metas[0].read_text()).get("source") == "provider-verified") == (want == "provider")
     finally:
         b.stop()

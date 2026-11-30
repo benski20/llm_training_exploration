@@ -43,8 +43,14 @@ def _listen(text: str) -> tuple[str, int]:
 @click.option("--api-key-file", type=click.Path(path_type=Path, exists=True, dir_okay=False), default=None,
               help="encrypted: file with your organisation's SDK key (default: PGW_API_KEY)")
 @click.option("--hint", type=click.Choice(["auto", "local", "provider"]), default="auto", show_default=True,
-              help="encrypted: where the one-time pks-v3 hint comes from (as the client's hint option)")
-@click.option("--threads", type=int, default=0, help="encrypted: CPU threads of the mask work (0: all)")
+              help="encrypted: where the one-time pks-v3 hint comes from (auto: built here on CPUs with an exact "
+                   "int8 GEMM, else from the provider's verified H)")
+@click.option("--workers", type=click.IntRange(min=0), default=None,
+              help="Processes making segments [default: one per available CPU for --source encrypted, 0 for "
+                   "plain]; 0: in the box process")
+@click.option("--threads", type=click.IntRange(min=0), default=0,
+              help="CPU threads per worker process (0: available CPUs / workers, at least 1; with --workers 0: "
+                   "every CPU)")
 @click.option("--pack", "packs", multiple=True, type=click.Path(path_type=Path, exists=True, file_okay=False),
               help="plain: a model pack (int8 public weights) to make masks for (repeatable)")
 @click.option("--model", "models", multiple=True,
@@ -64,7 +70,8 @@ def _listen(text: str) -> tuple[str, int]:
 @click.option("--chunk-slots", type=int, default=None, help="Rows per GEMM batch (throughput only)")
 @_state_opt
 @handle_errors
-def serve_cmd(source: str, api_key_file: Path | None, hint: str, threads: int, packs: tuple[Path, ...],
+def serve_cmd(source: str, api_key_file: Path | None, hint: str, workers: int | None, threads: int,
+              packs: tuple[Path, ...],
               models: tuple[str, ...], variants: tuple[Path, ...], device: str, allow_cpu: bool, listen: str,
               advertise: str | None, stock_slots: int, segment_slots: int, chunk_slots: int | None,
               state_dir: Path) -> None:
@@ -73,7 +80,10 @@ def serve_cmd(source: str, api_key_file: Path | None, hint: str, threads: int, p
     Default (--source encrypted): the encrypted pks-v3 factory every laptop runs today, here for all of them: the
     provider's GPUs compute on ciphertexts; this machine needs CPUs, not a GPU. The first start enrolls with your
     SDK key and creates the box's TLS certificate (laptops pin its SHA-256), its Ed25519 signing key and an empty
-    registry under --state. Then hand out pairing codes with 'pgw maskbox pairing-code'."""
+    registry under --state. Then hand out pairing codes with 'pgw maskbox pairing-code'.
+
+    Segments are made by --workers processes (default for the encrypted source: one per available CPU, one thread
+    each); lanes are built in the background, so a model being provisioned never stalls the others."""
     import os
 
     from pgw.maskbox.server import BoxConfig, MaskBox
@@ -86,10 +96,6 @@ def serve_cmd(source: str, api_key_file: Path | None, hint: str, threads: int, p
                    else os.environ.get("PGW_API_KEY", "").strip()) or None
         if api_key is None:
             raise click.UsageError("--source encrypted needs your SDK key: PGW_API_KEY or --api-key-file")
-        if threads > 0:
-            import torch
-
-            torch.set_num_threads(threads)
     else:
         all_packs += [_derive_model(m, state_dir) for m in models]
         if not all_packs:
@@ -97,7 +103,12 @@ def serve_cmd(source: str, api_key_file: Path | None, hint: str, threads: int, p
     box = MaskBox(BoxConfig(state_dir=state_dir, packs=tuple(all_packs), variants=variants, device=device,
                             allow_cpu=allow_cpu, host=host, port=port, advertise=advertise, stock_slots=stock_slots,
                             segment_slots=segment_slots, chunk_slots=chunk_slots, source=source, api_key=api_key,
-                            hint=hint, threads=threads)).start()
+                            hint=hint, workers=workers, threads=threads))
+    if box.workers == 0 and threads > 0:  # segments made in this process: its own thread count
+        import torch
+
+        torch.set_num_threads(threads)
+    box.start()
     click.echo(f"mask box {box.box_id} on {host}:{box.port}, advertised as {box.advertise}; certificate pin "
                f"{box.cert_sha256[:32]}; signing key {box.signing_key.key_id}", err=True)
     click.echo("create pairing codes with: pgw maskbox pairing-code --state " + str(state_dir), err=True)
@@ -234,6 +245,12 @@ def status_cmd(as_json: bool, state_dir: Path) -> None:
     click.echo(f"mask box {st.get('box_id')} at {st.get('advertise')} (pin {st.get('cert_pin')}), "
                f"status {age:.0f}s old; {st.get('source')} source, {st.get('slots_made', 0)} slot(s) made"
                + (f" at {st['slots_per_s']:.1f} slots/s while busy" if st.get("slots_per_s") else ""))
+    w = st.get("workers") or {}
+    if w.get("workers"):
+        alive = sum(1 for p in w.get("processes") or [] if p.get("alive"))
+        click.echo(f"  {w['workers']} worker process(es) x {w.get('threads_per_worker')} thread(s): {alive} alive, "
+                   f"{w.get('busy', 0)} busy, {sum(int(p.get('restarts', 0)) for p in w.get('processes') or [])} "
+                   "restart(s)")
     for k, ln in (st.get("lanes") or {}).items():
         rate = ln.get("slots_per_s")
         click.echo(f"  lane {k} {ln.get('model') or ''} {ln.get('schedule')} {ln.get('ring')}: {ln.get('status')}"
