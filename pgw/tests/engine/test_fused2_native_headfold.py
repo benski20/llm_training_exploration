@@ -148,6 +148,42 @@ def test_prompt_rows_without_logits_take_the_single_item(qwen_pack: InMemoryPack
         assert torch.equal(a, b)
 
 
+def test_mask_pipeline_is_bit_identical(qwen_pack: InMemoryPack, weights: Fused2Weights, entry: Fused2LaneEntry,
+                                        sock_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: F811
+    """PGW_FUSED2_MASK_PIPELINE (default on: a pass's masks taken piece by piece while the driver runs the earlier
+    trips on a helper thread) against taking every mask first: the same logits, the same provider-visible bodies,
+    the same masks consumed, every trip checked; the pipeline really splits the pass into several driver calls."""
+    from pgw.engine import fused2_native
+
+    gw = weights
+    L = weights.num_layers
+    outs, bodies, calls = [], [], []
+    for on in (False, True):
+        monkeypatch.setattr(fused2_native, "PIPELINE", on)
+        d = sock_dir / ("on" if on else "off")
+        d.mkdir()
+        lane = _Lane(entry, d, shm=False)
+        try:
+            prov = _provider(lane, gw)
+            src = Fused2MaskSource(weights, RING, seed=bytes(range(32)))
+            be = Fused2MaskedBackend(RING, prov, src, weights=gw)
+            model = _model(qwen_pack, be, gw, native=True)
+            outs.append(_gen(model, steps=5))
+            bodies.append(list(lane.bodies))
+            nd = model.schedule.native_decode
+            assert nd.totals[0] == 6 and nd.totals[1] == 6 and nd.totals[2] == 6 * 2 * L  # one logical call/pass
+            calls.append(nd.driver_calls)
+            assert be.f2.checks == 6 * 2 * 2 * L
+            prov.close()
+        finally:
+            lane.close()
+    assert fused2_native.Fused2NativeDecode._pieces(nd, 2 * L)[-1] == 2 * L
+    for a, b in zip(outs[0], outs[1], strict=True):
+        assert torch.equal(a, b)
+    assert bodies[0] == bodies[1]
+    assert calls[0] == 6 and (calls[1] > 6 or 2 * L <= 2)
+
+
 @pytest.mark.parametrize("what", ["H", "H_consistent", "Z", "Z_skip_residual", "no_hmul"])
 def test_native_head_fold_tamper_detected(qwen_pack: InMemoryPack, weights: Fused2Weights, entry: Fused2LaneEntry,
                                           sock_dir: Path, what: str) -> None:  # noqa: F811

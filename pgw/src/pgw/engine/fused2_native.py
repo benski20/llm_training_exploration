@@ -41,6 +41,9 @@ log = logging.getLogger(__name__)
 ENV = "PGW_FUSED2_DECODE_NATIVE"
 #: Rows per pass the driver takes.
 MAX_ROWS = 8
+#: ``PGW_FUSED2_MASK_PIPELINE`` (default on): take a pass's masks piece by piece while the driver runs the trips
+#: before them (:meth:`Fused2NativeDecode.run`); ``0`` = take every trip's masks before the pass (the same bits).
+PIPELINE = os.environ.get("PGW_FUSED2_MASK_PIPELINE", "1").strip().lower() not in ("0", "false", "no", "off")
 
 _DONE, _LANE_STATUS, _OVERFLOW, _DUPLICATE, _CHECK_FAILED, _LANE_ERROR, _NONFINITE = 0, 2, 3, 4, 5, 6, 7
 
@@ -145,8 +148,12 @@ class Fused2NativeDecode:
                                            np.ascontiguousarray(mult, dtype=np.uint64), int(groups), int(per), limit))
         #: Test hook: when a list, every call's ``(pos, payload)`` (the provider-visible bodies).
         self.record: list[tuple[int, bytes]] | None = None
-        #: [passes, driver calls, trips, local ns, lane ns, provider compute us]
+        #: [passes, driver calls, trips, local ns, lane ns, provider compute us]; "driver calls" counts calls that
+        #: ended at a sampled trip or a pass's end (the mask pipeline's pieces count once: ``driver_calls``)
         self.totals = [0, 0, 0, 0, 0, 0]
+        self.driver_calls = 0
+        #: the mask pipeline's driver thread (created on first use)
+        self._pool: Any = None
 
     # ---- eligibility ----------------------------------------------------------------------------------
     def eligible(self, st: Any) -> bool:
@@ -178,26 +185,11 @@ class Fused2NativeDecode:
 
     # ---- one pass -------------------------------------------------------------------------------------
     def _masks(self, t: int, src: Any) -> list[Any]:
-        from pgw.engine.fused2 import Fused2Trip
-
-        cap = int(self.sched.ring.cap)
-        dummy = torch.empty((t, 0), dtype=torch.int64)
+        """Every trip's masks of a ``t``-row pass, in trip order (the store's check vectors installed)."""
         out: list[Any] = []
         try:
-            for idx, (l1, l2) in enumerate(self.plan):
-                if idx == 0 and self.local_qkv0:
-                    out.append(None)  # no masks: computed locally
-                    continue
-                kind = "single" if l2 is None else "pair"
-                m = src.take(Fused2Trip(kind, l1, dummy, cap, l2, None))
-                out.append(m)
-                if int(m.r_x.shape[0]) != t:  # store masks: eligible() saw the pass fit one extent
-                    raise IntegrityError("fused2 native pass: mask rows cross a segment extent")
-            if getattr(src, "partial", False):
-                self._install_checks(out)
-                self._store_checks = True
-            elif self._store_checks:  # the driver's vectors are a store segment's (or zeroed): never mix
-                raise ConfigError("the native fused2 driver serves store sessions only once one was seen")
+            self._take_range(t, src, out, len(self.plan))
+            self._checks_of(src, out, 0, len(out))
         except BaseException:
             for m in out:
                 if m is not None:
@@ -205,9 +197,37 @@ class Fused2NativeDecode:
             raise
         return out
 
-    def _install_checks(self, masks: list[Any]) -> None:
-        """Store masks: install each trip's check vectors (of the segment its rows came from) when they changed."""
-        for idx, m in enumerate(masks):
+    def _take_range(self, t: int, src: Any, out: list[Any], end: int) -> None:
+        """Take the masks of trips ``len(out) .. end`` into ``out`` (trip order; the caller wipes ``out`` on
+        failure)."""
+        from pgw.engine.fused2 import Fused2Trip
+
+        cap = int(self.sched.ring.cap)
+        dummy = torch.empty((t, 0), dtype=torch.int64)
+        for idx in range(len(out), end):
+            l1, l2 = self.plan[idx]
+            if idx == 0 and self.local_qkv0:
+                out.append(None)  # no masks: computed locally
+                continue
+            kind = "single" if l2 is None else "pair"
+            m = src.take(Fused2Trip(kind, l1, dummy, cap, l2, None))
+            out.append(m)
+            if int(m.r_x.shape[0]) != t:  # store masks: eligible() saw the pass fit one extent
+                raise IntegrityError("fused2 native pass: mask rows cross a segment extent")
+
+    def _checks_of(self, src: Any, masks: list[Any], a: int, b: int) -> None:
+        """Before trips ``a .. b`` run: a store session's check vectors of their masks into the driver."""
+        if getattr(src, "partial", False):
+            self._install_checks(masks, a, b)
+            self._store_checks = True
+        elif self._store_checks:  # the driver's vectors are a store segment's (or zeroed): never mix
+            raise ConfigError("the native fused2 driver serves store sessions only once one was seen")
+
+    def _install_checks(self, masks: list[Any], a: int = 0, b: int | None = None) -> None:
+        """Store masks: install each trip's check vectors (of the segment its rows came from) when they changed
+        (trips ``a .. b`` of ``masks``, indexed by trip)."""
+        for idx in range(a, len(masks) if b is None else b):
+            m = masks[idx]
             if m is None:
                 continue
             for stage, ch in ((1, m.c1), (2, m.c2)):
@@ -257,24 +277,33 @@ class Fused2NativeDecode:
             skv = scache.numpy_views()
         sessions = getattr(st, "sessions", None)
         src = be.masks_for(sessions[0] if sessions else None)
-        masks = self._masks(t, src)
-        arrs: list[tuple[Any, ...]] = []
-        for m in masks:
-            arrs.append((None, None, None, None) if m is None else
-                        tuple(None if x is None else x.numpy() for x in (m.r_x, m.wr_x, m.v, m.wv)))
         noise = getattr(be, "noise_monitor", None)
         plan_call = getattr(noise, "plan_call", None) if noise is not None else None
         total = len(self.plan)
-        drv.begin(hn, start)
+        # Mask pipeline (PGW_FUSED2_MASK_PIPELINE, default on): the driver runs the pass in growing pieces of
+        # trips (see _pieces) on a helper thread (GIL released) while this thread takes the next piece's masks
+        # from the mask source, so their reads and decryption overlap the trips instead of preceding the pass.
+        # Each trip gets the same mask rows in the same order as taking them all first (one take per trip, trip
+        # order), so payloads, checks and outputs are the same bits; a piece's store check vectors are installed
+        # between driver calls. Never more masks are taken than the all-first order takes.
+        bounds = self._pieces(total)
+        masks: list[Any] = []
+        arrs: list[tuple[Any, ...]] = []
+        installed = 0
         ok = False
+        fut: Any = None
         try:
+            self._take_range(t, src, masks, bounds[0])
+            self._arrs(masks, arrs)
+            drv.begin(hn, start)
             while drv.pos < total:
                 pos = int(drv.pos)
+                avail = len(masks)
                 # the per-trip sampling draws in trip order; a sampled trip ends the call, so its statistics run
                 # before any later payload is built (the per-trip path's order)
                 flags = bytearray()
-                end = total
-                for idx in range(pos, total):
+                end = avail
+                for idx in range(pos, avail):
                     f = 2 if (plan_call is not None and bool(plan_call())) else 0
                     if self.record is not None:
                         f |= 4
@@ -282,14 +311,28 @@ class Fused2NativeDecode:
                     if f & 2:
                         end = idx + 1
                         break
+                if installed < end:
+                    self._checks_of(src, masks, installed, end)
+                    installed = end
                 rids = secrets.token_bytes(16 * (end - pos))
                 lane = (prov.ch, int(prov.ring_index), int(prov.deadline_ms), float(prov.timeout_s))
+                args = (end, arrs[pos:end], bytes(flags), rids, kc, vc, cos, sin, lane, self.dup_hist, skv[0], skv[1])
                 t0 = time.perf_counter()
-                code, info, stats, sampled, recorded = drv.run(end, arrs[pos:end], bytes(flags), rids, kc, vc, cos,
-                                                               sin, lane, self.dup_hist, skv[0], skv[1])
+                nxt = next((b for b in bounds if b > avail), total)
+                if nxt > avail:
+                    fut = self._executor().submit(drv.run, *args)
+                    try:
+                        self._take_range(t, src, masks, nxt)  # the next piece, while this one runs
+                        self._arrs(masks, arrs)
+                    finally:
+                        res = fut.result()  # the driver no longer reads any mask (also when the take failed)
+                        fut = None
+                else:
+                    res = drv.run(*args)
+                code, info, stats, sampled, recorded = res
                 if scache is not None and code == _DONE:
                     scache._hi = max(scache._hi, start + t)
-                self._book(stats, t, time.perf_counter() - t0)
+                self._book(stats, t, time.perf_counter() - t0, logical=bool(flags[-1] & 2) or end == total)
                 if self.record is not None:
                     self.record.extend((int(p), bytes(b)) for p, b in recorded)
                 self._sampled(sampled)
@@ -310,6 +353,8 @@ class Fused2NativeDecode:
                 drv.end(h_out.numpy())
             ok = True
         finally:
+            if fut is not None:  # pragma: no cover - defensive: the driver call is always joined above
+                fut.result()
             if not ok:
                 drv.abort()
             for m in masks:
@@ -325,7 +370,32 @@ class Fused2NativeDecode:
             st.extra[FUSED2_META] = {"logits": [logits]}
             self.sched.head_rows += t
 
-    def _book(self, stats: Any, t: int, wall: float) -> None:
+    def _pieces(self, total: int) -> list[int]:
+        """Trip counts after which the mask pipeline's driver calls end: 2, 6, 14, ... (each piece twice the
+        last: a piece's masks are taken while the previous piece runs), then ``total``; ``[total]`` when off."""
+        if not PIPELINE or total <= 2:
+            return [total]
+        out, step, b = [], 2, 2
+        while b < total:
+            out.append(b)
+            step *= 2
+            b += step
+        return [*out, total]
+
+    def _executor(self) -> Any:
+        if self._pool is None:
+            from concurrent.futures import ThreadPoolExecutor
+
+            self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pgw-f2-driver")
+        return self._pool
+
+    @staticmethod
+    def _arrs(masks: list[Any], arrs: list[tuple[Any, ...]]) -> None:
+        for m in masks[len(arrs):]:
+            arrs.append((None, None, None, None) if m is None else
+                        tuple(None if x is None else x.numpy() for x in (m.r_x, m.wr_x, m.v, m.wv)))
+
+    def _book(self, stats: Any, t: int, wall: float, logical: bool = True) -> None:
         trips, rows, up, down, checks, remote_ns, local_ns, compute_us, _dup_rows, _dups = (int(v) for v in stats)
         be = self.backend
         f2 = be.f2
@@ -339,7 +409,9 @@ class Fused2NativeDecode:
         prov.calls += trips
         prov.bytes_up += up
         prov.bytes_down += down
-        self.totals[1] += 1
+        if logical:  # a call that ended at a sampled trip or the pass's end (pipeline pieces count once)
+            self.totals[1] += 1
+        self.driver_calls += 1
         self.totals[2] += trips
         self.totals[3] += local_ns
         self.totals[4] += remote_ns
