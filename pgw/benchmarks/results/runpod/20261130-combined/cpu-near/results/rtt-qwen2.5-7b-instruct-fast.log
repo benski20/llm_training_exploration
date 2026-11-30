@@ -1,0 +1,11 @@
+{
+ "url": "https://194.68.245.49:22184",
+ "n": 200,
+ "tcp_connect_ms": 25.13,
+ "tls_handshake_ms": 26.96,
+ "rtt_p50_ms": 25.427,
+ "rtt_p90_ms": 25.86,
+ "rtt_p99_ms": 25.949,
+ "rtt_min_ms": 25.245,
+ "per_token_floor_ms_at_26_trips": 661.1
+}

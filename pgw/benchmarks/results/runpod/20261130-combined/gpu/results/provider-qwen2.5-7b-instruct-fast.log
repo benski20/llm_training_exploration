@@ -136,3 +136,19 @@ packed qwen2.5-7b-instruct fingerprint f7c6fb4f5f8fbc5e4149972c07afdc749de8e5f9a
 {"ts": "2026-11-30T08:12:17.956Z", "level": "INFO", "logger": "pgw.service.app", "msg": "serving qwen2.5-7b-instruct fp=f7c6fb4f5f8f"}
 {"ts": "2026-11-30T08:12:18.004Z", "level": "INFO", "logger": "pgw.modelpack.loader", "msg": "opened model pack qwen2.5-7b-instruct fp=f7c6fb4f5f8f components=linears,plain,tokenizer verify=fingerprint"}
 {"ts": "2026-11-30T08:17:05.627Z", "level": "INFO", "logger": "pgw.modelpack.loader", "msg": "opened model pack qwen2.5-7b-instruct fp=f7c6fb4f5f8f components=linears,plain,tokenizer verify=fingerprint"}
+{"ts": "2026-11-30T08:25:00.525Z", "level": "INFO", "logger": "pgw.service.fused2_lane", "msg": "model variant qwen2.5-7b-instruct-fast (cb5c301482ff) on base f7c6fb4f5f8f: lane 0c709ec90c22, 49 trips per pass"}
+{"ts": "2026-11-30T08:26:11.984Z", "level": "INFO", "logger": "pgw.service.fused2_lane", "msg": "fused2 lane entry da863fd1c937 (base f7c6fb4f5f8f, K56A12C53, 58 items) on cuda:0"}
+{"ts": "2026-11-30T08:26:12.539Z", "level": "INFO", "logger": "pgw.service.fused2_lane", "msg": "fused2 lane entry 0c709ec90c22 (base f7c6fb4f5f8f, K56A12C53, 51 items) on cuda:0"}
+{"ts": "2026-11-30T08:26:12.539Z", "level": "INFO", "logger": "pgw.service.fused2_lane", "msg": "fused2 lane: 2 entries in 834.6 s"}
+{"ts": "2026-11-30T08:26:12.544Z", "level": "WARNING", "logger": "pgw.service.lane", "msg": "TCP lane: net.ipv4.tcp_slow_start_after_idle=1 here; over a WAN the first replies after an idle gap take 2-4 extra round trips. Set it to 0 for this service's network namespace (docs/sdk/wan.md)"}
+{"ts": "2026-11-30T08:26:43.572Z", "level": "INFO", "logger": "pgw.service.lane", "msg": "trip lane listening on TLS port 8444 (max rows 8, graphs 4472)"}
+{"ts": "2026-11-30T08:26:43.574Z", "level": "INFO", "logger": "pgw.service.app", "msg": "compute service ready: 2 model(s), devices=['cuda:0'], startup 898.44s"}
+{"ts": "2026-11-30T08:26:43.574Z", "level": "INFO", "logger": "uvicorn.error", "msg": "Application startup complete."}
+{"ts": "2026-11-30T08:26:43.579Z", "level": "INFO", "logger": "uvicorn.error", "msg": "Uvicorn running on https://0.0.0.0:8443 (Press CTRL+C to quit)", "color_message": "Uvicorn running on \u001b[1m%s://%s:%d\u001b[0m (Press CTRL+C to quit)"}
+[pgw-runpod 08:26:45] provider ready at https://194.68.245.49:22184 (CA sha256 9736f1a050654cff...)
+{"ts": "2026-11-30T08:26:51.739Z", "level": "INFO", "logger": "pgw.service.accounts", "msg": "accounts org.created org=pgw-bench key=None actor=admin:bootstrap {\"daily_token_quota\": null}"}
+{"ts": "2026-11-30T08:26:51.743Z", "level": "INFO", "logger": "pgw.service.accounts", "msg": "accounts key.created org=pgw-bench key=sk_a458669942d9a80a actor=admin:bootstrap {\"env\": \"test\", \"expires_at\": null, \"models\": [\"qwen2.5-7b-instruct\", \"qwen2.5-7b-instruct-fast\"], \"name\": \"bench-qwen2.5-7b-instruct-fast\"}"}
+{"ts": "2026-11-30T08:27:04.336Z", "level": "WARNING", "logger": "pgw.wire.server", "msg": "pgw wire /pgw/v1/models rejected", "request_id": null, "code": "unauthenticated"}
+{"ts": "2026-11-30T08:27:16.713Z", "level": "INFO", "logger": "pgw.service.accounts", "msg": "accounts sdk.enroll.ok org=pgw-bench key=sk_a458669942d9a80a actor=None {\"cert_serial\": \"26b957f96b3918239d007de4b6aaac961ac7e4c4\", \"installation_id\": \"in_046637883eff\", \"models\": [\"qwen2.5-7b-instruct\", \"qwen2.5-7b-instruct-fast\"], \"name\": \"e2276ef108c8\", \"token_id\": \"tk_41649037e96e\"}"}
+{"ts": "2026-11-30T08:27:16.922Z", "level": "INFO", "logger": "pgw.service.auth", "msg": "tokens file reloaded: 1 token(s)"}
+{"ts": "2026-11-30T08:27:17.122Z", "level": "INFO", "logger": "pgw.modelpack.loader", "msg": "opened model pack qwen2.5-7b-instruct fp=f7c6fb4f5f8f components=linears verify=fingerprint"}

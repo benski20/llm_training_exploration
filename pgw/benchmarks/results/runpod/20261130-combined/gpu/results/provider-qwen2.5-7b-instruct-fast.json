@@ -1,0 +1,18 @@
+{
+ "boot": {
+  "service_url": "https://194.68.245.49:22184",
+  "ca_sha256": "9736f1a050654cff113ee503b0895add977ef858864728b46bea1cc07e6483fb",
+  "models": [
+   "qwen2.5-7b-instruct-fast"
+  ],
+  "variants": {
+   "qwen2.5-7b-instruct-fast": "/workspace/pgw/variants/qwen2.5-7b-instruct-fast"
+  },
+  "lane_port": 22185,
+  "started_at": 1796026302.7165394,
+  "stop_at": 1796030479.0,
+  "pod_id": "rfotp94ly3k86p"
+ },
+ "fingerprint": "cb5c301482ffbbe0c0f70974002f53379bbe656da84832eaca942996ce75ef45",
+ "key_id": "sk_a458669942d9a80a"
+}

@@ -19,3 +19,6 @@ source "/opt/cargo/env.fish"  # For fish
 source $"/opt/cargo/env.nu"  # For nushell
 native ok; torch 2.15.0+cpu cuda False
 setup: done in 222 s
+$ /opt/pgw/bin/python deploy/runpod/rtt_probe.py https://194.68.245.49:22184 --ca-sha256 9736f1a050654cff113ee503b0895add977ef858864728b46bea1cc07e6483fb -n 200
+$ /opt/pgw/bin/python deploy/runpod/endpoint_probe.py https://194.68.245.49:22184 --ca-sha256 9736f1a050654cff113ee503b0895add977ef858864728b46bea1cc07e6483fb --out /workspace/job/results/endpoints-qwen2.5-7b-instruct-fast.json
+$ /opt/pgw/bin/python deploy/runpod/sdk_remote_bench.py --model qwen2.5-7b-instruct-fast --tokens 64 --spec-rows 6 --mask-store-gb 6 --cache /workspace/pgw-client --spec off,draft,tree --conc 1,4 --stages setup,spec,conc --out /workspace/job/results/sdk-qwen2.5-7b-instruct-fast

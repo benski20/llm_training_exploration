@@ -1,0 +1,42 @@
+{
+ "url": "https://194.68.245.49:22184",
+ "t": 1796027224.1098785,
+ "/healthz": {
+  "status": 200,
+  "bytes": 2,
+  "ms": 78.8,
+  "head": "ok"
+ },
+ "/readyz": {
+  "status": 200,
+  "bytes": 472,
+  "ms": 80.5,
+  "head": "{\"ready\":true,\"loaded\":true,\"draining\":false,\"models\":[{\"name\":\"qwen2.5-7b-instruct\",\"fp\":\"f7c6fb4f5f8f\",\"rings\":[\"K32A1"
+ },
+ "/pgw/v1/models": {
+  "status": 401,
+  "ms": 81.4
+ },
+ "/platform/": {
+  "status": 200,
+  "bytes": 2245,
+  "ms": 162.8,
+  "head": "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-sc"
+ },
+ "line_check": {
+  "host": "194.68.245.49",
+  "port": 22184,
+  "interface": "unknown",
+  "idle_rtt_ms": 25.475758593529463,
+  "loaded_down_rtt_ms": 27.021317277103662,
+  "loaded_up_rtt_ms": 26.963525917381048,
+  "down_mbit": 703.9376362183655,
+  "up_mbit": 189.69895517829733,
+  "grade": "A",
+  "probe_endpoint": true,
+  "advice": [
+   "idle RTT 25 ms is far for 57 trips per token: a GPU site in your metro would give est. +0.8 tok/s"
+  ],
+  "model_tok_s": 0.5463072145557009
+ }
+}
