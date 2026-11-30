@@ -195,14 +195,22 @@ def stage_setup(args: argparse.Namespace) -> None:
 
 
 def stage_spec(args: argparse.Namespace, mode: str, refs: dict[str, Any]) -> None:
-    from sdk_trip_profile import _counters, _delta
-
     over: dict[str, Any] = {}
     if mode != "off":
         over.update(speculation=mode, spec_rows=args.spec_rows)
     if mode == "draft_head" and args.draft_head:  # else the head the library ships pinned for the model
         over["draft_head_path"] = Path(args.draft_head)
     c = make_client(args, **over)
+    try:  # a failed mode must not leave its engine (and its speculation settings) to the next stage
+        _spec_body(args, mode, refs, c)
+    finally:
+        with contextlib.suppress(Exception):
+            c.close()
+
+
+def _spec_body(args: argparse.Namespace, mode: str, refs: dict[str, Any], c: Any) -> None:
+    from sdk_trip_profile import _counters, _delta
+
     c.warmup(args.model)
     rows = 1 if mode == "off" else args.spec_rows
     fill = wait_stock(c, args.model, min(int(1.2 * rows * (args.tokens + 300) * 2), args.max_fill_slots),
@@ -256,7 +264,6 @@ def stage_spec(args: argparse.Namespace, mode: str, refs: dict[str, Any]) -> Non
         log(f"spec {mode} {kind}: {out[kind]['summary']}")
     with contextlib.suppress(Exception):
         out["spec_stats"] = rt.status().get("speed", {}).get("spec_stats")
-    c.close()
     R["stages"][f"spec_{mode}"] = out
     save()
 
@@ -459,7 +466,7 @@ def main(argv: list[str] | None = None) -> int:
     args.cache = args.cache or str(OUT / "cache")
     args.conc_list = [int(x) for x in args.conc.split(",") if x]
     modes = [m for m in args.spec.split(",") if m]
-    bad = [m for m in modes if m not in ("off", "lookup", "draft_head")]
+    bad = [m for m in modes if m not in ("off", "lookup", "draft_head", "draft", "tree")]
     stages = set(args.stages.split(","))
     if bad or stages - {"setup", "spec", "conc", "prefix"}:
         raise SystemExit(f"unknown --spec mode(s) {bad} or --stages {sorted(stages)}")

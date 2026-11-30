@@ -174,6 +174,14 @@ SESSIONS["combined"] = {
                "tokens": 64, "mask_store_gb": 6, "stages": "setup,spec,conc", "client_budget_min": 55,
                "chat_check": True, "operator_orgs": ["pilot"],
                "service_env": {"PGW_PLATFORM_ENABLED": "1"}}]}
+#: ``combined-sdk``: the combined session's SDK measurement alone (setup, speculation off/draft/tree, concurrency)
+SESSIONS["combined-sdk"] = {
+    "what": "laptop-class client: SDK setup, speculation off/draft/tree, concurrency 1/4 (no browser check)",
+    "gpu": "NVIDIA A40", "gpu_count": 1, "client_vcpus": 4, "volume_gb": 40, "client_disk_gb": 40, "minutes": 70,
+    "clients": [{"name": "near", "dc": "EU-NL-1", "tokens": 64}],
+    "steps": [{"kind": "sdk", "model": "qwen2.5-7b-instruct-fast", "spec": "off,draft,tree", "spec_rows": 6,
+               "conc": "1,4", "tokens": 64, "mask_store_gb": 6, "stages": "setup,spec,conc",
+               "client_budget_min": 55}]}
 #: ``live``: a provider for clients to use (no measurement): the default 7B with the developer platform on, one
 #: sign-in token per ``operator_orgs`` entry in the fetched ``operator.json``, serving until the TTL (``--ttl-min``).
 SESSIONS["live"] = {
