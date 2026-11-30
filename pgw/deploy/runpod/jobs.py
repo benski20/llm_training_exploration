@@ -182,6 +182,14 @@ SESSIONS["combined-sdk"] = {
     "steps": [{"kind": "sdk", "model": "qwen2.5-7b-instruct-fast", "spec": "off,draft,tree", "spec_rows": 6,
                "conc": "1,4", "tokens": 64, "mask_store_gb": 6, "stages": "setup,spec,conc",
                "client_budget_min": 55}]}
+#: ``rates``: token rates on a 16 vCPU client (the 4 vCPU client's mask stock filled too slowly to measure decode)
+SESSIONS["rates"] = {
+    "what": "token rates: speculation off vs draft, 4 streams, on a 16 vCPU client near the GPU",
+    "gpu": "NVIDIA A40", "gpu_count": 1, "client_vcpus": 16, "volume_gb": 40, "client_disk_gb": 40, "minutes": 60,
+    "clients": [{"name": "near", "dc": "EU-RO-1", "tokens": 64}],
+    "steps": [{"kind": "sdk", "model": "qwen2.5-7b-instruct-fast", "spec": "off,draft", "spec_rows": 6,
+               "conc": "4", "tokens": 64, "mask_store_gb": 6, "stages": "setup,spec,conc",
+               "client_budget_min": 50}]}
 #: ``live``: a provider for clients to use (no measurement): the default 7B with the developer platform on, one
 #: sign-in token per ``operator_orgs`` entry in the fetched ``operator.json``, serving until the TTL (``--ttl-min``).
 SESSIONS["live"] = {
