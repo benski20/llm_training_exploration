@@ -15,7 +15,7 @@ one-time model preparation on first use.
 | Operating system | Linux x86_64 or aarch64 (glibc 2.28 or newer: Ubuntu 20.04+, Debian 11+, RHEL 8+), macOS on Apple silicon |
 | Hardware | CPU only. No GPU, no CUDA. See [Supported models](models.md) for the CPU, memory and disk to plan per model |
 | Network | outbound HTTPS to the provider address encoded in your key. Run in the **same data center** as our GPU service (see [Concepts](concepts.md#why-your-application-should-run-near-our-gpu)) |
-| Key | an SDK key that starts with `pgw_`, issued to you by us |
+| Key | an SDK key that starts with `pgw_`: create it in the developer platform (`<provider URL>/platform`, sign in with the access token we send you), or we issue one to you |
 
 Alpine Linux (musl) and Windows are not supported in this release.
 
@@ -94,7 +94,7 @@ The first call on a machine does three things before it answers:
 
 All three are cached: expect one-time ~6.5 GB of public weight download plus ~20-30 min of CPU for the 7B
 model on a 4-core machine, then a few seconds to start. **Before real traffic, run `pgw sdk prepare --model
-qwen2.5-7b-instruct`** once on the machine (or on a bigger one and copy the result:
+qwen2.5-7b-instruct-fast`** (the model you call) once on the machine (or on a bigger one and copy the result:
 [Configuration](configuration.md#preparing-a-model-ahead-of-time)): it does all three ahead of time, so your first
 requests do not wait for them. While a setup runs, `pgw sdk status` shows `first-time setup in progress` with the
 share done and an estimate of the time left. Mask generation keeps running in background
@@ -103,7 +103,9 @@ disk figures and the `hint="provider"` alternative.
 
 **Placement.** Run the process that imports `pgw` in the same data center as our GPU service: every
 generated token needs about a hundred round trips to it ([Concepts](concepts.md#why-your-application-should-run-near-our-gpu)).
-For the pilot, that is a CPU machine in the data center we name with your key.
+For the pilot, that is a CPU machine in the data center we name with your key. `pgw sdk netcheck` measures the
+line to our service from the machine (it reads the address from `PGW_API_KEY`; nothing but probe traffic is sent):
+an idle round trip well below 1 ms means you are in the right place.
 
 ## 5. Streaming
 

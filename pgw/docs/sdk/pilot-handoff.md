@@ -1,15 +1,20 @@
 # PGW pilot: getting started
 
-<!-- Sender: fill in every <angle-bracket> field before sending. Send the SDK key separately, through a
-secret-sharing channel, never in the same message as this page. -->
+<!-- Sender: fill in every <angle-bracket> field before sending. Onboard the organisation with one command on the
+provider (developer platform on: PGW_PLATFORM_ENABLED=1):
+    pgw service admin-token create --name console --org <ORG ID> --create-org --org-name "<CLIENT NAME>" --out console.token
+Send the token in console.token separately, through a secret-sharing channel, never in the same message as this
+page (the same for an SDK key, if you create one for them with `pgw service keys create`). -->
 
 Welcome to the PGW pilot. PGW lets your application use an open-weight LLM on our GPUs without our GPUs
 ever seeing your prompts or the answers. This page is all you need to start.
 
 ## What you get
 
-* **An SDK key** (starts with `pgw_`), sent to you separately. It is personal to your organisation and can
-  be revoked and reissued at any time.
+* **The developer platform** at **`<PROVIDER URL>/platform`** and an **access token** for it (starts with
+  `pgwa-`), sent to you separately. Sign in with the token to create and revoke your **SDK keys** (they start
+  with `pgw_`; each is shown once), follow the quickstart and see your usage and request log (metadata only).
+  Keys are personal to your organisation and can be revoked and reissued at any time.
 * **The client library** `pgw-sdk` for Python 3.11 to 3.13. Your code keeps the OpenAI client interface:
   change `from openai import OpenAI` to `from pgw import OpenAI`.
 * **Models:** Qwen2.5-Instruct 0.5B, 1.5B, 3B and 7B (`qwen2.5-7b-instruct` and so on); the default 7B is `qwen2.5-7b-instruct-fast` (faster, slightly different answers, below the usual quality bar by product decision: [Supported models](models.md)).
@@ -46,10 +51,14 @@ ever seeing your prompts or the answers. This page is all you need to start.
 
 3. **Check the machine:** `pgw doctor` must report no `FAIL` and `pgw_fast, pgw_ntt, pgw_pks loaded`.
    After step 4, `pgw sdk doctor --online` checks your key and reaches our service.
-4. **Set your key** (paste it from the separate message; do not store it in files you share):
+4. **Create and set your key.** Open `<PROVIDER URL>/platform`, sign in with your access token, choose
+   **Create an API key** and copy the key (it is shown once). Then, on the CPU pod (do not store it in files you
+   share, and never put it in a URL):
 
    ```bash
    export PGW_API_KEY='<paste your key here>'
+   pgw sdk doctor --online   # the key is valid and our service answers, with the certificate the key pins
+   pgw sdk netcheck          # the line to our service: idle round trip well below 1 ms means the same data center
    ```
 
 5. **First answer.** Save this as `pgw_pilot.py` and run `python pgw_pilot.py`:
@@ -70,10 +79,11 @@ ever seeing your prompts or the answers. This page is all you need to start.
    print(f"\n[first token {first - t0:.2f} s, {n} tokens, {(n - 1) / (end - first):.1f} tokens/s]", file=sys.stderr)
    ```
 
-   The very first run prepares the model on this machine: for the 7B model a one-time download of about
-   11 GB (6.5 GB of it public int8 weights) and the one-time mask setup, about 10 CPU-minutes on a CPU with AMX
-   or AVX-512 VNNI (5 minutes on 4 cores; more on older CPUs; a minute or two for 0.5B), all cached. To do this
-   ahead of the first request, run `pgw sdk prepare --model qwen2.5-7b-instruct`. Later runs start in seconds. `pgw sdk status` shows the progress and, afterwards, the
+   The very first run prepares the model on this machine: for the default 7B a one-time download of about
+   13 GB (6.5 GB of it public int8 weights) and the one-time mask setup, about 20 to 30 minutes on 4 vCPUs (21
+   minutes measured; less with more cores, longer on CPUs without AMX or AVX-512 VNNI; a minute or two for 0.5B),
+   all cached. To do this ahead of the first request, run `pgw sdk prepare --model qwen2.5-7b-instruct-fast` (the
+   model you call). Later runs start in seconds. `pgw sdk status` shows the progress and, afterwards, the
    prepared models and the last integrity check.
 
 ## What to test

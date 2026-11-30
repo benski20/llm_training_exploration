@@ -52,8 +52,10 @@ the client picks the nearest GPU.
   `benchmarks/pacing_bench.py`: on a deep-buffer 20/100 Mbit line, pacing lowers the RTT that other traffic sees
   under the lane's load (p50 14.7 -> 10.6 ms) but makes our own trips ~10% slower. BBR got most of the RTT gain at
   no trip cost. Hence opt-in. Details are in research/plans/latency-peering-sites.md.
-* **Line check**: `pgw sdk netcheck --url <service>` measures idle and loaded RTT (bufferbloat grade), up/down
-  throughput (needs the provider's `/v1/netprobe`) and Wi-Fi vs wired, and gives advice with modelled tok/s. The
+* **Line check**: `pgw sdk netcheck` (the service named in `PGW_API_KEY`, over TLS pinned to the key's CA; or
+  `--url <service>`) measures idle and loaded RTT (bufferbloat grade), up/down
+  throughput (needs the provider's `/v1/netprobe`; a fast line that spends its per-address byte budget early ends
+  the test with the rate measured so far) and Wi-Fi vs wired, and gives advice with modelled tok/s. The
   chat app calls it through `POST /api/linecheck`. Results stay local; only probe traffic leaves.
 
 ## The harness

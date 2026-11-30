@@ -105,8 +105,10 @@ packs, PKI and keys across pods, use a network volume: `--network-volume pgw-pro
   head-fold lane entries and maskgen. Make the compact file once with
   `python -m pgw.modelpack.variant compact <variant dir> ~/pgw-variants/<name>.f16.safetensors`;
 * the developer console (`/platform`: keys, usage, the content-free request log) is off by default; turn it on with
-  `--service-env PGW_PLATFORM_ENABLED=1` and sign in with an organisation admin token
-  (`pgw service admin-token create --org ORG` on the pod).
+  `--service-env PGW_PLATFORM_ENABLED=1` and sign in with an organisation admin token. Onboarding a client is one
+  command on the pod, `pgw service admin-token create --name console --org ORG --create-org --org-name NAME --out
+  console.token` (organisation and token; send the token separately); the client signs in at
+  `https://<pod>/platform`, creates SDK keys and follows the quickstart there.
 
 ## Bootstrap trust
 

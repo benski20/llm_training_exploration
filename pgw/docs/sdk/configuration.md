@@ -330,6 +330,7 @@ pgw doctor --json          # the same as JSON, for support requests
 pgw sdk status             # enrolled keys, prepared models, mask stock, last integrity check (no network)
 pgw sdk doctor             # the key's format, the cache and state directories, the mask workers
 pgw sdk doctor --online    # also contact the service and check its certificate authority against the key
+pgw sdk netcheck           # line check to the service named in PGW_API_KEY (round-trip time, throughput, advice)
 ```
 
 None of them prints your key or your service token.
