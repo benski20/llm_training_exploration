@@ -1179,6 +1179,22 @@ def operator_tokens(orgs: list[str], data: Path, res: Path, py: str, boot: dict[
     print(f"platform: {out['platform_url']} (CA sha256 {str(out['ca_sha256'])[:16]}...)", flush=True)
 
 
+def signup_link(data: Path, py: str, boot: dict[str, Any]) -> str | None:
+    """``pgw service signup-link create`` as the service user: the one link an operator sends a new customer (never
+    printed; it reaches the client pod only through the pair-token peer channel)."""
+    uid = pod_boot.SERVICE_UID if os.geteuid() == 0 else None
+    r = subprocess.run([py, "-m", "pgw.cli", "service", "signup-link", "create", "--max-uses", "1",  # noqa: S603
+                        "--expires-in", "12h", "--service-url", boot["service_url"].rstrip("/"),
+                        "--accounts-db", str(data / "state" / "accounts.db")], preexec_fn=pod_boot._demote(uid),
+                       capture_output=True, text=True, timeout=120, cwd=PGW, check=False)
+    link = r.stdout.strip()
+    if r.returncode != 0 or "/signup#" not in link:
+        print(f"sign-up link: failed ({r.stderr[-200:]})", flush=True)
+        return None
+    print("sign-up link: created (sent to the client pod)", flush=True)
+    return link
+
+
 def gpu_sdk(step: dict[str, Any], res: Path, py: str) -> int:
     """The provider (pod_boot) serving one model; a test org + SDK key created here over loopback (attested, pinned);
     the client pod gets URL, CA fingerprint, key and pack fingerprint through the pair-token peer channel."""
@@ -1238,6 +1254,10 @@ def gpu_sdk(step: dict[str, Any], res: Path, py: str) -> int:
             p.chmod(0o600)
         if step.get("operator_orgs"):  # a live provider: each client org's sign-in token for /platform
             operator_tokens(step["operator_orgs"], data, res, py, boot)
+        if step.get("signup"):  # onboarding for real: the client signs up through a link and makes its own key
+            link = signup_link(data, py, boot)
+            if link:
+                peer_put_local(f"signup-{model}.json", json.dumps({"link": link}).encode())
         names = client_names()
         if step.get("local_client"):  # the client on this pod (no CPU pod): through the public address
             info = {"url": boot["service_url"], "ca_sha256": boot["ca_sha256"], "key": key, "fingerprint": fp}
@@ -1294,6 +1314,24 @@ def sdk_client_bench(step: dict[str, Any], res: Path, py: str, info: dict[str, A
     env = dict(os.environ, PGW_API_KEY=info["key"])
     for k in [k for k in env if k.startswith("PGW_JOB_")]:
         env.pop(k)
+    if step.get("signup") and not local:  # the customer's own key, made through the sign-up link in a browser
+        raw = peer_get(f"signup-{model}.json", timeout_s=300.0)
+        kf = Path("/workspace/pgw-client/signup.key")
+        if raw is not None:
+            lf = Path("/workspace/pgw-client/signup.link")  # a file, not argv: _run prints its commands
+            lf.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(lf, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w") as f:
+                f.write(json.loads(raw)["link"])
+            src = _run([py, "deploy/runpod/signup_check.py", "--link-file", str(lf), "--org-name", "Pilot Co",
+                        "--out", str(res / f"signup-{model}"), "--key-out", str(kf)],
+                       res / f"signup-{model}.log", env=env, timeout=1500)
+            print(f"signup check {model}: rc {src}", flush=True)
+        if kf.is_file():
+            env["PGW_API_KEY"] = kf.read_text().strip()
+            print(f"sdk {model}: using the key made through the sign-up link", flush=True)
+        else:
+            print(f"sdk {model}: WARNING no sign-up key; using the provider's test key", flush=True)
     _run([py, "deploy/runpod/rtt_probe.py", info["url"], "--ca-sha256", info["ca_sha256"], "-n", "200"],
          res / f"rtt-{model}.log", env=env, timeout=300)
     _run([py, "deploy/runpod/endpoint_probe.py", info["url"], "--ca-sha256", info["ca_sha256"],

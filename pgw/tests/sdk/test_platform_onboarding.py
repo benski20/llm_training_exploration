@@ -263,3 +263,26 @@ def test_client_onboards_through_the_platform(prov: Provider, sdk_pack_dir: Path
     assert not [u for u in urls if key in u or token in u]  # never in a URL
     log = prov.tail(1 << 30)
     assert key not in log and token not in log and "Onboarding-marker-91c2" not in log
+
+
+def test_live_signup_script_makes_a_key(prov: Provider, tmp_path_factory: pytest.TempPathFactory) -> None:
+    """``deploy/runpod/signup_check.py`` (the live run's onboarding step) against this provider: the link becomes an
+    SDK key in a 0600 file, every check passes, and no secret is written to its results."""
+    db = str(prov.root / "secrets" / "accounts.db")
+    r = _pgw("service", "signup-link", "create", "--service-url", prov.url, "--accounts-db", db)
+    assert r.returncode == 0, r.stderr[-2000:]
+    link = r.stdout.strip()
+    out = tmp_path_factory.mktemp("signup-live")
+    key_file = out / "key"
+    lf = out / "link"
+    lf.write_text(link)
+    p = subprocess.run([sys.executable, str(ROOT / "deploy" / "runpod" / "signup_check.py"), "--link-file", str(lf),  # noqa: S603
+                        "--org-name", "Live Co", "--out", str(out), "--key-out", str(key_file)],
+                       capture_output=True, text=True, timeout=600, check=False)
+    assert p.returncode == 0, (p.stdout + p.stderr)[-3000:]
+    key = key_file.read_text().strip()
+    assert re.fullmatch(r"pgw_\S+", key) and (key_file.stat().st_mode & 0o777) == 0o600
+    res = json.loads((out / "results.json").read_text())
+    assert res["ok"] and res["tls_warning_expected"] is True
+    text = (out / "results.json").read_text() + p.stdout + p.stderr
+    assert key not in text and link.split("#", 1)[1] not in text
