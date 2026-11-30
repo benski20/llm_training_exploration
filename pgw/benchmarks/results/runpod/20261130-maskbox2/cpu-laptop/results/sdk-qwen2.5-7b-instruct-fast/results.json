@@ -1,0 +1,52 @@
+{
+ "stages": {
+  "setup": {
+   "warmup_s": 462.5,
+   "first_answer_s": 1372.7,
+   "first_ttft_s": 897.82,
+   "cpu": {
+    "client_cpu_ms_per_token": 1267537.7,
+    "factory_cpu_ms_per_token": 0.0,
+    "box_cores_busy": 44.56,
+    "wall_s": 1374.56
+   },
+   "lane": "open",
+   "native": {
+    "trip_engine": false,
+    "trip_native": false,
+    "decode_native": false,
+    "prime_check": false
+   },
+   "masked_head": false,
+   "scheme": null
+  }
+ },
+ "errors": [],
+ "model": "qwen2.5-7b-instruct-fast",
+ "host_cpus": 192,
+ "args": {
+  "model": "qwen2.5-7b-instruct-fast",
+  "spec": "off,draft",
+  "spec_rows": 4,
+  "draft_head": null,
+  "tokens": 64,
+  "runs": 3,
+  "conc": "1",
+  "conc_tokens": 64,
+  "mask_store_gb": 5.0,
+  "max_fill_slots": 3000,
+  "fill_timeout": 1800.0,
+  "mask_workers": 0,
+  "admission": "entitled",
+  "mask_scheme": null,
+  "preview": false,
+  "prefix_turns": 4,
+  "prefix_tokens": 16,
+  "cache": "/workspace/pgw-client",
+  "out": "/workspace/job/results/sdk-qwen2.5-7b-instruct-fast",
+  "stages": "setup,spec,conc",
+  "smoke": false,
+  "pack": null
+ },
+ "started": 1796058531.1863167
+}

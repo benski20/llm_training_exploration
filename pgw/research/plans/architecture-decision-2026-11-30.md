@@ -144,3 +144,38 @@ Qwen2.5-7B-Instruct target, Qwen2.5-0.5B-Instruct draft, greedy, 20 GSM8K and 20
 
 - One run on an 8–16 vCPU client, with the two fixes, to measure decode.
 - Client mask-generation throughput is now the laptop bottleneck, ahead of round trips.
+
+## Live findings, mask box run 2 (2026-11-30, `benchmarks/results/runpod/20261130-maskbox2`)
+
+A40 provider (EU-SE-1), 4 vCPU / 8 GB laptop (EU-NL-1, RTT 26 ms), 16 vCPU CPU-only mask box (EU-RO-1).
+
+**Measured:**
+
+- Sign-up link to SDK key in a real browser: all checks pass. The box enrolled with the customer's key and paired
+  with the laptop (13 s).
+- The box lane was ready 472 s after start (run 1: about 22 min). It built the fused pks-v3 hint locally (176 s,
+  2.42 GB) instead of streaming the provider's H.
+- The laptop was not killed for memory (run 1: killed at 7.2 GB).
+- Laptop setup 462 s. First answer 1373 s, TTFT 898 s: the laptop waited for the box's first masks.
+- Decode, first answer only: 7 tokens in 12.4 s, about 1.8 s per token (0.56 tokens/s). This is one small
+  sample, not a decode benchmark.
+
+**Not measured:**
+
+- Speculation off vs draft, and the laptop alone on the standard model: the run reached its TTL first. PGW Chat
+  was not run either.
+- Cause, a bench bug: the spec stage waits for `min(1.2 x rows x (tokens + 300) x 2, max_fill_slots)` = 873
+  slots, more than the laptop's 5 GB store holds (about 453 fused slots). So it waited the full 1800 s fill
+  timeout.
+
+**Box throughput with one laptop:**
+
+- 16 workers were alive, but only 0-1 were busy: the box made 1024 slots in about 50 min.
+- Production was demand-capped by the one laptop: its stock was full (about 450-500 of 453) and the outbox at or
+  above its 128 cap.
+- So the box's capacity with 16 workers is still not measured live. It needs several laptops, or a larger laptop
+  stock.
+
+**Implication:** at 26 ms RTT, decode on the fast model is round-trip bound (about 1.8 s per token), not mask bound,
+once a stock exists. Speculation, which needs spec_rows masks per pass, is the lever for that. It is not yet
+measured live.

@@ -1,0 +1,34 @@
+line check to 194.68.245.52:22013 (unknown)
+  idle RTT      25.4 ms
+  loaded RTT    down 26.4 ms, up 26.2 ms  (bufferbloat grade A)
+  throughput    down 401.9 Mbit/s, up 190.8 Mbit/s
+  model         7B fused2: est. 0.5 tok/s (wan_model, no speculation)
+advice:
+  - idle RTT 25 ms is far for 57 trips per token: a GPU site in your metro would give est. +0.7 tok/s
+(nothing from this check is sent anywhere; only the probe traffic itself)
+{
+ "url": "https://194.68.245.52:22013",
+ "t": 1796058519.5187588,
+ "/healthz": {
+  "status": 200,
+  "bytes": 2,
+  "ms": 82.1,
+  "head": "ok"
+ },
+ "/readyz": {
+  "status": 200,
+  "bytes": 472,
+  "ms": 85.8,
+  "head": "{\"ready\":true,\"loaded\":true,\"draining\":false,\"models\":[{\"name\":\"qwen2.5-7b-instruct\",\"fp\":\"f7c6fb4f5f8f\",\"rings\":[\"K32A1"
+ },
+ "/pgw/v1/models": {
+  "status": 401,
+  "ms": 85.0
+ },
+ "/platform/": {
+  "status": 200,
+  "bytes": 2245,
+  "ms": 169.0,
+  "head": "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-sc"
+ }
+}

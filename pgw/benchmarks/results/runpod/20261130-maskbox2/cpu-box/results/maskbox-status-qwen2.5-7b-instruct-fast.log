@@ -1,0 +1,269 @@
+17:08:38 mask box badd95f660fe429a at 213.173.105.100:47176 (pin 3e77047b7c237991bc3ae78f0c303d4f), status 4s old; encrypted source, 0 slot(s) made
+  16 worker process(es) x 1 thread(s): 16 alive, 0 busy, 0 restart(s)
+
+17:09:49 mask box badd95f660fe429a at 213.173.105.100:47176 (pin 3e77047b7c237991bc3ae78f0c303d4f), status 4s old; encrypted source, 0 slot(s) made
+  16 worker process(es) x 1 thread(s): 16 alive, 0 busy, 0 restart(s)
+
+17:11:00 mask box badd95f660fe429a at 213.173.105.100:47176 (pin 3e77047b7c237991bc3ae78f0c303d4f), status 3s old; encrypted source, 0 slot(s) made
+  16 worker process(es) x 1 thread(s): 16 alive, 0 busy, 0 restart(s)
+
+17:12:12 mask box badd95f660fe429a at 213.173.105.100:47176 (pin 3e77047b7c237991bc3ae78f0c303d4f), status 2s old; encrypted source, 0 slot(s) made
+  16 worker process(es) x 1 thread(s): 16 alive, 0 busy, 0 restart(s)
+
+17:13:23 mask box badd95f660fe429a at 213.173.105.100:47176 (pin 3e77047b7c237991bc3ae78f0c303d4f), status 2s old; encrypted source, 0 slot(s) made
+  16 worker process(es) x 1 thread(s): 16 alive, 0 busy, 0 restart(s)
+  laptop 6d4fe4d85b984e9f cee15a611e4f: no lanes yet
+
+17:14:35 mask box badd95f660fe429a at 213.173.105.100:47176 (pin 3e77047b7c237991bc3ae78f0c303d4f), status 2s old; encrypted source, 0 slot(s) made
+  16 worker process(es) x 1 thread(s): 16 alive, 0 busy, 0 restart(s)
+  laptop 6d4fe4d85b984e9f cee15a611e4f: no lanes yet
+
+17:15:46 mask box badd95f660fe429a at 213.173.105.100:47176 (pin 3e77047b7c237991bc3ae78f0c303d4f), status 1s old; encrypted source, 0 slot(s) made
+  16 worker process(es) x 1 thread(s): 16 alive, 0 busy, 0 restart(s)
+  laptop 6d4fe4d85b984e9f cee15a611e4f: no lanes yet
+
+17:16:58 mask box badd95f660fe429a at 213.173.105.100:47176 (pin 3e77047b7c237991bc3ae78f0c303d4f), status 3s old; encrypted source, 0 slot(s) made
+  16 worker process(es) x 1 thread(s): 16 alive, 0 busy, 0 restart(s)
+  lane 659a34193c88b0c0 qwen2.5-7b-instruct-fast fused2 K56A12C53: building, 0 segment(s)
+  laptop 6d4fe4d85b984e9f cee15a611e4f: qwen2.5-7b-instruct-fast: outbox 0/512, laptop stock 0/453, made 0
+
+17:18:09 mask box badd95f660fe429a at 213.173.105.100:47176 (pin 3e77047b7c237991bc3ae78f0c303d4f), status 3s old; encrypted source, 0 slot(s) made
+  16 worker process(es) x 1 thread(s): 16 alive, 0 busy, 0 restart(s)
+  lane 659a34193c88b0c0 qwen2.5-7b-instruct-fast fused2 K56A12C53: building, 0 segment(s)
+  laptop 6d4fe4d85b984e9f cee15a611e4f: qwen2.5-7b-instruct-fast: outbox 0/512, laptop stock 0/453, made 0
+
+17:19:20 mask box badd95f660fe429a at 213.173.105.100:47176 (pin 3e77047b7c237991bc3ae78f0c303d4f), status 5s old; encrypted source, 0 slot(s) made
+  16 worker process(es) x 1 thread(s): 16 alive, 0 busy, 0 restart(s)
+  lane 659a34193c88b0c0 qwen2.5-7b-instruct-fast fused2 K56A12C53: building, 0 segment(s)
+  laptop 6d4fe4d85b984e9f cee15a611e4f: qwen2.5-7b-instruct-fast: outbox 0/512, laptop stock 0/453, made 0
+
+17:20:32 mask box badd95f660fe429a at 213.173.105.100:47176 (pin 3e77047b7c237991bc3ae78f0c303d4f), status 1s old; encrypted source, 0 slot(s) made
+  16 worker process(es) x 1 thread(s): 16 alive, 0 busy, 0 restart(s)
+  lane 659a34193c88b0c0 qwen2.5-7b-instruct-fast fused2 K56A12C53: building, 0 segment(s)
+  laptop 6d4fe4d85b984e9f cee15a611e4f: qwen2.5-7b-instruct-fast: outbox 0/512, laptop stock 0/453, made 0
+
+17:21:44 mask box badd95f660fe429a at 213.173.105.100:47176 (pin 3e77047b7c237991bc3ae78f0c303d4f), status 5s old; encrypted source, 0 slot(s) made
+  16 worker process(es) x 1 thread(s): 16 alive, 0 busy, 0 restart(s)
+  lane 659a34193c88b0c0 qwen2.5-7b-instruct-fast fused2 K56A12C53: building, 0 segment(s)
+  laptop 6d4fe4d85b984e9f cee15a611e4f: qwen2.5-7b-instruct-fast: outbox 0/512, laptop stock 0/453, made 0
+
+17:22:55 mask box badd95f660fe429a at 213.173.105.100:47176 (pin 3e77047b7c237991bc3ae78f0c303d4f), status 4s old; encrypted source, 0 slot(s) made
+  16 worker process(es) x 1 thread(s): 16 alive, 0 busy, 0 restart(s)
+  lane 659a34193c88b0c0 qwen2.5-7b-instruct-fast fused2 K56A12C53: building, 0 segment(s)
+  laptop 6d4fe4d85b984e9f cee15a611e4f: qwen2.5-7b-instruct-fast: outbox 0/512, laptop stock 0/453, made 0
+
+17:24:07 mask box badd95f660fe429a at 213.173.105.100:47176 (pin 3e77047b7c237991bc3ae78f0c303d4f), status 5s old; encrypted source, 0 slot(s) made
+  16 worker process(es) x 1 thread(s): 16 alive, 0 busy, 0 restart(s)
+  lane 659a34193c88b0c0 qwen2.5-7b-instruct-fast fused2 K56A12C53: building, 0 segment(s)
+  laptop 6d4fe4d85b984e9f cee15a611e4f: qwen2.5-7b-instruct-fast: outbox 0/512, laptop stock 0/453, made 0
+
+17:25:18 mask box badd95f660fe429a at 213.173.105.100:47176 (pin 3e77047b7c237991bc3ae78f0c303d4f), status 4s old; encrypted source, 0 slot(s) made
+  16 worker process(es) x 1 thread(s): 16 alive, 5 busy, 0 restart(s)
+  lane 659a34193c88b0c0 qwen2.5-7b-instruct-fast fused2 K56A12C53: ready, 0.0 slots/s, 0 segment(s)
+  laptop 6d4fe4d85b984e9f cee15a611e4f: qwen2.5-7b-instruct-fast: outbox 0/512, laptop stock 0/453, made 0
+
+17:26:33 mask box badd95f660fe429a at 213.173.105.100:47176 (pin 3e77047b7c237991bc3ae78f0c303d4f), status 2s old; encrypted source, 0 slot(s) made
+  16 worker process(es) x 1 thread(s): 16 alive, 5 busy, 0 restart(s)
+  lane 659a34193c88b0c0 qwen2.5-7b-instruct-fast fused2 K56A12C53: ready, 0.0 slots/s, 0 segment(s)
+  laptop 6d4fe4d85b984e9f cee15a611e4f: qwen2.5-7b-instruct-fast: outbox 0/512, laptop stock 0/453, made 0
+
+17:27:46 mask box badd95f660fe429a at 213.173.105.100:47176 (pin 3e77047b7c237991bc3ae78f0c303d4f), status 4s old; encrypted source, 0 slot(s) made
+  16 worker process(es) x 1 thread(s): 16 alive, 5 busy, 0 restart(s)
+  lane 659a34193c88b0c0 qwen2.5-7b-instruct-fast fused2 K56A12C53: ready, 0.0 slots/s, 0 segment(s)
+  laptop 6d4fe4d85b984e9f cee15a611e4f: qwen2.5-7b-instruct-fast: outbox 0/512, laptop stock 0/453, made 0
+
+17:28:58 mask box badd95f660fe429a at 213.173.105.100:47176 (pin 3e77047b7c237991bc3ae78f0c303d4f), status 1s old; encrypted source, 128 slot(s) made at 0.5 slots/s while busy
+  16 worker process(es) x 1 thread(s): 16 alive, 3 busy, 0 restart(s)
+  lane 659a34193c88b0c0 qwen2.5-7b-instruct-fast fused2 K56A12C53: ready, 0.5 slots/s, 2 segment(s)
+  laptop 6d4fe4d85b984e9f cee15a611e4f: qwen2.5-7b-instruct-fast: outbox 128/512, laptop stock 0/453, made 128
+
+17:30:09 mask box badd95f660fe429a at 213.173.105.100:47176 (pin 3e77047b7c237991bc3ae78f0c303d4f), status 4s old; encrypted source, 512 slot(s) made at 1.6 slots/s while busy
+  16 worker process(es) x 1 thread(s): 16 alive, 1 busy, 0 restart(s)
+  lane 659a34193c88b0c0 qwen2.5-7b-instruct-fast fused2 K56A12C53: ready, 1.6 slots/s, 5 segment(s)
+  laptop 6d4fe4d85b984e9f cee15a611e4f: qwen2.5-7b-instruct-fast: outbox 448/512, laptop stock 64/453, made 512
+
+17:31:21 mask box badd95f660fe429a at 213.173.105.100:47176 (pin 3e77047b7c237991bc3ae78f0c303d4f), status 5s old; encrypted source, 512 slot(s) made at 1.3 slots/s while busy
+  16 worker process(es) x 1 thread(s): 16 alive, 2 busy, 0 restart(s)
+  lane 659a34193c88b0c0 qwen2.5-7b-instruct-fast fused2 K56A12C53: ready, 1.3 slots/s, 5 segment(s)
+  laptop 6d4fe4d85b984e9f cee15a611e4f: qwen2.5-7b-instruct-fast: outbox 320/512, laptop stock 64/453, made 512
+
+17:32:32 mask box badd95f660fe429a at 213.173.105.100:47176 (pin 3e77047b7c237991bc3ae78f0c303d4f), status 3s old; encrypted source, 640 slot(s) made at 1.4 slots/s while busy
+  16 worker process(es) x 1 thread(s): 16 alive, 1 busy, 0 restart(s)
+  lane 659a34193c88b0c0 qwen2.5-7b-instruct-fast fused2 K56A12C53: ready, 1.4 slots/s, 6 segment(s)
+  laptop 6d4fe4d85b984e9f cee15a611e4f: qwen2.5-7b-instruct-fast: outbox 448/512, laptop stock 64/453, made 640
+
+17:33:44 mask box badd95f660fe429a at 213.173.105.100:47176 (pin 3e77047b7c237991bc3ae78f0c303d4f), status 3s old; encrypted source, 768 slot(s) made at 1.5 slots/s while busy
+  16 worker process(es) x 1 thread(s): 16 alive, 0 busy, 0 restart(s)
+  lane 659a34193c88b0c0 qwen2.5-7b-instruct-fast fused2 K56A12C53: ready, 1.5 slots/s, 7 segment(s)
+  laptop 6d4fe4d85b984e9f cee15a611e4f: qwen2.5-7b-instruct-fast: outbox 576/128, laptop stock 120/453, made 768
+
+17:34:55 mask box badd95f660fe429a at 213.173.105.100:47176 (pin 3e77047b7c237991bc3ae78f0c303d4f), status 3s old; encrypted source, 768 slot(s) made at 1.5 slots/s while busy
+  16 worker process(es) x 1 thread(s): 16 alive, 0 busy, 0 restart(s)
+  lane 659a34193c88b0c0 qwen2.5-7b-instruct-fast fused2 K56A12C53: ready, 1.5 slots/s, 7 segment(s)
+  laptop 6d4fe4d85b984e9f cee15a611e4f: qwen2.5-7b-instruct-fast: outbox 576/128, laptop stock 120/453, made 768
+
+17:36:06 mask box badd95f660fe429a at 213.173.105.100:47176 (pin 3e77047b7c237991bc3ae78f0c303d4f), status 2s old; encrypted source, 768 slot(s) made at 1.5 slots/s while busy
+  16 worker process(es) x 1 thread(s): 16 alive, 0 busy, 0 restart(s)
+  lane 659a34193c88b0c0 qwen2.5-7b-instruct-fast fused2 K56A12C53: ready, 1.5 slots/s, 7 segment(s)
+  laptop 6d4fe4d85b984e9f cee15a611e4f: qwen2.5-7b-instruct-fast: outbox 576/128, laptop stock 120/453, made 768
+
+17:37:17 mask box badd95f660fe429a at 213.173.105.100:47176 (pin 3e77047b7c237991bc3ae78f0c303d4f), status 1s old; encrypted source, 768 slot(s) made at 1.5 slots/s while busy
+  16 worker process(es) x 1 thread(s): 16 alive, 0 busy, 0 restart(s)
+  lane 659a34193c88b0c0 qwen2.5-7b-instruct-fast fused2 K56A12C53: ready, 1.5 slots/s, 7 segment(s)
+  laptop 6d4fe4d85b984e9f cee15a611e4f: qwen2.5-7b-instruct-fast: outbox 448/128, laptop stock 120/453, made 768
+
+17:38:29 mask box badd95f660fe429a at 213.173.105.100:47176 (pin 3e77047b7c237991bc3ae78f0c303d4f), status 1s old; encrypted source, 768 slot(s) made at 1.5 slots/s while busy
+  16 worker process(es) x 1 thread(s): 16 alive, 0 busy, 0 restart(s)
+  lane 659a34193c88b0c0 qwen2.5-7b-instruct-fast fused2 K56A12C53: ready, 1.5 slots/s, 7 segment(s)
+  laptop 6d4fe4d85b984e9f cee15a611e4f: qwen2.5-7b-instruct-fast: outbox 448/128, laptop stock 120/453, made 768
+
+17:39:40 mask box badd95f660fe429a at 213.173.105.100:47176 (pin 3e77047b7c237991bc3ae78f0c303d4f), status 1s old; encrypted source, 768 slot(s) made at 1.5 slots/s while busy
+  16 worker process(es) x 1 thread(s): 16 alive, 0 busy, 0 restart(s)
+  lane 659a34193c88b0c0 qwen2.5-7b-instruct-fast fused2 K56A12C53: ready, 1.5 slots/s, 7 segment(s)
+  laptop 6d4fe4d85b984e9f cee15a611e4f: qwen2.5-7b-instruct-fast: outbox 192/128, laptop stock 504/453, made 768
+
+17:40:51 mask box badd95f660fe429a at 213.173.105.100:47176 (pin 3e77047b7c237991bc3ae78f0c303d4f), status 3s old; encrypted source, 768 slot(s) made at 1.5 slots/s while busy
+  16 worker process(es) x 1 thread(s): 16 alive, 0 busy, 0 restart(s)
+  lane 659a34193c88b0c0 qwen2.5-7b-instruct-fast fused2 K56A12C53: ready, 1.5 slots/s, 7 segment(s)
+  laptop 6d4fe4d85b984e9f cee15a611e4f: qwen2.5-7b-instruct-fast: outbox 192/128, laptop stock 504/453, made 768
+
+17:42:03 mask box badd95f660fe429a at 213.173.105.100:47176 (pin 3e77047b7c237991bc3ae78f0c303d4f), status 1s old; encrypted source, 768 slot(s) made at 1.5 slots/s while busy
+  16 worker process(es) x 1 thread(s): 16 alive, 0 busy, 0 restart(s)
+  lane 659a34193c88b0c0 qwen2.5-7b-instruct-fast fused2 K56A12C53: ready, 1.5 slots/s, 7 segment(s)
+  laptop 6d4fe4d85b984e9f cee15a611e4f: qwen2.5-7b-instruct-fast: outbox 192/128, laptop stock 504/453, made 768
+
+17:43:14 mask box badd95f660fe429a at 213.173.105.100:47176 (pin 3e77047b7c237991bc3ae78f0c303d4f), status 4s old; encrypted source, 768 slot(s) made at 1.5 slots/s while busy
+  16 worker process(es) x 1 thread(s): 16 alive, 0 busy, 0 restart(s)
+  lane 659a34193c88b0c0 qwen2.5-7b-instruct-fast fused2 K56A12C53: ready, 1.5 slots/s, 7 segment(s)
+  laptop 6d4fe4d85b984e9f cee15a611e4f: qwen2.5-7b-instruct-fast: outbox 192/128, laptop stock 504/453, made 768
+
+17:44:26 mask box badd95f660fe429a at 213.173.105.100:47176 (pin 3e77047b7c237991bc3ae78f0c303d4f), status 4s old; encrypted source, 768 slot(s) made at 1.5 slots/s while busy
+  16 worker process(es) x 1 thread(s): 16 alive, 0 busy, 0 restart(s)
+  lane 659a34193c88b0c0 qwen2.5-7b-instruct-fast fused2 K56A12C53: ready, 1.5 slots/s, 7 segment(s)
+  laptop 6d4fe4d85b984e9f cee15a611e4f: qwen2.5-7b-instruct-fast: outbox 192/128, laptop stock 504/453, made 768
+
+17:45:37 mask box badd95f660fe429a at 213.173.105.100:47176 (pin 3e77047b7c237991bc3ae78f0c303d4f), status 3s old; encrypted source, 768 slot(s) made at 1.5 slots/s while busy
+  16 worker process(es) x 1 thread(s): 16 alive, 0 busy, 0 restart(s)
+  lane 659a34193c88b0c0 qwen2.5-7b-instruct-fast fused2 K56A12C53: ready, 1.5 slots/s, 7 segment(s)
+  laptop 6d4fe4d85b984e9f cee15a611e4f: qwen2.5-7b-instruct-fast: outbox 192/128, laptop stock 504/453, made 768
+
+17:46:48 mask box badd95f660fe429a at 213.173.105.100:47176 (pin 3e77047b7c237991bc3ae78f0c303d4f), status 4s old; encrypted source, 768 slot(s) made at 1.5 slots/s while busy
+  16 worker process(es) x 1 thread(s): 16 alive, 0 busy, 0 restart(s)
+  lane 659a34193c88b0c0 qwen2.5-7b-instruct-fast fused2 K56A12C53: ready, 1.5 slots/s, 7 segment(s)
+  laptop 6d4fe4d85b984e9f cee15a611e4f: qwen2.5-7b-instruct-fast: outbox 192/128, laptop stock 504/453, made 768
+
+17:48:00 mask box badd95f660fe429a at 213.173.105.100:47176 (pin 3e77047b7c237991bc3ae78f0c303d4f), status 4s old; encrypted source, 768 slot(s) made at 1.5 slots/s while busy
+  16 worker process(es) x 1 thread(s): 16 alive, 0 busy, 0 restart(s)
+  lane 659a34193c88b0c0 qwen2.5-7b-instruct-fast fused2 K56A12C53: ready, 1.5 slots/s, 7 segment(s)
+  laptop 6d4fe4d85b984e9f cee15a611e4f: qwen2.5-7b-instruct-fast: outbox 192/128, laptop stock 504/453, made 768
+
+17:49:11 mask box badd95f660fe429a at 213.173.105.100:47176 (pin 3e77047b7c237991bc3ae78f0c303d4f), status 3s old; encrypted source, 768 slot(s) made at 1.5 slots/s while busy
+  16 worker process(es) x 1 thread(s): 16 alive, 0 busy, 0 restart(s)
+  lane 659a34193c88b0c0 qwen2.5-7b-instruct-fast fused2 K56A12C53: ready, 1.5 slots/s, 7 segment(s)
+  laptop 6d4fe4d85b984e9f cee15a611e4f: qwen2.5-7b-instruct-fast: outbox 192/128, laptop stock 504/453, made 768
+
+17:50:22 mask box badd95f660fe429a at 213.173.105.100:47176 (pin 3e77047b7c237991bc3ae78f0c303d4f), status 1s old; encrypted source, 768 slot(s) made at 1.5 slots/s while busy
+  16 worker process(es) x 1 thread(s): 16 alive, 0 busy, 0 restart(s)
+  lane 659a34193c88b0c0 qwen2.5-7b-instruct-fast fused2 K56A12C53: ready, 1.5 slots/s, 7 segment(s)
+  laptop 6d4fe4d85b984e9f cee15a611e4f: qwen2.5-7b-instruct-fast: outbox 192/128, laptop stock 504/453, made 768
+
+17:51:33 mask box badd95f660fe429a at 213.173.105.100:47176 (pin 3e77047b7c237991bc3ae78f0c303d4f), status 1s old; encrypted source, 768 slot(s) made at 1.5 slots/s while busy
+  16 worker process(es) x 1 thread(s): 16 alive, 0 busy, 0 restart(s)
+  lane 659a34193c88b0c0 qwen2.5-7b-instruct-fast fused2 K56A12C53: ready, 1.5 slots/s, 7 segment(s)
+  laptop 6d4fe4d85b984e9f cee15a611e4f: qwen2.5-7b-instruct-fast: outbox 192/128, laptop stock 504/453, made 768
+
+17:52:45 mask box badd95f660fe429a at 213.173.105.100:47176 (pin 3e77047b7c237991bc3ae78f0c303d4f), status 0s old; encrypted source, 768 slot(s) made at 1.5 slots/s while busy
+  16 worker process(es) x 1 thread(s): 16 alive, 0 busy, 0 restart(s)
+  lane 659a34193c88b0c0 qwen2.5-7b-instruct-fast fused2 K56A12C53: ready, 1.5 slots/s, 7 segment(s)
+  laptop 6d4fe4d85b984e9f cee15a611e4f: qwen2.5-7b-instruct-fast: outbox 192/128, laptop stock 504/453, made 768
+
+17:53:56 mask box badd95f660fe429a at 213.173.105.100:47176 (pin 3e77047b7c237991bc3ae78f0c303d4f), status 4s old; encrypted source, 768 slot(s) made at 1.5 slots/s while busy
+  16 worker process(es) x 1 thread(s): 16 alive, 0 busy, 0 restart(s)
+  lane 659a34193c88b0c0 qwen2.5-7b-instruct-fast fused2 K56A12C53: ready, 1.5 slots/s, 7 segment(s)
+  laptop 6d4fe4d85b984e9f cee15a611e4f: qwen2.5-7b-instruct-fast: outbox 192/128, laptop stock 504/453, made 768
+
+17:55:08 mask box badd95f660fe429a at 213.173.105.100:47176 (pin 3e77047b7c237991bc3ae78f0c303d4f), status 1s old; encrypted source, 768 slot(s) made at 1.5 slots/s while busy
+  16 worker process(es) x 1 thread(s): 16 alive, 0 busy, 0 restart(s)
+  lane 659a34193c88b0c0 qwen2.5-7b-instruct-fast fused2 K56A12C53: ready, 1.5 slots/s, 7 segment(s)
+  laptop 6d4fe4d85b984e9f cee15a611e4f: qwen2.5-7b-instruct-fast: outbox 192/128, laptop stock 504/453, made 768
+
+17:56:19 mask box badd95f660fe429a at 213.173.105.100:47176 (pin 3e77047b7c237991bc3ae78f0c303d4f), status 5s old; encrypted source, 768 slot(s) made at 1.5 slots/s while busy
+  16 worker process(es) x 1 thread(s): 16 alive, 0 busy, 0 restart(s)
+  lane 659a34193c88b0c0 qwen2.5-7b-instruct-fast fused2 K56A12C53: ready, 1.5 slots/s, 7 segment(s)
+  laptop 6d4fe4d85b984e9f cee15a611e4f: qwen2.5-7b-instruct-fast: outbox 192/128, laptop stock 504/453, made 768
+
+17:57:30 mask box badd95f660fe429a at 213.173.105.100:47176 (pin 3e77047b7c237991bc3ae78f0c303d4f), status 4s old; encrypted source, 768 slot(s) made at 1.5 slots/s while busy
+  16 worker process(es) x 1 thread(s): 16 alive, 0 busy, 0 restart(s)
+  lane 659a34193c88b0c0 qwen2.5-7b-instruct-fast fused2 K56A12C53: ready, 1.5 slots/s, 7 segment(s)
+  laptop 6d4fe4d85b984e9f cee15a611e4f: qwen2.5-7b-instruct-fast: outbox 192/128, laptop stock 504/453, made 768
+
+17:58:42 mask box badd95f660fe429a at 213.173.105.100:47176 (pin 3e77047b7c237991bc3ae78f0c303d4f), status 5s old; encrypted source, 768 slot(s) made at 1.5 slots/s while busy
+  16 worker process(es) x 1 thread(s): 16 alive, 0 busy, 0 restart(s)
+  lane 659a34193c88b0c0 qwen2.5-7b-instruct-fast fused2 K56A12C53: ready, 1.5 slots/s, 7 segment(s)
+  laptop 6d4fe4d85b984e9f cee15a611e4f: qwen2.5-7b-instruct-fast: outbox 192/128, laptop stock 504/453, made 768
+
+17:59:53 mask box badd95f660fe429a at 213.173.105.100:47176 (pin 3e77047b7c237991bc3ae78f0c303d4f), status 3s old; encrypted source, 768 slot(s) made at 1.5 slots/s while busy
+  16 worker process(es) x 1 thread(s): 16 alive, 0 busy, 0 restart(s)
+  lane 659a34193c88b0c0 qwen2.5-7b-instruct-fast fused2 K56A12C53: ready, 1.5 slots/s, 7 segment(s)
+  laptop 6d4fe4d85b984e9f cee15a611e4f: qwen2.5-7b-instruct-fast: outbox 192/128, laptop stock 504/453, made 768
+
+18:01:05 mask box badd95f660fe429a at 213.173.105.100:47176 (pin 3e77047b7c237991bc3ae78f0c303d4f), status 1s old; encrypted source, 768 slot(s) made at 1.5 slots/s while busy
+  16 worker process(es) x 1 thread(s): 16 alive, 0 busy, 0 restart(s)
+  lane 659a34193c88b0c0 qwen2.5-7b-instruct-fast fused2 K56A12C53: ready, 1.5 slots/s, 7 segment(s)
+  laptop 6d4fe4d85b984e9f cee15a611e4f: qwen2.5-7b-instruct-fast: outbox 192/128, laptop stock 504/453, made 768
+
+18:02:16 mask box badd95f660fe429a at 213.173.105.100:47176 (pin 3e77047b7c237991bc3ae78f0c303d4f), status 5s old; encrypted source, 768 slot(s) made at 1.5 slots/s while busy
+  16 worker process(es) x 1 thread(s): 16 alive, 0 busy, 0 restart(s)
+  lane 659a34193c88b0c0 qwen2.5-7b-instruct-fast fused2 K56A12C53: ready, 1.5 slots/s, 7 segment(s)
+  laptop 6d4fe4d85b984e9f cee15a611e4f: qwen2.5-7b-instruct-fast: outbox 192/128, laptop stock 504/453, made 768
+
+18:03:28 mask box badd95f660fe429a at 213.173.105.100:47176 (pin 3e77047b7c237991bc3ae78f0c303d4f), status 3s old; encrypted source, 768 slot(s) made at 1.5 slots/s while busy
+  16 worker process(es) x 1 thread(s): 16 alive, 0 busy, 0 restart(s)
+  lane 659a34193c88b0c0 qwen2.5-7b-instruct-fast fused2 K56A12C53: ready, 1.5 slots/s, 7 segment(s)
+  laptop 6d4fe4d85b984e9f cee15a611e4f: qwen2.5-7b-instruct-fast: outbox 192/128, laptop stock 408/453, made 768
+
+18:04:39 mask box badd95f660fe429a at 213.173.105.100:47176 (pin 3e77047b7c237991bc3ae78f0c303d4f), status 1s old; encrypted source, 768 slot(s) made at 1.5 slots/s while busy
+  16 worker process(es) x 1 thread(s): 16 alive, 1 busy, 0 restart(s)
+  lane 659a34193c88b0c0 qwen2.5-7b-instruct-fast fused2 K56A12C53: ready, 1.5 slots/s, 7 segment(s)
+  laptop 6d4fe4d85b984e9f cee15a611e4f: qwen2.5-7b-instruct-fast: outbox 64/128, laptop stock 472/453, made 768
+
+18:05:50 mask box badd95f660fe429a at 213.173.105.100:47176 (pin 3e77047b7c237991bc3ae78f0c303d4f), status 1s old; encrypted source, 768 slot(s) made at 1.3 slots/s while busy
+  16 worker process(es) x 1 thread(s): 16 alive, 1 busy, 0 restart(s)
+  lane 659a34193c88b0c0 qwen2.5-7b-instruct-fast fused2 K56A12C53: ready, 1.3 slots/s, 7 segment(s)
+  laptop 6d4fe4d85b984e9f cee15a611e4f: qwen2.5-7b-instruct-fast: outbox 64/128, laptop stock 448/453, made 768
+
+18:07:02 mask box badd95f660fe429a at 213.173.105.100:47176 (pin 3e77047b7c237991bc3ae78f0c303d4f), status 2s old; encrypted source, 896 slot(s) made at 1.4 slots/s while busy
+  16 worker process(es) x 1 thread(s): 16 alive, 0 busy, 0 restart(s)
+  lane 659a34193c88b0c0 qwen2.5-7b-instruct-fast fused2 K56A12C53: ready, 1.4 slots/s, 8 segment(s)
+  laptop 6d4fe4d85b984e9f cee15a611e4f: qwen2.5-7b-instruct-fast: outbox 192/128, laptop stock 440/453, made 896
+
+18:08:14 mask box badd95f660fe429a at 213.173.105.100:47176 (pin 3e77047b7c237991bc3ae78f0c303d4f), status 6s old; encrypted source, 896 slot(s) made at 1.3 slots/s while busy
+  16 worker process(es) x 1 thread(s): 16 alive, 1 busy, 0 restart(s)
+  lane 659a34193c88b0c0 qwen2.5-7b-instruct-fast fused2 K56A12C53: ready, 1.3 slots/s, 8 segment(s)
+  laptop 6d4fe4d85b984e9f cee15a611e4f: qwen2.5-7b-instruct-fast: outbox 64/128, laptop stock 504/453, made 896
+
+18:09:25 mask box badd95f660fe429a at 213.173.105.100:47176 (pin 3e77047b7c237991bc3ae78f0c303d4f), status 3s old; encrypted source, 896 slot(s) made at 1.2 slots/s while busy
+  16 worker process(es) x 1 thread(s): 16 alive, 1 busy, 0 restart(s)
+  lane 659a34193c88b0c0 qwen2.5-7b-instruct-fast fused2 K56A12C53: ready, 1.2 slots/s, 8 segment(s)
+  laptop 6d4fe4d85b984e9f cee15a611e4f: qwen2.5-7b-instruct-fast: outbox 64/128, laptop stock 488/453, made 896
+
+18:10:37 mask box badd95f660fe429a at 213.173.105.100:47176 (pin 3e77047b7c237991bc3ae78f0c303d4f), status 0s old; encrypted source, 1024 slot(s) made at 1.3 slots/s while busy
+  16 worker process(es) x 1 thread(s): 16 alive, 0 busy, 0 restart(s)
+  lane 659a34193c88b0c0 qwen2.5-7b-instruct-fast fused2 K56A12C53: ready, 1.3 slots/s, 9 segment(s)
+  laptop 6d4fe4d85b984e9f cee15a611e4f: qwen2.5-7b-instruct-fast: outbox 192/128, laptop stock 464/453, made 1024
+
+18:11:48 mask box badd95f660fe429a at 213.173.105.100:47176 (pin 3e77047b7c237991bc3ae78f0c303d4f), status 3s old; encrypted source, 1024 slot(s) made at 1.3 slots/s while busy
+  16 worker process(es) x 1 thread(s): 16 alive, 0 busy, 0 restart(s)
+  lane 659a34193c88b0c0 qwen2.5-7b-instruct-fast fused2 K56A12C53: ready, 1.3 slots/s, 9 segment(s)
+  laptop 6d4fe4d85b984e9f cee15a611e4f: qwen2.5-7b-instruct-fast: outbox 192/128, laptop stock 408/453, made 1024
+
+18:12:59 mask box badd95f660fe429a at 213.173.105.100:47176 (pin 3e77047b7c237991bc3ae78f0c303d4f), status 7s old; encrypted source, 1024 slot(s) made at 1.3 slots/s while busy
+  16 worker process(es) x 1 thread(s): 16 alive, 1 busy, 0 restart(s)
+  lane 659a34193c88b0c0 qwen2.5-7b-instruct-fast fused2 K56A12C53: ready, 1.3 slots/s, 9 segment(s)
+  laptop 6d4fe4d85b984e9f cee15a611e4f: qwen2.5-7b-instruct-fast: outbox 64/128, laptop stock 512/453, made 1024
+
+18:14:11 mask box badd95f660fe429a at 213.173.105.100:47176 (pin 3e77047b7c237991bc3ae78f0c303d4f), status 4s old; encrypted source, 1024 slot(s) made at 1.2 slots/s while busy
+  16 worker process(es) x 1 thread(s): 16 alive, 1 busy, 0 restart(s)
+  lane 659a34193c88b0c0 qwen2.5-7b-instruct-fast fused2 K56A12C53: ready, 1.2 slots/s, 9 segment(s)
+  laptop 6d4fe4d85b984e9f cee15a611e4f: qwen2.5-7b-instruct-fast: outbox 64/128, laptop stock 488/453, made 1024
+
