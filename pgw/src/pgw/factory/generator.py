@@ -384,7 +384,7 @@ class MaskGenerator:
         pack: Open :class:`pgw.modelpack.ModelPack` (``components=("linears",)`` suffices).
         ring: Ring parameters (or preset name).
         device: Torch device for GEMMs (``"auto"`` picks CUDA when available).
-        backend: ``auto``, ``cuda_int8``, ``cpu_int8``, ``cpu_f64`` or ``cpu_f32``.
+        backend: ``auto``, ``cuda_int8``, ``cpu_int8``, ``cpu_native``, ``cpu_f64`` or ``cpu_f32``.
         streamer: Optional :class:`WeightStreamer`; by default all weights stay resident when they
             fit within ``memory_fraction`` of the device, else they are streamed.
         throttle: Optional :class:`Throttle` (rate limit / duty cycle / stop).
@@ -472,7 +472,7 @@ class MaskGenerator:
             self.ring.check_in_features(s.in_features)
         self.fingerprint: str = pack.fingerprint
         self.device = resolve_device(device)
-        self.backend = resolve_backend(self.device, backend)
+        self.backend = resolve_backend(self.device, backend, self.ring.k)
         #: Weight-free factory (``factory_weights = "stream"``, opt-in): a :class:`pgw.factory.checkstock.CheckStock`
         #: holding pre-drawn segment seeds with their ``uW`` and private self-check sets; ``W8`` is never read here.
         #: ``weights="stream"`` (or a ``check_source``) makes the generator weight-free: it refuses to make a segment

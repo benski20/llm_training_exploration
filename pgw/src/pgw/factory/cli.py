@@ -29,6 +29,8 @@ from pgw.factory.governor import FactoryStopped, Throttle
 
 __all__ = ["factory_group", "main"]
 
+#: ``--backend`` choices (``pgw.factory.kernels.FACTORY_BACKENDS``; not imported here: it pulls in torch).
+_BACKENDS = ["auto", "cuda_int8", "cpu_int8", "cpu_native", "cpu_f64", "cpu_f32"]
 F = TypeVar("F", bound=Callable[..., Any])
 
 
@@ -100,7 +102,7 @@ def factory_group() -> None:
 _common = [
     click.option("--ring", "rings", multiple=True, help="Ring preset(s), e.g. K32A12C27 (repeatable)"),
     click.option("--device", default=None, help="auto | cpu | cuda | cuda:N"),
-    click.option("--backend", type=click.Choice(["auto", "cuda_int8", "cpu_int8", "cpu_f64", "cpu_f32"]), default=None),
+    click.option("--backend", type=click.Choice(_BACKENDS), default=None),
     click.option("--chunk-slots", type=int, default=None, help="Rows per GEMM batch / encrypted chunk"),
     click.option("--checks", type=int, default=None, help="Freivalds vectors per linear"),
     click.option("--store", "store_root", type=click.Path(path_type=Path), default=None, help="Mask store root"),
@@ -540,7 +542,7 @@ def _print_status(report: dict[str, Any]) -> None:
 @click.option("--pack", "pack_path", type=click.Path(path_type=Path), default=None, help="Benchmark a real pack")
 @click.option("--ring", default="K32A12C27", show_default=True)
 @click.option("--device", default="auto", show_default=True)
-@click.option("--backend", type=click.Choice(["auto", "cuda_int8", "cpu_int8", "cpu_f64", "cpu_f32"]), default="auto")
+@click.option("--backend", type=click.Choice(_BACKENDS), default="auto")
 @click.option("--slots", type=int, default=256, show_default=True, help="Slots to time")
 @click.option("--chunk-slots", type=int, default=256, show_default=True)
 @click.option("--checks", type=int, default=2, show_default=True)

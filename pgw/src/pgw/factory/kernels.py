@@ -15,6 +15,16 @@ The factory computes ``W8 r mod 2^K`` for huge numbers of mask rows ``r``, so it
     some int8 CPU kernels saturate intermediate int16 sums on older ISAs, the backend is only
     selected after an exactness probe with adversarial (extreme-value) inputs passes
     (:func:`pgw.core.ringmm.cpu_int8_available`).
+``cpu_native``
+    CPUs without an exact, fast ``torch._int_mm`` (no AMX: laptops with AVX2, AVX-VNNI or AVX-512 VNNI), ``K <= 32``:
+    the native kernel ``pgw_pks.ringmm_wrap32`` (``rust/pgw-pks/src/ringmm.rs``). ``r`` is split into two int16
+    limbs (``r = lo + 2^16 hi mod 2^32``) and both ``W8 lo`` and ``W8 hi`` are int16 pair dot products in wrapping
+    32-bit lanes (``vpmaddwd`` + ``vpaddd`` on AVX2, ``vpdpwssd`` with VNNI), i.e. arithmetic modulo ``2^32``, exact
+    for any ``K <= 32`` and any inner dimension (no saturation: every pair sum is below ``2^23``). Selected only
+    after its start-up exactness probe passes (:func:`native_ringmm_ok`: extreme operands, odd shapes, every tile
+    remainder, several threads, against integer references); ``K > 32`` rings use ``cpu_f64``. Measured on a
+    4-vCPU Xeon (7B shapes, 256 slots, 4 threads): 90-125 GMAC/s on AVX2, ~150 with AVX-VNNI, ~210 with AVX-512
+    VNNI, against 36-100 for the float64 path with AVX-512 BLAS (a laptop's AVX2 BLAS is half that).
 ``cpu_f64`` / ``cpu_f32``
     Fallbacks from :mod:`pgw.core.ringmm` (always exact, slower).
 
@@ -35,12 +45,14 @@ transposed or float copy of the whole weight.
 
 from __future__ import annotations
 
+import functools
 import logging
 import math
 import sys
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
+import numpy as np
 import torch
 
 from pgw.core.errors import BackendUnavailableError, ConfigError, ShapeError
@@ -61,6 +73,7 @@ __all__ = [
     "RingKernel",
     "combine_digit_planes",
     "cpu_int8_available",
+    "native_ringmm_ok",
     "prime_vecmat",
     "resolve_backend",
     "resolve_device",
@@ -70,8 +83,8 @@ __all__ = [
 
 log = logging.getLogger(__name__)
 
-FactoryBackend = Literal["auto", "cuda_int8", "cpu_int8", "cpu_f64", "cpu_f32"]
-FACTORY_BACKENDS: tuple[str, ...] = ("auto", "cuda_int8", "cpu_int8", "cpu_f64", "cpu_f32")
+FactoryBackend = Literal["auto", "cuda_int8", "cpu_int8", "cpu_native", "cpu_f64", "cpu_f32"]
+FACTORY_BACKENDS: tuple[str, ...] = ("auto", "cuda_int8", "cpu_int8", "cpu_native", "cpu_f64", "cpu_f32")
 
 _CUDA_MIN_ROWS = 32
 #: Output/inner padding on CUDA (cuBLASLt int8 on T4 + CUDA 13 rejects dims that are not multiples of 32).
@@ -180,8 +193,12 @@ def resolve_device(device: str | torch.device) -> torch.device:
     return dev
 
 
-def resolve_backend(device: torch.device, backend: str = "auto") -> str:
+def resolve_backend(device: torch.device, backend: str = "auto", k: int | None = None) -> str:
     """Pick the concrete kernel for ``device``.
+
+    ``auto`` on a CPU: ``cpu_int8`` where ``torch._int_mm`` is exact and fast (AMX) unless the native kernel is
+    measured faster (:func:`_native_beats_int8`), else ``cpu_native`` where it passed its probe and the ring fits it
+    (``k``, the ring width, ``<= 32``; ``None``: not known yet), else ``cpu_f64``.
 
     Raises:
         ConfigError: unknown backend name.
@@ -192,14 +209,121 @@ def resolve_backend(device: torch.device, backend: str = "auto") -> str:
     if backend == "auto":
         if device.type == "cuda":
             return "cuda_int8"
-        return "cpu_int8" if cpu_int8_fast() else "cpu_f64"
+        native = (k is None or k <= 32) and native_ringmm_ok()
+        if cpu_int8_fast() and not (native and _native_beats_int8()):
+            return "cpu_int8"
+        return "cpu_native" if native else "cpu_f64"
     if backend == "cuda_int8" and device.type != "cuda":
         raise BackendUnavailableError("cuda_int8 needs a CUDA device")
-    if backend in ("cpu_int8", "cpu_f64", "cpu_f32") and device.type != "cpu":
+    if backend in ("cpu_int8", "cpu_native", "cpu_f64", "cpu_f32") and device.type != "cpu":
         raise BackendUnavailableError(f"{backend} needs device 'cpu'")
     if backend == "cpu_int8" and not cpu_int8_available():
         raise BackendUnavailableError("cpu_int8 requested but torch._int_mm is not exact/available on this CPU")
+    if backend == "cpu_native" and not native_ringmm_ok():
+        raise BackendUnavailableError("cpu_native requested but pgw_pks.ringmm_wrap32 is unavailable, disabled "
+                                      "or failed its exactness probe")
     return backend
+
+
+def _native_ringmm() -> Any:
+    """``pgw_pks`` with the plain-mask kernel ``ringmm_wrap32``, or ``None`` (not built, an older build, or
+    ``PGW_NATIVE=0`` / ``PGW_RINGMM_NATIVE=0``)."""
+    import os
+
+    for var in ("PGW_NATIVE", "PGW_RINGMM_NATIVE"):
+        if os.environ.get(var, "1").strip().lower() in ("0", "false", "no", "off"):
+            return None
+    try:
+        import pgw_pks  # type: ignore[import-not-found,unused-ignore]
+    except ImportError:
+        return None
+    return pgw_pks if hasattr(pgw_pks, "ringmm_wrap32") else None
+
+
+def _int_reference32(r: np.ndarray, w: np.ndarray, k: int) -> np.ndarray:
+    """``r @ w.T mod 2^k`` (``k <= 32``) in exact int64 arithmetic: ``r mod 2^32 < 2^32`` times ``|w| <= 128`` is
+    below ``2^39``, so sums over ``n < 2^23`` terms cannot overflow. NumPy integer matmul (no BLAS, no floats)."""
+    rr = (r.astype(np.int64) & 0xFFFFFFFF)
+    if r.shape[1] >= (1 << 23):  # pragma: no cover - the probe's shapes are small
+        raise ShapeError("reference inner dimension too large")
+    res: np.ndarray = (rr @ w.astype(np.int64).T) & ((1 << k) - 1)
+    return res
+
+
+@functools.cache
+def native_ringmm_ok() -> bool:
+    """True if ``pgw_pks.ringmm_wrap32`` exists, is enabled, and is bit-exact on this CPU (cached per process).
+
+    The probe runs the ISA and thread count the factory uses (``auto``: ``PGW_RINGMM_ISA`` caps it) and checks:
+    extreme operands (``r`` in ``{2^32 - 1, 2^31, 2^31 - 1, 2^16 - 1, 2^15, 2^15 - 1, -1}``, ``w`` all ``-128`` or
+    all ``127``) against the closed form ``r w n mod 2^K``, over an odd inner dimension spanning several k blocks;
+    random operands with odd shapes (row counts that are not multiples of the vector width, weight row counts that
+    leave every tile remainder, more than one accumulator block) for ``K = 32`` and ``K = 27`` against exact int64
+    sums; and identical results at one thread. ``native_ringmm_ok.cache_clear()`` re-probes.
+    """
+    nat = _native_ringmm()
+    if nat is None:
+        return False
+    threads = max(2, _vecmat_threads())
+    try:
+        isa = str(nat.ringmm_isa("auto"))
+        n_x = 4099  # odd, > 8 k blocks of 512
+        for rv in ((1 << 32) - 1, 1 << 31, (1 << 31) - 1, (1 << 16) - 1, 1 << 15, (1 << 15) - 1, -1):
+            for wv in (-128, 127):
+                r = np.full((19, n_x), rv, dtype=np.int64)
+                w = np.full((13, n_x), wv, dtype=np.int8)
+                got = nat.ringmm_wrap32(r, w, 32, threads)
+                want = (rv * wv * n_x) % (1 << 32)
+                if got.dtype != np.int64 or got.shape != (19, 13) or not bool((got == want).all()):
+                    log.warning("native plain-mask kernel (%s) is inexact on extreme inputs; not used", isa)
+                    return False
+        gen = np.random.default_rng(20261130)
+        for b, n, m in ((1, 1, 1), (37, 1029, 203), (17, 515, 31), (40, 64, 400)):
+            r = gen.integers(0, 1 << 32, (b, n), dtype=np.int64)
+            w = gen.integers(-128, 128, (m, n), dtype=np.int64).astype(np.int8)
+            w.flat[::5] = -128
+            w.flat[1::7] = 127
+            r.flat[::3] = (1 << 32) - 1
+            for k in (32, 27):
+                got = nat.ringmm_wrap32(r, w, k, threads)
+                if not np.array_equal(got, _int_reference32(r, w, k)) or \
+                        not np.array_equal(nat.ringmm_wrap32(r, w, k, 1), got):
+                    log.warning("native plain-mask kernel (%s) mismatch on random inputs; not used", isa)
+                    return False
+        log.info("native plain-mask kernel ok (isa %s)", isa)
+        return True
+    except Exception as exc:
+        log.warning("native plain-mask kernel failed its probe (%s: %s); not used", type(exc).__name__, exc)
+        return False
+
+
+@functools.cache
+def _native_beats_int8() -> bool:
+    """True if the native kernel computes a factory-shaped K32 product (256 rows, 2048 x 1024 weight) faster than the
+    ``cpu_int8`` digit GEMM path does (interleaved, best of several; cached per process). Both are exact, so this
+    only picks the faster one: an exact ``torch._int_mm`` without AMX (oneDNN AVX-VNNI kernels, measured) is about
+    half as fast as the native kernel, AMX about as fast."""
+    import time
+
+    gen = torch.Generator().manual_seed(11)
+    w = torch.randint(-128, 128, (2048, 1024), dtype=torch.int8, generator=gen)
+    r = torch.randint(0, 1 << 32, (256, 1024), dtype=torch.int64, generator=gen)
+    ring = RingParams(32, 8)
+    nat, i8 = RingKernel(w, "cpu_native"), RingKernel(w, "cpu_int8")
+
+    def once(kern: RingKernel) -> float:
+        t0 = time.perf_counter()
+        kern.matmul(r, ring).zero_()
+        return time.perf_counter() - t0
+
+    once(nat), once(i8)
+    t_nat = t_i8 = float("inf")
+    for _ in range(5):
+        t_nat, t_i8 = min(t_nat, once(nat)), min(t_i8, once(i8))
+    faster = t_nat < t_i8
+    log.info("plain-mask K32 product: native %.2f ms vs cpu_int8 %.2f ms: using %s", t_nat * 1e3, t_i8 * 1e3,
+             "cpu_native" if faster else "cpu_int8")
+    return faster
 
 
 @dataclass
@@ -231,7 +355,9 @@ class RingKernel:
                 w = torch.zeros((mp, np_), dtype=torch.int8, device=self.w8.device)
                 w[:m, :n] = self.w8
                 self._w = w
-        elif self.backend == "cpu_int8":
+        elif self.backend in ("cpu_int8", "cpu_native"):
+            if self.w8.device.type != "cpu":
+                raise ConfigError(f"{self.backend} needs a CPU weight, got one on {self.w8.device}")
             self._w = self.w8 if self.w8.is_contiguous() else self.w8.contiguous()
         elif self.backend in ("cpu_f64", "cpu_f32"):
             self._fallback = PreparedWeight(self.w8, device="cpu", backend=self.backend, cache_float=True)  # type: ignore[arg-type]
@@ -262,6 +388,8 @@ class RingKernel:
         b = int(r.shape[0])
         if b == 0:
             return torch.zeros((0, self.out_features), dtype=torch.int64, device=self.w8.device)
+        if self.backend == "cpu_native":
+            return self._mm_native(r, params)
         if self._fallback is not None:
             return self._fallback.matmul(r.to("cpu"), params)
         assert self._w is not None
@@ -283,6 +411,26 @@ class RingKernel:
             d8.zero_()
             if x is not r:
                 x.zero_()  # device copy of r (stream-ordered after the GEMM)
+
+    def _mm_native(self, r: torch.Tensor, params: RingParams) -> torch.Tensor:
+        """``cpu_native``: ``pgw_pks.ringmm_wrap32`` for ``K <= 32`` (threads: torch's intra-op threads), else the
+        float64 path (built on first use). Same canonical integers as every other backend."""
+        k = params.k
+        if k > 32:
+            if self._fallback is None:
+                self._fallback = PreparedWeight(self.w8, device="cpu", backend="cpu_f64", cache_float=True)
+            return self._fallback.matmul(r.to("cpu"), params)
+        nat = _native_ringmm()
+        if nat is None:  # disabled after the backend was resolved
+            raise BackendUnavailableError("cpu_native: pgw_pks.ringmm_wrap32 is not available")
+        assert self._w is not None
+        x = r if r.device.type == "cpu" and r.is_contiguous() else r.to("cpu").contiguous()
+        try:
+            out = nat.ringmm_wrap32(x.numpy(), self._w.numpy(), k, _vecmat_threads())
+        finally:
+            if x is not r:
+                x.zero_()  # our contiguous copy of r
+        return torch.from_numpy(out)
 
     __call__ = matmul
 

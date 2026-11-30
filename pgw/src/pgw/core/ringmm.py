@@ -530,7 +530,11 @@ class PreparedWeight:
     def _float_weight(self) -> torch.Tensor:
         assert self._w_dev is not None
         dt = torch.float64 if self._resolved == "cpu_f64" else torch.float32
-        return self._w_dev.to(dt).t().contiguous()  # (n, m)
+        # (n, m): the transposed *view* of a row-major (m, n) float copy. BLAS takes the transposed operand as is
+        # (measured as fast as a contiguous (n, m) copy), and the transposing copy cost 3x the float conversion: on
+        # 4 vCPUs 2.5 s of the 5.0 s a 256-slot two-layer 7B plain-mask segment took (the factory builds this per
+        # linear per segment). Exact either way: every partial sum is an integer below 2^53 (2^24 for float32).
+        return self._w_dev.to(dt).t()
 
     def matmul(self, x: torch.Tensor, params: RingParams | int) -> torch.Tensor:
         """Return ``x @ w8^T mod 2^K`` as int64 ``(B, m)`` in ``[0, 2^K)`` on ``x``'s device.

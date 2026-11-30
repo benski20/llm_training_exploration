@@ -563,7 +563,7 @@ class ComputeKernel:
         pw = self._pw
         if pw is not None and pw._w_float is not None and pw._w_float.dtype == torch.float64 \
                 and pw._w_float.device.type == "cpu":
-            small = pw._w_float.numpy().T  # (m, n) view of the cached (n, m) float64 copy
+            small = pw._w_float.numpy().T  # (m, n): the row-major float64 copy behind the cached (n, m) view
         else:
             w8 = self._w if self._w is not None else pw.w8  # type: ignore[union-attr]
             small = w8.cpu().numpy()

@@ -151,7 +151,8 @@ def test_cpu_int8_probe_rejects_inexact_kernel(monkeypatch: pytest.MonkeyPatch) 
     monkeypatch.setattr(torch, "_int_mm", saturating)
     try:
         assert cpu_int8_available() is False
-        assert resolve_backend(CPU, "auto") == "cpu_f64"
+        # no exact torch._int_mm: the native plain-mask kernel where it passed its own probe, else float64
+        assert resolve_backend(CPU, "auto") == ("cpu_native" if kernels.native_ringmm_ok() else "cpu_f64")
         with pytest.raises(BackendUnavailableError):
             resolve_backend(CPU, "cpu_int8")
     finally:
@@ -202,7 +203,9 @@ def test_auto_backend_avoids_slow_cpu_int8(monkeypatch: pytest.MonkeyPatch) -> N
         if not cpu_int8_available():
             pytest.skip("CPU torch._int_mm is not available here")
         assert ringmm.cpu_int8_fast() is False
-        assert resolve_backend(CPU, "auto") == "cpu_f64"
+        # the factory: the native plain-mask kernel where it passed its probe, else float64
+        assert resolve_backend(CPU, "auto") == ("cpu_native" if kernels.native_ringmm_ok() else "cpu_f64")
+        assert resolve_backend(CPU, "auto", k=40) == "cpu_f64"
         assert service_backend(CPU, "auto") == "cpu_f64"
         assert resolve_backend(CPU, "cpu_int8") == "cpu_int8"  # an explicit choice is still honoured
     finally:

@@ -38,7 +38,7 @@ class FactorySettings(PGWSettings):
     ring: str = "K32A12C27"
     rings: tuple[str, ...] = Field((), description="Rings to produce (default: just `ring`)")
     device: str = Field("auto", description="'auto', 'cpu', 'cuda', 'cuda:1'")
-    backend: Literal["auto", "cuda_int8", "cpu_int8", "cpu_f64", "cpu_f32"] = "auto"
+    backend: Literal["auto", "cuda_int8", "cpu_int8", "cpu_native", "cpu_f64", "cpu_f32"] = "auto"
     segment_slots: int = Field(4096, gt=0, description="Token positions per segment")
     first_segment_slots: int | None = Field(
         None, gt=0,
