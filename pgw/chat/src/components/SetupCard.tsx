@@ -37,14 +37,16 @@ export function SetupCard({ info, status, onRetry }: { info: Info; status: Statu
     );
   }
   const pct = status.percent;
+  const heading = status.phase === "preparing" ? "Preparing masks" : "Setting up private chat";
   return (
     <section className="setup-card" role="status" aria-live="polite">
       <div className="setup-head">
         <span className="spinner" aria-hidden="true" />
-        <h2>{status.phase === "preparing" ? "Preparing masks" : "Setting up private chat"}</h2>
+        <h2>{heading}</h2>
       </div>
       <p className="setup-detail">
-        <strong>{status.title}.</strong> {status.detail ?? ""}
+        {status.title && status.title !== heading ? <strong>{status.title}. </strong> : null}
+        {status.detail ?? ""}
       </p>
       {pct !== null ? (
         <progress className="setup-progress" max={100} value={pct} aria-label="Setup progress" />

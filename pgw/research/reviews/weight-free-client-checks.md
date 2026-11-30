@@ -273,3 +273,45 @@ and C on cost.
    is dominated by B. A2 is the only no-loss route without `W8` and is a research item.
 5. For the reviewer, if A is ever revived: the `m/16` sample count (up to 9504) and column-norm noise refusal for
    the head (0.17-bit margin at 0.5B) are the two new items for the pks-v3 parameter statement.
+
+## 9. The fused / variant schedule (2026-11-30): what still needs `W8`, and what does not
+
+Question (owner): with provider-side encrypted masks and the provider-built, client-verified hint, does the
+laptop client of the production path (fused schedule, `qwen2.5-7b-instruct-fast`) still need the public int8
+weights, and can each use become a small pinned public table?
+
+| use of `W8` on the client | secret input? | can it be a pinned public table? |
+|---|---|---|
+| online Freivalds check vectors `u W8` of every fused2 trip (both stages, `F_p`) | `u`, fresh per segment | **no** (section 2: a public or long-lived `u` lets the provider choose an error `e` with `u e = 0`; any table smaller than `W8` leaves such errors) |
+| factory self-check `v W8` of decrypted provider products (40-bit, F1) | `v`, per worker start / aborted segment | **no**, same argument |
+| hint check `U^T W8` (`pks-v3-provider-hint.md` section 3) | `U`, per provisioning | **no**, same argument (one streamed pass of `W8` per provisioning) |
+| lane fingerprint (hash of every item's `w8`, `hmul`) | no | **yes**: a pinned digest |
+| gateway tables (scales, biases, bounds, multipliers, hybrid layout), spectral norms | no | **yes**: precomputed and pinned by SHA-256 (sigmas: `modelpack/sigmas/*.json`; tables: `pgw.gateway.fused2_tables`, below) |
+| layer 0's folded qkv (`local_qkv0`) | no | **yes**: inside the pinned table file (17 MB at 7B), or drop `local_qkv0` (one trip more) |
+
+So the answer to "can the client stop downloading `W8`" is **no, not without weakening integrity**: the three
+secret projections need `W8` (or a long-lived secret basis, option B, which loses forward security of integrity,
+or a polynomial commitment with an opening proof per use, option A2, a new proof system). A lower-precision or
+skipped computation does not help either: these are the client's checks of the provider, not quality knobs.
+What can go, without any loss, is everything public: the gateway's derivation from the int8 pack.
+
+**Implemented (opt-in): pinned gateway tables.** `pgw.gateway.fused2_tables.build_gateway_tables` derives the
+weight-free tables and the lane fingerprint exactly as the gateway does (same function, same pinned inputs) and
+writes them as one file; `GatewayModelConfig.fused2_tables_path` + `fused2_tables_sha256` make the gateway load
+that file instead (SDK: `extra={"fused2_tables": {"path", "sha256"}}`; the gateway then opens the weight-free pack).
+Security: the file is unpickled only after its SHA-256 equals the pinned digest (then `weights_only` with an
+allowlist of the table classes on top), and its header must name the gateway's base fingerprint, variant
+fingerprint (the variant itself still checked against its pin), ring, migration bits, head fold and `local_qkv0`;
+anything else is a `ConfigError` at start-up, never a silent re-derivation. The tables are public; the provider
+learns nothing new; a provider serving other weights is still refused at lane-ticket time (lane fingerprint), and
+every trip is still checked with the factory's secret `u W8`. Tested in `tests/sdk/test_fused_provider_hint.py`
+(bit-identical answers through `pgw.OpenAI`, wrong digest / header / flipped byte refused). Not yet done: shipping
+the 7B / 7B-fast digests in the library (needs the real packs: one GPU-free run on a box holding them, like the
+sigma tables), and letting the factory share the tables (it derives full fused2 weights because it needs `W8`).
+
+**What a laptop gets.** Without a pinned table the gateway's start-up re-derives the fused2 weights from the
+int8 pack (minutes of CPU, the whole pack in RAM). With it: a sub-second load. The download stays dominated by
+`W8` (6.5 GB at 7B, needed by the factory's checks), or, with `factory_weights="stream"` (not yet available for
+the fused schedule: its check stock covers the standard schedule's linears only), a recurring streamed pass with
+nothing at rest. The minimal client that keeps every check is therefore: weight-free pack + pinned tables for the
+gateway, plus one verified pass over `W8` per check-stock refill for the factory.

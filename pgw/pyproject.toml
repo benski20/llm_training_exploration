@@ -63,6 +63,9 @@ gateway = [
     "prometheus-client>=0.20",
     "pyyaml>=6",
 ]
+# Optional llama.cpp (GGUF, CPU) draft model for speculative decoding: pgw.engine.draft_llamacpp.
+# CPU wheels: --extra-index-url https://abetlen.github.io/llama-cpp-python/whl/cpu
+llamacpp = ["llama-cpp-python>=0.3.37"]
 # Our stateless masked-compute service.
 service = [
     "fastapi>=0.110",

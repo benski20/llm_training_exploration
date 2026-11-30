@@ -103,12 +103,57 @@ def _mm_u64_small(big: np.ndarray, small: np.ndarray) -> np.ndarray:
     inner = big.shape[1]
     if inner > (1 << 24):
         raise ConfigError("inner dimension too large for exact slicing")
+    if big.shape[0] and inner <= _I8_MAX_INNER and _int8_ok():
+        return _mm_u64_small_int8(big, small)
     lo = (big & _M28).astype(np.float64)
     hi = (big >> _U64(28)).astype(np.float64)
     r_lo = np.rint(lo @ small).astype(np.int64).astype(_U64)
     del lo
     r_hi = np.rint(hi @ small).astype(np.int64).astype(_U64)
     return cast(np.ndarray, (r_hi << _U64(28)) + r_lo)
+
+
+#: Inner length of the int8 path: ``127 * inner < 2^31`` (int32 sums) and within the exactness probe's length.
+_I8_MAX_INNER = 1 << 16
+
+
+def _int8_ok() -> bool:
+    """CPU ``torch._int_mm`` exact on extreme operands (:func:`pgw.core.ringmm.cpu_int8_available`; cached).
+    ``PGW_HINTCHECK_INT8=0`` forces the float64 path."""
+    import os
+
+    if os.environ.get("PGW_HINTCHECK_INT8", "1").strip() == "0":
+        return False
+    try:
+        from pgw.core.ringmm import cpu_int8_available
+
+        return bool(cpu_int8_available())
+    except Exception:  # pragma: no cover - no torch int8 GEMM
+        return False
+
+
+def _mm_u64_small_int8(big: np.ndarray, small: np.ndarray) -> np.ndarray:
+    """:func:`_mm_u64_small` with int8 GEMMs (AMX / VNNI through oneDNN): ``big < 2^56`` as eight 7-bit planes
+    (operands in ``[0, 127]`` times ``{-1, 0, 1}``: no saturating intermediate in any kernel; every int32 sum is
+    below ``127 * inner < 2^31``), recombined ``sum_j 2^(7 j) P_j`` in wrapping uint64 arithmetic. Bit-identical to
+    the float64 path (``tests/provision/test_hintcheck.py``)."""
+    import torch
+
+    rows, inner = big.shape
+    d = small.shape[1]
+    dp = -(-d // 8) * 8
+    rp = max(rows, 17)
+    s8 = torch.zeros((inner, dp), dtype=torch.int8)
+    s8[:, :d] = torch.from_numpy(np.ascontiguousarray(np.rint(small)).astype(np.int8))
+    s8t = s8.t().contiguous().t()  # column-major second operand (the layout the probe covers)
+    acc = np.zeros((rows, d), dtype=_U64)
+    plane = np.zeros((rp, inner), dtype=np.int8)
+    for j in range(8):
+        plane[:rows] = ((big >> _U64(7 * j)) & _U64(127)).astype(np.int8)
+        part = torch._int_mm(torch.from_numpy(plane), s8t)[:rows, :d].numpy().astype(np.int64)
+        acc += part.astype(_U64) << _U64(7 * j)  # two's complement: exact mod 2^64
+    plane.fill(0)
+    return acc
 
 
 def _x_cat(x: np.ndarray) -> np.ndarray:

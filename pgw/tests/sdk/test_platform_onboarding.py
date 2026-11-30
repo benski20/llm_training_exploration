@@ -137,12 +137,13 @@ def test_client_onboards_through_the_platform(prov: Provider, sdk_pack_dir: Path
             assert s in html.replace("&quot;", '"'), s
         shot("04-quickstart")
 
-        # phone width: nothing scrolls sideways
-        page.set_viewport_size({"width": 390, "height": 844})
-        for path in ("/platform/quickstart", "/platform/keys", "/platform/", "/platform/models"):
-            page.goto(prov.url + path)
-            over = page.evaluate("document.documentElement.scrollWidth - document.documentElement.clientWidth")
-            assert over <= 0, (path, over)
+        # phone and common laptop widths: nothing scrolls sideways
+        for w, h in ((1366, 768), (1440, 900), (390, 844)):
+            page.set_viewport_size({"width": w, "height": h})
+            for path in ("/platform/quickstart", "/platform/keys", "/platform/", "/platform/models"):
+                page.goto(prov.url + path)
+                over = page.evaluate("document.documentElement.scrollWidth - document.documentElement.clientWidth")
+                assert over <= 0, (w, path, over)
         shot("05-quickstart-phone")
         page.set_viewport_size({"width": 1280, "height": 900})
 

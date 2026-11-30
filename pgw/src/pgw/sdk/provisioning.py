@@ -229,7 +229,10 @@ class ProviderProvisioner:
     @classmethod
     def from_options(cls, options: Any) -> ProviderProvisioner:
         """The provisioner for :class:`pgw.sdk.options.SDKOptions` (``hint``, ``model_fingerprints``)."""
-        return cls(hint=getattr(options, "hint", "local"),
+        h = getattr(options, "hint", "auto")
+        # "auto": the standard schedule's hint is built locally (as before); the fused schedule's own hint is the
+        # factory's (FactoryPlan.hint_source), whatever this provisioner does with the base pack's
+        return cls(hint="provider" if h == "provider" else "local",
                    fingerprints=getattr(options, "model_fingerprints", None) or None,
                    timeout_s=max(60.0, float(getattr(options, "timeout_s", 600.0))),
                    factory_weights=getattr(options, "factory_weights", "pack"))
@@ -300,8 +303,10 @@ class ProviderProvisioner:
                 f"the provider serves {model!r} as {served[:12]}, but this library pins {expected[:12]}; refusing it",
                 details={"model": model})
         base_name = str(pin.variant_of)
+        # no base-pack hint: a variant runs the fused schedule, whose factory uses its own hint over the fused2
+        # linears (hint-fused); a base hint would cost the full local build or ~44 GB of H at 7B for nothing
         base = self._provision_base(base_name, session=session, cache_dir=cache_dir, progress=progress,
-                                    masked_head=False, build_hint=build_hint, resume=resume)
+                                    masked_head=False, build_hint=False, resume=resume, base_hint=False)
         root = Path(cache_dir)
         root = root if root.name == "models" else root / "models"
         vdir = root / expected[:16] / "variant"
@@ -343,7 +348,8 @@ class ProviderProvisioner:
                                    base_fingerprint=base.fingerprint, source=base.source + "+variant")
 
     def _provision_base(self, model: str, *, session: Any, cache_dir: Path, progress: Callable[[str], None] | None,
-                        masked_head: bool, build_hint: bool = False, resume: bool = False) -> Provisioned:
+                        masked_head: bool, build_hint: bool = False, resume: bool = False,
+                        base_hint: bool = True) -> Provisioned:
         from pgw.core.fingerprint import validate_fingerprint
         from pgw.provision.client import provision
         from pgw.provision.session import ProvisionSession
@@ -377,9 +383,9 @@ class ProviderProvisioner:
         ps = ProvisionSession(base_url=session.service_url, token=session.token().get_secret_value(),
                               ca_file=session.ca_file, client_cert_file=session.client_cert_file,
                               client_key_file=session.client_key_file, timeout_s=self.timeout_s)
-        hint: Literal["provider", "local", "none"] = "provider" if self.hint == "provider" else "none"
+        hint: Literal["provider", "local", "none"] = "provider" if self.hint == "provider" and base_hint else "none"
         stream = self.factory_weights == "stream"
-        if (build_hint or stream) and self.hint == "local":
+        if (build_hint or stream) and self.hint == "local" and base_hint:
             # prepare: the fused, resumable build now (else: the factory on first use). Weight-free factory: always
             # now, from the weights streamed for it (the factory keeps none to build it from)
             hint = "local"
@@ -404,7 +410,7 @@ class ProviderProvisioner:
         try:
             has_hint = pm.hint_store is not None
             hint_dir, key_file = (pm.hint_root, pm.hint_key_file) if has_hint else (None, None)
-            if not has_hint and self.hint == "local":
+            if not has_hint and self.hint == "local" and base_hint:
                 from pgw.provision.client import find_prepared_hint
 
                 found = find_prepared_hint(root, pm.fingerprint, masked_head=masked_head)

@@ -1,6 +1,6 @@
 // Mock mode (`npm run dev:mock`, `npm run build:mock`): a fake `pgw chat` server inside the page, with canned
 // streamed answers, for UI work, screenshots and tests. `?state=` picks what the status endpoint reports:
-// ready (default), setup, provisioning, stalled, blocked, empty (no saved chats), slow (slow streaming).
+// ready (default), setup, preparing, provisioning, stalled, blocked, empty (no saved chats), slow (slow streaming).
 // `?linecheck=fail` makes the line check fail.
 
 import type { ChatEvent, Conversation, Info, LineReport, Message, Status } from "../api/types";
@@ -112,6 +112,8 @@ export function installMock(win: Window & typeof globalThis = window): void {
     };
     if (state === "setup")
       return { ...base, phase: "setup", title: "First-time setup on this machine", detail: "Building the one-time pks-v3 hint, 42% done (about 6 min left), then the first mask segment", percent: 42, eta_s: 372, masks_available: 0, verified_requests: 0, requests: 0 };
+    if (state === "preparing")
+      return { ...base, phase: "preparing", title: "Preparing masks", detail: "The background mask factory is making the next batch.", percent: null, eta_s: null, masks_available: 0 };
     if (state === "provisioning")
       return { ...base, phase: "provisioning", title: "Downloading the public model files", detail: "artifacts 412 / 1,630 MB", percent: 25, masks_available: null, verified_requests: 0 };
     if (state === "stalled")

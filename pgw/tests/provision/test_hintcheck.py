@@ -166,3 +166,24 @@ def test_soundness_is_not_one_vector_per_bit() -> None:
         ck.add_h(0, bad)
         passes += ck.passed()
     assert 120 < passes < 180  # ~ 3/4 of 200
+
+
+@pytest.mark.parametrize("rows", [1, 5, 33, 300])
+def test_int8_small_product_equals_the_float64_path(rows: int, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The int8-plane product (AMX / VNNI) of the check equals the exact float64 slices bit for bit, extreme
+    entries (all bits set, 2^56 - 1) and signed {-1, 0, 1} operands included."""
+    from pgw.core.ringmm import cpu_int8_available
+    from pgw.provision import hintcheck as hc
+
+    if not cpu_int8_available():
+        pytest.skip("no exact CPU int8 GEMM here")
+    g = np.random.default_rng(rows)
+    big = g.integers(0, 1 << 56, size=(rows, 4096), dtype=np.uint64)
+    big[0, :] = (1 << 56) - 1
+    small = g.integers(-1, 2, size=(4096, 42)).astype(np.float64)
+    small[:, 0] = 1.0
+    small[:, 1] = -1.0
+    fast = hc._mm_u64_small(big, small)
+    monkeypatch.setenv("PGW_HINTCHECK_INT8", "0")
+    ref = hc._mm_u64_small(big, small)
+    assert fast.dtype == ref.dtype == np.uint64 and np.array_equal(fast, ref)

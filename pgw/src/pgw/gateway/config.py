@@ -415,6 +415,16 @@ class GatewayModelConfig(BaseModel):
         None, description="schedule = 'fused2': a Fused2Weights.save() file (full public weights, e.g. a calibrated "
         "split-free fold) instead of deriving them from the pack; its base fingerprint must be the pack's",
     )
+    fused2_tables_path: Path | None = Field(
+        None, description="schedule = 'fused2': precomputed weight-free gateway tables and lane fingerprint "
+        "(pgw.gateway.fused2_tables.build_gateway_tables) instead of deriving them from the int8 pack: the gateway "
+        "then needs only the weight-free pack. Accepted only with fused2_tables_sha256 equal to the file's SHA-256 "
+        "and a header matching this configuration (base / variant fingerprint, ring, bits, head, local_qkv0); "
+        "anything else fails start-up",
+    )
+    fused2_tables_sha256: str | None = Field(
+        None, description="schedule = 'fused2': the pinned SHA-256 of fused2_tables_path (required with it)",
+    )
     fused2_variant_path: Path | None = Field(
         None, description="schedule = 'fused2': a model variant directory (pgw.modelpack.variant: variant.json + "
         "closed-form surrogate tables) run on top of the pack: a different model (its own name and fingerprint, "
@@ -592,6 +602,11 @@ class GatewayModelConfig(BaseModel):
                 raise ValueError(f"{where}: a model variant (fused2_variant_path) needs head_mode = 'provider_int8'")
             if self.fused2_weights_path is not None:
                 raise ValueError(f"{where}: fused2_variant_path and fused2_weights_path exclude each other")
+        if self.fused2_tables_path is not None:
+            if not self.fused2_tables_sha256:
+                raise ValueError(f"{where}: fused2_tables_path needs fused2_tables_sha256 (the pinned digest)")
+            if self.fused2_weights_path is not None or self.mode != "masked":
+                raise ValueError(f"{where}: fused2_tables_path is for the masked gateway without fused2_weights_path")
         if self.speculates or self.spec_rows is not None or self.spec_strict_passes:
             # strict speculation only (fixed rows per pass, dummy passes, masked filler rows: the provider learns
             # nothing from acceptance) and only with the folded head (its logit rows are the last spec_rows rows)

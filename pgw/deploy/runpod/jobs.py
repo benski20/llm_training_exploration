@@ -159,6 +159,19 @@ SESSIONS["wan"] = {
                "mask_store_gb": 8, "stages": "setup,spec", "runs": 2, "mask_scheme": "plain"},
               {"kind": "sdk", "model": "qwen2.5-7b-instruct", "spec": "off,draft_head", "conc": "1", "tokens": 64,
                "mask_store_gb": 16, "stages": "setup,spec", "runs": 2, "mask_scheme": "plain"}]}
+#: ``combined``: tonight's one live test of everything together: the provider (A40) with the developer platform and
+#: a sign-in token, a laptop-class client (4 vCPU / 8 GB) in a nearby region: endpoint probe + RTT, the client
+#: library at the default 7B (setup with the shipped spectral-norm tables and laptop-light masks, then speculation
+#: off / draft / tree, then concurrency 1 and 4), then PGW Chat in a headless browser on the same key and cache.
+SESSIONS["combined"] = {
+    "what": "combined live test: provider + platform token; laptop-class client: endpoints, SDK setup, speculation "
+            "off/draft/tree, concurrency 1/4, PGW Chat in a headless browser",
+    "gpu": "NVIDIA A40", "gpu_count": 1, "client_vcpus": 4, "volume_gb": 40, "client_disk_gb": 40, "minutes": 75,
+    "clients": [{"name": "near", "dc": "EU-NL-1", "tokens": 64}],
+    "steps": [{"kind": "sdk", "model": "qwen2.5-7b-instruct-fast", "spec": "off,draft,tree", "conc": "1,4",
+               "tokens": 64, "mask_store_gb": 6, "stages": "setup,spec,conc", "client_budget_min": 55,
+               "chat_check": True, "operator_orgs": ["pilot"],
+               "service_env": {"PGW_PLATFORM_ENABLED": "1"}}]}
 #: ``live``: a provider for clients to use (no measurement): the default 7B with the developer platform on, one
 #: sign-in token per ``operator_orgs`` entry in the fetched ``operator.json``, serving until the TTL (``--ttl-min``).
 SESSIONS["live"] = {
@@ -1311,6 +1324,14 @@ def sdk_client_bench(step: dict[str, Any], res: Path, py: str, info: dict[str, A
                "--out", str(res / f"sdk-{model}-{rr['name']}")]
         rc |= _run(cmd, res / f"sdk-{model}-{rr['name']}.log", env={**env, **rr.get("env", {})},
                    timeout=max(60.0, (minutes_left() - 3) * 60))
+    if step.get("chat_check") and minutes_left() > 8:  # PGW Chat in a headless browser against the same provider
+        crc = _run([py, "deploy/runpod/chat_check.py", "--model", model, "--out", str(res / f"chat-{model}"),
+                    "--ready-timeout", str(int(max(120.0, (minutes_left() - 6) * 60)))],
+                   res / f"chat-{model}.log",  # the bench's cache and state: the setup is not redone
+                   env={**env, "PGW_CACHE_DIR": "/workspace/pgw-client/c", "PGW_STATE_DIR": "/workspace/pgw-client/s"},
+                   timeout=max(60.0, (minutes_left() - 3) * 60))
+        print(f"chat check {model}: rc {crc}", flush=True)
+        rc |= crc
     if local:
         return rc
     if client_name():
