@@ -156,8 +156,12 @@ class _Probe:
         return http.client.HTTPConnection(self.host, self.port, timeout=self.timeout)
 
     def down(self, nbytes: int, seconds: float) -> float | None:
-        """Mbit/s of repeated probe downloads for about ``seconds``; None without the endpoint."""
+        """Mbit/s of repeated probe downloads for about ``seconds``; None without the endpoint.
+
+        A refusal after some probes (the endpoint's per-address byte budget, HTTP 429: a fast line in the same data
+        center spends it in well under a second) ends the test early with the rate measured so far."""
         got, t0 = 0, time.perf_counter()
+        t_end = t0
         c = self._conn()
         try:
             while time.perf_counter() - t0 < seconds:
@@ -165,22 +169,27 @@ class _Probe:
                 r = c.getresponse()
                 if r.status != 200:
                     r.read()
-                    return None
+                    if not got:
+                        return None
+                    break
                 while True:
                     b = r.read(1 << 16)
                     if not b:
                         break
                     got += len(b)
+                t_end = time.perf_counter()
         except (OSError, http.client.HTTPException):
             if not got:
                 return None
+            t_end = time.perf_counter()
         finally:
             c.close()
-        return got * 8 / 1e6 / max(1e-6, time.perf_counter() - t0)
+        return got * 8 / 1e6 / max(1e-6, t_end - t0)
 
     def up(self, nbytes: int, seconds: float) -> float | None:
         body = bytes(nbytes)  # zeros: the probe carries nothing of the user's
         sent, t0 = 0, time.perf_counter()
+        t_end = t0
         c = self._conn()
         try:
             while time.perf_counter() - t0 < seconds:
@@ -188,14 +197,18 @@ class _Probe:
                 r = c.getresponse()
                 r.read()
                 if r.status != 200:
-                    return None
+                    if not sent:
+                        return None
+                    break  # the probe budget is spent: the rate so far (see down)
                 sent += nbytes
+                t_end = time.perf_counter()
         except (OSError, http.client.HTTPException):
             if not sent:
                 return None
+            t_end = time.perf_counter()
         finally:
             c.close()
-        return sent * 8 / 1e6 / max(1e-6, time.perf_counter() - t0)
+        return sent * 8 / 1e6 / max(1e-6, t_end - t0)
 
 
 def _loaded(fn: Any, host: str, port: int, seconds: float, timeout: float) -> tuple[float | None, float | None]:

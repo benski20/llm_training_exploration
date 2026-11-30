@@ -15,9 +15,16 @@ from pgw.sdk import netcheck as N
 
 
 class _Fake:
-    def __init__(self, probe: bool = True):
+    def __init__(self, probe: bool = True, budget: int | None = None):
         seen: list[tuple[str, str, bool]] = []
         self.seen = seen
+        left = [budget]
+
+        def spent() -> bool:  # the provider's per-address probe budget (429 once spent)
+            if left[0] is None:
+                return False
+            left[0] -= 1
+            return left[0] < 0
 
         class H(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
@@ -27,6 +34,11 @@ class _Fake:
 
             def do_GET(self) -> None:
                 seen.append(("GET", self.path, True))
+                if probe and self.path.startswith("/v1/netprobe") and spent():
+                    self.send_response(429)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
                 if not probe or not self.path.startswith("/v1/netprobe"):
                     self.send_response(404)
                     self.send_header("Content-Length", "0")
@@ -42,7 +54,7 @@ class _Fake:
                 n = int(self.headers.get("Content-Length", "0"))
                 body = self.rfile.read(n)
                 seen.append(("POST", self.path, body == bytes(n)))
-                self.send_response(200 if probe else 404)
+                self.send_response(429 if probe and spent() else 200 if probe else 404)
                 self.send_header("Content-Length", "0")
                 self.end_headers()
 
@@ -139,4 +151,45 @@ def test_cli(monkeypatch: pytest.MonkeyPatch) -> None:
     assert d["probe_endpoint"] and d["idle_rtt_ms"] is not None
     monkeypatch.delenv("PGW_SERVICE_URL", raising=False)
     monkeypatch.delenv("PGW_BASE_URL", raising=False)
+    monkeypatch.delenv("PGW_API_KEY", raising=False)
     assert CliRunner().invoke(sdk_group, ["netcheck"]).exit_code != 0
+
+
+def test_cli_defaults_to_the_keys_endpoint(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Without --url the line check measures the endpoint named in PGW_API_KEY; the key is never sent or printed."""
+    from click.testing import CliRunner
+
+    from pgw.enroll.sdk_key import SDKKey
+    from pgw.sdk.cli import sdk_group
+
+    f = _Fake()
+    monkeypatch.delenv("PGW_SERVICE_URL", raising=False)
+    monkeypatch.delenv("PGW_BASE_URL", raising=False)
+    key = SDKKey.new("test", f.url, None).encode()  # unpinned: loopback http only
+    monkeypatch.setenv("PGW_API_KEY", key)
+    try:
+        out = CliRunner().invoke(sdk_group, ["netcheck", "--seconds", "0.3", "--json"])
+    finally:
+        f.close()
+    assert out.exit_code == 0, out.output
+    assert json.loads(out.output)["probe_endpoint"] and key not in out.output
+    assert {p.split("?")[0] for _, p, _ in f.seen} <= {"/pgw/v1/enroll/ca", "/v1/netprobe"}
+    monkeypatch.setenv("PGW_API_KEY", "pgw_test_not-a-key")
+    bad = CliRunner().invoke(sdk_group, ["netcheck"])
+    assert bad.exit_code != 0 and "PGW_API_KEY" in bad.output and "not-a-key" not in bad.output
+
+
+def test_spent_probe_budget_reports_the_rate_so_far() -> None:
+    """A fast line spends the endpoint's per-address byte budget early (HTTP 429): the test stops there and reports
+    what it measured, instead of claiming the provider has no probe endpoint."""
+    f = _Fake(budget=3)
+    try:
+        p = N._Probe(f.url, None, 3.0)
+        assert (p.down(1 << 16, 5.0) or 0) > 0  # three probes, then 429: a rate, well before the 5 s
+        f2 = _Fake(budget=0)
+        try:
+            assert N._Probe(f2.url, None, 3.0).down(1 << 16, 0.3) is None  # refused at once: no endpoint
+        finally:
+            f2.close()
+    finally:
+        f.close()

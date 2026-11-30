@@ -253,23 +253,46 @@ def doctor_report(cache_dir: Path | None = None, state_dir: Path | None = None, 
     return {"ok": all(c["status"] != "fail" for c in checks), "checks": checks}
 
 
+def _key_endpoint() -> tuple[str, str | None]:
+    """``(service URL, pinned CA PEM or None)`` of ``PGW_API_KEY``: the CA is fetched from the provider and accepted
+    only when it matches the key's pin (nothing secret is sent; the key is never printed)."""
+    from pgw.enroll.client import _fetch_pinned_ca
+    from pgw.sdk.keys import parse_key
+
+    try:
+        key = parse_key(os.environ.get("PGW_API_KEY"))
+    except Exception as exc:
+        raise click.UsageError(f"PGW_API_KEY: {getattr(exc, 'message', 'invalid key')}") from None
+    try:
+        pem = _fetch_pinned_ca(key, None, 15.0)  # type: ignore[arg-type]
+    except Exception as exc:
+        raise click.ClickException(getattr(exc, "message", type(exc).__name__)) from None
+    return key.service_url, pem
+
+
 @sdk_group.command("netcheck")
-@click.option("--url", "url", default=None, help="Provider service URL (default: PGW_SERVICE_URL / PGW_BASE_URL)")
+@click.option("--url", "url", default=None,
+              help="Provider service URL (default: PGW_SERVICE_URL / PGW_BASE_URL, else the URL in PGW_API_KEY)")
 @click.option("--seconds", type=float, default=4.0, show_default=True, help="Length of each loaded test")
 @click.option("--ca-file", type=click.Path(path_type=Path, exists=True, dir_okay=False), default=None,
-              help="CA bundle for an https:// URL (default: the system's)")
+              help="CA bundle for an https:// URL (default: the system's; the key's pinned CA for the key's URL)")
 @click.option("--json", "as_json", is_flag=True, help="Machine-readable output")
 def netcheck_cmd(url: str | None, seconds: float, ca_file: Path | None, as_json: bool) -> None:
     """Line check: idle and loaded RTT (bufferbloat grade), throughput, Wi-Fi vs wired and advice with the modelled
-    tok/s. Local only: nothing is sent anywhere except the probe traffic to the provider endpoint itself."""
+    tok/s. Local only: nothing is sent anywhere except the probe traffic to the provider endpoint itself (the API key
+    only names the endpoint and its pinned CA; it is never sent or printed)."""
     import ssl
 
     from pgw.sdk.netcheck import env_base_url, format_report, line_check
 
     base = url or env_base_url()
-    if not base:
-        raise click.UsageError("pass --url or set PGW_SERVICE_URL")
     ctx = ssl.create_default_context(cafile=str(ca_file)) if ca_file else None
+    if not base and os.environ.get("PGW_API_KEY"):
+        base, pinned = _key_endpoint()
+        if pinned is not None and ctx is None:
+            ctx = ssl.create_default_context(cadata=pinned)  # the key's pinned CA only, no system trust store
+    if not base:
+        raise click.UsageError("pass --url, or set PGW_API_KEY (or PGW_SERVICE_URL)")
     rep = line_check(base, seconds=seconds, ssl_context=ctx)
     click.echo(json.dumps(rep.as_dict(), indent=2) if as_json else format_report(rep))
 
