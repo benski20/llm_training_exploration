@@ -524,10 +524,13 @@ class HybridWeights:
 class _StaleView:
     """The pass state as :meth:`TransformerModel._fused2_attention` reads it, with each sequence's stale KV cache."""
 
-    __slots__ = ("caches", "ops", "rope", "seqs", "starts")
+    __slots__ = ("caches", "ops", "rope", "seqs", "starts", "trees")
 
     def __init__(self, st: Any, caches: list[Any]):
         self.caches, self.ops, self.rope, self.seqs, self.starts = caches, st.ops, st.rope, st.seqs, st.starts
+        # a tree pass: the stale cache holds the same positions from the same start, so the same plan applies (and
+        # KVCache.keep_path moves the accepted path in the stale cache too)
+        self.trees = getattr(st, "trees", None)
 
 
 def _stale_caches(model: Any, st: Any) -> list[Any]:

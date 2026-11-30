@@ -45,7 +45,7 @@ SETUP_MODEL_OPTION_KEYS: frozenset[str] = frozenset({
     "spec_tokens", "inline_max_rows", "schedule", "ring", "fused2_migrate_bits", "fused2_decode_native",
     "fused2_local_qkv0",
     "batch_lm_head", "engine_pingpong", "max_concurrent_sessions", "draft_pack_path", "draft_device",
-    "draft_backend", "spec_pipeline_steps", "head_mode", "draft_head_path",
+    "draft_backend", "spec_pipeline_steps", "head_mode", "draft_head_path", "spec_tree", "draft_gguf_path",
     # public fused2 tables precomputed from the same pack (base fingerprint checked at load; the lane fingerprint
     # binds w8 / hmul to the service's): a deployment's cache of the derivation, not a check or privacy setting
     "fused2_weights_path",
@@ -53,7 +53,7 @@ SETUP_MODEL_OPTION_KEYS: frozenset[str] = frozenset({
 #: Draft sources among the presets: a preset that enables one must also enable strict fixed-row speculation
 #: (``spec_rows`` + ``spec_strict_passes``), so a deployment preset can never switch on the variable-row mode,
 #: whose row and pass counts depend on how predictable the text is.
-_PRESET_DRAFT_SOURCES = ("spec_lookup", "draft_pack_path", "draft_head_path")
+_PRESET_DRAFT_SOURCES = ("spec_lookup", "draft_pack_path", "draft_head_path", "draft_gguf_path")
 
 #: Modes that run without the compute service (no privacy protocol involved). Development only.
 DEV_MODES: frozenset[str] = frozenset({"plain", "float"})
@@ -171,14 +171,22 @@ class GatewayModelConfig(BaseModel):
         "proposal is always spec_tokens long: a shorter match is completed by the draft model, or dropped",
     )
     draft_device: str | None = Field(None, description="Device of the draft model (default: the model's device)")
-    draft_backend: Literal["auto", "native_int8", "torch_int8", "float", "feature_head"] = Field(
+    draft_backend: Literal["auto", "native_int8", "torch_int8", "float", "feature_head", "llamacpp"] = Field(
         "auto", description="CPU draft model kernels: 'auto' (default, today's choice: torch weight-only int8 when "
         "it measures faster than float32, else float32); 'native_int8' = the native exact local-linear kernel "
         "(pgw_fast.local_linear_into: int8 weights, 1 byte per weight resident, columns over the native pool's "
         "cores; the draft's int8 head too), measured 3-5x faster than torch int8 on a 4-vCPU Xeon; 'torch_int8'; "
         "'float'. 'feature_head' = no draft model: a target-feature draft head (draft_head_path) drafts from the "
         "target's own final hidden state, which the gateway holds in plaintext (a few MB per draft step instead "
-        "of ~0.5 GB). Drafts are proposals only: outputs are unchanged by this setting",
+        "of ~0.5 GB). 'llamacpp' = the draft model as a GGUF file run by llama.cpp on this machine's CPU "
+        "(draft_gguf_path; pgw.engine.draft_llamacpp, behind pgw.engine.draft_source.SourceDrafter). Drafts are "
+        "proposals only: outputs are unchanged by this setting",
+    )
+    draft_gguf_path: Path | None = Field(
+        None, description="With draft_backend = 'llamacpp': the draft model's GGUF file (pinned by SHA-256: "
+        "pgw.engine.draft_llamacpp.KNOWN_GGUF_SHA256; another file is refused at start-up). Strict speculation "
+        "only (spec_rows + spec_strict_passes; no draft_pack_path, draft_head_path or spec_pipeline_steps); chains "
+        "and spec_tree shapes made of greedy branches from the pending token (pgw.sdk.draft_models.default_tree)",
     )
     draft_head_path: Path | None = Field(
         None, description="With draft_backend = 'feature_head': the trained head file (benchmarks/"
@@ -315,6 +323,14 @@ class GatewayModelConfig(BaseModel):
         "reserves prompt + max_tokens + (max_tokens - 1) * (spec_rows - 1) mask slots. None (default) = today's "
         "variable-row speculation (1 + the drafts of that pass) when spec_lookup / draft_pack_path is set",
     )
+    spec_tree: list[tuple[int, int]] | None = Field(
+        None, description="Token-tree strict speculation (pgw.engine.generate.tree_topology): (parent, rank) per draft "
+        "node, spec_rows - 1 nodes (node 0 is the pending token; rank r = the draft's (r+1)-th choice), e.g. "
+        "[[0, 0], [1, 0], [0, 1]]: a public fixed shape verified in one pass with tree attention (computed on the "
+        "gateway in plaintext), spec_rows rows per pass as for a chain; outputs bit-identical to plain decoding. "
+        "Needs spec_rows, spec_strict_passes and a tree drafter: draft_pack_path without spec_lookup, or the draft "
+        "head (draft_head_path). Works on the standard and the fused2 / variant schedules. None (default) = a chain",
+    )
     spec_mask_rows: float | None = Field(
         None, ge=1, le=8, description="Padded strict speculation with a public mask charge (L3; needs spec_rows and "
         "spec_strict_passes): filler rows and dummy passes are padding rows (ChaCha20 ring elements like a mask's r, "
@@ -388,7 +404,8 @@ class GatewayModelConfig(BaseModel):
         "head_mode = 'provider_int8' with fused2 folds the final norm and the LM head into the last trip (the "
         "provider's head-fold item, PGW_SERVICE_FUSED2_HEAD=on; 2L + 1 trips, 2L with fused2_local_qkv0): the "
         "client library's schedule = 'fused'. Strict speculation (spec_rows + spec_strict_passes) is allowed "
-        "with the folded head (fixed rows per pass, masked filler rows, dummy passes)",
+        "with the folded head (fixed rows per pass, masked filler rows, dummy passes), drafted by prompt lookup, "
+        "the draft head or a local draft model (draft_pack_path; also on a model variant's hybrid schedule)",
     )
     fused2_local_qkv0: bool = Field(
         False, description="schedule = 'fused2': layer 0's qkv product (the public folded int8 matrix times the "
@@ -498,9 +515,10 @@ class GatewayModelConfig(BaseModel):
             if not self.spec_strict_passes:
                 raise ValueError(f"model {self.name!r}: spec_rows needs spec_strict_passes (without it the pass count "
                                  "reveals how many drafts were accepted)")
-            if self.spec_lookup <= 0 and self.draft_pack_path is None and self.draft_head_path is None:
+            if (self.spec_lookup <= 0 and self.draft_pack_path is None and self.draft_head_path is None
+                    and self.draft_gguf_path is None):
                 raise ValueError(f"model {self.name!r}: spec_rows needs a draft source "
-                                 "(spec_lookup, draft_pack_path or draft_head_path)")
+                                 "(spec_lookup, draft_pack_path, draft_head_path or draft_gguf_path)")
             if self.spec_tokens == 0:
                 raise ValueError(f"model {self.name!r}: spec_rows needs spec_tokens > 0 (0 disables speculation)")
         if self.spec_mask_rows is not None:
@@ -520,6 +538,15 @@ class GatewayModelConfig(BaseModel):
                 raise ValueError(f"model {self.name!r}: spec_pipeline_steps must be at most spec_rows - 1")
         if (self.draft_backend == "feature_head") != (self.draft_head_path is not None):
             raise ValueError(f"model {self.name!r}: draft_backend = 'feature_head' and draft_head_path go together")
+        if (self.draft_backend == "llamacpp") != (self.draft_gguf_path is not None):
+            raise ValueError(f"model {self.name!r}: draft_backend = 'llamacpp' and draft_gguf_path go together")
+        if self.draft_gguf_path is not None:
+            if self.spec_rows is None or not self.spec_strict_passes:
+                raise ValueError(f"model {self.name!r}: draft_gguf_path needs spec_rows and spec_strict_passes")
+            if (self.draft_pack_path is not None or self.draft_head_path is not None
+                    or self.spec_pipeline_steps is not None or self.spec_lookup > 0):
+                raise ValueError(f"model {self.name!r}: draft_gguf_path excludes draft_pack_path, draft_head_path, "
+                                 "spec_lookup and spec_pipeline_steps")
         if self.draft_head_path is not None:
             if self.spec_rows is None or not self.spec_strict_passes:
                 raise ValueError(f"model {self.name!r}: draft_head_path needs spec_rows and spec_strict_passes")
@@ -527,6 +554,22 @@ class GatewayModelConfig(BaseModel):
                 raise ValueError(f"model {self.name!r}: draft_head_path excludes draft_pack_path and "
                                  "spec_pipeline_steps (spec_lookup combines: a full-chain lookup match replaces "
                                  "the head's drafts)")
+        if self.spec_tree is not None:
+            if self.spec_rows is None or not self.spec_strict_passes:
+                raise ValueError(f"model {self.name!r}: spec_tree needs spec_rows and spec_strict_passes")
+            if len(self.spec_tree) != self.spec_rows - 1:
+                raise ValueError(f"model {self.name!r}: spec_tree needs spec_rows - 1 draft nodes")
+            if not ((self.draft_pack_path is not None and self.spec_lookup == 0
+                     and self.spec_pipeline_steps is None) or self.draft_head_path is not None
+                    or self.draft_gguf_path is not None):
+                raise ValueError(f"model {self.name!r}: spec_tree needs a tree drafter: draft_pack_path without "
+                                 "spec_lookup / spec_pipeline_steps, draft_head_path or draft_gguf_path")
+            from pgw.engine.generate import tree_topology
+
+            try:
+                tree_topology(self.spec_tree)
+            except Exception as exc:
+                raise ValueError(f"model {self.name!r}: {getattr(exc, 'message', exc)}") from exc
         if self.spec_mask_credit is not None and self.spec_mask_rows is None:
             raise ValueError(f"model {self.name!r}: spec_mask_credit needs spec_mask_rows")
         if self.speculates and self.device.split(":", 1)[0].strip().lower() != "cpu":
@@ -589,8 +632,8 @@ class GatewayModelConfig(BaseModel):
             if self.head_mode != "provider_int8" or self.spec_rows is None or not self.spec_strict_passes:
                 raise ValueError(f"{where} speculates only in strict mode (spec_rows + spec_strict_passes) with the "
                                  "folded head (head_mode = 'provider_int8')")
-            if self.draft_pack_path is not None:
-                raise ValueError(f"{where} does not run a draft model (spec_lookup or the draft head only)")
+            if self.spec_pipeline_steps is not None:
+                raise ValueError(f"{where} drafts between passes (spec_pipeline_steps is not verified there)")
         if self.local_linears != "off":
             raise ValueError(f"{where} sends every trip to the provider (local_linears = 'off')")
         if self.prefix_cache != "off" or self.prefill_chunk_rows:
@@ -601,8 +644,8 @@ class GatewayModelConfig(BaseModel):
     @property
     def speculates(self) -> bool:
         """Speculative decoding is on (a draft source and spec_tokens > 0)."""
-        return ((self.spec_lookup > 0 or self.draft_pack_path is not None or self.draft_head_path is not None)
-                and self.spec_tokens > 0)
+        return ((self.spec_lookup > 0 or self.draft_pack_path is not None or self.draft_head_path is not None
+                 or self.draft_gguf_path is not None) and self.spec_tokens > 0)
 
     def resolved_service_token(self) -> SecretStr | None:
         """The service bearer token: ``service_token`` or the stripped contents of ``service_token_file``.

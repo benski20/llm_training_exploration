@@ -551,6 +551,11 @@ class ModelRuntime:
         #: Optional builder of the prefix cache (the client library's multi-entry cache,
         #: :class:`pgw.sdk.prefix_cache.ClientPrefixCache`); ``None``: :class:`ConversationPrefixCache`.
         self.prefix_cache_factory: Callable[[GatewayModelConfig], Any] | None = None
+        #: Optional builder of a :class:`pgw.engine.draft_source.DraftSource` (e.g. a llama.cpp draft): with
+        #: ``spec_rows`` it replaces the builtin draft model / head as the proposer (wrapped in
+        #: :class:`~pgw.engine.draft_source.SourceDrafter`); acceptance and verification are unchanged. It must
+        #: raise when the source cannot run (start-up fails; never a silent fallback to another drafter).
+        self.draft_source_factory: Callable[[GatewayModelConfig], Any] | None = None
         #: ``schedule = "fused2"`` (opt-in): the full public fused2 weights until the engine is built (then the
         #: weight-free tables only), the fused2 lane provider, and public bookkeeping for the admin status.
         self.fused2 = config.schedule == "fused2"
@@ -1254,7 +1259,8 @@ class ModelRuntime:
         spec: dict[str, Any] = {}
         if c.spec_rows is not None:
             spec = {"spec_rows": c.spec_rows, "spec_strict": c.spec_strict_passes,
-                    "spec_mask_rows": c.spec_mask_rows, "spec_mask_credit": c.spec_mask_credit}
+                    "spec_mask_rows": c.spec_mask_rows, "spec_mask_credit": c.spec_mask_credit,
+                    "spec_tree": c.spec_tree}
             if c.spec_pipeline_steps is not None and self.draft_model is not None:
                 from pgw.engine.generate import PipelinedDrafter
 
@@ -1263,6 +1269,15 @@ class ModelRuntime:
                     target_vocab=getattr(self.model.arch, "vocab_size", None))
             elif c.draft_head_path is not None:
                 spec["drafter"] = self._load_draft_head()
+            source = None
+            if c.draft_gguf_path is not None:
+                source = self._load_draft_gguf()
+            if self.draft_source_factory is not None:
+                source = self.draft_source_factory(c)
+            if source is not None:
+                from pgw.engine.draft_source import SourceDrafter
+
+                spec["drafter"] = SourceDrafter(source, target_vocab=getattr(self.model.arch, "vocab_size", None))
         #: the pipelined drafter (``spec_pipeline_steps``), for its counters in the admin speed status
         self.spec_drafter = spec.get("drafter")
         self.generator = Generator(
@@ -1329,6 +1344,23 @@ class ModelRuntime:
         self.fused2_info["native_decode"] = native
         self._f2_weights = None  # the full public weights (int8 matrices) are not kept on the gateway
 
+    def _load_draft_gguf(self) -> Any:
+        """The llama.cpp draft (``draft_backend = 'llamacpp'``): the pinned GGUF on this machine's CPU, plaintext,
+        never sent anywhere. Fails at start-up (missing llama-cpp-python, a file that is not the pinned one, a
+        spec_tree it cannot draft)."""
+        from pgw.engine.draft_source import LlamaCppDraftSource, branch_shape
+
+        c = self.config
+        width = 1
+        if c.spec_tree is not None:
+            width = 1 + max(b for b, _ in branch_shape([(int(p), int(r)) for p, r in c.spec_tree]))
+        threads = max(1, min(4, (os.cpu_count() or 2) // 2))
+        src = LlamaCppDraftSource.from_file(c.draft_gguf_path, n_threads=threads, n_ctx=4096, tree_width=width,
+                                            vocab_limit=getattr(getattr(self.model, "arch", None), "vocab_size", None))
+        log.info("model %s: strict speculation with the llama.cpp draft %s (%d threads)", self.name,
+                 getattr(c.draft_gguf_path, "name", c.draft_gguf_path), threads)
+        return src
+
     def _load_draft_head(self) -> Any:
         """The target-feature draft head (``draft_backend = 'feature_head'``): plaintext, local to the gateway;
         it reads the target's final hidden state the gateway computes anyway and the embedding table it holds
@@ -1365,35 +1397,42 @@ class ModelRuntime:
         kind = "float32"
         on_cpu = torch.device(dev).type == "cpu"
         choice = self.config.draft_backend
+        # the draft's own quantizer ring: the target's, except on fused2 (a capped K56 ring built for exact pair
+        # trips; the draft is plain local compute whose output only picks proposals)
+        ring = self.ring
+        if self.fused2:
+            from pgw.core import DEFAULT_RING
+
+            ring = DEFAULT_RING
         if on_cpu and choice == "native_int8":
             if not NativeInt8DraftBackend.available():
                 raise ConfigError(f"model {self.name!r}: draft_backend='native_int8' needs pgw_fast with "
                                   "local_linear_into")
-            nbe = NativeInt8DraftBackend(dpack, self.ring)
+            nbe = NativeInt8DraftBackend(dpack, ring)
             nbe.preload()  # int8 weights resident (1 byte per weight), loaded once at start-up
             draft = TransformerModel(dpack, nbe, device=dev)
-            draft.lm_head_fn = native_int8_lm_head(draft.lm_head, self.ring)
+            draft.lm_head_fn = native_int8_lm_head(draft.lm_head, ring)
             from pgw.engine.model import native_float_available
 
             if native_float_available():  # the draft's float ops on the native path (cheaper per step)
                 draft.set_float_ops("native")
             kind = "native int8"
         elif on_cpu and choice == "float":
-            draft = TransformerModel(dpack, FloatBackend(dpack, self.ring, device=dev, batch_rows=True), device=dev)
+            draft = TransformerModel(dpack, FloatBackend(dpack, ring, device=dev, batch_rows=True), device=dev)
         elif on_cpu and (choice == "torch_int8" or (choice == "auto" and Int8DraftBackend.available()
                                                     and Int8DraftBackend.faster_than_float(dpack))):
-            draft = TransformerModel(dpack, Int8DraftBackend(dpack, self.ring), device=dev)
+            draft = TransformerModel(dpack, Int8DraftBackend(dpack, ring), device=dev)
             draft.lm_head_fn = int8_lm_head(draft.lm_head)
             kind = "int8"
         elif torch.device(dev).type == "cuda":
-            draft = TransformerModel(dpack, FloatBackend(dpack, self.ring, device=dev, dtype=torch.float16,
+            draft = TransformerModel(dpack, FloatBackend(dpack, ring, device=dev, dtype=torch.float16,
                                                          batch_rows=True), device=dev, dtype=torch.float16)
             w16 = draft.lm_head.to(torch.float16)
             draft.lm_head = w16  # drop the float32 copy (GPU memory next to the target's service)
             draft.lm_head_fn = lambda h: (h.to(torch.float16) @ w16.t()).to(torch.float32)
             kind = "float16"
         else:
-            draft = TransformerModel(dpack, FloatBackend(dpack, self.ring, device=dev, batch_rows=True), device=dev)
+            draft = TransformerModel(dpack, FloatBackend(dpack, ring, device=dev, batch_rows=True), device=dev)
         log.info("model %s: speculative decoding with draft %s (%s on %s, %d-%d tokens per step)", self.name,
                  getattr(dpack, "name", path), kind, dev, self.config.spec_min_tokens, self.config.spec_tokens)
         return draft
@@ -1903,7 +1942,7 @@ class ModelRuntime:
             "float_threads": getattr(self.model, "float_threads", None),
             "float_ops": getattr(getattr(self.model, "float_ops", None), "name", "torch"),
             "spec_rows": c.spec_rows, "spec_strict_passes": c.spec_strict_passes, "spec_mask_rows": c.spec_mask_rows,
-            "spec_mask_credit": c.spec_mask_credit, "prefix_cache": c.prefix_cache,
+            "spec_mask_credit": c.spec_mask_credit, "spec_tree": c.spec_tree, "prefix_cache": c.prefix_cache,
         }
         if self.prefix_cache is not None:  # counts and sizes only (no keys, no tokens)
             out["prefix_cache_stats"] = self.prefix_cache.status()
