@@ -458,6 +458,8 @@ class SDKOptions:
             raise ValueError("spec_rows must be between 2 and 8")
         if self.draft_head_path is not None and self.speculation != "draft_head":
             raise ValueError("draft_head_path is used only with speculation='draft_head'")
+        if self.speculation == "tree" and int(self.spec_rows) < 3:
+            raise ValueError("speculation='tree' needs spec_rows >= 3 (a tree of at least 2 draft nodes)")
         if self.draft_pack_path is not None and self.speculation not in DRAFT_MODEL_MODES:
             raise ValueError("draft_pack_path is used only with speculation='draft' or 'tree'")
         if not 0.0 <= float(self.spec_pass_gap_ms) <= 1000.0:

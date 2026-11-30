@@ -551,6 +551,11 @@ class ModelRuntime:
         #: Optional builder of the prefix cache (the client library's multi-entry cache,
         #: :class:`pgw.sdk.prefix_cache.ClientPrefixCache`); ``None``: :class:`ConversationPrefixCache`.
         self.prefix_cache_factory: Callable[[GatewayModelConfig], Any] | None = None
+        #: Optional builder of a :class:`pgw.engine.draft_source.DraftSource` (e.g. a llama.cpp draft): with
+        #: ``spec_rows`` it replaces the builtin draft model / head as the proposer (wrapped in
+        #: :class:`~pgw.engine.draft_source.SourceDrafter`); acceptance and verification are unchanged. It must
+        #: raise when the source cannot run (start-up fails; never a silent fallback to another drafter).
+        self.draft_source_factory: Callable[[GatewayModelConfig], Any] | None = None
         #: ``schedule = "fused2"`` (opt-in): the full public fused2 weights until the engine is built (then the
         #: weight-free tables only), the fused2 lane provider, and public bookkeeping for the admin status.
         self.fused2 = config.schedule == "fused2"
@@ -1236,6 +1241,11 @@ class ModelRuntime:
                     target_vocab=getattr(self.model.arch, "vocab_size", None))
             elif c.draft_head_path is not None:
                 spec["drafter"] = self._load_draft_head()
+            if self.draft_source_factory is not None:
+                from pgw.engine.draft_source import SourceDrafter
+
+                spec["drafter"] = SourceDrafter(self.draft_source_factory(c),
+                                                target_vocab=getattr(self.model.arch, "vocab_size", None))
         #: the pipelined drafter (``spec_pipeline_steps``), for its counters in the admin speed status
         self.spec_drafter = spec.get("drafter")
         self.generator = Generator(

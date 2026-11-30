@@ -131,3 +131,6 @@ def test_options() -> None:
     check_variant_options(SDKOptions(speculation="lookup"), "qwen2.5-7b-instruct-fast")
     with pytest.raises(ConfigError, match="draft_head"):
         check_variant_options(SDKOptions(speculation="draft_head"), "qwen2.5-7b-instruct-fast")
+    with pytest.raises(ValueError, match="spec_rows >= 3"):
+        SDKOptions(speculation="tree", spec_rows=2).validate()
+    SDKOptions(speculation="draft", spec_rows=2).validate()  # a chain of one draft is fine
