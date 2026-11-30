@@ -180,10 +180,25 @@ def ensure_variant(name: str, data: Path, tables: Path, *, uid: int | None = Non
     dst.parent.mkdir(parents=True, exist_ok=True)
     if uid is not None and os.geteuid() == 0:
         os.chown(dst.parent, uid, uid)
+    if uid is not None and os.geteuid() == 0:
+        # the service user may not read the root job's bundle or uploads (their modes depend on the host's
+        # umask): stage both, as root, into a directory it owns; the expand below verifies every byte anyway
+        stage = dst.parent / f".stage-{name}"
+        shutil.rmtree(stage, ignore_errors=True)
+        shutil.copytree(manifests, stage / "manifests")
+        shutil.copyfile(tables, stage / tables.name)
+        for p in [stage, *stage.rglob("*")]:
+            os.chown(p, uid, uid)
+        manifests, tables = stage / "manifests", stage / tables.name
     env = {"PATH": "/opt/pgw/bin:/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8", "PYTHONUNBUFFERED": "1"}
     t0 = time.time()
-    subprocess.run([sys.executable, "-m", "pgw.modelpack.variant", "expand", str(manifests), str(tables),  # noqa: S603
-                    str(dst)], env=env, check=True, preexec_fn=_demote(uid), stdout=subprocess.DEVNULL)
+    try:
+        subprocess.run([sys.executable, "-m", "pgw.modelpack.variant", "expand", str(manifests),  # noqa: S603
+                        str(tables), str(dst)], env=env, check=True, preexec_fn=_demote(uid),
+                       stdout=subprocess.DEVNULL)
+    finally:
+        if manifests.parent.name.startswith(".stage-"):
+            shutil.rmtree(manifests.parent, ignore_errors=True)
     log(f"variant {name}: tables rebuilt and verified in {time.time() - t0:.0f}s")
     return dst
 

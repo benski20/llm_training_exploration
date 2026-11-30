@@ -419,6 +419,18 @@ def test_variant_boot_serves_the_variant_from_its_base_pack(tmp_path: Path, monk
     assert d == tmp_path / "data" / "variants" / v
     (cmd,) = runs
     assert cmd[1:4] == ["-m", "pgw.modelpack.variant", "expand"] and cmd[-2:] == [str(t), str(d)]
+    if os.geteuid() == 0:  # as root with a service uid: the inputs are staged for that user, then removed
+        seen: list[list[str]] = []
+
+        def run(cmd: list[str], **kw: Any) -> None:
+            assert Path(cmd[4]).parent.name == f".stage-{v}" and (Path(cmd[4]) / "variant.json").is_file()
+            assert Path(cmd[5]).read_bytes() == b"x"
+            seen.append(cmd)
+
+        monkeypatch.setattr(pod_boot.subprocess, "run", run)
+        monkeypatch.setattr(pod_boot, "_demote", lambda uid: None)
+        pod_boot.ensure_variant(v, tmp_path / "data", t, uid=os.getuid())
+        assert seen and not (tmp_path / "data" / "variants" / f".stage-{v}").exists()
     env = pod_boot.variant_service_env([d], {})
     assert env == {"PGW_SERVICE_FUSED2_FROM_PACK": "8", "PGW_SERVICE_FUSED2_HEAD": "on",
                    "PGW_SERVICE_FUSED2_MASKGEN": "1", "PGW_SERVICE_VARIANTS": str(d)}
