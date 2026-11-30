@@ -93,3 +93,23 @@ the secret, per-segment check vectors (`u·W8`, `v·W8`, `Uᵀ·W8`) that verify
 
 **Owner's call.** Keep full verification; no integrity-light mode. Proof-based checking without the weights is
 future research.
+
+## Speculation, measured (2026-11-30, Kaggle T4×2, `research/results/spec-draft-2026-11-30`)
+
+Qwen2.5-7B-Instruct target, Qwen2.5-0.5B-Instruct draft, greedy, 20 GSM8K and 20 chat prompts, up to 384 tokens.
+
+| method | tokens/pass GSM8K | tokens/pass chat |
+|---|---|---|
+| plain | 1.00 | 1.00 |
+| draft k=3 | 3.48 | 2.78 |
+| **draft k=5** | **4.82** | **3.39** |
+| draft k=8 | 6.25 | 3.78 |
+| prompt lookup | 1.53–1.66 | 1.20–1.22 |
+
+**Decision.**
+
+- Use draft speculation with k=5 (`spec_rows` 6). On the llama.cpp q8_0 draft it cuts round trips by 3.4–4.8×.
+- Make it the SDK default for the fast variant if the live masked run confirms the gain.
+- **Mask cost.** Mask rows per token rise by spec_rows / (tokens per pass), about 1.3–1.8×.
+- **Next.** Community EAGLE-3 heads exist for Qwen2.5-7B-Instruct (`thoughtworks/Qwen2.5-7B-Instruct-Eagle3`) and
+  could do better still.
