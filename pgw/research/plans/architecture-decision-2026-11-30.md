@@ -82,3 +82,14 @@ Kaggle 2×T4, first 20 GSM8K test questions, exact match.
 
 - Measured tokens per pass for draft and tree speculation on the live 7B (combined live run).
 - Client CPU, RAM and setup on a laptop-class 4 vCPU / 8 GB client (combined live run).
+
+## Client weights (decided 2026-11-30)
+
+**Decision.** At 7B the client keeps the public int8 weights (about 6.5 GB, one-time). They are needed only for
+the secret, per-segment check vectors (`u·W8`, `v·W8`, `Uᵀ·W8`) that verify every provider result.
+
+**Why there is no smaller substitute.** A public or long-lived substitute smaller than W8 admits errors e with
+`u·e = 0` (`research/reviews/weight-free-client-checks.md`).
+
+**Owner's call.** Keep full verification; no integrity-light mode. Proof-based checking without the weights is
+future research.

@@ -84,3 +84,20 @@ the sigma tables) and move the factory's weight-dependent work to the provider u
   - Run the local full suites.
   - One combined live run, ~07:30–08:45.
   - Client document and architecture decision finalised by ~09:30.
+
+## Decision (owner, 03:40 UTC): keep full verification
+
+**What the client keeps.** The 7B client keeps the public int8 weights (about 6.5 GB, downloaded once). It builds
+the secret check vectors that catch a provider returning wrong results from them. There is no lighter mode that
+skips those checks.
+
+**What makes it laptop-friendly:**
+
+- **Setup.** `pgw sdk prepare` does the download and setup at install time.
+- **No SVDs.** Spectral norms ship precomputed (`e1ec7f5`).
+- **Mask setup from the provider.** The fused schedule's mask hint comes from the provider and the client verifies
+  it (`4c111c3`, `0c34c24`).
+- **Gateway tables.** Pinned precomputed tables are opt-in (`925cfc4`).
+
+**Draft engine.** The llama.cpp q8_0 draft is about 5x faster than the torch draft with about 3x less RAM
+(`5ed7a42`). The speculation agent is wiring it in.
