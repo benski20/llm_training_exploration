@@ -1,0 +1,48 @@
+{
+ "cache": true,
+ "workers": 2,
+ "seconds": 12.5,
+ "peak_mb": {
+  "gateway": {
+   "rss": 346.0,
+   "anon": 193.4,
+   "file": 152.6,
+   "pss": 297.0
+  },
+  "factory0": {
+   "rss": 871.0,
+   "anon": 176.5,
+   "file": 694.4,
+   "pss": 488.7
+  },
+  "factory1": {
+   "rss": 870.9,
+   "anon": 176.5,
+   "file": 694.4,
+   "pss": 759.2
+  }
+ },
+ "steady_mb": {
+  "gateway": {
+   "rss": 346.0,
+   "anon": 193.4,
+   "file": 152.6,
+   "pss": 235.0
+  },
+  "factory0": {
+   "rss": 871.0,
+   "anon": 176.5,
+   "file": 694.4,
+   "pss": 488.7
+  },
+  "factory1": {
+   "rss": 870.9,
+   "anon": 176.5,
+   "file": 694.4,
+   "pss": 488.7
+  }
+ },
+ "sum_peak_anon_mb": 546.4,
+ "sum_steady_pss_mb": 1212.4,
+ "sum_steady_anon_mb": 546.4
+}

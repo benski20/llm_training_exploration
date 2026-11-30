@@ -101,6 +101,9 @@ def main() -> int:
         else:
             m.set_float_ops(a.float_ops)
             m.kv_cache_mode = mode
+        if models:  # the same embedding / head tensors (read-only): one copy in memory
+            first = next(iter(models.values()))
+            m.embed_tokens, m._head = first.embed_tokens, first._head
         models[mode] = m
     tok = ChatTokenizer.from_pack(pack)
     eos = set(tok.eos_token_ids)
@@ -170,7 +173,14 @@ def main() -> int:
     prompts = [("chat", p, None) for p in CHAT[: a.chat]] + [("gsm8k", q + SUFFIX, g) for q, g in gsm8k(a.gsm)]
     ids = [ids_of(text) for _, text, _ in prompts]
     n = [a.tokens if kind == "chat" else max(a.tokens, a.gsm_tokens) for kind, _, _ in prompts]
-    ex_toks, hits = run_exact_and_forced(ids, n)
+    phase_a = Path(str(a.out) + ".exact.json") if a.out else None
+    if phase_a is not None and phase_a.is_file():  # resume after an interrupted run (the exact phase is kept)
+        d = json.loads(phase_a.read_text())
+        ex_toks, hits, kls[:], max_diff = d["ex_toks"], d["hits"], d["kls"], d["max_diff"]
+    else:
+        ex_toks, hits = run_exact_and_forced(ids, n)
+        if phase_a is not None:
+            phase_a.write_text(json.dumps({"ex_toks": ex_toks, "hits": hits, "kls": kls, "max_diff": max_diff}))
     print(f"exact + forced: {time.monotonic() - t0:.0f} s", flush=True)
     gsm_idx = [i for i, (kind, _, _) in enumerate(prompts) if kind == "gsm8k"]
     q_gsm = dict(zip(gsm_idx, run_greedy("int8", [ids[i] for i in gsm_idx], [n[i] for i in gsm_idx]),

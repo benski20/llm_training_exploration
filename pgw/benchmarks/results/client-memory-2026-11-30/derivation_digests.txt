@@ -1,0 +1,12 @@
+# benchmarks/tables_digest.py on Qwen2.5-0.5B-Instruct (+ a 4-layer test variant), 2026-11-30, shared 4-vCPU sandbox under heavy load (times unreliable).
+# dg_<v=variant hybrid | b=base fused2>_<h=head folded><s=with spectral norms>_<orig=code before | new=row-blocked, in memory | newc1=first process through the table cache | newc2=mapped from it>
+# same digest = every derived tensor and number bit-identical; peak_rss from ru_maxrss (MB), anon/file = peak RssAnon/RssFile (MB)
+dg_b_hs_new.json         68fd84d964ec6381   738.8s peak_rss=  984.1 anon=872.3 file=234.3
+dg_b_hs_orig.json        68fd84d964ec6381   203.0s peak_rss= 4192.5 anon=- file=-
+dg_v_h_new.json          19c457c7e563a29f    21.3s peak_rss= 1885.9 anon=- file=-
+dg_v_h_newc1.json        19c457c7e563a29f    31.7s peak_rss= 1571.8 anon=764.0 file=1271.8
+dg_v_h_newc2.json        19c457c7e563a29f     0.9s peak_rss=  885.5 anon=306.7 file=698.1
+dg_v_h_orig.json         19c457c7e563a29f    34.8s peak_rss= 4602.5 anon=- file=-
+dg_v_hs_new.json         0cbfb8e05de441be   290.2s peak_rss= 1671.5 anon=1154.2 file=519.4
+dg_v_hs_newc1.json       0cbfb8e05de441be   551.4s peak_rss= 1486.2 anon=757.5 file=1210.3
+dg_v_hs_orig.json        0cbfb8e05de441be   690.2s peak_rss= 4837.2 anon=- file=-

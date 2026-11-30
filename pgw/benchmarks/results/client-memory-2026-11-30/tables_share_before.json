@@ -1,0 +1,36 @@
+{
+ "cache": false,
+ "workers": 1,
+ "seconds": 110.2,
+ "peak_mb": {
+  "gateway": {
+   "rss": 4618.6,
+   "anon": 4587.4,
+   "file": 762.2,
+   "pss": 4592.3
+  },
+  "factory0": {
+   "rss": 5195.4,
+   "anon": 4589.1,
+   "file": 755.5,
+   "pss": 5143.7
+  }
+ },
+ "steady_mb": {
+  "gateway": {
+   "rss": 557.8,
+   "anon": 530.8,
+   "file": 27.0,
+   "pss": 537.7
+  },
+  "factory0": {
+   "rss": 1363.3,
+   "anon": 757.0,
+   "file": 606.3,
+   "pss": 1311.6
+  }
+ },
+ "sum_peak_anon_mb": 9176.5,
+ "sum_steady_pss_mb": 1849.3,
+ "sum_steady_anon_mb": 1287.8
+}
