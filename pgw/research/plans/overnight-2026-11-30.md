@@ -54,3 +54,9 @@ Constraints:
 - macOS on Apple silicon (supported by docs, unverified).
 - Windows (unsupported).
 - Real home Wi-Fi (a nearby-region RTT stands in for it).
+
+## Raised bar (02:45)
+
+Laptop use must feel close to an API: pip install, set key, first answer after ~1-2 min of setup, no multi-GB
+download, no long CPU job. Candidate: ship the weight-free fused/variant gateway tables precomputed and pinned (like
+the sigma tables) and move the factory's weight-dependent work to the provider under encryption (workstream D).
