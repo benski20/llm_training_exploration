@@ -35,6 +35,7 @@ Client library (`pip install pgw-sdk`, `from pgw import OpenAI`: the gateway run
 | Developers | [Configuration reference](sdk/configuration.md) | client options, request parameters, environment variables, cache directory |
 | Developers | [Supported models](sdk/models.md) | Qwen2.5-Instruct 0.5B-7B, limits, resources per model |
 | Developers, operators | [Troubleshooting](sdk/troubleshooting.md) | installation, first start, speed, error codes, reporting issues |
+| Developers | [Client memory](sdk/memory.md) | shared memory-mapped tables, KV cache options (`kv_cache`), measured memory per process |
 | Developers, operators | [Scaling](sdk/scaling.md) | many concurrent streams and worker processes on one client machine: limits in order, sizing table, mask cost per slot |
 | Users, developers | [PGW Chat](sdk/chat.md) | private chat on your own computer (`pgw chat`): setup, models, speed, what is private, the local app's security |
 | Developers, operators | [Reliability](sdk/reliability.md) | what happens on each failure: network, provider restart, revocation, certificates, factory crashes, disk full, damaged cache, cancellation, shutdown |

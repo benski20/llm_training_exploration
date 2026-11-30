@@ -46,7 +46,7 @@ def _weights(model: str, rows: int, seed: int = 0) -> tuple[Any, dict[str, tuple
         mm = min(rows, m)
         w = (torch.randn((mm, n), generator=g) * 24.0).round().clamp(-127, 127).to(torch.int8)
         lins.append(SimpleNamespace(key=key, w8=w, m=mm, n=n))
-    return SimpleNamespace(linears=lambda: lins), full
+    return SimpleNamespace(linears=lambda: lins, all_linears=lambda: lins), full
 
 
 def main() -> None:

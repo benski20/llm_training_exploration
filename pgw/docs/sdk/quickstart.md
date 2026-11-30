@@ -89,11 +89,14 @@ The first call on a machine does three things before it answers:
    the model fingerprint, which the library itself pins for every supported model (a service serving anything
    else is refused): the tokenizer and the small plaintext parts of the model for your process, and the public
    int8 weights for the background mask generation (about 6.5 GB at 7B; your request handling never loads them).
-3. **Mask setup.** With the default `hint="local"`, the background mask processes build the one-time setup on
-   your machine from those weights: about 20-30 minutes of CPU at 7B on 4 cores (a few minutes at 0.5B).
+3. **Mask setup.** For the default `qwen2.5-7b-instruct-fast`, the library derives its public fused tables once
+   (8.6 GB on disk, about 4 minutes on 4 cores), and our service computes the expensive part of the one-time mask
+   setup, which your machine verifies before use (`hint="auto"`). For `qwen2.5-7b-instruct` the background mask
+   processes build that setup on your machine: about 20-30 minutes of CPU at 7B on 4 cores.
 
-All three are cached: expect one-time ~6.5 GB of public weight download plus ~20-30 min of CPU for the 7B
-model on a 4-core machine, then a few seconds to start. **Before real traffic, run `pgw sdk prepare --model
+All three are cached. Measured live for the default 7B on a 4 vCPU / 8 GB machine: ready to connect after 7
+minutes (6.5 GB download under 3 minutes, tables 4 minutes); plan for about 22 GB of disk (weights, tables, and an
+8 GB mask stock by default) and 8 or more cores. Later starts take seconds. **Before real traffic, run `pgw sdk prepare --model
 qwen2.5-7b-instruct-fast`** (the model you call) once on the machine (or on a bigger one and copy the result:
 [Configuration](configuration.md#preparing-a-model-ahead-of-time)): it does all three ahead of time, so your first
 requests do not wait for them. While a setup runs, `pgw sdk status` shows `first-time setup in progress` with the

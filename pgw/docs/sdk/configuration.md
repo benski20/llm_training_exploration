@@ -249,10 +249,15 @@ The cache directory holds:
   the same fingerprint (about 6.5 GB at 7B). The process that handles your requests never loads them. With
   `factory_weights="stream"` they are not kept ([below](#keeping-no-weights-factory_weightsstream)).
 * **Mask setup**: the one-time material for mask generation (about 2.4 GB at 7B with `pks-v3`).
+* **Fused tables** (model variants such as `qwen2.5-7b-instruct-fast`, and `schedule="fused"`): public tables
+  derived once from the int8 weights and shared, memory-mapped, by your process and the mask processes
+  (`<cache>/models/<fp16>/fused-tables/`; 8.6 GB and 241 s of CPU at 7B, measured on a 4 vCPU machine).
 * **Mask stock**: masks prepared ahead of use, up to `mask_store_gb` (8 GB) per model.
 
 First use of a model, once per machine: enrollment (seconds), the model data and the weights (about 11 GB at
-7B, mostly the 6.5 GB of int8 weights), then the mask setup (with the default `hint="local"`, at 7B about 10 CPU-minutes
+7B, mostly the 6.5 GB of int8 weights), then the mask setup (the default `hint="auto"` is `"provider"` on the fused schedule, i.e. the default 7B
+variant: we compute the expensive part and your process verifies it; on the standard schedule it is `"local"`: at 7B
+about 10 CPU-minutes
 on a CPU with AMX and 16 with AVX-512 VNNI, about 5 minutes on a 4-vCPU AMX machine; on CPUs with AVX2 only about
 1.5-2 CPU-hours). Later starts reuse everything and take seconds.
 

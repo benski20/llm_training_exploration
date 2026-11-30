@@ -1,0 +1,62 @@
+{
+ "model": "qwen2.5-7b",
+ "slots": 64,
+ "rows_kept": 256,
+ "torch_threads": 1,
+ "cpus": 4,
+ "schemes": {
+  "pks-v3": {
+   "per_linear": {
+    "0.qkv/f2": {
+     "digits": 7,
+     "wall_s": 0.33154422999999156,
+     "provider_s": 0.1983507569999574,
+     "encrypt_s": 0.11340710199996806,
+     "decrypt_s": 0.009190395000018725,
+     "split_s": 0.004298425999991196,
+     "recombine_s": 0.0029649349999942842,
+     "customer_s_per_slot_full_m": 0.005257835437503022,
+     "provider_s_per_slot_full_m": 0.05578615040623802
+    },
+    "0.o": {
+     "digits": 7,
+     "wall_s": 0.35081587399997716,
+     "provider_s": 0.23680987999998138,
+     "encrypt_s": 0.09263721900001087,
+     "decrypt_s": 0.009884107000033282,
+     "split_s": 0.004450437000002694,
+     "recombine_s": 0.00317226500001766,
+     "customer_s_per_slot_full_m": 0.0043730760000113555,
+     "provider_s_per_slot_full_m": 0.051802161249995926
+    },
+    "0.gate_up/f2": {
+     "digits": 7,
+     "wall_s": 0.2686788169999943,
+     "provider_s": 0.18146017499992695,
+     "encrypt_s": 0.07142204199996627,
+     "decrypt_s": 0.008045778999985487,
+     "split_s": 0.002535166999990679,
+     "recombine_s": 0.0024084020000145756,
+     "customer_s_per_slot_full_m": 0.02533087495312447,
+     "provider_s_per_slot_full_m": 0.41962665468733107
+    },
+    "0.down": {
+     "digits": 7,
+     "wall_s": 1.141935869000008,
+     "provider_s": 0.8139620370000102,
+     "encrypt_s": 0.26433921600002463,
+     "decrypt_s": 0.009235420999999633,
+     "split_s": 0.02452529400000003,
+     "recombine_s": 0.009335714999991751,
+     "customer_s_per_slot_full_m": 0.0085759439687485,
+     "provider_s_per_slot_full_m": 0.17805419559375224
+    },
+    "hint_build_s": 2.7396149340000022
+   },
+   "customer_s_per_slot_layer": 0.04353773035938735,
+   "customer_s_per_slot_full_model": 1.2190564500628458,
+   "slots_per_s_per_core_full_model": 0.8203065575416522,
+   "slots_per_s_full_model_this_box": 0.8203065575416522
+  }
+ }
+}
