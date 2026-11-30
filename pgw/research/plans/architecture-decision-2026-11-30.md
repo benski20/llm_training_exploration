@@ -1,0 +1,84 @@
+# Architecture decision: diffusion, non-transformer models and other ways to speed up pgw (2026-11-30)
+
+**Decision.**
+
+- Keep autoregressive transformers.
+- Do **not** pursue diffusion LLMs, state-space models or mixture-of-experts for pgw.
+- Get speed from fewer round trips per answer and lower per-trip overhead, in this order:
+  1. speculative decoding with a local draft;
+  2. a native per-token client loop;
+  3. placing GPUs near users;
+  4. llama.cpp-style engineering on the client.
+
+## Why: the cost model
+
+In pgw the GPU computes masked linear layers. Every nonlinear step runs on the user's client in plaintext. A pass
+through the model therefore costs about 2 round trips per layer: 57 for Qwen2.5-7B, 49 for the fast variant.
+
+- **Latency per answer:** sequential passes × trips per pass × (RTT + per-trip overhead).
+- **Mask work:** activation rows processed per answer. Masks are generated for every row, and that is the
+  client-side bottleneck.
+
+## Diffusion LLMs: measured, rejected
+
+Kaggle 2×T4, first 20 GSM8K test questions, exact match.
+
+- **Models:** Dream-v0-Instruct-7B (Qwen2.5-7B backbone, 28 layers) against Qwen2.5-7B-Instruct greedy.
+- **Data:** `research/results/diffusion-2026-11-30/`.
+
+| setting | accuracy | passes | trips | mask rows |
+|---|---|---|---|---|
+| Qwen2.5-7B autoregressive | 95% | 350 | 19,924 | 454 |
+| Qwen + speculation (3.5 tok/pass, cost model) | 95% | 101 | 5,733 | ~603 |
+| Dream, 256 steps (quality setting) | 80% | 256 | 14,592 | 89,946 |
+| Dream, 128 steps | 55% | 128 | 7,296 | 44,973 |
+| Dream, 64 steps | 25% | 64 | 3,648 | 22,486 |
+| Dream, 32 steps | 5% | 32 | 1,824 | 11,243 |
+
+**Findings:**
+
+- Diffusion only saves round trips when its steps are cut, and cutting steps collapses accuracy.
+- At its quality setting it is less accurate, saves only 27% of trips, and needs about 200× the mask rows. Every
+  step reprocesses the prompt and the whole block, with no cache.
+- Speculative decoding on the autoregressive model beats every usable diffusion setting.
+
+## Other model families (reasoned, not measured)
+
+- **State-space or recurrent models (Mamba, RWKV).** Still one pass per token at similar depth, so no fewer
+  round trips. Their fixed-size state does help long-context client cost.
+- **Mixture-of-experts.** The routing decision would be visible to the GPU and leak information about the input.
+  Rejected on privacy grounds.
+- **Parallel-block models (attention and MLP side by side; Falcon, GPT-J, Pythia, Cohere Command R7B).** These
+  need about 1 trip per layer instead of 2. Open ones are older and weaker than Qwen2.5, and Command R7B's licence
+  is non-commercial. Our fast variant already gets part of this effect on Qwen.
+
+## What to do instead (no training)
+
+1. **Speculative decoding with a local draft model.**
+   - Qwen2.5-0.5B, same tokenizer, running on the client in plaintext. The target verifies exactly, so outputs
+     are unchanged.
+   - Chain and tree verification, with a fixed row count per pass so acceptance does not leak.
+   - Built tonight (`speculation="draft"` and `"tree"`). Tokens per pass is being measured on Kaggle.
+   - llama.cpp is being evaluated as a lighter, faster draft engine.
+2. **Native per-token client loop.**
+   - Per-trip overhead beyond RTT is about 2.2 ms at 7B (earlier measurement), against a 0.5 ms same-datacenter
+     RTT, so overhead dominates there.
+   - Moving the client's trip loop fully into the Rust extension could make same-datacenter decode about 2.5×
+     faster. This is an estimate.
+3. **Placement.**
+   - GPUs where customers already run; the SDK line check picks the nearest site.
+   - Measured round trips: 0.52 ms same datacenter, 26 ms Amsterdam–Stockholm, 73 ms Iceland–Iceland.
+4. **llama.cpp lessons for the client.**
+   - Memory-map weights shared across the client's processes.
+   - SIMD or quantized kernels, and Metal on Macs, for the client's own float work (about 94 ms per token at 7B).
+   - A quantized client-side KV cache.
+5. **Later.**
+   - Prefill on the GPU with local decode for far-away users. Exact local linears already exist (`local_linears`
+     all / auto_kinds with `local_max_rows`), but this is too heavy for laptops.
+   - An opt-in two-server tier (non-collusion trust model) for near-instant laptops.
+   - 4-bit provider weights for cost.
+
+## Open
+
+- Measured tokens per pass for draft and tree speculation on the live 7B (combined live run).
+- Client CPU, RAM and setup on a laptop-class 4 vCPU / 8 GB client (combined live run).
