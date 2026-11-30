@@ -184,7 +184,7 @@ SESSIONS["maskbox"] = {
     "clients": [{"name": "laptop", "dc": "EU-NL-1", "tokens": 64},
                 {"name": "box", "dc": "EU-RO-1", "vcpus": 16, "disk_gb": 60, "tcp_ports": [8470]}],
     "steps": [{"kind": "sdk", "model": "qwen2.5-7b-instruct-fast", "spec": "off,draft", "spec_rows": 4,
-               "conc": "1,4", "tokens": 64, "mask_store_gb": 6, "stages": "setup,spec,conc", "client_budget_min": 85,
+               "conc": "1", "tokens": 64, "mask_store_gb": 6, "stages": "setup,spec,conc", "client_budget_min": 85,
                "chat_check": True, "signup": True, "box_client": "box", "box_stock_slots": 128,
                "box_segment_slots": 256, "service_env": {"PGW_PLATFORM_ENABLED": "1"},
                # the same laptop with no box, on the standard model (masks about 30x cheaper than the fast
