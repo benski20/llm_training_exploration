@@ -258,6 +258,17 @@ def test_fused2_config_validation_and_defaults_off() -> None:
     assert _cfg(**F2, mode="plain").mode == "plain"
 
 
+def test_fused2_takes_a_draft_model_in_strict_mode_only() -> None:
+    strict = {"spec_rows": 4, "spec_strict_passes": True, "spec_tokens": 3, "head_mode": "provider_int8",
+              "draft_pack_path": Path("/draft")}
+    ok = _cfg(**{**F2, "lane": "auto", **strict})
+    assert ok.speculates and ok.draft_pack_path == Path("/draft")
+    for bad, match in (({"spec_rows": None, "spec_strict_passes": False}, "strict"),
+                       ({"head_mode": "gateway"}, "folded head"), ({"spec_pipeline_steps": 1}, "spec_pipeline_steps")):
+        with pytest.raises(ValidationError, match=match):
+            _cfg(**{**F2, "lane": "auto", **strict, **bad})
+
+
 def test_fused2_refuses_the_mask_ring(tmp_path: Path) -> None:
     from pgw.core.errors import ConfigError
     from pgw.gateway import GatewaySettings

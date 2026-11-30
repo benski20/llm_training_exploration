@@ -1337,35 +1337,42 @@ class ModelRuntime:
         kind = "float32"
         on_cpu = torch.device(dev).type == "cpu"
         choice = self.config.draft_backend
+        # the draft's own quantizer ring: the target's, except on fused2 (a capped K56 ring built for exact pair
+        # trips; the draft is plain local compute whose output only picks proposals)
+        ring = self.ring
+        if self.fused2:
+            from pgw.core import DEFAULT_RING
+
+            ring = DEFAULT_RING
         if on_cpu and choice == "native_int8":
             if not NativeInt8DraftBackend.available():
                 raise ConfigError(f"model {self.name!r}: draft_backend='native_int8' needs pgw_fast with "
                                   "local_linear_into")
-            nbe = NativeInt8DraftBackend(dpack, self.ring)
+            nbe = NativeInt8DraftBackend(dpack, ring)
             nbe.preload()  # int8 weights resident (1 byte per weight), loaded once at start-up
             draft = TransformerModel(dpack, nbe, device=dev)
-            draft.lm_head_fn = native_int8_lm_head(draft.lm_head, self.ring)
+            draft.lm_head_fn = native_int8_lm_head(draft.lm_head, ring)
             from pgw.engine.model import native_float_available
 
             if native_float_available():  # the draft's float ops on the native path (cheaper per step)
                 draft.set_float_ops("native")
             kind = "native int8"
         elif on_cpu and choice == "float":
-            draft = TransformerModel(dpack, FloatBackend(dpack, self.ring, device=dev, batch_rows=True), device=dev)
+            draft = TransformerModel(dpack, FloatBackend(dpack, ring, device=dev, batch_rows=True), device=dev)
         elif on_cpu and (choice == "torch_int8" or (choice == "auto" and Int8DraftBackend.available()
                                                     and Int8DraftBackend.faster_than_float(dpack))):
-            draft = TransformerModel(dpack, Int8DraftBackend(dpack, self.ring), device=dev)
+            draft = TransformerModel(dpack, Int8DraftBackend(dpack, ring), device=dev)
             draft.lm_head_fn = int8_lm_head(draft.lm_head)
             kind = "int8"
         elif torch.device(dev).type == "cuda":
-            draft = TransformerModel(dpack, FloatBackend(dpack, self.ring, device=dev, dtype=torch.float16,
+            draft = TransformerModel(dpack, FloatBackend(dpack, ring, device=dev, dtype=torch.float16,
                                                          batch_rows=True), device=dev, dtype=torch.float16)
             w16 = draft.lm_head.to(torch.float16)
             draft.lm_head = w16  # drop the float32 copy (GPU memory next to the target's service)
             draft.lm_head_fn = lambda h: (h.to(torch.float16) @ w16.t()).to(torch.float32)
             kind = "float16"
         else:
-            draft = TransformerModel(dpack, FloatBackend(dpack, self.ring, device=dev, batch_rows=True), device=dev)
+            draft = TransformerModel(dpack, FloatBackend(dpack, ring, device=dev, batch_rows=True), device=dev)
         log.info("model %s: speculative decoding with draft %s (%s on %s, %d-%d tokens per step)", self.name,
                  getattr(dpack, "name", path), kind, dev, self.config.spec_min_tokens, self.config.spec_tokens)
         return draft

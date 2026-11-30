@@ -237,7 +237,7 @@ def test_variant_pin_mismatch_and_refusals(vprovider: Provider, variant: tuple[P
 
     vdir, _v = variant
     c = _client(vprovider, vprovider.new_key("variant-spec"), tmp_path_factory.mktemp("v-spec"), vdir,
-                speculation="lookup")
+                speculation="draft_head")
     try:
         with pytest.raises(PGWAPIError, match="variant"):
             c.chat.completions.create(model=VARIANT, messages=PROMPT, temperature=0, max_tokens=2)
@@ -249,6 +249,37 @@ def test_variant_pin_mismatch_and_refusals(vprovider: Provider, variant: tuple[P
     try:
         with pytest.raises(PGWAPIError, match=r"pins|fingerprint"):
             c.chat.completions.create(model=VARIANT, messages=PROMPT, temperature=0, max_tokens=2)
+    finally:
+        c.close()
+
+
+def test_variant_with_draft_model_speculation_is_exact(vprovider: Provider, variant: tuple[Path, Any],
+                                                       tmp_path_factory: pytest.TempPathFactory) -> None:
+    """``speculation="draft"`` on a model variant (its hybrid fused schedule, stale-attention layers): a local draft
+    model (here the test pack itself, the same tokenizer) drafts; the answer is bit for bit the variant's plaintext
+    reference, every decode pass carries exactly ``spec_rows`` rows per trip, and drafts are accepted."""
+    vdir, _v = variant
+    body = {**GREEDY, "max_tokens": 10}
+    c = _client(vprovider, vprovider.new_key("variant-draft"), tmp_path_factory.mktemp("v-draft"), vdir,
+                speculation="draft", spec_rows=3, draft_pack_path=vprovider.pack_dir, mask_target_slots=600,
+                mask_low_water_slots=300)
+    try:
+        r = c.chat.completions.create(model=VARIANT, messages=PROMPT, **body)
+        ref = variant_reference(vprovider.pack_dir, vdir, body)
+        assert _lpc(r) == ref["choices"][0]["logprobs"]["content"]
+        rt = c._engine.models[VARIANT].runtime  # type: ignore[attr-defined]
+        assert rt.generator.spec_rows == 3 and rt.generator.spec_strict and rt.draft_model is not None
+        prov = rt.backend.provider
+        prov.record = []
+        r2 = c.chat.completions.create(model=VARIANT, messages=PROMPT, **body)
+        assert _lpc(r2) == _lpc(r)
+        trips = int(rt.fused2_info["trips_per_token"])
+        rows = [n for _, n, _ in prov.record]
+        decode = rows[-trips:]  # the last pass (a dummy pass): spec_rows rows per trip (a trip may go out in pieces)
+        assert decode and set(decode) <= {1, 2, 3}, rows
+        assert rt.generator.spec_stats["spec_accepted"] > 0
+        st = c.status()["models"][VARIANT]
+        assert st["schedule"] == "fused" and st["integrity_failures"] == 0
     finally:
         c.close()
 

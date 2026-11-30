@@ -782,6 +782,8 @@ class Engine:
             h.ring = self._pick_ring(entry)
         apply_native_env(self.options.native)
         session = await self._route(h, session, prov.fingerprint)
+        if self.options.speculation == "draft":  # the draft pack (first use: derived and checked) off the loop
+            await asyncio.to_thread(self._draft_pack, h.name)
         cfg = self._model_config(h, session, prov)
         self._settings.validate_policy([cfg])
         h.state = "connecting"
@@ -1010,6 +1012,8 @@ class Engine:
                               "spec_min_tokens": r - 1}
         if o.speculation == "lookup":
             kw.update(spec_lookup=4, spec_lookup_min_n=2)
+        elif o.speculation == "draft":
+            kw.update(self._draft_model_config(model))
         else:
             path = o.draft_head_path
             if path is None:
@@ -1020,6 +1024,23 @@ class Engine:
             # the head drafts; a prompt-lookup match that fills the whole chain replaces its drafts
             kw.update(draft_backend="feature_head", draft_head_path=path, spec_lookup=4, spec_lookup_min_n=2)
         return kw
+
+    def _draft_model_config(self, model: str | None) -> dict[str, Any]:
+        """``speculation="draft"``: the local draft model (``pgw.sdk.draft_models``: ``draft_pack_path``, else the
+        pinned Qwen2.5-0.5B pack, derived once from its public checkpoint and fingerprint-checked). Fails at start-up
+        with a clear error; never falls back to another mode."""
+        return {"draft_pack_path": self._draft_pack(str(model)), "draft_backend": "auto"}
+
+    def _draft_pack(self, model: str) -> Path:
+        """The verified draft pack of ``model`` (resolved once per client and model)."""
+        memo: dict[str, Path] = self.__dict__.setdefault("_draft_packs", {})
+        if model not in memo:
+            from pgw.sdk.draft_models import resolve_draft_pack
+
+            layout = getattr(self, "layout", None)
+            memo[model] = resolve_draft_pack(model, cache_dir=None if layout is None else layout.models_dir,
+                                             draft_pack_path=self.options.draft_pack_path)
+        return memo[model]
 
     def _prefix_on(self, h: ModelHandle) -> bool:
         """KV prefix reuse (:mod:`pgw.sdk.prefix_cache`): explicit ``True`` (with or without the masked LM head), or

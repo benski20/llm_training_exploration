@@ -388,7 +388,8 @@ class GatewayModelConfig(BaseModel):
         "head_mode = 'provider_int8' with fused2 folds the final norm and the LM head into the last trip (the "
         "provider's head-fold item, PGW_SERVICE_FUSED2_HEAD=on; 2L + 1 trips, 2L with fused2_local_qkv0): the "
         "client library's schedule = 'fused'. Strict speculation (spec_rows + spec_strict_passes) is allowed "
-        "with the folded head (fixed rows per pass, masked filler rows, dummy passes)",
+        "with the folded head (fixed rows per pass, masked filler rows, dummy passes), drafted by prompt lookup, "
+        "the draft head or a local draft model (draft_pack_path; also on a model variant's hybrid schedule)",
     )
     fused2_local_qkv0: bool = Field(
         False, description="schedule = 'fused2': layer 0's qkv product (the public folded int8 matrix times the "
@@ -574,8 +575,8 @@ class GatewayModelConfig(BaseModel):
             if self.head_mode != "provider_int8" or self.spec_rows is None or not self.spec_strict_passes:
                 raise ValueError(f"{where} speculates only in strict mode (spec_rows + spec_strict_passes) with the "
                                  "folded head (head_mode = 'provider_int8')")
-            if self.draft_pack_path is not None:
-                raise ValueError(f"{where} does not run a draft model (spec_lookup or the draft head only)")
+            if self.spec_pipeline_steps is not None:
+                raise ValueError(f"{where} drafts between passes (spec_pipeline_steps is not verified there)")
         if self.local_linears != "off":
             raise ValueError(f"{where} sends every trip to the provider (local_linears = 'off')")
         if self.prefix_cache != "off" or self.prefill_chunk_rows:

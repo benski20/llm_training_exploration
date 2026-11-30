@@ -31,12 +31,18 @@ SUPPORTED_MODELS: tuple[str, ...] = (
     "qwen2.5-7b-instruct",
 )
 
+#: ``SDKOptions.speculation`` values; the ones that run a local draft model; the ones a model variant runs with
+#: (strict speculation on its hybrid fused schedule; the shipped draft heads are trained on the base models).
+SPECULATION_MODES: tuple[str, ...] = ("off", "lookup", "draft_head", "draft")
+DRAFT_MODEL_MODES: tuple[str, ...] = ("draft",)
+VARIANT_SPECULATION: tuple[str, ...] = ("off", "lookup", "draft")
+
 #: Model **variants** of this release: ``{variant name: base model}``. A variant is the base model with some layers
 #: converted to one provider trip by closed-form tables (``pgw.modelpack.variant``): fewer round trips per token,
 #: slightly different answers than the base (measured agreement in its pin, :data:`pgw.sdk.provisioning.
 #: PINNED_MODELS`). It is its own model: its own name, its own pinned fingerprint (bound to the base pack's), and
 #: the answer's ``model`` field names it; the base stays selectable by its own name. A variant always runs the
-#: fused schedule (selected automatically) and refuses what that path does not support (speculation, the masked
+#: fused schedule (selected automatically) and refuses what that path does not support (the draft head, the masked
 #: LM head, prefix reuse, the weight-free factory). Only variants whose pin carries a fingerprint are supported.
 MODEL_VARIANTS: dict[str, str] = {
     "qwen2.5-7b-instruct-fast": "qwen2.5-7b-instruct",
@@ -52,7 +58,7 @@ def check_variant_options(options: Any, name: str) -> None:
     """Refuse the features a model variant does not run with (clear message; nothing starts).
 
     Raises:
-        ConfigError: speculation, the masked LM head forced on, prefix reuse forced on, the weight-free factory,
+        ConfigError: the draft head, the masked LM head forced on, prefix reuse forced on, the weight-free factory,
             a schedule other than fused / auto, the trip lane off, or the Python float ops.
     """
     from pgw.core.errors import ConfigError
@@ -61,8 +67,8 @@ def check_variant_options(options: Any, name: str) -> None:
     if base is None:
         return
     why = []
-    if getattr(options, "speculation", "off") != "off":
-        why.append("speculation (use speculation='off')")
+    if getattr(options, "speculation", "off") not in VARIANT_SPECULATION:
+        why.append("speculation='draft_head' (its head is trained on the base model; use 'draft' or 'lookup')")
     if getattr(options, "masked_head", "auto") == "on":
         why.append("masked_head='on' (its LM head is folded into the last provider trip)")
     if getattr(options, "prefix_cache", "auto") is True:
@@ -266,10 +272,16 @@ class SDKOptions:
             summaries, rewrites; about 1.0-1.1 tokens per pass on open chat) or ``"draft_head"`` (a trained
             target-feature draft head: a few MB, one small CPU step per draft row, on this machine only; it
             drafts open chat too. The library ships a head per supported model, pinned by SHA-256
-            (``pgw.sdk.draft_heads``); ``draft_head_path`` replaces it with your own file).
+            (``pgw.sdk.draft_heads``); ``draft_head_path`` replaces it with your own file) or ``"draft"`` (a small
+            draft model of the same tokenizer, Qwen2.5-0.5B-Instruct, run on this machine's CPU in plaintext on
+            your own data: ``spec_rows - 1`` draft steps per pass; works on the fused schedule and on model
+            variants. Its pack is derived once from the pinned public checkpoint and checked against the release
+            pin (``pgw.sdk.draft_models``); the provider is not involved; ``draft_pack_path`` replaces it).
         spec_rows: Rows per verify pass with ``speculation`` (2-8; default 3: up to 2 drafts per pass).
         draft_head_path: Your own draft head file for ``speculation="draft_head"`` (default: the pinned head
             shipped for the model).
+        draft_pack_path: Your own draft model pack (a pgw pack directory of the target's tokenizer) for
+            ``speculation="draft"`` (default: the pinned Qwen2.5-0.5B-Instruct pack).
         spec_pass_gap_ms: With ``speculation``: the least time from the end of one pass to the start of the next
             (default 8 ms; 0 = off). The client work between passes (sampling, drafting, handing tokens to the
             application, and the application waking up when the answer is complete) differs a little between the
@@ -331,9 +343,10 @@ class SDKOptions:
     model_fingerprints: dict[str, str] = field(default_factory=dict)
     usage_reports: bool = True
     max_concurrent: int = 8
-    speculation: Literal["off", "lookup", "draft_head"] = "off"
+    speculation: Literal["off", "lookup", "draft_head", "draft"] = "off"
     spec_rows: int = 3
     draft_head_path: Path | None = None
+    draft_pack_path: Path | None = None
     spec_pass_gap_ms: float = 8.0
     log_level: str | None = None
     schedule: Literal["standard", "fused", "auto"] = "standard"
@@ -436,12 +449,14 @@ class SDKOptions:
             raise ValueError("mask_workers must be between 1 and 64")
         if not 0 <= self.mask_nice <= 19:
             raise ValueError("mask_nice must be between 0 and 19")
-        if self.speculation not in ("off", "lookup", "draft_head"):
-            raise ValueError("speculation must be 'off', 'lookup' or 'draft_head'")
+        if self.speculation not in SPECULATION_MODES:
+            raise ValueError("speculation must be one of " + ", ".join(repr(m) for m in SPECULATION_MODES))
         if not 2 <= int(self.spec_rows) <= 8:
             raise ValueError("spec_rows must be between 2 and 8")
         if self.draft_head_path is not None and self.speculation != "draft_head":
             raise ValueError("draft_head_path is used only with speculation='draft_head'")
+        if self.draft_pack_path is not None and self.speculation not in DRAFT_MODEL_MODES:
+            raise ValueError("draft_pack_path is used only with speculation='draft'")
         if not 0.0 <= float(self.spec_pass_gap_ms) <= 1000.0:
             raise ValueError("spec_pass_gap_ms must be between 0 and 1000")
         if not 1.0 <= float(self.factory_stall_s) <= 86400.0:
