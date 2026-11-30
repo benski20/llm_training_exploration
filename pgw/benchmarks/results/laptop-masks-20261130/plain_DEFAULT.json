@@ -1,0 +1,80 @@
+{
+ "preset": "qwen2.5-7b",
+ "layers": 2,
+ "model_layers": 28,
+ "ring": "K32A12C27",
+ "slot_mb_full_model": 5.562368,
+ "torch": "2.15.0+cpu",
+ "checks": {
+  "ring": {
+   "ok": true,
+   "ring": "K32A12C27",
+   "check_field": "ring",
+   "device": "cpu",
+   "backend": "cpu_int8",
+   "gpu_prng": false,
+   "slots": 259,
+   "chunk_slots": 256,
+   "checks": 7,
+   "linears_checked": [
+    "0.qkv",
+    "0.o",
+    "0.gate_up",
+    "0.down",
+    "1.qkv",
+    "1.o",
+    "1.gate_up",
+    "1.down"
+   ],
+   "rows_per_linear": 4,
+   "wr_elements_compared": 397312,
+   "uw_elements_compared": 415744,
+   "mismatches": [],
+   "generate_seconds": 0.6067356840000002,
+   "reference_seconds": 10.79815979999998,
+   "scrubbed_bytes": 0,
+   "wall_s": 11.41
+  },
+  "p31": {
+   "ok": true,
+   "ring": "K32A12C27",
+   "check_field": "p31",
+   "device": "cpu",
+   "backend": "cpu_int8",
+   "gpu_prng": false,
+   "slots": 259,
+   "chunk_slots": 256,
+   "checks": 1,
+   "linears_checked": [
+    "0.qkv",
+    "0.o",
+    "0.gate_up",
+    "0.down",
+    "1.qkv",
+    "1.o",
+    "1.gate_up",
+    "1.down"
+   ],
+   "rows_per_linear": 4,
+   "wr_elements_compared": 397312,
+   "uw_elements_compared": 59392,
+   "mismatches": [],
+   "generate_seconds": 0.551909926999997,
+   "reference_seconds": 2.918701814000002,
+   "scrubbed_bytes": 0,
+   "wall_s": 3.47
+  }
+ },
+ "rates": {
+  "ring": {
+   "generate_slots_per_s_measured": 422.22207213547244,
+   "generate_slots_per_s_full_model": 30.15871943824803,
+   "generate_stats": "256 slots in 0.61s (422.3 slots/s = 1,520,405/h; rng 0.04s [native], gemm 0.49s, check 0.10s, write 0.00s, throttle 0.00s; chunk 256)"
+  },
+  "p31": {
+   "generate_slots_per_s_measured": 423.54081124107034,
+   "generate_slots_per_s_full_model": 30.25291508864788,
+   "generate_stats": "256 slots in 0.60s (423.7 slots/s = 1,525,303/h; rng 0.03s [native], gemm 0.46s, check 0.12s, write 0.00s, throttle 0.00s; chunk 256)"
+  }
+ }
+}
