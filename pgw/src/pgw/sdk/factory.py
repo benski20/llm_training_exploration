@@ -119,6 +119,8 @@ class FactoryPlan:
     #: pks-v3: where a missing hint store's expensive part comes from (``SDKOptions.hint``; the fused schedule's
     #: ``"auto"`` is ``"provider"``): ``"provider"`` = the provider's ``H``, verified by the factory before use
     hint_source: str = "local"
+    #: fused2: the derived public tables, memory-mapped from this directory (shared with the gateway; None: in memory)
+    tables_cache_dir: Path | None = None
 
 
 #: pks-v3 encrypts in groups of 256 slots and amortises the upload's public NTTs over the groups of one request:
@@ -173,6 +175,8 @@ def factory_env(plan: FactoryPlan) -> dict[str, str]:
                     "PGW_FACTORY_CHECK_FIELD": "auto", "PGW_FACTORY_MASKED_HEAD": "false"})
         if plan.variant_path is not None:
             env["PGW_FACTORY_FUSED2_VARIANT_PATH"] = str(plan.variant_path)
+        if plan.tables_cache_dir is not None:
+            env["PGW_FACTORY_FUSED2_TABLES_CACHE_DIR"] = str(plan.tables_cache_dir)
         if plan.store_fingerprint:
             # the gateway's fused2 lane fingerprint: a factory deriving other tables fails at start-up instead of
             # writing masks the gateway never reserves

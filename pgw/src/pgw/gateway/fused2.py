@@ -72,7 +72,8 @@ def load_fused2_weights(pack: Any, config: Any) -> Any:
         t0 = time.perf_counter()
         bits = int(getattr(config, "fused2_migrate_bits", 8))
         with _packaged_sigmas(pack, v.fingerprint, bits, head):
-            w = hybrid_weights(pack, s, head=head, bits=bits)
+            w = hybrid_weights(pack, s, head=head, bits=bits,
+                               cache_dir=getattr(config, "fused2_tables_cache_dir", None))
         w.variant = v
         log.info("model variant %s (%s) on pack %s: %d converted layers, %d trips per pass, tables in %.1f s",
                  v.name, v.fingerprint[:12], str(pack.fingerprint)[:12], len(v.parallel),
@@ -95,8 +96,10 @@ def load_fused2_weights(pack: Any, config: Any) -> Any:
     bits = int(getattr(config, "fused2_migrate_bits", 8))
     t0 = time.perf_counter()
     with _packaged_sigmas(pack, None, bits, head):
-        w = Fused2Weights(pack, None, multipliers=migration_multipliers(pack, bits, head=head) if bits else None,
-                          head=head)
+        from pgw.modelpack.fused2_weights import derive_fused2_weights
+
+        w = derive_fused2_weights(pack, multipliers=migration_multipliers(pack, bits, head=head) if bits else None,
+                                  head=head, cache_dir=getattr(config, "fused2_tables_cache_dir", None))
     log.info("fused2 weights derived from pack %s (migration %d bits) in %.1f s", str(pack.fingerprint)[:12], bits,
              time.perf_counter() - t0)
     return w
@@ -169,6 +172,41 @@ async def open_fused2_ticket(client: Any, fingerprint: str, ring: Any, weights: 
     from pgw.service.fused2_lane import items_version
 
     return _check_ticket(raw, fingerprint, ring, names, transports, items_version(weights))
+
+
+class NoFloatHeadPack:
+    """The pack as the fused2 head-fold engine reads it: everything the base pack's, except
+
+    * an untied float ``lm_head`` is an empty ``(0, hidden)`` tensor: the folded head's last trip returns every logit,
+      the float head is never read, so it is never loaded (2.18 GB of float32 at 7B, then 1.09 GB of bfloat16 held);
+    * the embedding table of a pack that stores it as bfloat16 is the memory-mapped bfloat16 tensor itself (file
+      pages shared through the page cache; only looked-up rows are read), not a float32 copy (2.18 GB at 7B). The
+      model widens each looked-up row to float32, exactly (``TransformerModel._embed``): the same rows bit for bit.
+      A tied head (the embedding table itself) keeps the float32 table, as before.
+    """
+
+    def __init__(self, base: Any):
+        self._base = base
+
+    def __getattr__(self, name: str) -> Any:
+        if name.startswith("__"):
+            raise AttributeError(name)
+        return getattr(self._base, name)
+
+    def load_plain(self, name: str, dtype: Any = None, device: Any = "cpu") -> Any:
+        import torch
+
+        from pgw.modelpack.loader import ModelPack
+
+        dt = torch.float32 if dtype is None else dtype
+        arch = self._base.arch
+        if name == "lm_head" and not arch.tie_word_embeddings:
+            return torch.empty((0, int(arch.hidden_size)), dtype=dt, device=device)
+        if (name == "embed_tokens" and not arch.tie_word_embeddings and dt == torch.float32
+                and torch.device(device).type == "cpu" and isinstance(self._base, ModelPack)
+                and self._base.manifest.tensors[name].dtype == "bfloat16"):
+            return self._base.load_tensor(name)
+        return self._base.load_plain(name, dtype=dt, device=device)
 
 
 def _env_int(name: str, default: int) -> int:

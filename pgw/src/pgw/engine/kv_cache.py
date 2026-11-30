@@ -8,7 +8,7 @@ import torch
 
 from pgw.core.errors import ConfigError, ErrorCode, PGWError
 
-__all__ = ["ContextOverflowError", "KVCache"]
+__all__ = ["ContextOverflowError", "KVCache", "QuantKVCache"]
 
 
 class ContextOverflowError(PGWError):
@@ -231,3 +231,151 @@ class KVCache:
     def nbytes(self) -> int:
         """Memory allocated."""
         return int(self._k.numel() * self._k.element_size() * 2)
+
+
+#: Elements per int8 block of the quantized KV cache (llama.cpp's q8_0 uses 32): one absmax scale per block.
+KV_BLOCK = 32
+
+
+def _block(hd: int) -> int:
+    return KV_BLOCK if hd % KV_BLOCK == 0 else hd
+
+
+def _quant_rows(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """``(T, kvh, hd)`` as int8 in blocks of :data:`KV_BLOCK` values with one float32 absmax scale each
+    (``(T, kvh, hd / block)``); llama.cpp's q8_0 rule (``scale = max|x| / 127``, round to nearest)."""
+    t, h, d = (int(s) for s in x.shape)
+    b = _block(d)
+    xf = x.to(torch.float32).reshape(t, h, d // b, b)
+    s = xf.abs().amax(dim=-1) / 127.0
+    inv = torch.where(s > 0, 1.0 / s, torch.zeros_like(s))
+    q = torch.round(xf * inv[..., None]).clamp_(-127, 127).to(torch.int8)
+    return q.reshape(t, h, d), s
+
+
+class QuantKVCache(KVCache):
+    """An int8 KV cache (opt-in ``kv_cache = "int8"``): keys (after RoPE) and values stored as int8 in blocks of 32
+    values with one float32 scale each (llama.cpp's q8_0 layout), ``32 / 9`` = 3.56 times less memory than float32.
+
+    **Not bit-exact**: attention reads the dequantized values (``q * scale``), so logits differ slightly from the
+    exact cache's (the pinned reference; measured agreement in ``docs/sdk/memory.md``). Only the client's own
+    plaintext attention changes: nothing the provider sees or the client checks (masks, ring arithmetic, Freivalds /
+    range checks) depends on it.
+
+    Same interface as :class:`KVCache` for the Python attention paths (:meth:`append` returns dequantized float32
+    tensors); the native paths that write into the float storage (:meth:`numpy_views`, :meth:`layer_storage`) are
+    refused, so the engine runs attention through :meth:`append` (no native decode driver, no token trees).
+    """
+
+    def __init__(self, num_layers: int, num_kv_heads: int, head_dim: int, max_len: int,
+                 dtype: torch.dtype = torch.float32, device: str | torch.device = "cpu", *,
+                 initial_len: int | None = None):
+        if min(num_layers, num_kv_heads, head_dim, max_len) <= 0:
+            raise ConfigError("KVCache dimensions and max_len must be positive")
+        self.num_layers = num_layers
+        self.num_kv_heads = num_kv_heads
+        self.head_dim = head_dim
+        self.max_len = max_len
+        self.dtype = torch.float32  # what attention reads
+        self.device = torch.device(device)
+        self._alloc(max(1, min(max_len, initial_len if initial_len is not None else 256)))
+        self._len = 0
+        self._hi = 0
+        self._np = None
+
+    def _alloc(self, cap: int) -> None:
+        shape = (self.num_layers, cap, self.num_kv_heads, self.head_dim)
+        self._k8 = torch.zeros(shape, dtype=torch.int8, device=self.device)
+        self._v8 = torch.zeros_like(self._k8)
+        self._ks = torch.zeros((*shape[:3], self.head_dim // _block(self.head_dim)), dtype=torch.float32,
+                               device=self.device)
+        self._vs = torch.zeros_like(self._ks)
+
+    def _parts(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        return self._k8, self._v8, self._ks, self._vs
+
+    @property
+    def capacity(self) -> int:
+        return int(self._k8.shape[1])
+
+    def reserve(self, total: int) -> None:
+        if total > self.max_len:
+            raise ContextOverflowError(
+                f"sequence length {total} exceeds the context capacity {self.max_len}",
+                details={"length": total, "max_len": self.max_len},
+            )
+        if total <= self.capacity:
+            return
+        new_cap = max(total, 2 * self.capacity)
+        if new_cap + new_cap // 4 >= self.max_len:
+            new_cap = self.max_len
+        old = self._parts()
+        self._alloc(min(self.max_len, new_cap))
+        n = min(max(self._hi, self._len), int(old[0].shape[1]))
+        for dst, src in zip(self._parts(), old, strict=True):
+            dst[:, :n] = src[:, :n]
+
+    def numpy_views(self) -> tuple[Any, Any]:
+        raise ConfigError("an int8 KV cache has no float storage for the native attention paths")
+
+    def layer_storage(self, layer: int) -> tuple[torch.Tensor, torch.Tensor]:
+        raise ConfigError("an int8 KV cache does not support token-tree speculation")
+
+    def keep_path(self, base: int, nodes: list[int], copies: int = 0) -> None:
+        raise ConfigError("an int8 KV cache does not support token-tree speculation")
+
+    def append(self, layer: int, k: torch.Tensor, v: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        if not 0 <= layer < self.num_layers:
+            raise ConfigError(f"layer {layer} out of range [0, {self.num_layers})")
+        if k.shape != v.shape or k.ndim != 3 or k.shape[1:] != (self.num_kv_heads, self.head_dim):
+            raise ConfigError(f"bad k/v shapes {tuple(k.shape)} {tuple(v.shape)}")
+        end = self._len + int(k.shape[0])
+        self.reserve(end)
+        self._k8[layer, self._len : end], self._ks[layer, self._len : end] = _quant_rows(k)
+        self._v8[layer, self._len : end], self._vs[layer, self._len : end] = _quant_rows(v)
+        return self._deq(self._k8[layer, :end], self._ks[layer, :end]), \
+            self._deq(self._v8[layer, :end], self._vs[layer, :end])
+
+    def _deq(self, q: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
+        t, h, d = (int(x) for x in q.shape)
+        b = _block(d)
+        return q.to(torch.float32).reshape(t, h, d // b, b).mul_(s[..., None]).reshape(t, h, d)
+
+    def copy_prefix(self, length: int) -> QuantKVCache:
+        """A new int8 cache with this cache's first ``length`` committed positions (the stored integers and scales,
+        no second rounding)."""
+        if not 0 <= length <= self._len:
+            raise ConfigError(f"copy_prefix length {length} outside [0, {self._len}]")
+        out = QuantKVCache(self.num_layers, self.num_kv_heads, self.head_dim, self.max_len, device=self.device,
+                           initial_len=max(length, 1))
+        for dst, src in zip(out._parts(), self._parts(), strict=True):
+            dst[:, :length] = src[:, :length]
+        out._len = out._hi = length
+        return out
+
+    def fork(self, max_len: int | None = None) -> QuantKVCache:
+        cap = int(self.max_len if max_len is None else max_len)
+        if cap < self._len or cap <= 0:
+            raise ConfigError(f"fork max_len {cap} below the committed length {self._len}")
+        out = self.copy_prefix(self._len)
+        out.max_len = cap
+        return out
+
+    def compact(self) -> None:
+        n = max(self._len, 1)
+        if n >= self.capacity:
+            return
+        keep = [t[:, :n].clone() for t in self._parts()]
+        for t in self._parts():
+            t.zero_()
+        self._k8, self._v8, self._ks, self._vs = keep
+        self._hi = self._len
+
+    def clear(self) -> None:
+        for t in self._parts():
+            t.zero_()
+        self._len = 0
+        self._hi = 0
+
+    def nbytes(self) -> int:
+        return int(sum(t.numel() * t.element_size() for t in self._parts()))

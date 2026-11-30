@@ -187,6 +187,11 @@ class FactorySettings(PGWSettings):
         "pack: masks for the variant's hybrid tables under its own lane fingerprint (one pack only; the same "
         "encrypted mask generation as the base, one fresh mask row per token row)",
     )
+    fused2_tables_cache_dir: Path | None = Field(
+        None, description="schedule = 'fused2': the derived public tables memory-mapped from this directory (derived "
+        "there once by the first process; pgw.modelpack.table_cache), shared with the gateway and the other workers "
+        "through the page cache instead of a private copy each. The same tensors; None (default): in memory",
+    )
     # ---- GPU mask service (pgw.factory.mask_service; customer-cloud deployment, opt-in) ----------
     mask_service: bool = Field(
         False, description="Run as the customer-cloud GPU mask service (deploy/customer-cloud): the plain W8 r "

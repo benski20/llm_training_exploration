@@ -481,6 +481,30 @@ def test_factory_env_pks_v3(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> 
     assert child["PGW_SDK_PARENT_PID"] == str(os.getpid())
 
 
+def test_factory_env_shared_tables_and_memory_options(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """fused: the factory maps the gateway's derived tables (one copy in the page cache); the int8 KV cache is opt-in
+    (default exact) and validated."""
+    import dataclasses
+
+    from pgw.factory.config import FactorySettings
+    from pgw.sdk.factory import factory_env
+    from pgw.sdk.options import SDKOptions
+
+    plan = dataclasses.replace(_plan(tmp_path, "plain"), schedule="fused2", masked_head=False,
+                               tables_cache_dir=tmp_path / "tables")
+    env = factory_env(plan)
+    assert env["PGW_FACTORY_FUSED2_TABLES_CACHE_DIR"] == str(tmp_path / "tables")
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    assert FactorySettings().fused2_tables_cache_dir == tmp_path / "tables"
+    assert "PGW_FACTORY_FUSED2_TABLES_CACHE_DIR" not in factory_env(_plan(tmp_path, "plain"))
+    o = SDKOptions()
+    assert o.kv_cache == "exact" and o.shared_tables is True
+    assert SDKOptions(kv_cache="int8").kv_cache == "int8" and SDKOptions(kv_cache="bf16").kv_cache == "bf16"
+    with pytest.raises(ValueError, match="kv_cache"):
+        SDKOptions(kv_cache="int4").validate()  # type: ignore[arg-type]
+
+
 def test_factory_env_plain_has_no_provider(tmp_path: Path) -> None:
     from pgw.sdk.factory import factory_env
 

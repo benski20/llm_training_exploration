@@ -206,7 +206,8 @@ def build_fused2_generators(settings: FactorySettings, packs: list[Any], *, work
 
             _v, sur = load_variant(vpath, base_fingerprint=str(pack.fingerprint))
             w = hybrid_weights(pack, sur, head=bool(getattr(settings, "fused2_head", False)),
-                               bits=int(settings.fused2_migrate_bits), sigma=False)
+                               bits=int(settings.fused2_migrate_bits), sigma=False,
+                               cache_dir=getattr(settings, "fused2_tables_cache_dir", None))
         elif settings.fused2_weights_path is not None:
             w = Fused2Weights.load(settings.fused2_weights_path)
             if str(w.fingerprint) != str(pack.fingerprint):
@@ -215,8 +216,11 @@ def build_fused2_generators(settings: FactorySettings, packs: list[Any], *, work
             bits = int(settings.fused2_migrate_bits)
             # sigma=False: masks and check vectors use w8 and hmul only (no SVDs per factory worker)
             head = bool(getattr(settings, "fused2_head", False))
-            w = Fused2Weights(pack, None, multipliers=migration_multipliers(pack, bits, head=head) if bits else None,
-                              sigma=False, head=head)
+            from pgw.modelpack.fused2_weights import derive_fused2_weights
+
+            w = derive_fused2_weights(pack, multipliers=migration_multipliers(pack, bits, head=head) if bits else None,
+                                      sigma=False, head=head, cache_dir=getattr(settings, "fused2_tables_cache_dir",
+                                                                                None))
         for ring in settings.ring_names:
             fp = fused2_fingerprint(w, ring)
             want = getattr(settings, "fused2_expect_fingerprint", None)

@@ -990,6 +990,7 @@ class Engine:
             "local_linears": "off", "float_ops": "native",
             "head_mode": "provider_int8" if h.masked_head else "gateway",
             "prefix_cache": "conversation" if self._prefix_on(h) else "off",
+            "kv_cache": "int8" if o.kv_cache == "int8" else "exact",
         }
         if h.schedule == "fused":
             if lane != "tls" and not (o.extra or {}).get("fused_lane_uds"):
@@ -1006,6 +1007,10 @@ class Engine:
             if tables:  # precomputed, pinned gateway tables: the gateway never opens the int8 pack
                 kw.update({"pack_path": prov.pack_path, "fused2_tables_path": Path(tables["path"]),
                            "fused2_tables_sha256": str(tables["sha256"])})
+            else:
+                kw["fused2_tables_cache_dir"] = self._tables_dir(prov)
+        if o.kv_cache == "bf16":  # the native formulation with bfloat16 KV storage (native drivers kept)
+            kw["float_ops"] = "native-bf16kv"
         kw.update(self._spec_config(h.name))
         return GatewayModelConfig(**kw)
 
@@ -1146,12 +1151,21 @@ class Engine:
             weights_source=o.factory_weights_source,
             pack_fingerprint=getattr(prov, "base_fingerprint", None) or prov.fingerprint, hf_repo=prov.hf_repo,
             variant_path=getattr(prov, "variant_path", None),
+            tables_cache_dir=self._tables_dir(prov) if fused else None,
             hf_revision=prov.hf_revision, check_stock_segments=int(o.check_stock_segments),
             hint_work=self._hint_work(rt) if scheme == "pks-v3" else (),
             hint_source=_hint_source(o.hint, fused, scheme),
             store_fingerprint=getattr(rt, "fingerprint", None) or None, schedule="fused2" if fused else "standard",
             # one private set per worker start and per failed or aborted segment
             check_stock_private=max(8, 2 * int(o.workers) + 2))
+
+    def _tables_dir(self, prov: Any) -> Path | None:
+        """The fused tables' shared, memory-mapped cache (:mod:`pgw.modelpack.table_cache`): the gateway and every
+        factory process map one copy instead of deriving and holding their own (``shared_tables``; bit-identical)."""
+        if not getattr(self.options, "shared_tables", True):
+            return None
+        return Path(self.layout.models_dir) / str(getattr(prov, "base_fingerprint", None) or prov.fingerprint)[:16] \
+            / "fused-tables"
 
     @staticmethod
     def _hint_work(rt: Any) -> tuple[tuple[str, int], ...]:

@@ -224,14 +224,32 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def hybrid_weights(pack: Any, surrogate: ParallelSurrogate, *, head: bool = True, bits: int = 8,
-                   sigma: bool = True) -> Any:
+                   sigma: bool = True, cache_dir: str | Path | None = None) -> Any:
     """The variant's public fused tables from the verified base pack (gateway, factory and provider derive the same
-    integers; ``sigma=False`` on the provider: no spectral norms needed for the pair op or the fingerprint)."""
+    integers; ``sigma=False`` on the provider: no spectral norms needed for the pair op or the fingerprint).
+
+    ``cache_dir``: derive once into that directory and memory-map the tables from it in every process (the gateway
+    and each mask-factory worker share one copy through the page cache; :mod:`pgw.modelpack.table_cache`). The
+    tensors are the derivation's own, bit for bit."""
+    from pgw.engine import fused_parallel
     from pgw.engine.fused_parallel import HybridWeights
 
     if surrogate.base_fingerprint != str(getattr(pack, "fingerprint", "")):
         raise IntegrityError("model variant: the surrogate was fit on another base pack")
-    return HybridWeights(pack, surrogate=surrogate, bits=int(bits), head=head, sigma=sigma)
+
+    def build() -> Any:
+        return HybridWeights(pack, surrogate=surrogate, bits=int(bits), head=head, sigma=sigma)
+
+    if cache_dir is None:
+        return build()
+    from pgw.modelpack.fused2_weights import derivation_code_digest, sigma_source
+    from pgw.modelpack.table_cache import cached_tables, source_digest
+
+    key = {"kind": "hybrid", "base": str(getattr(pack, "fingerprint", "")), "surrogate": surrogate.fingerprint,
+           "bits": int(bits), "head": bool(head), "code": derivation_code_digest() + source_digest(fused_parallel)}
+    w = cached_tables(cache_dir, key, HybridWeights, build, sigma=sigma_source(sigma), skip_attrs=("surrogate",))
+    w.surrogate = surrogate
+    return w
 
 
 if __name__ == "__main__":  # pragma: no cover - process entry point

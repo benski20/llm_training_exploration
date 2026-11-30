@@ -324,6 +324,15 @@ class SDKOptions:
             refreshes at once).
         log_level: Enable the library's structured (JSON) logs on stderr at this level [``PGW_SDK_LOG``]; ``None``
             = silent (records still reach handlers the application configures).
+        shared_tables: Fused schedule: derive the public fused tables once into the model cache and memory-map them
+            in the gateway and every mask-factory process (one copy in the page cache instead of one private copy per
+            process; bit-identical). Default ``True``; ``False``: each process derives its own in memory (no disk).
+        kv_cache: The client's KV cache: ``"exact"`` (default; the pinned float reference), ``"bf16"`` (opt-in:
+            bfloat16 storage, 2x less memory, the native drivers kept: the pinned ``native-bf16kv`` formulation) or
+            ``"int8"`` (opt-in: int8 in blocks of 32 with one float32 scale each (q8_0), 3.56x less memory; attention
+            leaves the native decode driver). Both opt-ins change answers slightly: they are no longer bit-identical
+            to the default reference. Only the client's own plaintext attention changes; masking and every check of
+            the provider's results are untouched.
     """
 
     cache_dir: Path | None = None
@@ -370,6 +379,8 @@ class SDKOptions:
     schedule_auto_margin: float = 0.1
     routing: Literal["off", "signed"] = "off"
     routing_refresh_s: float = 300.0
+    shared_tables: bool = True
+    kv_cache: Literal["exact", "bf16", "int8"] = "exact"
     extra: dict[str, Any] = field(default_factory=dict)
 
     @classmethod
@@ -505,6 +516,8 @@ class SDKOptions:
             raise ValueError("routing must be 'off' or 'signed'")
         if not 10.0 <= float(self.routing_refresh_s) <= 86400.0:
             raise ValueError("routing_refresh_s must be between 10 and 86400 seconds")
+        if self.kv_cache not in ("exact", "bf16", "int8"):
+            raise ValueError("kv_cache must be 'exact', 'bf16' or 'int8'")
         if self.timeout_s <= 0 or self.mask_wait_s < 0 or self.max_retries < 0 or self.max_concurrent < 1:
             raise ValueError("timeouts must be positive and max_concurrent >= 1")
 

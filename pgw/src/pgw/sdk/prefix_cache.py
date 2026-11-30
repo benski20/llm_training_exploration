@@ -35,7 +35,7 @@ import logging
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 
@@ -62,6 +62,9 @@ def _scope_of(key: str) -> str:
 
 def copy_prefix(src: KVCache, length: int) -> KVCache:
     """A new cache holding a copy of the first ``length`` committed positions of ``src``."""
+    own = getattr(src, "copy_prefix", None)
+    if callable(own):  # an int8 cache (QuantKVCache): its stored integers and scales
+        return cast(KVCache, own(length))
     dst = KVCache(src.num_layers, src.num_kv_heads, src.head_dim, src.max_len, src.dtype, src.device,
                   initial_len=max(1, length))
     for layer in range(src.num_layers):
