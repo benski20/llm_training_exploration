@@ -97,7 +97,7 @@ def test_plan_fits_the_default_budget(capsys: pytest.CaptureFixture[str]) -> Non
     total = float(out.split("total (all sessions at their full TTL): $")[1].split(";")[0])
     assert 20 < total < 90  # every session at its full TTL, the one-off live sessions (combined, live, sigmas) too
     # the runbook's priority order, then the 2026-11-30 live sessions
-    assert list(jobs.SESSIONS) == ["perf", "sdk7b", "sdk32b", "72b", "l40s", "wan", "combined", "maskbox", "live", "sigmas"]
+    assert list(jobs.SESSIONS) == ["perf", "sdk7b", "sdk32b", "72b", "l40s", "wan", "combined", "maskbox", "laptop", "live", "sigmas"]
 
 
 def test_boot_payload_is_pod_job_and_the_start_command_carries_no_secret() -> None:

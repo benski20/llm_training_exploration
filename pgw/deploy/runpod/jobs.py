@@ -193,6 +193,16 @@ SESSIONS["maskbox"] = {
                "reruns": [{"name": "laptop-only-standard", "model": "qwen2.5-7b-instruct", "no_box": True,
                            "stages": "setup,spec,conc", "conc": "1",
                            "args": ["--max-fill-slots", "128", "--runs", "2", "--mask-store-gb", "4"]}]}]}
+#: ``laptop``: the 4-core laptop alone on the standard 7B (no mask box: it makes its own pks-v3 masks, about 30x
+#: cheaper per slot than the fast model's), speculation on (draft), then PGW Chat in a headless browser.
+SESSIONS["laptop"] = {
+    "what": "laptop alone on the standard 7B: own masks, speculation draft, PGW Chat",
+    "gpu": "NVIDIA A40", "gpu_count": 1, "client_vcpus": 4, "volume_gb": 40, "client_disk_gb": 40, "minutes": 60,
+    "clients": [{"name": "laptop", "dc": "EU-NL-1", "tokens": 64}],
+    "steps": [{"kind": "sdk", "model": "qwen2.5-7b-instruct", "spec": "draft", "spec_rows": 4, "conc": "1",
+               "tokens": 64, "runs": 2, "mask_store_gb": 8, "stages": "setup,spec", "client_budget_min": 50,
+               # a small stock first: decode then runs on the masks the laptop makes while it decodes
+               "bench_args": ["--max-fill-slots", "300", "--fill-timeout", "900"], "chat_check": True}]}
 #: ``live``: a provider for clients to use (no measurement): the default 7B with the developer platform on, one
 #: sign-in token per ``operator_orgs`` entry in the fetched ``operator.json``, serving until the TTL (``--ttl-min``).
 SESSIONS["live"] = {
@@ -1453,7 +1463,8 @@ def sdk_client_bench(step: dict[str, Any], res: Path, py: str, info: dict[str, A
             *(["--runs", str(step["runs"])] if step.get("runs") else []),
             *(["--spec-rows", str(step["spec_rows"])] if step.get("spec_rows") else []),
             *(["--mask-scheme", step["mask_scheme"]] if step.get("mask_scheme") else []),
-            "--mask-store-gb", str(step.get("mask_store_gb", 24)), "--cache", "/workspace/pgw-client"]
+            "--mask-store-gb", str(step.get("mask_store_gb", 24)), "--cache", "/workspace/pgw-client",
+            *[str(a) for a in step.get("bench_args", [])]]
     if step.get("draft_head"):  # an override (--extra); else the head the library ships pinned for the model
         base += ["--draft-head", step["draft_head"]]
     if model not in SUPPORTED_MODELS:  # pinned, not supported yet: the measurement-only preview (still pin-checked)
