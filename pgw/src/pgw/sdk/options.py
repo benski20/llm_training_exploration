@@ -102,6 +102,12 @@ SUPPORTED_MODELS = SUPPORTED_MODELS + _shipped_variants()
 PREVIEW_ENV = "PGW_SDK_PREVIEW_MODELS"
 
 
+#: With a mask box and no explicit ``speculation``: the local draft model (llama.cpp GGUF when available, else the
+#: pgw draft pack) verifying 4 rows per pass (offline at 7B: about 2.8-3.5 tokens per pass; 4 masks per pass).
+MASK_BOX_SPECULATION = "draft"
+MASK_BOX_SPEC_ROWS = 4
+
+
 def _model_key(name: str) -> str:
     return re.sub(r"^(qwen/)", "", name.strip().lower())
 
@@ -265,7 +271,8 @@ class SDKOptions:
             latency, status, whether every integrity check passed) for the developer console's request log. The
             provider already sees the same counts and timing in the masked traffic; never any content.
         max_concurrent: Requests generating at once per model.
-        speculation: Strict speculative decoding [``PGW_SPECULATION``] (opt-in; ``"off"`` by default). Every decode
+        speculation: Strict speculative decoding [``PGW_SPECULATION``] (``"off"`` by default; with ``mask_box`` and no
+            explicit choice ``"draft"`` with ``spec_rows=4``, see ``speculation_auto``). Every decode
             pass verifies a fixed ``spec_rows`` rows (the pending token, the drafts, masked filler rows), so one pass
             of ``4 x layers + 1`` round trips yields 1 to ``spec_rows`` tokens and the answer streams that many
             times faster on the round-trip-bound path. Bit-identical to plain decoding (the verifier keeps only
@@ -333,6 +340,19 @@ class SDKOptions:
             leaves the native decode driver). Both opt-ins change answers slightly: they are no longer bit-identical
             to the default reference. Only the client's own plaintext attention changes; masking and every check of
             the provider's results are untouched.
+        mask_box: A customer mask box's pairing string [``PGW_MASK_BOX``; else the string ``pgw sdk join-mask-box``
+            stored under the state directory; ``"off"``: none] (docs/sdk/mask-box.md). The masks then come from that
+            customer-owned machine (``pgw maskbox serve``): this client pairs once (the box's certificate pinned by
+            the string), pulls signed segments sealed to its own mask store, audits each one with randomness the box
+            never sees (:mod:`pgw.maskbox.audit`) and runs **no** local mask factory (``mask_scheme`` is then
+            unused). The box sees only masks; prompts, outputs and activations never leave this machine unmasked.
+        mask_box_fallback: [``PGW_MASK_BOX_FALLBACK``] ``"none"`` (default): when the box cannot deliver (unreachable,
+            pairing refused, quarantined after a failed audit, or it lacks the model) and the stock is empty, a
+            request fails at once with a clear ``APIConnectionError``; ``"local"``: the local background factory
+            (``mask_scheme``) starts instead and keeps running for the life of the client.
+        mask_box_audit: [``PGW_MASK_BOX_AUDIT``] How much of every box segment is checked before import: ``"full"``
+            (default: every slot's ``W r`` by a secret Freivalds vector, ``u W`` recomputed) or ``"sample"`` (two
+            random chunks per linear; ``u W`` still recomputed).
     """
 
     cache_dir: Path | None = None
@@ -381,6 +401,12 @@ class SDKOptions:
     routing_refresh_s: float = 300.0
     shared_tables: bool = True
     kv_cache: Literal["exact", "bf16", "int8"] = "exact"
+    mask_box: str | None = field(default=None, repr=False)  # a pairing string holds a secret
+    mask_box_fallback: Literal["none", "local"] = "none"
+    mask_box_audit: Literal["full", "sample"] = "full"
+    #: set by :meth:`from_env`: ``speculation`` was not chosen by the user and the mask box turned it on (a model
+    #: that is itself the draft model then runs without it; a missing draft model turns it off with a log line)
+    speculation_auto: bool = False
     extra: dict[str, Any] = field(default_factory=dict)
 
     @classmethod
@@ -431,7 +457,28 @@ class SDKOptions:
         lvl = os.environ.get("PGW_SDK_LOG", "").strip()
         if lvl:
             base["log_level"] = lvl
+        box = os.environ.get("PGW_MASK_BOX", "").strip()
+        if not box and overrides.get("mask_box") is None:
+            from pgw.sdk.cache import default_state_dir
+            from pgw.sdk.maskbox import joined_mask_box
+
+            sd = overrides.get("state_dir")
+            box = joined_mask_box(Path(sd).expanduser() if sd is not None else default_state_dir()) or ""
+        if box:
+            base["mask_box"] = box
+        fb = os.environ.get("PGW_MASK_BOX_FALLBACK", "").strip()
+        if fb:
+            base["mask_box_fallback"] = fb
+        aud = os.environ.get("PGW_MASK_BOX_AUDIT", "").strip()
+        if aud:
+            base["mask_box_audit"] = aud
         base.update({k: v for k, v in overrides.items() if v is not None})
+        if str(base.get("mask_box") or "").strip().lower() in ("off", "none", "0", "false"):
+            base["mask_box"] = None
+        if base.get("mask_box") and "speculation" not in base:
+            # masks come from the box: speculation (several rows per pass) is on unless the user chose otherwise
+            base.update(speculation=MASK_BOX_SPECULATION, speculation_auto=True)
+            base.setdefault("spec_rows", MASK_BOX_SPEC_ROWS)
         opts = cls(**base)
         opts.validate()
         return opts
@@ -518,6 +565,21 @@ class SDKOptions:
             raise ValueError("routing_refresh_s must be between 10 and 86400 seconds")
         if self.kv_cache not in ("exact", "bf16", "int8"):
             raise ValueError("kv_cache must be 'exact', 'bf16' or 'int8'")
+        if self.mask_box is not None:
+            from pgw.core.errors import ConfigError
+            from pgw.maskbox.common import PairingString
+
+            try:
+                PairingString.parse(self.mask_box)
+            except ConfigError as exc:
+                raise ValueError(f"mask_box: {exc.message}") from None
+            if self.factory_weights == "stream":
+                raise ValueError("mask_box: every box segment is audited against the int8 weights, which "
+                                 "factory_weights='stream' does not keep; use factory_weights='pack'")
+        if self.mask_box_fallback not in ("none", "local"):
+            raise ValueError("mask_box_fallback must be 'none' or 'local'")
+        if self.mask_box_audit not in ("full", "sample"):
+            raise ValueError("mask_box_audit must be 'full' or 'sample'")
         if self.timeout_s <= 0 or self.mask_wait_s < 0 or self.max_retries < 0 or self.max_concurrent < 1:
             raise ValueError("timeouts must be positive and max_concurrent >= 1")
 
