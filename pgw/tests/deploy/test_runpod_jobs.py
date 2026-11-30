@@ -95,8 +95,9 @@ def test_plan_fits_the_default_budget(capsys: pytest.CaptureFixture[str]) -> Non
     assert jobs.main(["plan"]) == 0
     out = capsys.readouterr().out
     total = float(out.split("total (all sessions at their full TTL): $")[1].split(";")[0])
-    assert 20 < total < 60
-    assert list(jobs.SESSIONS) == ["perf", "sdk7b", "sdk32b", "72b", "l40s", "wan"]  # the runbook's priority order
+    assert 20 < total < 80  # every session at its full TTL, the one-off live sessions (combined, live, sigmas) too
+    # the runbook's priority order, then the 2026-11-30 live sessions
+    assert list(jobs.SESSIONS) == ["perf", "sdk7b", "sdk32b", "72b", "l40s", "wan", "combined", "live", "sigmas"]
 
 
 def test_boot_payload_is_pod_job_and_the_start_command_carries_no_secret() -> None:
@@ -411,7 +412,9 @@ def test_session_disks_fit_the_shardwise_pack() -> None:
                 "qwen2.5-32b-instruct": 44.8}
     for cfg in jobs.SESSIONS.values():
         for s in cfg["steps"]:
-            if s["kind"] == "sdk":
+            if s["kind"] == "sdk" and s.get("hold"):  # a provider for outside clients: no client pod here
+                assert cfg["volume_gb"] >= pack_gb[s["model"]] + 9 + 10
+            elif s["kind"] == "sdk":
                 client = cache_gb[s["model"]] + s["mask_store_gb"]
                 if s.get("local_client"):  # the client cache and stock on the GPU pod's own volume
                     assert cfg["volume_gb"] >= pack_gb[s["model"]] + 9 + 10 + client

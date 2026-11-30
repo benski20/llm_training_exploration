@@ -315,7 +315,11 @@ class RunPodAPI:
         payload: dict[str, Any] = {"query": query or GQL[op]}
         if variables:
             payload["variables"] = variables
-        if self.mode == "graphql":
+        if self.mode == "graphql" and os.environ.get("PGW_RUNPOD_KEY_VIA_PROXY") == "1":
+            # the session's egress proxy injects the real key as an Authorization header (an environment network
+            # secret for api.runpod.io); RUNPOD_API_KEY is a placeholder and is never put in the URL
+            url, headers = GRAPHQL_URL, self._rest_headers()
+        elif self.mode == "graphql":
             url = f"{GRAPHQL_URL}?{urllib.parse.urlencode({'api_key': self._key})}"
             headers = {"Accept": "application/json", "User-Agent": "pgw-runpod-launcher"}
         else:

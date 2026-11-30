@@ -48,7 +48,8 @@ class FakeGraphQL:
         assert base == runpod_api.GRAPHQL_URL and method == "POST"
         payload = json.loads(body or b"{}")
         self.requests.append({"url": url, "headers": dict(headers), **payload})
-        if urllib.parse.parse_qs(qs).get("api_key") != [SECRET]:
+        via_header = headers.get("Authorization") == f"Bearer {SECRET}" and not qs  # the proxy-injected form
+        if urllib.parse.parse_qs(qs).get("api_key") != [SECRET] and not via_header:
             return 200, json.dumps({"errors": [{"message": "Unauthorized"}]}).encode()
         if self.echo_key_error:
             return 400, json.dumps({"errors": [{"message": f"bad request for {url} key={SECRET}"}]}).encode()
@@ -441,3 +442,15 @@ def test_launch_py_network_volume_fails_clearly_over_graphql(tmp_path: Path, mon
         launch.main(["--dc", "EUR-IS-1", "--gpu", "NVIDIA L40S", "--ttl-min", "30", "--max-usd", "3",
                      "--network-volume", "packs", "--image", "img"], api_factory=lambda: _api(fake))
     assert not fake.mutations()
+
+
+def test_a_proxy_injected_key_never_goes_in_the_url(monkeypatch: pytest.MonkeyPatch) -> None:
+    """PGW_RUNPOD_KEY_VIA_PROXY=1: the environment's egress proxy adds the real key as a header; the placeholder
+    RUNPOD_API_KEY goes only in the Authorization header (which the proxy replaces), never in the URL."""
+    monkeypatch.setenv("PGW_RUNPOD_KEY_VIA_PROXY", "1")
+    fake = FakeGraphQL()
+    api = _api(fake, mode="graphql")
+    api.list_pods()
+    reqs = fake.gql()
+    assert reqs and all(r["url"] == runpod_api.GRAPHQL_URL for r in reqs)
+    assert all(r["headers"]["Authorization"] == f"Bearer {SECRET}" for r in reqs)
