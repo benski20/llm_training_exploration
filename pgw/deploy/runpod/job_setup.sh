@@ -45,6 +45,10 @@ apt-get install -y -qq --no-install-recommends $pkgs >/dev/null
 python3.12 -m venv /opt/pgw
 pip install -q --require-hashes --no-deps --extra-index-url "$idx" -r "$req"
 pip install -q --no-deps --no-build-isolation .
+if [ "$role" = cpu ]; then  # the llama.cpp draft engine (speculation="draft"/"tree"), pinned by hash
+    pip install -q --require-hashes --no-deps --extra-index-url https://abetlen.github.io/llama-cpp-python/whl/cpu \
+        -r requirements/client-llamacpp.txt
+fi
 echo "setup: python dependencies and pgw in $(( $(date +%s) - t0 )) s"
 if [ ! -x /opt/cargo/bin/cargo ]; then
     curl --proto '=https' --tlsv1.2 -sSf -o /tmp/rustup-init \
