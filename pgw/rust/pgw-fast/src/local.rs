@@ -194,7 +194,7 @@ unsafe fn block_avx2<const C: usize>(xr: &[i16], base: *const i8, m: usize, i0: 
 ///   `|y| < 2^(A-1) * 2^7 * n`);
 /// * more rows: the columns are split in 64-column units (one cache line of every weight row).
 #[allow(clippy::too_many_arguments)]
-fn gemv(
+pub(crate) fn gemv(
     xq: &[i16],
     rows: usize,
     n: usize,
