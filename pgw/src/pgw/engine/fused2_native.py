@@ -287,6 +287,10 @@ class Fused2NativeDecode:
         # order), so payloads, checks and outputs are the same bits; a piece's store check vectors are installed
         # between driver calls. Never more masks are taken than the all-first order takes.
         bounds = self._pieces(total)
+        if len(bounds) > 1 and getattr(src, "partial", False) and not self._checks_ready():
+            # the driver's begin needs every trip's check vectors: a store session's first pass (or the first
+            # after wipe_checks) installs them all from its masks before the pass, as without the pipeline
+            bounds = [total]
         masks: list[Any] = []
         arrs: list[tuple[Any, ...]] = []
         installed = 0
@@ -295,6 +299,8 @@ class Fused2NativeDecode:
         try:
             self._take_range(t, src, masks, bounds[0])
             self._arrs(masks, arrs)
+            self._checks_of(src, masks, 0, len(masks))  # before begin (it needs every trip configured)
+            installed = len(masks)
             drv.begin(hn, start)
             while drv.pos < total:
                 pos = int(drv.pos)
@@ -369,6 +375,16 @@ class Fused2NativeDecode:
 
             st.extra[FUSED2_META] = {"logits": [logits]}
             self.sched.head_rows += t
+
+    def _checks_ready(self) -> bool:
+        """Whether store check vectors are installed for every stage of every provider trip (their values may be
+        another segment's or zeroed: each piece installs its own before it runs)."""
+        for idx, (_l1, l2) in enumerate(self.plan):
+            if idx == 0 and self.local_qkv0:
+                continue
+            if (idx, 1) not in self._tokens or (l2 is not None and (idx, 2) not in self._tokens):
+                return False
+        return True
 
     def _pieces(self, total: int) -> list[int]:
         """Trip counts after which the mask pipeline's driver calls end: 2, 6, 14, ... (each piece twice the
