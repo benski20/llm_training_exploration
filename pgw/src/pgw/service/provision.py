@@ -83,8 +83,11 @@ class ProvisionService:
     """Catalog, artifact chunks and hint jobs for the packs of a :class:`pgw.service.registry.ModelRegistry`."""
 
     def __init__(self, registry: Any, *, chunk_bytes: int = 8 << 20, max_jobs: int = 4, job_ttl_s: float = 6 * 3600.0,
-                 h_device: str | None = None):
+                 h_device: str | None = None, fused2: Any = None):
         self.registry = registry
+        #: ``() -> {lane fingerprint: Fused2MaskgenModel}`` (the service's fused2 maskgen entries, set at lane start):
+        #: hint jobs for the fused2 linears of a lane entry, under its lane fingerprint
+        self._fused2 = fused2
         self.chunk_bytes = int(chunk_bytes)
         self.max_jobs = int(max_jobs)
         self.job_ttl_s = float(job_ttl_s)
@@ -223,8 +226,18 @@ class ProvisionService:
             log.info("provision: hint operands on the CPU (%s)", type(exc).__name__)
         return self._gpu is not None
 
+    def fused2_model(self, fp: str) -> Any:
+        """The fused2 maskgen entry of lane fingerprint ``fp`` (``None``: not a served fused2 lane entry)."""
+        if self._fused2 is None:
+            return None
+        return (self._fused2() or {}).get(fp)
+
     def _weight(self, fp: str, key: str) -> np.ndarray:
         from pgw.core.types import LinearKind
+
+        f2 = self.fused2_model(fp)
+        if f2 is not None:
+            return cast(np.ndarray, f2.weight(key))
 
         pack = self._pack(fp)
         if key.endswith("." + LinearKind.LM_HEAD.value):
@@ -248,8 +261,13 @@ class ProvisionService:
         from pgw.hemask.pks import PACK, RANK
         from pgw.modelpack.masked_head import head_linear_id
 
-        pack = self._pack(fp)
-        specs = {s.id.key: (int(s.out_features), int(s.in_features)) for s in pack.linear_specs()}
+        f2 = self.fused2_model(fp)
+        if f2 is not None:  # a fused2 lane entry: its public fused2 linears (file-safe keys), no separate head
+            specs = dict(f2.linear_dims)
+            masked_head = False
+        else:
+            pack = self._pack(fp)
+            specs = {s.id.key: (int(s.out_features), int(s.in_features)) for s in pack.linear_specs()}
         if masked_head:
             a = pack.arch
             specs[head_linear_id(a.num_layers).key] = (int(a.vocab_size), int(a.hidden_size))
@@ -364,7 +382,8 @@ def add_provision_routes(app: Any, state: Any) -> None:
     s = state.settings
     handler = state.handler
     svc = ProvisionService(state.registry, chunk_bytes=int(s.provision_chunk_mb) << 20,
-                           max_jobs=s.provision_max_jobs, job_ttl_s=s.provision_job_ttl_s)
+                           max_jobs=s.provision_max_jobs, job_ttl_s=s.provision_job_ttl_s,
+                           fused2=lambda: getattr(handler, "fused2_maskgen", None))
     state.provision = svc
 
     async def auth(request: Request) -> Any:
@@ -384,6 +403,8 @@ def add_provision_routes(app: Any, state: Any) -> None:
             return
         e = svc._base_entries().get(fp)
         if e is None:
+            if svc.fused2_model(fp) is not None:  # a fused2 lane entry: scoped like its maskgen requests
+                acc.admit(identity.tenant_id, fp, rows)
             return  # unknown fingerprint: the route answers 404
         acc.admit(identity.tenant_id, fp, rows, model_name=str(e["name"]))
 

@@ -153,6 +153,36 @@ head, provider (CPU, same box) and client on loopback, load average ~10 from oth
 provider's CPU GEMM included), 13.1 GB of `H` and 0.36 GB of `W8` streamed, 0.70 GB hint stored, gateway artifacts
 0.56 GB in 4 s; the hint files of `0.qkv`, `23.down` and the head equal a local build's with the same seeds.
 
+## 7a. The fused schedule (2026-11-30): the default there, built by the factory
+
+The fused / variant schedule uses its own hint over the public fused2 linears (folded `qkv/f2`, `gate_up/f2`, `o`,
+`down`; the variant's hybrid tables) under the fused2 lane fingerprint. With `hint="auto"` (the SDK default) the
+factory builds a missing store from the provider's `H` (`pgw.provision.client.ensure_provider_hint`,
+`FactorySettings.he_hint_source = "provider"`): the same procedure as sections 3-4 (client seeds, only `a_seed`
+sent, the check against the factory's own fused2 `W8`, which it derives from the fingerprint-checked pack and
+the pinned variant tables, local switch and key switch, HMAC'd `meta.json`), before any reply secret exists; the
+provider serves the job from its fused2 maskgen entry (`ProvisionService.fused2_model`). Nothing new reaches the
+provider: `a_seed` is the one its maskgen requests carry anyway. The check's `H X` and `A X` products now run as
+eight 7-bit-plane int8 GEMMs where the CPU's int8 GEMM is exact (`hintcheck._mm_u64_small_int8`, bit-identical
+to the float64 slices, tested), which made the client side of this path ~5x cheaper. Measured on this loaded
+4-vCPU AMX box with random weights at the real shapes (process CPU, `H` precomputed, the provider's GEMM not
+counted; one 7B layer = 49,664 hint rows): local build 158 CPU-s per layer, provider path 18.3 CPU-s per layer
+(x28: ~74 vs ~8.6 CPU-min at 7B; the local figure is inflated by the load, three test workers shared the box: on
+a quiet box section 1.1 of `pks-v3-client-setup-scaling.md` has ~377 us/row locally, of which ~70 % is the GEMM
+this path removes; on AVX2-only CPUs the GEMM is ~90 % of a 1.5-2 CPU-hour build); `H` 1.42 GB per layer (~40 GB at 7B, streamed, never stored). Tested end to end
+in `tests/sdk/test_fused_provider_hint.py` (store equals a local build with the same seeds, file for file).
+
+**Why the int8 products do not weaken the check.** They change how the client computes `H X` and `A X`, not what
+it computes: the verdict is the same function of the same client-secret challenges `U`, `X` (still drawn from the
+OS CSPRNG, still never sent), so the `2^-41` bound of section 3 is unchanged. The one new way to fail would be an
+inexact kernel (a saturating int16/int32 intermediate), which could make the client compute a different product
+than the one the bound is about. That is excluded three ways: the operands are bounded so that no intermediate can
+saturate (planes in `[0, 127]`, multipliers in `{-1, 0, 1}`, `inner = 4096`, every int32 sum `< 2^19`), the path is
+taken only when `pgw.core.ringmm.cpu_int8_available` proved the CPU kernel exact on extreme operands over 65,536-long
+inner products in both operand layouts (else the float64 slices run), and the result is tested bit for bit against
+the float64 path, all-ones entries (`2^56 - 1`) and signed multipliers included. The provider still controls only
+`H`; the soundness argument quantifies over every `H`, so a faster exact client product cannot open a gap.
+
 ## 8. Options not taken (for the reviewer and a later version)
 
 * **Fewer bytes for some CPU:** the client computes the low `j` byte planes of `H` itself (`j/7` of the local GEMM)

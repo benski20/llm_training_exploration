@@ -223,6 +223,14 @@ class FactorySettings(PGWSettings):
         "store's meta.json (seeds, row norms, file digests) with HMAC-SHA256. Keep it outside he_hint_dir. Unset: "
         "the digests only detect corruption, and he_hint_dir must be inside the customer's trust boundary",
     )
+    he_hint_source: Literal["local", "provider"] = Field(
+        "local", description="pks-v3, schedule='fused2': where the one-time hint's expensive part comes from when no "
+        "complete store exists. 'local' (default here): H = W8 A computed in this process. 'provider': the provider "
+        "computes H = W8 A for seeds this process draws (only the public upload seed is sent) and every linear is "
+        "accepted only after the 2-adic Freivalds check of pgw.provision.hintcheck (soundness 2^-41) against this "
+        "process's own W8; the switch and key switch are computed here (research/reviews/pks-v3-provider-hint.md). "
+        "A provider without the route, or a failed check, fails start-up with a clear error (no silent fallback)",
+    )
     he_rank: int = Field(16, ge=8, le=32, description="MLWE module rank (LWE dimension = 256 x rank)")
     he_params_ack: str = Field(
         "", description="Opt in to an unreviewed HE parameter profile: ranks below 16 are refused unless this is the "
@@ -427,6 +435,9 @@ class FactorySettings(PGWSettings):
             bad = [r for r in self.ring_names if not r.upper().startswith("K32")] if self.schedule != "fused2" else []
             if bad:
                 raise ValueError(f"he_scheme='pks-v3' covers K32 mask rings only, not {bad}")
+        if self.he_hint_source == "provider" and (self.he_scheme != "pks-v3" or not self.he_urls):
+            raise ValueError("he_hint_source='provider' needs the encrypted pks-v3 factory (he_service_url, "
+                             "he_scheme='pks-v3')")
         if self.schedule == "fused2":
             for r in self.ring_names:
                 rp = RingParams.from_name(r)

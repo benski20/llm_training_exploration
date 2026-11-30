@@ -68,7 +68,7 @@ We store no prompts or answers because we never receive them.
   [security whitepaper](../security/whitepaper.md#5-integrity-the-freivalds-bound) for the bound.
 * **Masks made with our help.** When our service helps generate masks, every row it contributes is
   self-checked in your process with at least 40 bits of soundness against errors we could choose, before
-  any mask is used. The one-time setup material is built in your process by default (`hint="local"`); with
+  any mask is used. The one-time setup material is built in your process by default on the standard schedule (`hint="auto"`, i.e. `"local"`; on the fused schedule `"auto"` means `"provider"`); with
   `hint="provider"` we compute its expensive part for seeds your process chose, and your process accepts it
   only after a check with at least 40 bits of soundness against the public weights.
 * **Model data.** Every downloaded file is checked against the model fingerprint, and the library pins the

@@ -327,6 +327,8 @@ def _build_pks_backend(settings: FactorySettings, pack: Any, ring: str, clients:
             write_key_file(key_file)
             log.info("factory: created the hint key %s (keep it outside the hint directory)", key_file)
         mac_key = _read_key_file(Path(key_file))
+    if getattr(settings, "he_hint_source", "local") == "provider":
+        _provider_hint(settings, pack, hint_root, mac_key, linear_keys(pack, skip))
     try:
         store = PKSHintStore.open_or_build(hint_root, pack, only=linear_keys(pack, skip), mac_key=mac_key)
     except ConfigError as exc:
@@ -342,6 +344,37 @@ def _build_pks_backend(settings: FactorySettings, pack: Any, ring: str, clients:
              pack.short_fingerprint, settings.he_urls[0], store.nbytes / 1e9)
     return PKSMaskBackend(pack, RingParams.from_name(ring), store, remote, groups_per_call=settings.he_groups_per_call,
                           skip_kinds=skip)
+
+
+def _provider_hint(settings: FactorySettings, pack: Any, hint_root: Path, mac_key: bytes | None,
+                   keys: set[str]) -> None:
+    """``he_hint_source = "provider"``: make sure a complete hint store exists, built from the provider's verified
+    ``H`` (:func:`pgw.provision.client.ensure_provider_hint`) before any reply secret exists. Fails start-up with a
+    clear :class:`ConfigError` when the provider cannot serve it (never a silent local build)."""
+    from pgw.core.errors import IntegrityError, PGWError, ServiceUnavailableError
+    from pgw.provision.client import ensure_provider_hint
+    from pgw.provision.session import ProvisionSession
+
+    if mac_key is None:
+        raise ConfigError("he_hint_source='provider' needs he_hint_key_file (the store's metadata is authenticated)")
+    url = settings.he_urls[0]
+    token = Path(settings.he_token_file).read_text().strip() if settings.he_token_file is not None else None
+    specs = {s.id.key: (int(s.out_features), int(s.in_features)) for s in pack.linear_specs() if s.id.key in keys}
+    weights = {k: pack.load_linear(k).w8 for k in specs}
+    ps = ProvisionSession(base_url=url, token=token, ca_file=settings.he_ca_file,
+                          client_cert_file=settings.he_client_cert_file, client_key_file=settings.he_client_key_file,
+                          timeout_s=max(60.0, float(settings.he_timeout_s)))
+    try:
+        ensure_provider_hint(hint_root, str(pack.fingerprint), specs, weights, ps, mac_key=mac_key)
+    except (IntegrityError, ServiceUnavailableError):
+        raise  # a failed check (nothing stored), or the provider briefly unreachable (the factory retries)
+    except PGWError as exc:
+        raise ConfigError(f"he_hint_source='provider': the provider at {url} could not build the pks-v3 hint "
+                          f"operand for {str(pack.fingerprint)[:12]} ({exc.message}); it must serve provisioning "
+                          "(provision = true) and, for the fused schedule, fused2 maskgen; or use hint='local'"
+                          ) from exc
+    finally:
+        ps.close()
 
 
 def build_bulk_client(settings: FactorySettings, token: Any = None) -> Any:
