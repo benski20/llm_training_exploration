@@ -229,6 +229,9 @@ class ModelHandle:
     #: (n > 1 alternatives, the experimental outline-then-expand answer) exclusive
     gate: ModelGate = field(default_factory=ModelGate)
     demand_reported_at: float = -1e18
+    #: mask_box: the engine's link to the customer mask box and this model's lane key there (no local factory)
+    mask_box: Any = None
+    mask_box_lane: str | None = None
 
     @property
     def parallel(self) -> bool:
@@ -285,6 +288,10 @@ class ModelHandle:
         if self.factory is not None:
             with contextlib.suppress(Exception):
                 out["factory"] = self.factory.state()
+        if self.mask_box is not None and self.mask_box_lane is not None:
+            with contextlib.suppress(Exception):
+                out["mask_box"] = {"lane": self.mask_box_lane, **self.mask_box.lane_state(self.mask_box_lane),
+                                   "trouble": self.mask_box.trouble(self.mask_box_lane)}
         return out
 
 
@@ -346,6 +353,8 @@ class Engine:
         self._router_checked = False
         self._maintain_task: asyncio.Future[None] | None = None
         self._demand_off = False
+        #: mask_box: the link to the customer mask box (pgw.sdk.maskbox; one per mask store), started with the store
+        self.mask_box: Any = None
 
     # ---- event loop ----------------------------------------------------------------------------
     def _ensure_loop(self) -> asyncio.AbstractEventLoop:
@@ -471,10 +480,77 @@ class Engine:
         with file_lock(sdir / ".kek.lock"):
             if not kek.exists():
                 write_key_file(kek)
+        extra: dict[str, Any] = {}
+        if self.options.mask_box is not None:  # segments from the box are sealed to this key and signed by the box
+            from pgw.maskstore.keys import RecipientKeyPair
+
+            rkf = sdir / "maskbox-recipient.key"
+            with file_lock(sdir / ".kek.lock"):
+                if not rkf.exists():
+                    RecipientKeyPair.generate(rkf)
+            extra["recipient_key_file"] = rkf
         settings = MaskStoreSettings(root=root, key_provider="file", key_file=kek, counter="file",
                                      counter_file=sdir / "masks.counter", allow_no_external_counter=False,
-                                     low_water_slots=64)
+                                     low_water_slots=64, **extra)
         return open_store(settings)
+
+    def _ensure_mask_box(self) -> Any:
+        """The link to the customer mask box (``mask_box``), started once the store is open (None: no box)."""
+        if self.options.mask_box is None or self.store is None:
+            return None
+        if self.mask_box is None:
+            from pgw.maskbox.common import PairingString
+            from pgw.sdk.maskbox import MaskBoxLink
+
+            kid = self.key.key_id_hex
+            self.mask_box = MaskBoxLink(PairingString.parse(self.options.mask_box),
+                                        state_file=self.layout.session_state_dir(kid) / "maskbox.json",
+                                        store=self.store, work_dir=self.layout.factory_dir(kid),
+                                        audit=self.options.mask_box_audit).start()
+        return self.mask_box
+
+    def _lane_spec(self, h: ModelHandle) -> Any:
+        """What the box must make for ``h``: exactly what its gateway reserves under (pgw.maskbox.common.LaneSpec)."""
+        from pgw.maskbox.common import LaneSpec
+
+        rt, prov = h.runtime, h.provisioned
+        assert prov is not None
+        fused = h.schedule == "fused"
+        prime = bool(getattr(getattr(rt, "backend", None), "prime_check", False))
+        variant = getattr(prov, "variant_path", None) is not None
+        return LaneSpec(fingerprint=str(getattr(rt, "fingerprint", None) or prov.fingerprint).lower(),
+                        pack_fingerprint=str(getattr(prov, "base_fingerprint", None) or prov.fingerprint).lower(),
+                        ring=h.ring, check_field="p61" if fused else ("p31" if prime else "ring"),
+                        masked_head=bool(h.masked_head and not fused), schedule="fused2" if fused else "standard",
+                        variant_fingerprint=str(prov.fingerprint).lower() if variant else None, model=h.name)
+
+    def _start_mask_box_lane(self, h: ModelHandle) -> None:
+        """Register ``h``'s lane with the box (its target is the local factory's) with this laptop's auditor."""
+        from pgw.maskbox.audit import SegmentAuditor
+
+        link = self._ensure_mask_box()
+        prov = h.provisioned
+        assert link is not None and prov is not None
+        spec = self._lane_spec(h)
+        fused = spec.schedule == "fused2"
+        auditor = SegmentAuditor(spec, fused_pack_path(prov) if fused else (prov.factory_pack_path or prov.pack_path),
+                                 variant_path=getattr(prov, "variant_path", None),
+                                 tables_cache_dir=self._tables_dir(prov) if fused else None,
+                                 mode=self.options.mask_box_audit)
+        target, _low = self._mask_levels(h.runtime)
+        per_token = int(self.options.spec_rows) if self._spec_mode(h.name) != "off" else 1  # masks per token
+        link.add_lane(spec, target_slots=target, auditor=auditor, slots_per_token=per_token)
+        h.mask_box, h.mask_box_lane = link, spec.key
+        log.info("model %s: masks from the mask box at %s (lane %s); no local mask factory", h.name,
+                 link.pairing.address, spec.key)
+
+    def _start_local_factory(self, h: ModelHandle, why: str) -> None:
+        """``mask_box_fallback="local"``: the box cannot deliver; the local factory starts (for the client's life)."""
+        if h.factory is not None:
+            return
+        log.warning("model %s: %s; starting the local mask factory (mask_box_fallback='local')", h.name, why)
+        h.factory = FactoryProcess(self._factory_plan(h), stall_s=self.options.factory_stall_s,
+                                   maskgen_stall_s=self.options.maskgen_stall_s).start()
 
     def _store_error(self, exc: PGWError) -> PGWAPIError:
         """The mask store cannot be opened (its database, key or rollback counter is damaged or was changed outside
@@ -776,6 +852,7 @@ class Engine:
             except PGWError as exc:
                 raise self._store_error(exc) from exc
             self._start_gc()
+            self._ensure_mask_box()
         if self._settings is None:
             self._settings = self._gateway_settings(session)
         if h.schedule_decision is None:  # once per model and client: the reference never changes afterwards
@@ -789,8 +866,16 @@ class Engine:
             h.ring = self._pick_ring(entry)
         apply_native_env(self.options.native)
         session = await self._route(h, session, prov.fingerprint)
-        if self.options.speculation in ("draft", "tree"):  # the draft pack, off the loop
-            await asyncio.to_thread(self._draft_model_config, h.name)
+        if self._spec_mode(h.name) in ("draft", "tree"):  # the draft pack, off the loop
+            try:
+                await asyncio.to_thread(self._draft_model_config, h.name)
+            except ConfigError as exc:
+                if not self.options.speculation_auto:
+                    raise
+                # turned on by the mask box, not by the user: run without it rather than fail the model
+                self._spec_off.add(h.name)
+                log.warning("model %s: speculation (on by default with a mask box) is off: no draft model (%s)",
+                            h.name, exc.message)
         cfg = self._model_config(h, session, prov)
         self._settings.validate_policy([cfg])
         h.state = "connecting"
@@ -857,13 +942,20 @@ class Engine:
             h.state, h.error = "failed", rt.last_error
 
     def _on_ready(self, h: ModelHandle) -> None:
-        self._pace_strict_passes(h.runtime)
+        if self._spec_mode(h.name) != "off":
+            self._pace_strict_passes(h.runtime)
         h.state = "ready"
         h.error = None
         h.ready_event.set()
         if self._cert_task is None or self._cert_task.done():
             self._cert_task = asyncio.get_running_loop().create_task(self._cert_loop(), name="pgw-sdk-cert")
-        if self.options.factory and h.factory is None:
+        if self.options.mask_box is not None and h.mask_box_lane is None:
+            try:  # masks come from the customer's mask box: no local factory (unless the fallback starts it)
+                self._start_mask_box_lane(h)
+            except Exception as exc:  # the stock still serves; status and the next request's error show it
+                h.error = f"mask box: {getattr(exc, 'message', None) or exc}"
+                log.error("mask box lane for %s not started: %s", h.name, h.error)
+        elif self.options.mask_box is None and self.options.factory and h.factory is None:
             try:
                 h.factory = FactoryProcess(self._factory_plan(h), stall_s=self.options.factory_stall_s,
                                            maskgen_stall_s=self.options.maskgen_stall_s).start()
@@ -1014,6 +1106,31 @@ class Engine:
         kw.update(self._spec_config(h.name))
         return GatewayModelConfig(**kw)
 
+    def _spec_mode(self, model: str | None) -> str:
+        """The speculation mode of ``model``: the option, except when the mask box turned it on by default
+        (``speculation_auto``) and the model is itself the draft model, or no draft model could be had."""
+        mode = str(self.options.speculation)
+        if mode == "off" or not getattr(self.options, "speculation_auto", False) or model is None:
+            return mode
+        try:
+            name = canonical_model(str(model))
+        except Exception:
+            return mode
+        if name in self.__dict__.setdefault("_spec_off", set()):
+            return "off"
+        from pgw.sdk.draft_models import draft_model_for
+
+        try:
+            draft_model_for(name)
+        except ConfigError:  # the model is the draft itself (or has none)
+            return "off"
+        return mode
+
+    @property
+    def _spec_off(self) -> set[str]:
+        out: set[str] = self.__dict__.setdefault("_spec_off", set())
+        return out
+
     def _spec_config(self, model: str | None = None) -> dict[str, Any]:
         """Strict speculation (``speculation``, opt-in): fixed ``spec_rows`` rows per verify pass, strict pass
         count (dummy passes after the answer), masked filler rows. The prompt-lookup draft proposes whenever a
@@ -1021,7 +1138,7 @@ class Engine:
         than the filler row it replaces. ``"draft_head"``: ``draft_head_path``, else the head pinned for
         ``model`` (``pgw.sdk.draft_heads``: shipped file or cache copy checked against its SHA-256)."""
         o = self.options
-        if o.speculation == "off":
+        if Engine._spec_mode(self, model) == "off":  # (unbound in tests: an options-only stand-in)
             return {}
         r = int(o.spec_rows)
         kw: dict[str, Any] = {"spec_rows": r, "spec_strict_passes": True, "spec_tokens": r - 1,
@@ -1109,12 +1226,7 @@ class Engine:
         kid = self.key.key_id_hex
         sdir = self.layout.session_state_dir(kid)
         prime = bool(getattr(getattr(rt, "backend", None), "prime_check", False))
-        slot_bytes = self._slot_bytes(rt)
-        target = o.mask_target_slots
-        if target is None:
-            target = int(max(64, min(16384, (o.mask_store_gb * 1e9) // max(1, slot_bytes))))
-        low = o.mask_low_water_slots if o.mask_low_water_slots is not None else max(1, target // 2)
-        low = min(low, target)
+        target, low = self._mask_levels(rt)
         seg = max(16, min(o.mask_segment_slots, target))
         scheme = o.mask_scheme
         hint_key = None
@@ -1158,6 +1270,15 @@ class Engine:
             store_fingerprint=getattr(rt, "fingerprint", None) or None, schedule="fused2" if fused else "standard",
             # one private set per worker start and per failed or aborted segment
             check_stock_private=max(8, 2 * int(o.workers) + 2))
+
+    def _mask_levels(self, rt: Any) -> tuple[int, int]:
+        """``(target, low water)`` of a model's mask stock (``mask_target_slots`` or the ``mask_store_gb`` budget)."""
+        o = self.options
+        target = o.mask_target_slots
+        if target is None:
+            target = int(max(64, min(16384, (o.mask_store_gb * 1e9) // max(1, self._slot_bytes(rt)))))
+        low = o.mask_low_water_slots if o.mask_low_water_slots is not None else max(1, target // 2)
+        return int(target), int(min(low, target))
 
     def _tables_dir(self, prov: Any) -> Path | None:
         """The fused tables' shared, memory-mapped cache (:mod:`pgw.modelpack.table_cache`): the gateway and every
@@ -1384,6 +1505,11 @@ class Engine:
                     if ticket is None:
                         ticket = asyncio.Event()
                         waiters.append(ticket)
+                    if h.mask_box is not None and h.factory is None:
+                        self._mask_box_wait(h, exc, rid, t_open, mask_deadline, setup_deadline, delay)
+                        await asyncio.sleep(delay)
+                        delay = min(1.0, delay * 1.5)
+                        continue
                     fac = h.factory
                     demand = getattr(fac.plan, "demand_file", None) if fac is not None else None
                     if demand is not None and self.options.factory:
@@ -1442,6 +1568,38 @@ class Engine:
                     waiters.remove(ticket)
                 if head and waiters:
                     waiters[0].set()  # the next request in line tries now
+
+    def _mask_box_wait(self, h: ModelHandle, exc: MaskExhaustedError, rid: str, t_open: float, mask_deadline: float,
+                       setup_deadline: float | None, delay: float) -> None:
+        """The stock is empty and the masks come from the mask box: ask it to pull now; fail at once with a clear
+        error when the box cannot deliver (unreachable, pairing refused, quarantined, it lacks the model) unless
+        ``mask_box_fallback="local"`` (then the local factory starts); else wait up to ``mask_wait_s`` (during the
+        box's first build of this model's lane, up to the start-up budget)."""
+        link, key = h.mask_box, h.mask_box_lane
+        link.want(key)
+        why = link.trouble(key)
+        if why is not None:
+            if self.options.mask_box_fallback == "local":
+                self._start_local_factory(h, why)
+                return
+            raise APIConnectionError(
+                f"no masks in stock for model {h.name!r}: {why}. This laptop makes no masks itself "
+                "(mask_box_fallback='local' would start the local mask factory instead); pgw sdk status shows the "
+                "mask box", code=str(ErrorCode.BACKEND_UNAVAILABLE), request_id=rid,
+                details={"reason": "mask_box_unavailable", "mask_box": link.pairing.address})
+        lane = link.lane_state(key) if key else {}
+        limit = mask_deadline
+        if setup_deadline is not None and not h.masks_seen and lane.get("box_status") in (None, "pending",
+                                                                                         "building"):
+            limit = max(mask_deadline, setup_deadline)  # the box's first build of this lane (start-up check)
+        if time.monotonic() + delay > limit:
+            st = lane.get("box_status") or "unknown"
+            rate = lane.get("box_slots_per_s")
+            more = f", about {float(rate):.0f} slots/s" if isinstance(rate, int | float) else ""
+            raise NotReadyError(f"no masks in stock for model {h.name!r} after waiting "
+                                f"{time.monotonic() - t_open:.0f}s; the mask box at {link.pairing.address} has not "
+                                f"delivered enough yet (lane {st}{more}); retry, raise mask_wait_s, or lower "
+                                "max_tokens", code=str(exc.code), request_id=rid)
 
     def _first_fill(self, h: ModelHandle, setup_deadline: float | None) -> bool:
         """The model's first fill on this host (no mask seen yet, the factory running and not stalled)."""
@@ -1619,7 +1777,7 @@ class Engine:
                     completion_tokens=int(meta.get("completion_tokens", 0)),
                     latency_ms=round((time.monotonic() - t0) * 1000.0, 3),
                     ttft_ms=round((first - t0) * 1000.0, 3) if first is not None else None,
-                    stream=bool(meta.get("stream")), speculation=self.options.speculation != "off"))
+                    stream=bool(meta.get("stream")), speculation=self._spec_mode(meta["model"]) != "off"))
 
     async def _chat_events(self, req: Any, *, conversation: str | None = None,
                            meta: dict[str, Any] | None = None,
@@ -1697,7 +1855,7 @@ class Engine:
         # Strict speculation orders a request behind the dummy passes of the previous request of the same OpenAI
         # ``user`` (as the gateway does per key and user): a follow-up issued after an answer must not start before
         # the provider has seen one pass per token of that answer. A client-local key, never sent to the provider.
-        strict = f"sdk\x00user:{req.user or ''}" if self.options.speculation != "off" else None
+        strict = f"sdk\x00user:{req.user or ''}" if self._spec_mode(req.model) != "off" else None
         attempt = 0
         while True:
             produced = 0
@@ -1764,7 +1922,7 @@ class Engine:
 
         if not 2 <= n <= MAX_N:
             raise BadRequestError(f"n must be between 1 and {MAX_N}")
-        if self.options.speculation != "off":
+        if self._spec_mode(req.model) != "off":
             raise BadRequestError("n > 1 is not combined with speculation: this client runs with speculation="
                                   f"{self.options.speculation!r}; use n=1, or a client with speculation='off'")
         if n + 1 > self.options.max_concurrent:
@@ -2015,6 +2173,8 @@ class Engine:
                                "local_errors": dict(self.local_errors)}
         if self.router is not None:  # routing = "signed": directory version, endpoints, probe RTTs (no secrets)
             out["routing"] = self.router.status()
+        if self.mask_box is not None:  # the customer mask box (no token, no pairing secret)
+            out["mask_box"] = self.mask_box.public()
         return out
 
     def _status_path(self) -> Path:
@@ -2126,6 +2286,9 @@ class Engine:
         if self.reporter is not None:
             with contextlib.suppress(Exception):
                 self.reporter.close(timeout_s=5.0)
+        if self.mask_box is not None:
+            with contextlib.suppress(Exception):
+                self.mask_box.stop(timeout_s=max(1.0, min(30.0, deadline - time.monotonic())))
         self._gc_stop.set()
         gct, self._gc_thread = self._gc_thread, None
         if gct is not None:
@@ -2185,6 +2348,10 @@ def read_status(layout: CacheLayout) -> dict[str, Any]:
         fdir = d / "factory"
         if fdir.is_dir():
             entry["factories"] = {f.name: read_factory_state(f) for f in sorted(fdir.iterdir()) if f.is_dir()}
+        with contextlib.suppress(OSError, ValueError):
+            from pgw.sdk.maskbox import STATUS_FILE
+
+            entry["mask_box"] = json.loads((fdir / STATUS_FILE).read_text(encoding="utf-8"))
         out["sessions"].append(entry)
     return out
 

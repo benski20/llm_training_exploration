@@ -128,6 +128,9 @@ _NON_FIELD_ENV = {
     "PGW_SDK_PREVIEW_MODELS",  # pgw.sdk.options.preview_models: measurement-only preview of pinned models
     "PGW_PKS_ISA",  # pgw_pks (Rust): caps the ISA of the pks-v3 and check-vector kernels
     "PGW_MASK_ADMISSION",  # SDKOptions.mask_admission
+    "PGW_MASK_BOX",  # SDKOptions.mask_box (a customer mask box's pairing string; pgw.sdk.maskbox)
+    "PGW_MASK_BOX_FALLBACK",  # SDKOptions.mask_box_fallback
+    "PGW_MASK_BOX_AUDIT",  # SDKOptions.mask_box_audit
     "PGW_PKS_COMPACT",  # pks-v3 compact output switch read by pgw.hemask.pks_backend
     "PGW_PKS_WIRE_FUSED",  # pks-v3 upload written in place into the request (pgw.hemask.pks_backend)
     "PGW_PKS_OUT_REUSE",  # pks-v3 decryption outputs reused (pgw.hemask.pks_backend)

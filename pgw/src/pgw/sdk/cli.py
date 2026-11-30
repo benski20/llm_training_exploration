@@ -126,6 +126,9 @@ def _print_status(rep: dict[str, Any]) -> None:
                            f"sets, {cs.get('passes', 0)} weight pass(es), last {_age(cs.get('last_pass_at'))}"
                            + (" (refilling)" if cs.get("refilling") else "")
                            + (f"  last pass error: {cs['last_pass_error']}" if cs.get("last_pass_error") else ""))
+        mb = s.get("mask_box")
+        if isinstance(mb, dict) and mb:
+            _print_mask_box(mb)
         stock = s.get("mask_stock")
         if stock:
             if "error" in stock:
@@ -135,6 +138,28 @@ def _print_status(rep: dict[str, Any]) -> None:
                     if isinstance(it, dict):
                         click.echo(f"  mask stock {str(it.get('fingerprint', ''))[:12]} {it.get('ring', '')}: "
                                    f"{it.get('slots_available', it.get('available', '?'))} slot(s)")
+
+
+def _print_mask_box(mb: dict[str, Any]) -> None:
+    """The link to the customer mask box (written by the pulling process; no token, no secret)."""
+    state = ("QUARANTINED" if mb.get("quarantined") else "pairing refused" if mb.get("pair_error") and
+             not mb.get("paired") else "unreachable" if mb.get("reachable") is False else
+             "ok" if mb.get("reachable") else "not contacted yet")
+    click.echo(f"  mask box {mb.get('address')} (box {mb.get('box_id') or '?'}, laptop {mb.get('laptop_id') or '?'}): "
+               f"{state}; last contact {_age(mb.get('last_ok_at'))}; imported {mb.get('imported_segments', 0)} "
+               f"segment(s) / {mb.get('imported_slots', 0)} slot(s), last {_age(mb.get('last_import_at'))}")
+    if mb.get("quarantined"):
+        click.echo(f"    quarantined: {mb['quarantined'].get('reason')} (join again after investigating)")
+    for why in (mb.get("pair_error"), mb.get("last_error")):
+        if why:
+            click.echo(f"    {why}")
+    for k, ln in sorted((mb.get("lanes") or {}).items()):
+        rate = ln.get("box_slots_per_s")
+        click.echo(f"    {ln.get('model') or k}: box lane {ln.get('box_status') or '?'}"
+                   + (f" ({rate:.1f} slots/s)" if isinstance(rate, int | float) else "")
+                   + f", box outbox {ln.get('box_outbox_slots', '?')} slot(s), here {ln.get('local_slots', '?')} / "
+                   f"target {ln.get('target_slots')} slot(s) ({ln.get('slots_per_token', 1)} per token)"
+                   + (f"  error: {ln['box_error']}" if ln.get("box_error") else ""))
 
 
 def _print_watch(w: dict[str, Any]) -> None:
@@ -422,3 +447,48 @@ def prepare_cmd(models: tuple[str, ...], cache_dir: Path | None, state_dir: Path
                        + f", hint {r.get('hint_dir_bytes', 0) / 1e9:.2f} GB")
     if as_json:
         click.echo(json.dumps(out, indent=2))
+
+
+# ---- mask box ------------------------------------------------------------------------------------------
+@sdk_group.command("join-mask-box")
+@click.argument("pairing", required=False)
+@click.option("--state-dir", type=click.Path(path_type=Path), default=None, help="Default: PGW_STATE_DIR")
+@click.option("--check/--no-check", default=True, show_default=True,
+              help="Connect once and check the box's certificate against the pin (no pairing yet)")
+@click.option("--leave", is_flag=True, help="Forget the stored pairing string (the local factory is used again)")
+def join_mask_box_cmd(pairing: str | None, state_dir: Path | None, check: bool, leave: bool) -> None:
+    """Use your organisation's mask box for every client of this user: store its pairing string (0600).
+
+    The string comes from your administrator ('pgw maskbox pairing-code'). Clients then pair on their next start,
+    pull their masks from the box and run no mask factory of their own. PGW_MASK_BOX overrides the stored string."""
+    from pgw.core.errors import ConfigError, IntegrityError
+    from pgw.maskbox.common import BoxHTTP, PairingString
+    from pgw.sdk.cache import default_state_dir
+    from pgw.sdk.maskbox import JOIN_FILE, write_joined
+
+    root = Path(state_dir).expanduser() if state_dir is not None else default_state_dir()
+    if leave:
+        (root / JOIN_FILE).unlink(missing_ok=True)
+        click.echo("mask box pairing string removed; clients use the local mask factory again")
+        return
+    if not pairing:
+        if not sys.stdin.isatty():
+            pairing = sys.stdin.readline().strip()
+        else:
+            pairing = click.prompt("Mask box pairing string (pgwmb1:...)", hide_input=True)
+    try:
+        p = PairingString.parse(pairing or "")
+    except ConfigError as exc:
+        raise click.ClickException(exc.message) from None
+    if check:
+        try:
+            hello = BoxHTTP.from_pairing(p, timeout_s=10.0).json("GET", "/hello")
+        except IntegrityError as exc:
+            raise click.ClickException(exc.message) from None
+        except OSError as exc:
+            raise click.ClickException(f"cannot reach the mask box at {p.address} ({exc}); check the network, or "
+                                       "store it anyway with --no-check") from None
+        click.echo(f"mask box {hello.get('box_id')} at {p.address}: certificate matches the pin", err=True)
+    path = write_joined(root, p.format())
+    click.echo(f"joined: stored in {path}; the next client start pairs with the box and pulls its masks from it "
+               "(no local mask factory)")
