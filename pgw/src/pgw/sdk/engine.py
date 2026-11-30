@@ -1226,11 +1226,11 @@ class Engine:
         kid = self.key.key_id_hex
         sdir = self.layout.session_state_dir(kid)
         prime = bool(getattr(getattr(rt, "backend", None), "prime_check", False))
-        target, low = self._mask_levels(rt)
-        seg = max(16, min(o.mask_segment_slots, target))
-        scheme = o.mask_scheme
-        hint_key = None
         fused = h.schedule == "fused"
+        scheme = o.scheme_for(fused)
+        target, low = self._mask_levels(rt, scheme)
+        seg = max(16, min(o.segment_slots_for(scheme), target))
+        hint_key = None
         if scheme == "pks-v3":
             hint_key = h.provisioned.hint_key_file or (sdir / "pks-hint.key")
         s = h.session or self.session  # routing: the factory's maskgen goes to the model's endpoint
@@ -1252,8 +1252,9 @@ class Engine:
             state_dir=state_dir, demand_file=state_dir / "demand.json",
             store_root=self.layout.masks_dir(kid), kek_file=sdir / "masks.kek", counter_file=sdir / "masks.counter",
             scheme=scheme, check_field="p31" if prime else "ring", masked_head=h.masked_head and not fused,
-            workers=o.workers, threads=max(1, o.mask_threads), nice=o.mask_nice, target_slots=target,
-            low_water_slots=low, segment_slots=seg, first_segment_slots=max(16, min(64, seg)),
+            workers=o.workers_for(scheme), threads=max(1, o.threads_for(scheme)), nice=o.nice_for(scheme),
+            target_slots=target, low_water_slots=low, segment_slots=seg,
+            first_segment_slots=max(16, min(o.first_segment_slots_for(scheme), seg)),
             service_url=s.service_url, token_file=s.token_file, ca_file=s.ca_file,
             client_cert_file=s.client_cert_file, client_key_file=s.client_key_file,
             # fused: its own pks-v3 hint over the fused2 linears (built locally by the factory on first use)
@@ -1269,15 +1270,22 @@ class Engine:
             hint_source=_hint_source(o.hint, fused, scheme),
             store_fingerprint=getattr(rt, "fingerprint", None) or None, schedule="fused2" if fused else "standard",
             # one private set per worker start and per failed or aborted segment
-            check_stock_private=max(8, 2 * int(o.workers) + 2))
+            check_stock_private=max(8, 2 * int(o.workers_for(scheme)) + 2))
 
-    def _mask_levels(self, rt: Any) -> tuple[int, int]:
-        """``(target, low water)`` of a model's mask stock (``mask_target_slots`` or the ``mask_store_gb`` budget)."""
+    def _mask_levels(self, rt: Any, scheme: str | None = None) -> tuple[int, int]:
+        """``(target, low water)`` of a model's mask stock (``mask_target_slots`` or the ``mask_store_gb`` budget).
+        Default low water: plain the target minus one segment (local masks are made whenever a segment fits: the stock
+        is topped up while idle and during an answer, so the next request finds it full); encrypted half the target
+        (fewer, larger provider runs)."""
         o = self.options
         target = o.mask_target_slots
         if target is None:
             target = int(max(64, min(16384, (o.mask_store_gb * 1e9) // max(1, self._slot_bytes(rt)))))
-        low = o.mask_low_water_slots if o.mask_low_water_slots is not None else max(1, target // 2)
+        low = o.mask_low_water_slots
+        if low is None:
+            scheme = scheme or o.scheme_for(bool(getattr(rt, "fused2", False)))
+            seg = max(16, min(o.segment_slots_for(scheme), target))
+            low = max(1, target - seg) if scheme == "plain" else max(1, target // 2)
         return int(target), int(min(low, target))
 
     def _tables_dir(self, prov: Any) -> Path | None:
@@ -2167,7 +2175,8 @@ class Engine:
         """Public status: session, models (state, lane, native stack, masks, factory, integrity), cache paths."""
         out: dict[str, Any] = {"key_id": self.key.key_id_hex, "service_url": self.key.service_url,
                                "cache_dir": str(self.layout.root), "state_dir": str(self.layout.state),
-                               "mask_scheme": self.options.mask_scheme, "pid": self.pid,
+                               "mask_scheme": self.options.scheme, "mask_scheme_option": self.options.mask_scheme,
+                               "pid": self.pid,
                                "session": self.session.public() if self.session else None,
                                "models": {n: h.public() for n, h in list(self.models.items())},
                                "local_errors": dict(self.local_errors)}

@@ -129,6 +129,6 @@ and tell us at once: these are security signals, not ordinary errors.
 * We do see that you made a request, for which model, how many tokens, and when; your library also reports
   these counts and whether every check passed, without any content, for your organisation's console. We use
   this for billing, capacity and the console only.
-* Honest status: no external security audit of PGW has been completed yet, and the default mask
-  scheme (`pks-v3`) is awaiting an independent cryptographic review. We will tell you as soon as the
+* Honest status: no external security audit of PGW has been completed yet, and the encrypted mask
+  scheme (`pks-v3`, used for the fast 7B variant) is awaiting an independent cryptographic review. We will tell you as soon as the
   reviews are done. Details: [Security model summary](security.md).

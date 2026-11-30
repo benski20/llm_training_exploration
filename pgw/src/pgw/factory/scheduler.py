@@ -11,6 +11,11 @@ lands. As soon as the ramp reaches ``segment_slots`` (or at/above low water) ful
 target are planned at once, so a store whose ``low_water_slots`` is many segments deep converges as
 fast as without a ramp.
 
+Demand: a consumer waiting for more slots than are in stock (``demand_file``) starts a refill whatever the
+low-water mark. With local generation and a ramp, the next segment is then the waiting request's shortfall
+(:func:`demand_segment_slots`), so it is served after one segment; an encrypted factory keeps the ramp (its
+request sizes are visible to the provider and must not follow a request's size).
+
 Crash safety and resume:
 
 * Segments are committed atomically by the store writer; a crash mid-segment leaves only a
@@ -65,7 +70,7 @@ from pgw.maskstore.ringbuf import RingFull
 
 __all__ = [
     "FactoryLock", "FactoryScheduler", "FactoryState", "ProviderIntegrityHalt", "RefillPlan", "clear_halt_at",
-    "is_provider_integrity_failure", "ramp_segment_slots",
+    "demand_segment_slots", "is_provider_integrity_failure", "ramp_segment_slots",
 ]
 
 log = logging.getLogger(__name__)
@@ -182,6 +187,15 @@ def ramp_segment_slots(available: int, first_segment_slots: int, segment_slots: 
     already gets full segments.
     """
     return min(int(segment_slots), max(int(first_segment_slots), _next_pow2(2 * int(available))))
+
+
+def demand_segment_slots(available: int, demand: int, first_segment_slots: int, segment_slots: int) -> int:
+    """Size of the next segment while a request waits for ``demand`` slots and ``available`` are in stock:
+    ``min(segment_slots, max(first_segment_slots, next_pow2(demand - available)))``: the waiting request's shortfall
+    (rounded up to a power of two: a few public sizes), so it is served after one segment instead of waiting for a
+    full-size one."""
+    short = max(1, int(demand) - int(available))
+    return min(int(segment_slots), max(int(first_segment_slots), _next_pow2(short)))
 
 
 # ---- persistent state ------------------------------------------------------------------------
@@ -576,7 +590,8 @@ class FactoryScheduler:
             key = (fp, ring)
             below = avail < self.low_water_slots
             demand = self._demand()
-            if not below and demand is not None and avail < demand:
+            waiting = demand is not None and avail < demand
+            if not below and waiting:
                 below = True  # a consumer waits for more than is in stock: refill now, up to the target
                 if key not in self._refilling:
                     log.info("refill on demand: %d slots available < %d wanted by a waiting request", avail, demand)
@@ -588,13 +603,23 @@ class FactoryScheduler:
             if key not in self._refilling:
                 continue
             first = int(self.settings.first_segment_slots or seg)
-            size = ramp_segment_slots(avail, first, seg) if below and first < seg else seg
+            if waiting and first < seg and not _has_encrypted_provider(self.generators[key]):
+                # a request waits for masks: first make just what it still lacks (rounded up to a power of two, at
+                # least the first segment size), so it is served as soon as possible; re-planned after it lands.
+                # Local generation only: an encrypted factory's request sizes are seen by the provider, and must not
+                # follow a waiting request's size (it keeps the ramp, which follows the stock only)
+                size = demand_segment_slots(avail, int(demand or 0), first, seg)
+            elif below and first < seg:
+                size = ramp_segment_slots(avail, first, seg)
+            else:
+                size = seg
             if size < seg:
                 # Ramp: one segment at a time, sized to about double the inventory, so a new (or drained)
                 # store can serve after a small segment and supply grows geometrically
                 # (256 -> 512 -> 2048 -> segment_slots); re-planned after each segment lands. Once the
                 # ramp reaches segment_slots, the full plan below covers the whole deficit at once.
-                reason = (f"no masks yet: a first segment of {size} slots" if avail == 0 else
+                reason = (f"a request waits for {demand} slots, {avail} available: a segment of {size} slots"
+                          if waiting else f"no masks yet: a first segment of {size} slots" if avail == 0 else
                           f"{avail} slots available < low water {self.low_water_slots}: ramp segment of {size} slots")
                 plans.append(RefillPlan(fp, ring, 1, size, reason, avail, self.low_water_slots, self.target_slots,
                                         priority=1))

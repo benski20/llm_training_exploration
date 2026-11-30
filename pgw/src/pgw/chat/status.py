@@ -36,7 +36,8 @@ def summarize(status: dict[str, Any], model: str, *, warming: bool = False,
         "last_verified_at": _num(h.get("last_integrity_check_ok_at")),
         "lane": h.get("lane"), "masked_head": bool(h.get("masked_head")),
         "prefix_cache": isinstance(h.get("prefix_cache"), dict),
-        "mask_scheme": status.get("mask_scheme"), "error": None,
+        # the scheme this model's factory runs (``auto`` resolves per schedule), else the client's
+        "mask_scheme": (h.get("factory") or {}).get("scheme") or status.get("mask_scheme"), "error": None,
     }
     state = h.get("state")
     def sub(d: dict[str, Any], key: str) -> dict[str, Any]:

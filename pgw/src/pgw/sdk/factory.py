@@ -756,6 +756,8 @@ class FactoryProcess:
                     setup = {"stage": "first_segment_retry"}
                 elif running:
                     setup = {"stage": "starting"}
+                if setup is not None:
+                    setup["scheme"] = self.plan.scheme
             tput: dict[str, Any] = st["throughput"] if isinstance(st.get("throughput"), dict) else {}
             rate = max((float(v) for v in tput.values() if isinstance(v, int | float)), default=0.0)
             seg: dict[str, Any] | None = None
@@ -947,10 +949,13 @@ def describe_setup(health: dict[str, Any] | None) -> str | None:
         what += f" (about {_minutes(float(eta))} left)" if isinstance(eta, int | float) else ""
         what += ", then the first mask segment"
     elif stage == "first_segment":
-        what = (f"making the first mask segment ({su.get('slots') or '?'} slots, running for "
+        where = " on this computer" if su.get("scheme") == "plain" else ""
+        what = (f"making the first mask segment{where} ({su.get('slots') or '?'} slots, running for "
                 f"{_minutes(float(su.get('running_s') or 0))})")
     elif stage == "first_segment_retry":
         what = "the first mask segment failed and is retried with back-off"
+    elif su.get("scheme") == "plain":
+        what = "starting the mask factory (loading the public weights; plain masks need no one-time hint)"
     else:
         what = "starting the mask factory (loading the weights and the one-time setup)"
     return f"first-time setup in progress: {what}"

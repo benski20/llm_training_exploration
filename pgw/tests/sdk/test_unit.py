@@ -50,10 +50,14 @@ def test_options_defaults_env_and_validation(monkeypatch: pytest.MonkeyPatch) ->
     from pgw.sdk.options import SDKOptions, default_mask_workers
 
     o = SDKOptions.from_env()
-    assert o.mask_scheme == "pks-v3" and o.native and o.masked_head == "auto" and o.prefix_cache == "auto"
-    assert o.lane == "auto" and o.factory and o.mask_nice == 10 and o.log_level is None
-    assert o.workers == default_mask_workers() and 1 <= o.workers <= 8
+    assert o.mask_scheme == "auto" and o.native and o.masked_head == "auto" and o.prefix_cache == "auto"
+    assert o.scheme == "plain" and o.nice == 19 and o.workers == 1  # local masks by default: no provider, no hint
+    assert o.lane == "auto" and o.factory and o.mask_nice is None and o.log_level is None
     assert default_mask_workers(1) == 1 and default_mask_workers(16) == 4 and default_mask_workers(128) == 8
+    assert default_mask_workers(16, "plain") == 1
+    pks = SDKOptions.from_env(mask_scheme="pks-v3")
+    assert pks.scheme == "pks-v3" and pks.nice == 10 and pks.threads == 1 and pks.segment_slots == 1024
+    assert pks.workers == default_mask_workers() and 1 <= pks.workers <= 8
     monkeypatch.setenv("PGW_MASK_WORKERS", "3")
     monkeypatch.setenv("PGW_MASK_SCHEME", "mlwe")
     o = SDKOptions.from_env(mask_store_gb=2.0)
@@ -63,6 +67,7 @@ def test_options_defaults_env_and_validation(monkeypatch: pytest.MonkeyPatch) ->
     o = SDKOptions.from_env(prefix_cache=True, masked_head="on")  # the masked head no longer excludes reuse
     assert o.prefix_cache is True and o.prefix_cache_scope == "user" and o.prefix_cache_mb == 1024.0
     for bad in ({"mask_scheme": "rot13"}, {"lane": "udp"}, {"mask_workers": 0}, {"mask_nice": 30},
+                {"mask_threads": 0}, {"mask_segment_slots": 8}, {"mask_scheme": "plain", "factory_weights": "stream"},
                 {"prefix_cache_scope": "everyone"}, {"prefix_cache_mb": 0}, {"prefix_cache_ttl_s": 0}):
         with pytest.raises(ValueError):
             SDKOptions.from_env(**bad)

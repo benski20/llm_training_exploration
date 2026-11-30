@@ -1,0 +1,23 @@
+{
+  "trips": 25,
+  "rtt_ms": 26.0,
+  "work_ms": 2.0,
+  "pass_work_ms": 20.0,
+  "ideal_pass_s": 0.72,
+  "threads": 3,
+  "nice": 19,
+  "schedule": "standard",
+  "isa": "AVX2",
+  "alone": {
+    "pass_s_median": 0.7331,
+    "pass_s_max": 0.8255
+  },
+  "with_factory": {
+    "pass_s_median": 0.7599,
+    "pass_s_max": 0.7713,
+    "seconds": 15.2,
+    "factory_slots": 128,
+    "factory_slots_per_s": 10.13
+  },
+  "slowdown_median": 0.0365
+}

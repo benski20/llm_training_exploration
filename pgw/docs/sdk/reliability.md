@@ -148,7 +148,7 @@ traffic ([Configuration](configuration.md#preparing-a-model-ahead-of-time)).
 
 ## Soak (2026-11-26, `benchmarks/sdk_soak.py`)
 
-31 minutes on a 4-vCPU box: tiny model, default mask scheme (pks-v3, masked head off), real service on loopback
+31 minutes on a 4-vCPU box: tiny model, the then-default mask scheme (pks-v3, masked head off), real service on loopback
 behind the fault-injection proxy, every connection cut every 5 minutes. Per round: 4 sequential requests (greedy,
 one in three streamed), 1 seeded sampled request, 4 concurrent requests from threads, 1 stream dropped after 3
 chunks, 1 `AsyncOpenAI` opened and closed with one request and one stream whose consumer task is cancelled.

@@ -419,3 +419,49 @@ def test_demand_file_refills_above_low_water(tmp_path: Path, fake_store: FakeMas
     demand.write_text("{not json")
     assert sch.plan() == []
     sch.close()
+
+
+def test_demand_segment_slots_function() -> None:
+    from pgw.factory.scheduler import demand_segment_slots
+
+    assert demand_segment_slots(0, 20, 32, 128) == 32  # at least the first segment
+    assert demand_segment_slots(100, 140, 32, 128) == 64  # the shortfall (40), rounded up to a power of two
+    assert demand_segment_slots(0, 300, 32, 128) == 128  # never above segment_slots
+    assert demand_segment_slots(500, 400, 32, 128) == 32  # nothing short (defensive)
+
+
+def test_a_waiting_request_gets_a_segment_of_its_shortfall(tmp_path: Path, fake_pack: FakePack) -> None:
+    """Local generation with a ramp: a request waiting for masks (``demand_file``) makes the next segment its
+    shortfall (one small segment, served as soon as it lands), then the factory continues with full segments."""
+    sink = _FixedSink()
+    g = MaskGenerator(fake_pack, RING_K40_A12)
+    demand = tmp_path / "demand.json"
+    settings = _settings(tmp_path, segment_slots=128, first_segment_slots=32, low_water_slots=800,
+                         target_slots=1000, demand_file=demand)
+    sch = FactoryScheduler(settings, sink, {g.key: g}, metrics=False)
+    sink.avail = 900  # above low water: no refill
+    assert sch.plan() == []
+    demand.write_text(json.dumps({"slots": 940, "until": time.time() + 30}))
+    (p,) = sch.plan()
+    assert (p.segments, p.slots_per_segment) == (1, 64) and "waits" in p.reason
+    sink.avail = 964
+    demand.unlink()  # served: the refill started by the demand goes on with full segments up to the target
+    (p,) = sch.plan()
+    assert p.slots_per_segment == 128 and p.segments == 1
+    sch.close()
+
+
+def test_an_encrypted_factory_keeps_the_ramp_on_demand(tmp_path: Path, fake_pack: FakePack) -> None:
+    """Encrypted generation: the provider sees request sizes, so they never follow a waiting request's size."""
+    sink = _FixedSink()
+    g = MaskGenerator(fake_pack, RING_K40_A12)
+    g.remote = object()  # stands for an encrypted backend (only its presence counts here)
+    demand = tmp_path / "demand.json"
+    settings = _settings(tmp_path, segment_slots=128, first_segment_slots=32, low_water_slots=800,
+                         target_slots=1000, demand_file=demand)
+    sch = FactoryScheduler(settings, sink, {g.key: g}, metrics=False)
+    sink.avail = 900
+    demand.write_text(json.dumps({"slots": 940, "until": time.time() + 30}))
+    (p,) = sch.plan()
+    assert p.slots_per_segment == 128  # the ramp at this inventory: full segments
+    sch.close()

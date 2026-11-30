@@ -91,15 +91,17 @@ The first call on a machine does three things before it answers:
    int8 weights for the background mask generation (about 6.5 GB at 7B; your request handling never loads them).
 3. **Mask setup.** For the default `qwen2.5-7b-instruct-fast`, the library derives its public fused tables once
    (8.6 GB on disk, about 4 minutes on 4 cores), and our service computes the expensive part of the one-time mask
-   setup, which your machine verifies before use (`hint="auto"`). For `qwen2.5-7b-instruct` the background mask
-   processes build that setup on your machine: about 20-30 minutes of CPU at 7B on 4 cores.
+   setup, which your machine verifies before use (`hint="auto"`; masks by `pks-v3`). For `qwen2.5-7b-instruct`
+   (the standard schedule) there is no setup: a background process on your machine makes the masks itself from the
+   public weights (`mask_scheme="auto"` is `plain` there), on idle cores at the lowest priority; the first 32 mask
+   slots are ready after seconds to a minute at 7B.
 
 All three are cached. Measured live for the default 7B on a 4 vCPU / 8 GB machine: ready to connect after 7
 minutes (6.5 GB download under 3 minutes, tables 4 minutes); plan for about 22 GB of disk (weights, tables, and an
 8 GB mask stock by default) and 8 or more cores. Later starts take seconds. **Before real traffic, run `pgw sdk prepare --model
 qwen2.5-7b-instruct-fast`** (the model you call) once on the machine (or on a bigger one and copy the result:
 [Configuration](configuration.md#preparing-a-model-ahead-of-time)): it does all three ahead of time, so your first
-requests do not wait for them. While a setup runs, `pgw sdk status` shows `first-time setup in progress` with the
+requests do not wait for them (with plain masks it also makes a ready stock for one typical request). While a setup runs, `pgw sdk status` shows `first-time setup in progress` with the
 share done and an estimate of the time left. Mask generation keeps running in background
 processes while your process is up. The [Configuration reference](configuration.md#cache-directory) has the
 disk figures and the `hint="provider"` alternative.

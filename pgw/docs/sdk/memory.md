@@ -83,10 +83,13 @@ and the factory sets `PGW_FACTORY_FUSED2_TABLES_CACHE_DIR`, both to the same dir
 
 **Not changed (mask paths):**
 
-- With `mask_scheme="plain"` (development only), the fused factory's local CPU products
+- With `mask_scheme="plain"` on the fused schedule (not the default there: `mask_scheme="auto"` keeps `pks-v3` on
+  the fused schedule for this reason; plain is the default on the standard schedule, whose generator streams one
+  weight at a time from the memory-mapped pack), the fused factory's local CPU products
   (`pgw.factory.fused2_gen`, `PreparedWeight(cache_float=True)`) keep a transposed float32 copy of every matrix.
   That is 4x the tables, about 28 GB at 7B.
-- The default `pks-v3` factory gets its products from the encrypted backend and makes no such copy.
+- The `pks-v3` factory (the fused schedule's default) gets its products from the encrypted backend and makes no
+  such copy.
 
 ## Float head not loaded with the folded head
 

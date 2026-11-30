@@ -14,12 +14,16 @@ behaviour of the OpenAI client it replaces.
 | `max_retries` | 2 | retries after a transport failure, only before the first token |
 | `cache_dir` | `PGW_CACHE_DIR`, else `~/.cache/pgw` | where enrollment credentials, model data and the mask stock are kept ([below](#cache-directory)) |
 | `state_dir` | `PGW_STATE_DIR`, else `~/.local/state/pgw` | the mask store's key and rollback counter (keep it next to the cache, on a persistent volume) |
-| `mask_scheme` | `"pks-v3"` | how one-time masks are generated: `"pks-v3"`, `"mlwe"` or `"plain"` ([Concepts](concepts.md#mask-schemes)) |
-| `hint` | `"auto"` | how the one-time `pks-v3` setup is built. `"auto"`: `"provider"` on the fused schedule (model variants such as `qwen2.5-7b-instruct-fast`, `schedule="fused"`), `"local"` on the standard schedule. `"local"` builds it on your machine from the public weights (at 7B about 10-16 CPU-minutes with AMX or AVX-512 VNNI, 1.5-2 CPU-hours with AVX2 only; once, then cached; `pgw sdk prepare` does it ahead of time, [below](#preparing-a-model-ahead-of-time)); `"provider"` lets our GPU compute the expensive part (`H = W8 A`) for seeds your process chose, and your process accepts each linear only after a 41-bit check against the pinned weights and computes the rest itself (no local GEMM; it streams `H` once, about 40 GB at 7B, never stored). On the fused schedule the background factory does this at its first start; a service that cannot serve it fails the factory with a clear error instead of building locally. A model variant no longer builds a hint for its base pack, which it never used |
-| `factory_weights` | `PGW_FACTORY_WEIGHTS`, else `"pack"` | where the background mask processes get their check values from. `"pack"` keeps the public int8 weights in the cache (6.5 / 31 / 70 GB at 7B / 32B / 72B). `"stream"` (opt-in, `mask_scheme="pks-v3"`) keeps no int8 weights: whenever a small encrypted stock of check values runs low, the weights are streamed once more, checked against the pinned fingerprint and dropped. Trade: about 1-2 % more network and a stock of 0.6 / 1.9 / 3.1 GB instead of the weights ([below](#keeping-no-weights-factory_weightsstream)) |
+| `mask_scheme` | `PGW_MASK_SCHEME`, else `"auto"` | how one-time masks are generated ([Concepts](concepts.md#mask-schemes), [below](#mask-generation-on-your-machine)). `"auto"`: `"plain"` on the standard schedule (masks made on your machine from the public int8 weights: no help from our service, no network, no one-time setup), `"pks-v3"` on the fused schedule (model variants such as `qwen2.5-7b-instruct-fast`, `schedule="fused"`) and with `factory_weights="stream"`. `"plain"`, `"pks-v3"` or `"mlwe"` force one scheme. `client.status()` shows the scheme each model's factory runs |
+| `hint` | `"auto"` | `pks-v3` only (other schemes build or fetch no hint): how its one-time setup is built. `"auto"`: `"provider"` on the fused schedule (model variants such as `qwen2.5-7b-instruct-fast`, `schedule="fused"`), `"local"` on the standard schedule. `"local"` builds it on your machine from the public weights (at 7B about 10-16 CPU-minutes with AMX or AVX-512 VNNI, 1.5-2 CPU-hours with AVX2 only; once, then cached; `pgw sdk prepare` does it ahead of time, [below](#preparing-a-model-ahead-of-time)); `"provider"` lets our GPU compute the expensive part (`H = W8 A`) for seeds your process chose, and your process accepts each linear only after a 41-bit check against the pinned weights and computes the rest itself (no local GEMM; it streams `H` once, about 40 GB at 7B, never stored). On the fused schedule the background factory does this at its first start; a service that cannot serve it fails the factory with a clear error instead of building locally. A model variant no longer builds a hint for its base pack, which it never used |
+| `factory_weights` | `PGW_FACTORY_WEIGHTS`, else `"pack"` | where the background mask processes get their check values from. `"pack"` keeps the public int8 weights in the cache (6.5 / 31 / 70 GB at 7B / 32B / 72B). `"stream"` (opt-in; masks by `pks-v3`, which `mask_scheme="auto"` then means) keeps no int8 weights: whenever a small encrypted stock of check values runs low, the weights are streamed once more, checked against the pinned fingerprint and dropped. Trade: about 1-2 % more network and a stock of 0.6 / 1.9 / 3.1 GB instead of the weights ([below](#keeping-no-weights-factory_weightsstream)) |
 | `factory_weights_source` | `PGW_FACTORY_WEIGHTS_SOURCE`, else `"provider"` | with `factory_weights="stream"`: stream the weights from our provisioning endpoint (`"provider"`) or pack the pinned public checkpoint from Hugging Face on each pass (`"hf"`; packed one checkpoint shard at a time, so it needs about one shard, 4 GB, plus the pack in temporary disk: 8.7 / 16 / 34 / 75 GB at 7B / 14B / 32B / 72B, not the bfloat16 checkpoint). Neither is trusted: every tensor is checked |
 | `check_stock_segments` | `PGW_CHECK_STOCK_SEGMENTS`, else 64 | with `factory_weights="stream"`: segments of check values one weight pass prepares (one segment is 1024 mask slots); the next pass starts at a quarter |
-| `mask_workers` | a quarter of the CPUs (1 to 8) | background mask-generation processes per model (low priority) |
+| `mask_workers` | plain: 1; `pks-v3` / `mlwe`: a quarter of the CPUs (1 to 8) | background mask-generation processes per model |
+| `mask_threads` | plain: every CPU but one (at most 16); `pks-v3` / `mlwe`: 1 | threads per mask-generation process |
+| `mask_nice` | plain: 19 (the lowest priority); `pks-v3` / `mlwe`: 10 | priority of the mask-generation processes: your process's own work always runs first, the masks use the CPU it leaves idle (while it waits on round trips) |
+| `mask_segment_slots` | plain: 128 (first segment 32); `pks-v3` / `mlwe`: 1024 (first 64) | masks per stored segment. A segment becomes usable as a whole, so smaller ones reach a waiting request sooner; while the stock is low or a request waits, segments are smaller still (a waiting request's shortfall, plain only) |
+| `mask_low_water_slots` | plain: the target minus one segment; `pks-v3` / `mlwe`: half the target | below this stock the factory refills up to the target (`mask_target_slots`, else `mask_store_gb`). Plain: the stock is topped up whenever a segment fits, while idle and during answers |
 | `mask_store_gb` | 8 | disk budget of the mask stock per model. A request starts only when the stock covers the prompt + `max_tokens` of every running request: at 7B the default holds about one such request at a time; size it for your concurrency ([Scaling](scaling.md)) |
 | `mask_admission` | `PGW_MASK_ADMISSION`, else `"entitled"` | `"overcommit"` (opt-in): a request starts when the stock covers its prompt and one chunk per running answer; answers that find the stock short wait for the factory (up to 30 s) instead of new requests queueing ([Scaling](scaling.md#when-the-stock-runs-short-bursts)) |
 | `mask_wait_s` | 120 s | how long a request waits for masks when the stock is short. Longer during a model's first fill on a machine while the setup makes progress (up to `ready_timeout_s`), and while the factory is visibly making the segment the request needs and expects it within the request's `timeout` |
@@ -50,6 +54,28 @@ behaviour of the OpenAI client it replaces.
 | `mask_box` | `PGW_MASK_BOX`, else the string `pgw sdk join-mask-box` stored, else none | your organisation's [mask box](mask-box.md) pairing string (`pgwmb1:<host>:<port>:<pin>:<secret>`). The masks then come from that machine: the client pairs once (the box's certificate is pinned by the string), pulls segments sealed to its own mask store, audits each one and runs no local mask factory (`mask_scheme` is unused). `"off"` ignores a stored string. Needs `factory_weights="pack"` (the audit uses the int8 weights) |
 | `mask_box_fallback` | `PGW_MASK_BOX_FALLBACK`, else `"none"` | when the box cannot deliver (unreachable, pairing refused, quarantined, it lacks the model) and the stock is empty: `"none"` fails the request at once with `APIConnectionError` naming the box; `"local"` starts the local mask factory instead |
 | `mask_box_audit` | `PGW_MASK_BOX_AUDIT`, else `"full"` | how much of each box segment is checked before import: `"full"` (every slot's `W r` by a secret Freivalds vector; `u W` recomputed) or `"sample"` (two random chunks per linear; `u W` recomputed). [Mask box](mask-box.md#what-the-laptop-checks-the-audit) |
+
+## Mask generation on your machine
+
+With the default `mask_scheme="auto"` on the standard schedule, masks are made by a background process on your
+machine from the public int8 weights (`plain`): nothing about them involves our service, so it needs no network and
+no one-time setup, and it is as private as masking gets. The defaults are sized for a laptop or a small VM:
+
+* **One process, every core but one, lowest priority** (`mask_workers` 1, `mask_threads` CPUs - 1, `mask_nice` 19).
+  Decoding is limited by round trips to our GPU (about 57 per token at 7B), so your process mostly waits; the mask
+  process uses those idle cores and yields at once when your process needs a core.
+* **Small segments.** The first segment of a new or empty stock is 32 mask slots, then the size grows with the stock
+  up to 128. A request waiting for masks gets the next segment sized to what it lacks, and is admitted as soon as it
+  lands.
+* **Topped up all the time.** The factory refills whenever a segment fits under the target (low water is the target
+  minus one segment), so it keeps producing while an answer is being decoded and while the client is idle.
+* **A ready stock.** `pgw sdk prepare` makes enough masks for one typical request before your first chat
+  ([below](#preparing-a-model-ahead-of-time)).
+
+Measured on 4 vCPUs at 7B: about 30 mask slots/s with AMX, 3.6 with AVX2 only; a token takes one mask slot
+(`spec_rows` with speculation). `pks-v3` (opt-in) moves the products to our GPU on encrypted data, at about 13 MB of
+network per mask slot at 7B and a one-time setup; it pays off on a machine with few cores and a fast link to our
+service.
 
 ## Prefix cache
 
@@ -129,11 +155,11 @@ together with conversation prefix reuse (the choices share the prompt among them
 | `PGW_CACHE_DIR` | `~/.cache/pgw` | cache directory (`cache_dir`) |
 | `PGW_STATE_DIR` | `~/.local/state/pgw` | state directory (`state_dir`) |
 | `PGW_HINT` | `auto` | `hint` |
-| `PGW_MASK_SCHEME` | `pks-v3` | `mask_scheme` |
+| `PGW_MASK_SCHEME` | `auto` | `mask_scheme` |
 | `PGW_FACTORY_WEIGHTS` | `pack` | `factory_weights` |
 | `PGW_FACTORY_WEIGHTS_SOURCE` | `provider` | `factory_weights_source` |
 | `PGW_CHECK_STOCK_SEGMENTS` | `64` | `check_stock_segments` |
-| `PGW_MASK_WORKERS` | a quarter of the CPUs | `mask_workers` |
+| `PGW_MASK_WORKERS` | plain: 1; encrypted: a quarter of the CPUs | `mask_workers` |
 | `PGW_SPECULATION` | `off` (`draft` with a mask box) | `speculation` |
 | `PGW_SCHEDULE` | `standard` | `schedule` |
 | `PGW_ROUTING` | `off` | `routing` |
@@ -192,7 +218,10 @@ of 3.3 / 6.2 MB). On a consumer link the bytes often cost more than the round tr
 0.47 s per token for the upload alone), so `"fused"` helps most where the RTT is high and the bandwidth is not the
 limit; `"auto"` weighs both. Mask generation
 for the fused schedule costs more client and service CPU per token (the `pks-v3` factory makes each 56-bit mask from
-3-4 ordinary 32-bit products), and its first use builds a second one-time mask hint. The service must offer it:
+3-4 ordinary 32-bit products), and its first use builds a second one-time mask hint. `mask_scheme="auto"` keeps
+`pks-v3` on the fused schedule: plain fused masks (`mask_scheme="plain"`) work, but the local 56-bit generator holds
+float copies of every fused linear (6.4 GB peak at 0.5B, beyond a laptop at 7B) and made 3-7.5 mask slots/s at 0.5B
+on 3 cores, 4-20x fewer than plain masks on the standard schedule. The service must offer it:
 `client.status()["models"][model]` shows `schedule` and, with `"auto"`, the decision.
 
 **`"auto"`.** When the model starts, the client measures the link to the service (the median round-trip time of a
@@ -228,8 +257,9 @@ Enable `speculation="draft_head"` when:
 
 - one conversation at a time matters more than throughput (an interactive chat, an agent waiting on each answer);
 - the mask stock keeps up with `spec_rows` times the tokens: each round takes `spec_rows` masks whatever is accepted,
-  so the background factory must produce `spec_rows` times as fast as without speculation. With `pks-v3` at 7B on
-  a small machine the factory, not decoding, is usually the limit; check `client.status()` (`masks_available`) under
+  so the background factory must produce `spec_rows` times as fast as without speculation. At 7B on a small
+  machine the factory, not decoding, is usually the limit (plain masks on 4 vCPUs: about 30 mask slots/s with AMX,
+  3.6 with AVX2 only; `pks-v3` there was limited by about 13 MB of network per mask slot); check `client.status()` (`masks_available`) under
   your load first;
 - the next request of the same `user` can wait for the previous answer's remaining rounds (they run after the answer
   streams, up to `(1 - 1 / tokens per round)` of its length).
@@ -254,18 +284,20 @@ The cache directory holds:
   private check values and to build the one-time setup; they are downloaded once from us and checked against
   the same fingerprint (about 6.5 GB at 7B). The process that handles your requests never loads them. With
   `factory_weights="stream"` they are not kept ([below](#keeping-no-weights-factory_weightsstream)).
-* **Mask setup**: the one-time material for mask generation (about 2.4 GB at 7B with `pks-v3`).
+* **Mask setup** (`pks-v3` only: the fused schedule, or when chosen): the one-time material for mask generation
+  (about 2.4 GB at 7B). Plain masks (the standard schedule's default) need none.
 * **Fused tables** (model variants such as `qwen2.5-7b-instruct-fast`, and `schedule="fused"`): public tables
   derived once from the int8 weights and shared, memory-mapped, by your process and the mask processes
   (`<cache>/models/<fp16>/fused-tables/`; 8.6 GB and 241 s of CPU at 7B, measured on a 4 vCPU machine).
 * **Mask stock**: masks prepared ahead of use, up to `mask_store_gb` (8 GB) per model.
 
 First use of a model, once per machine: enrollment (seconds), the model data and the weights (about 11 GB at
-7B, mostly the 6.5 GB of int8 weights), then the mask setup (the default `hint="auto"` is `"provider"` on the fused schedule, i.e. the default 7B
-variant: we compute the expensive part and your process verifies it; on the standard schedule it is `"local"`: at 7B
-about 10 CPU-minutes
-on a CPU with AMX and 16 with AVX-512 VNNI, about 5 minutes on a 4-vCPU AMX machine; on CPUs with AVX2 only about
-1.5-2 CPU-hours). Later starts reuse everything and take seconds.
+7B, mostly the 6.5 GB of int8 weights), then the first masks. On the standard schedule (plain masks, the default)
+there is no further setup: the first 32 mask slots are made on your machine right away. On the fused schedule
+(`pks-v3`) the mask setup comes first: the default `hint="auto"` is `"provider"` there (we compute the expensive
+part and your process verifies it); with `hint="local"` at 7B about 10 CPU-minutes on a CPU with AMX and 16 with
+AVX-512 VNNI, about 5 minutes on a 4-vCPU AMX machine; on CPUs with AVX2 only about 1.5-2 CPU-hours. Later starts
+reuse everything and take seconds.
 
 ### Preparing a model ahead of time
 
@@ -279,15 +311,19 @@ export PGW_API_KEY=pgw_live_...
 pgw sdk prepare --model qwen2.5-7b-instruct      # add --cache-dir / --state-dir if your client sets them
 ```
 
-It downloads the model data and the weights, checks them against the pinned fingerprint and builds the mask
-setup in the same pass, on every core, with progress lines. If it is interrupted, run it again: it continues
+It downloads the model data and the weights and checks them against the pinned fingerprint. With plain masks (the
+standard schedule's default) it then starts the model once and makes a **ready stock** of masks on this machine:
+enough for one typical request (256 prompt + 256 answer tokens, times `spec_rows` with speculation; `--stock-slots
+N` for another size, `0` for none), so the first chat does not wait for masks; the clients keep it topped up in
+the background. With `pks-v3` it builds the mask setup in the same pass over the weights instead, on every core,
+with progress lines. If it is interrupted, run it again: it continues
 where it stopped (what was already built is re-checked, never trusted blindly). A client started later with
 the same cache directory uses the prepared setup at once. Use the same `masked_head` setting as your clients
 (`--masked-head`, default `auto`).
 
 **Set up on a big machine once, then copy.** The mask setup depends only on public data and on values your
 machine draws, so you can prepare a model on a large machine you control and copy the result to your
-application hosts: copy `<cache>/models/<directory of the model>/` and `<cache>/keys/pks-hint.key` to the same
+application hosts: copy `<cache>/models/<directory of the model>/` and (`pks-v3`) `<cache>/keys/pks-hint.key` to the same
 places under the target's cache directory (nothing else: the enrollment credentials in the cache stay on their
 machine). The key authenticates the setup's metadata (HMAC-SHA256 over its seeds, its noise bounds and the
 SHA-256 of every file); the target uses the copied setup only if the metadata verifies under that key, and

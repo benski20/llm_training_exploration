@@ -1,0 +1,26 @@
+{
+  "threads": 3,
+  "nice": 19,
+  "segment_slots": 128,
+  "first_segment_slots": 32,
+  "target": 256,
+  "isa": "native (AMX)",
+  "steps": [
+    {
+      "t_s": 2.12,
+      "slots": 32
+    },
+    {
+      "t_s": 2.92,
+      "slots": 96
+    },
+    {
+      "t_s": 4.03,
+      "slots": 224
+    }
+  ],
+  "first_s": 2.12,
+  "first_slots": 32,
+  "stock_s": 4.03,
+  "stock_slots": 224
+}

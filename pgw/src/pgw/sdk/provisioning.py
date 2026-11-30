@@ -211,17 +211,21 @@ class ProviderProvisioner:
         fingerprints: Extra or replacement pins ``{model: fingerprint}`` (``SDKOptions.model_fingerprints``).
         pins: The release pins (default :data:`PINNED_MODELS`).
         timeout_s: HTTP timeout of one provisioning request.
+        pks_hint: The client uses pks-v3 (``SDKOptions.scheme``): with ``False`` (plain or mlwe masks) no pks-v3 hint
+            is fetched from the provider, built or looked up (it would be unused: tens of GB or CPU-minutes).
     """
 
     def __init__(self, *, hint: Literal["local", "provider"] = "local",
                  fingerprints: Mapping[str, str] | None = None, pins: Mapping[str, ModelPin] | None = None,
-                 timeout_s: float = 600.0, factory_weights: Literal["pack", "stream"] = "pack"):
+                 timeout_s: float = 600.0, factory_weights: Literal["pack", "stream"] = "pack",
+                 pks_hint: bool = True):
         if hint not in ("local", "provider"):
             raise ConfigError("hint must be 'local' or 'provider'")
         if factory_weights not in ("pack", "stream"):
             raise ConfigError("factory_weights must be 'pack' or 'stream'")
         self.hint = hint
         self.factory_weights = factory_weights
+        self.pks_hint = bool(pks_hint) or factory_weights == "stream"
         self.fingerprints = {k.lower(): str(v).lower() for k, v in (fingerprints or {}).items()}
         self.pins = dict(PINNED_MODELS if pins is None else pins)
         self.timeout_s = timeout_s
@@ -235,7 +239,8 @@ class ProviderProvisioner:
         return cls(hint="provider" if h == "provider" else "local",
                    fingerprints=getattr(options, "model_fingerprints", None) or None,
                    timeout_s=max(60.0, float(getattr(options, "timeout_s", 600.0))),
-                   factory_weights=getattr(options, "factory_weights", "pack"))
+                   factory_weights=getattr(options, "factory_weights", "pack"),
+                   pks_hint=str(getattr(options, "scheme", "pks-v3")) == "pks-v3")
 
     def expected_fingerprint(self, model: str) -> str | None:
         """The pinned fingerprint of ``model`` (an explicit option first, then the release pin)."""
@@ -277,7 +282,8 @@ class ProviderProvisioner:
             return self._provision_variant(model, pin, session=session, cache_dir=cache_dir, progress=progress,
                                            build_hint=build_hint, resume=resume)
         return self._provision_base(model, session=session, cache_dir=cache_dir, progress=progress,
-                                    masked_head=masked_head, build_hint=build_hint, resume=resume)
+                                    masked_head=masked_head, build_hint=build_hint, resume=resume,
+                                    base_hint=self.pks_hint)
 
     def _provision_variant(self, model: str, pin: ModelPin, *, session: Any, cache_dir: Path,
                            progress: Callable[[str], None] | None, build_hint: bool, resume: bool) -> Provisioned:

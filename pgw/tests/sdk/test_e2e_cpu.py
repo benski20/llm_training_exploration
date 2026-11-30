@@ -352,8 +352,8 @@ def test_wrong_ca_pin_is_refused_before_anything_is_sent(provider: Provider, tmp
         (tmp_path / "pin" / "cache" / "sessions").glob("*/secrets/service_token"))
 
 
-def test_pks_v3_factory_default_scheme(provider: Provider, tmp_path: Path) -> None:
-    """The default mask scheme: pks-v3 masks from the provider (encrypted; the provider learns nothing about them),
+def test_pks_v3_factory_explicit_scheme(provider: Provider, tmp_path: Path) -> None:
+    """pks-v3 chosen explicitly (the standard schedule's default is plain): masks from the provider (encrypted; the provider learns nothing about them),
     self-checked by the factory, p31 segments; the answer is bit-identical to the plaintext reference."""
     key = provider.new_key()
     # masked_head off: the tiny model's 260-token head is not a pks-v3 shape (out_features % 32); real Qwen2.5

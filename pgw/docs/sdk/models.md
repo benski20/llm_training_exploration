@@ -84,9 +84,15 @@ below are planning estimates for a pilot, not measurements; the pilot will confi
 | `qwen2.5-7b-instruct-fast` | 16 | 32 GB | 28 GB | about 13 GB (the 7B's files plus 1.9 GB of tables) |
 
 The disk figures include the mask stock budget (`mask_store_gb`, 8 GB per model by default), the public int8
-weights kept for background mask generation, and the one-time mask setup (about 2.4 GB at 7B). The mask setup is
-built on your machine on first use (`hint="local"`): at 7B about 10-16 CPU-minutes with AMX or AVX-512 VNNI
-(1.5-2 CPU-hours on AVX2-only CPUs), once; `pgw sdk prepare` builds it ahead of time
+weights kept for background mask generation, and, with `pks-v3`, the one-time mask setup (about 2.4 GB at 7B).
+
+Masks: on the standard schedule (the base models) the default `mask_scheme="auto"` makes them on your machine from
+the public weights (`plain`; no setup, no network for masks). At 7B on 4 vCPUs that is about 30 mask slots/s with
+AMX and 3.6 with AVX2 only, one slot per token (`spec_rows` per round with speculation); more cores make more. The
+model variants (`-fast`, the fused schedule) keep `pks-v3`, whose one-time setup our service computes and your
+machine verifies (`hint="auto"`); with `mask_scheme="pks-v3"` on the standard schedule the setup is built on your
+machine on first use (`hint="local"`): at 7B about 10-16 CPU-minutes with AMX or AVX-512 VNNI (1.5-2 CPU-hours on
+AVX2-only CPUs), once. `pgw sdk prepare` does the setup, or makes a ready stock of plain masks, ahead of time
 ([Configuration](configuration.md#preparing-a-model-ahead-of-time)).
 
 Fingerprints: the library pins every model above by its pack fingerprint (the int8 pack of the public checkpoint

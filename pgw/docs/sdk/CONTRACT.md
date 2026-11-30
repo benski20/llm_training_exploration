@@ -40,8 +40,9 @@ bit-identical to the pinned reference; every new mode defaults off unless proven
    checked against the pack fingerprint; the hint is built by the provider from **client-chosen public
    seeds** and accepted only after a client-side verification with >= 40-bit soundness, or built locally
    (fallback / `hint="local"`). Provider endpoints under `/pgw/v1/provision/...`.
-4. **Masks.** In-process background factory (pks-v3 by default for the SDK, with the library's explicit
-   acknowledgement, documented as pending external review; `mask_scheme="mlwe"` and `"plain"` selectable),
+4. **Masks.** In-process background factory (`mask_scheme="auto"` by default: `plain` on the standard schedule,
+   pks-v3 on the fused schedule and with `factory_weights="stream"`, pks-v3 always with the library's explicit
+   acknowledgement, documented as pending external review; `"pks-v3"`, `"mlwe"` and `"plain"` selectable),
    incremental reservations, conversation prefix reuse, p31 checks, native decode driver, masked head.
 
 ## Rules for every agent
@@ -383,8 +384,8 @@ accounts (`PGW_SERVICE_ACCOUNTS_DB`) or an accounts URL is a configuration error
   from the installed wheel; `examples/` and `tests/packaging/test_examples.py` assume the OpenAI surface
   (`chat.completions.create`, attribute access, sync/async streaming, `stream_options`, `usage`).
 - Client options documented in `docs/sdk/configuration.md` (the full `SDKOptions` set: `api_key` / `PGW_API_KEY`,
-  `timeout` (also per request: `create(timeout=...)`), `cache_dir`, `state_dir`, `mask_scheme` (`"pks-v3"`
-  default), `hint` (`"local"` default, `"provider"` opt-in), `model_fingerprints`, `usage_reports`, ...); model ids
+  `timeout` (also per request: `create(timeout=...)`), `cache_dir`, `state_dir`, `mask_scheme` (`"auto"`
+  default: `"plain"` on the standard schedule, `"pks-v3"` on the fused one), `hint` (`"auto"` default), `model_fingerprints`, `usage_reports`, ...); model ids
   `qwen2.5-{0.5b,1.5b,3b,7b}-instruct`.
 
 ### A1 (SDK side). Superseded by A1 above
@@ -490,9 +491,12 @@ provision(model, *, session: pgw.sdk.session.Session, cache_dir: Path, progress:
   2026-11-26, with the masked head (`MaskedHead.rows_exact`). Default (`"auto"`): masked head when the provider
   serves it and then no prefix reuse (a cache hit is visible to the provider, `research/reviews/prefix-cache.md`),
   else prefix reuse; `prefix_cache=True` turns reuse on with the masked head kept.
-* Mask factory: `mask_scheme="pks-v3"` (with `PKS_V3_ACK`, pending external review), one supervised child process
-  per (key, model) running `pgw factory run` settings, `workers = clamp(cpu_count // 4, 1, 8)`, `nice 10`, 1 torch
-  thread per worker, target = `mask_store_gb` (8 GB) / slot bytes (64..16384 slots), low water = target / 2.
+* Mask factory: one supervised child process per (key, model) running `pgw factory run` settings, target =
+  `mask_store_gb` (8 GB) / slot bytes (64..16384 slots). `plain` (the standard schedule's `auto`): 1 worker,
+  `clamp(cpu_count - 1, 1, 16)` torch threads, `nice 19`, 128-slot segments (first 32), low water = target - one
+  segment, a waiting request's shortfall as the next segment. `pks-v3` (with `PKS_V3_ACK`, pending external
+  review) / `mlwe`: `workers = clamp(cpu_count // 4, 1, 8)`, `nice 10`, 1 torch thread per worker, 1024-slot
+  segments (first 64), low water = target / 2.
   pks-v3 needs `out_features % 32 == 0` and `in_features % 16 == 0` for every linear (true for Qwen2.5).
 * Files: cache `~/.cache/pgw` (`PGW_CACHE_DIR`): `sessions/<key_id>/` (enrollment files, `masks/`, `factory/`,
   `status.json`), `models/` (provisioning). State `~/.local/state/pgw` (`PGW_STATE_DIR`):

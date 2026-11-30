@@ -185,7 +185,8 @@ class SDKBackend:
     def settings(self) -> dict[str, Any]:
         o = self.client.options
         pc = getattr(o, "prefix_cache", "auto")
-        return {"mask_scheme": getattr(o, "mask_scheme", None), "masked_head": str(getattr(o, "masked_head", "auto")),
+        return {"mask_scheme": getattr(o, "scheme", None) or getattr(o, "mask_scheme", None),
+                "masked_head": str(getattr(o, "masked_head", "auto")),
                 "prefix_cache": pc if isinstance(pc, str) else ("on" if pc else "off"),
                 "speculation": getattr(o, "speculation", "off"),
                 "schedule": getattr(o, "schedule", "standard"),

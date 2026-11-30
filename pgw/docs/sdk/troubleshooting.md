@@ -49,17 +49,21 @@ An unrelated package called `pgw` exists on PyPI and uses the same import name. 
 
 ### The first request takes minutes
 
-Expected once per machine and model: enrollment, model preparation and mask setup run before the first
-answer ([Quickstart](quickstart.md#4-first-call)): at 7B on 4 cores, a one-time download of about 6.5 GB of public
-weights and about 20-30 minutes of CPU for the mask setup (on a 4-vCPU Kaggle VM shared with a T4 provider: a 17-minute
-hint build, then about 3 minutes for the first 64 mask slots, 21 minutes in all). `pgw sdk status` shows where it is,
-for example `first-time setup in progress: building the one-time pks-v3 hint, 45% done (about 9 min left)`. Later
+Expected once per machine and model: enrollment and model preparation run before the first answer
+([Quickstart](quickstart.md#4-first-call)): at 7B a one-time download of about 6.5 GB of public weights. With the
+default plain masks (the standard schedule) the first 32 mask slots follow at once (seconds to a minute at 7B on 4
+cores); `pgw sdk status` shows for example `first-time setup in progress: making the first mask segment on this
+computer (32 slots, running for 0.3 min)`. With `pks-v3` (the fused schedule's default, or `mask_scheme="pks-v3"`
+with `hint="local"`) a one-time mask setup runs first: about 20-30 minutes of CPU at 7B on 4 cores (on a 4-vCPU
+Kaggle VM shared with a T4 provider: a 17-minute hint build, then about 3 minutes for the first 64 mask slots, 21
+minutes in all), shown as `first-time setup in progress: building the one-time pks-v3 hint, 45% done (about 9 min
+left)`. Later
 starts reuse the cache. If every start is slow, the cache directory is not persistent (for example a container
 without a volume); see [Configuration](configuration.md#cache-directory).
 
 **Run `pgw sdk prepare --model <model>` before the first traffic** (at deploy time, or in the image build with the
-cache directory on a volume): it does the downloads and the one-time setup on every core, ahead of time, so the
-first request only waits for the first mask segment, if at all.
+cache directory on a volume): it does the downloads and the one-time setup on every core, ahead of time, and with
+plain masks makes a ready stock for one typical request, so the first request does not wait for masks.
 
 A request with a short `timeout` during that first preparation fails with a timeout but does not stop the
 preparation; the next request continues where it is.

@@ -60,12 +60,15 @@ The model weights are public. Their secrecy is not a goal.
 * **No external security audit of PGW has been completed yet.** The design, proofs and code have had
   internal reviews, including adversarial reviews of the mask schemes; findings and fixes are tracked in our
   release status.
-* **`pks-v3`, the default mask scheme of the client library, is pending external review**: an independent
+* **`pks-v3`, the client library's mask scheme on the fused schedule (the model variants such as
+  `qwen2.5-7b-instruct-fast`; opt-in on the standard schedule, whose default is `plain`), is pending external
+  review**: an independent
   run of the lattice estimator on its parameters and a cryptographer's sign-off. Its internal adversarial
   review is done and the findings on the default path have been addressed. The library uses `pks-v3` only with an explicit
   acknowledgement of this status, which the client library gives on your behalf for the pilot.
 * If your policy requires only reviewed constructions, select `mask_scheme="mlwe"` (larger one-time setup,
-  same protocol and checks otherwise) or `mask_scheme="plain"` (no lattice assumption; more CPU and disk).
+  same protocol and checks otherwise) or `mask_scheme="plain"` (no lattice assumption; the default on the
+  standard schedule; on the fused schedule it needs much more memory, see [Memory](memory.md)).
   Note that `mlwe` has not been externally audited either.
 * The one-time pad argument and the Freivalds bound are standard results; their application here is set out
   in the whitepaper for your reviewers.

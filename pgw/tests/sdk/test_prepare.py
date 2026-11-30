@@ -122,7 +122,8 @@ def test_pks_segments_are_whole_groups() -> None:
     from pgw.sdk.factory import segment_slots
     from pgw.sdk.options import SDKOptions
 
-    assert SDKOptions().mask_segment_slots == 1024
+    assert SDKOptions(mask_scheme="pks-v3").segment_slots == 1024
+    assert SDKOptions().segment_slots == 128  # plain: no groups, small segments
     got = [segment_slots("pks-v3", s) for s in (16, 64, 255, 256, 430, 1024, 1500)]
     assert got == [16, 64, 255, 256, 256, 1024, 1280]
     assert segment_slots("plain", 430) == 430 and segment_slots("mlwe", 430) == 430

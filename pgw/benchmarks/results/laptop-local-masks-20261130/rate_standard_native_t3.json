@@ -1,0 +1,7 @@
+{
+  "schedule": "standard",
+  "threads": 3,
+  "build_s": 0.39,
+  "slots": 32,
+  "slots_per_s": 31.87
+}

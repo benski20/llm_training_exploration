@@ -107,6 +107,55 @@ PREVIEW_ENV = "PGW_SDK_PREVIEW_MODELS"
 MASK_BOX_SPECULATION = "draft"
 MASK_BOX_SPEC_ROWS = 4
 
+#: ``mask_scheme`` values (``"auto"``: :func:`resolve_mask_scheme`).
+MASK_SCHEMES = ("auto", "plain", "pks-v3", "mlwe")
+#: Plain (local) masks: steady-state segment slots and the ramp's first segment. Plain costs the same per slot at
+#: any segment size (no 256-slot groups, no network), so small segments land often: a request waiting for masks is
+#: served after a few seconds, and the stock grows while the gateway waits on its round trips.
+PLAIN_SEGMENT_SLOTS = 128
+PLAIN_FIRST_SEGMENT_SLOTS = 32
+#: Encrypted schemes (pks-v3 / mlwe): per-request overheads favour large segments (pks-v3: whole 256-slot groups).
+ENCRYPTED_SEGMENT_SLOTS = 1024
+#: Niceness of the factory: plain uses idle cores at the lowest priority (the gateway always comes first); the
+#: encrypted schemes keep the earlier default.
+PLAIN_MASK_NICE = 19
+ENCRYPTED_MASK_NICE = 10
+#: The ready supply (``pgw sdk prepare``, :func:`starter_stock_slots`): one typical request, prompt + answer tokens.
+TYPICAL_PROMPT_TOKENS = 256
+TYPICAL_ANSWER_TOKENS = 256
+
+
+def resolve_mask_scheme(scheme: str, factory_weights: str = "pack", fused: bool = False) -> str:
+    """The mask scheme a model runs: an explicit ``mask_scheme`` as given; ``"auto"``:
+
+    * standard schedule: ``"plain"`` (masks made on this machine from the fingerprint-checked public int8 weights: no
+      provider, no network, no hint), except with ``factory_weights="stream"``, which keeps no int8 weights at rest
+      and therefore needs ``"pks-v3"``;
+    * fused schedule (model variants such as ``qwen2.5-7b-instruct-fast``, ``schedule="fused"``): ``"pks-v3"``, as
+      before. Plain fused masks exist (``mask_scheme="plain"``: K56 pair masks from the shared fused tables), but the
+      local K56 generator keeps float copies of every fused linear (6.4 GB peak at 0.5B, about 18x its int8 weights;
+      beyond a laptop's memory at 7B) and made 3-7.5 slots/s at 0.5B on 3 cores, about 4-20x fewer than plain
+      masks on the standard schedule (``benchmarks/plain_laptop_bench.py``)."""
+    if scheme != "auto":
+        return scheme
+    return "pks-v3" if factory_weights == "stream" or fused else "plain"
+
+
+def default_mask_threads(scheme: str, cpus: int | None = None) -> int:
+    """Threads of the factory: plain uses every core but one (one worker, so a segment lands as soon as possible;
+    at the lowest priority, so the gateway is never slowed: it mostly waits on network round trips anyway); the
+    encrypted schemes 1 per worker (as before)."""
+    if scheme != "plain":
+        return 1
+    n = cpus if cpus is not None else (available_cpus() or 2)
+    return max(1, min(16, n - 1))
+
+
+def starter_stock_slots(spec_rows: int = 1) -> int:
+    """Mask slots of the ready supply: one typical request (:data:`TYPICAL_PROMPT_TOKENS` +
+    :data:`TYPICAL_ANSWER_TOKENS`, ``spec_rows`` mask rows per answer token with speculation) plus a spare chunk."""
+    return TYPICAL_PROMPT_TOKENS + TYPICAL_ANSWER_TOKENS * max(1, int(spec_rows)) + 16
+
 
 def _model_key(name: str) -> str:
     return re.sub(r"^(qwen/)", "", name.strip().lower())
@@ -158,8 +207,11 @@ def canonical_model(name: str) -> str:
         details={"model": name})
 
 
-def default_mask_workers(cpus: int | None = None) -> int:
-    """Background mask workers: a quarter of the CPUs, at least 1, at most 8 (each at low priority)."""
+def default_mask_workers(cpus: int | None = None, scheme: str = "pks-v3") -> int:
+    """Background mask workers: plain 1 (with :func:`default_mask_threads` threads); the encrypted schemes a quarter
+    of the CPUs, at least 1, at most 8 (each at low priority)."""
+    if scheme == "plain":
+        return 1
     n = cpus if cpus is not None else (available_cpus() or 2)
     return max(1, min(8, n // 4))
 
@@ -184,17 +236,29 @@ class SDKOptions:
         timeout_s: Budget of one request, queueing and mask wait included.
         max_retries: Retries of a request after a transport failure, only before any token was returned.
         ready_timeout_s: How long a first request may wait for enrollment, provisioning and connection.
-        mask_scheme: ``"pks-v3"`` (default; the compact encrypted scheme, pending external review, used with the
-            library's explicit acknowledgement), ``"mlwe"`` (the reviewed encrypted scheme; large hint) or
-            ``"plain"`` (masks computed locally from the int8 weights; no provider involvement).
-        mask_workers: Factory worker processes per model [``PGW_MASK_WORKERS``] (default: CPUs / 4, 1..8).
-        mask_threads: Torch threads per factory worker (default 1).
-        mask_nice: Niceness increment of the factory processes (default 10: low priority).
+        mask_scheme: [``PGW_MASK_SCHEME``] ``"auto"`` (default): ``"plain"`` on the standard schedule; ``"pks-v3"``
+            on the fused schedule (model variants, ``schedule="fused"``) and with ``factory_weights="stream"``
+            (:func:`resolve_mask_scheme`; ``status()`` shows the scheme each model's factory runs).
+            ``"plain"``: masks made on this machine from the fingerprint-checked public int8 weights (``W8 r``; no
+            provider involvement, no network, no hint build; CPU only, on idle cores). ``"pks-v3"`` (opt-in; the
+            compact encrypted scheme, pending external review, used with the library's explicit acknowledgement:
+            the provider computes ``W8 r`` on encrypted ``r``; about 13 MB of network per mask slot at 7B and a
+            one-time hint) or ``"mlwe"`` (the reviewed encrypted scheme; large hint). With a mask box none runs
+            (the box makes the masks) unless ``mask_box_fallback="local"`` starts the local factory.
+        mask_workers: Factory worker processes per model [``PGW_MASK_WORKERS``] (default: plain 1; encrypted CPUs / 4,
+            1..8).
+        mask_threads: Threads per factory worker (default: plain every CPU but one, at most 16; encrypted 1).
+        mask_nice: Niceness increment of the factory processes (default: plain 19, the lowest priority, so the
+            gateway's own work always runs first; encrypted 10).
         mask_store_gb: Disk budget of the mask stock per model; sets the factory target [``PGW_MASK_STORE_GB``].
-        mask_target_slots / mask_low_water_slots: Explicit stock target / refill threshold (slots).
-        mask_segment_slots: Slots per factory segment (default 1024, capped by the stock target; small: masks become
-            usable sooner; pks-v3: rounded down to whole 256-slot groups, and four groups per segment cost about
-            25 % less client CPU per mask slot than one).
+        mask_target_slots / mask_low_water_slots: Explicit stock target / refill threshold (slots; default low water:
+            plain the target minus one segment, so the factory tops the stock up whenever a segment fits, idle or
+            during an answer; encrypted half the target).
+        mask_segment_slots: Slots per factory segment (default: plain 128 with a 32-slot first segment, encrypted
+            1024; capped by the stock target; small: masks become usable sooner; pks-v3: rounded down to whole
+            256-slot groups, and four groups per segment cost about 25 % less client CPU per mask slot than one).
+            While the stock is low or a request waits for masks, segments are smaller (the ramp from the first
+            segment size, and a waiting request's shortfall).
         mask_wait_s: How long a request waits for masks when the stock is empty before failing (back-pressure).
             During a model's first fill on a host (the factory still building its one-time setup and making
             progress) a request without an explicit ``timeout`` waits up to ``ready_timeout_s`` instead. While the
@@ -240,7 +304,8 @@ class SDKOptions:
         prefix_cache_scope: Which requests may reuse each other's prefixes: ``"user"`` (default: the same OpenAI
             ``user``, so one application user's timing cannot reveal another's prompts) or ``"client"`` (every
             request of this client: a system prompt shared by all users is computed once).
-        hint: How the pks-v3 hint is obtained on first use of a model [``PGW_HINT``]: ``"auto"`` (default):
+        hint: How the pks-v3 hint is obtained on first use of a model [``PGW_HINT``] (``mask_scheme="pks-v3"`` only;
+            other schemes build or fetch no hint): ``"auto"`` (default):
             ``"provider"`` on the fused schedule (model variants such as ``qwen2.5-7b-instruct-fast``, and
             ``schedule="fused"``), ``"local"`` on the standard schedule. ``"local"``: the background factory builds it
             from the fingerprint-checked public weights (one-time, about 10-16 CPU-minutes at 7B with AMX / AVX-512
@@ -360,14 +425,14 @@ class SDKOptions:
     timeout_s: float = 600.0
     max_retries: int = 2
     ready_timeout_s: float = 1800.0
-    mask_scheme: Literal["pks-v3", "mlwe", "plain"] = "pks-v3"
+    mask_scheme: Literal["auto", "pks-v3", "mlwe", "plain"] = "auto"
     mask_workers: int | None = None
-    mask_threads: int = 1
-    mask_nice: int = 10
+    mask_threads: int | None = None
+    mask_nice: int | None = None
     mask_store_gb: float = 8.0
     mask_target_slots: int | None = None
     mask_low_water_slots: int | None = None
-    mask_segment_slots: int = 1024
+    mask_segment_slots: int | None = None
     mask_wait_s: float = 120.0
     factory_stall_s: float = 120.0
     maskgen_stall_s: float = 30.0
@@ -487,8 +552,8 @@ class SDKOptions:
         """Raise ``ValueError`` on an invalid combination."""
         if self.mask_admission not in ("entitled", "overcommit"):
             raise ValueError("mask_admission must be 'entitled' or 'overcommit'")
-        if self.mask_scheme not in ("pks-v3", "mlwe", "plain"):
-            raise ValueError("mask_scheme must be 'pks-v3', 'mlwe' or 'plain'")
+        if self.mask_scheme not in MASK_SCHEMES:
+            raise ValueError("mask_scheme must be 'auto', 'plain', 'pks-v3' or 'mlwe'")
         if self.lane not in ("auto", "stream", "off"):
             raise ValueError("lane must be 'auto', 'stream' or 'off'")
         if self.prefix_cache not in (True, False, "auto"):
@@ -505,9 +570,9 @@ class SDKOptions:
             raise ValueError("factory_weights must be 'pack' or 'stream'")
         if self.factory_weights_source not in ("provider", "hf"):
             raise ValueError("factory_weights_source must be 'provider' or 'hf'")
-        if self.factory_weights == "stream" and self.mask_scheme != "pks-v3":
-            raise ValueError("factory_weights='stream' needs mask_scheme='pks-v3' (the masks themselves need the "
-                             "int8 weights otherwise)")
+        if self.factory_weights == "stream" and self.scheme != "pks-v3":
+            raise ValueError("factory_weights='stream' needs mask_scheme='pks-v3' or 'auto' (the masks themselves "
+                             "need the int8 weights otherwise)")
         if not 2 <= int(self.check_stock_segments) <= 4096:
             raise ValueError("check_stock_segments must be between 2 and 4096")
         preview = preview_models() if os.environ.get(PREVIEW_ENV, "").strip() else ()
@@ -521,8 +586,12 @@ class SDKOptions:
             raise ValueError("masked_head must be 'auto', 'on' or 'off'")
         if self.mask_workers is not None and not 1 <= self.mask_workers <= 64:
             raise ValueError("mask_workers must be between 1 and 64")
-        if not 0 <= self.mask_nice <= 19:
+        if self.mask_nice is not None and not 0 <= self.mask_nice <= 19:
             raise ValueError("mask_nice must be between 0 and 19")
+        if self.mask_threads is not None and not 1 <= self.mask_threads <= 256:
+            raise ValueError("mask_threads must be between 1 and 256")
+        if self.mask_segment_slots is not None and not 16 <= self.mask_segment_slots <= 1 << 20:
+            raise ValueError("mask_segment_slots must be between 16 and 1048576")
         if self.speculation not in SPECULATION_MODES:
             raise ValueError("speculation must be one of " + ", ".join(repr(m) for m in SPECULATION_MODES))
         if not 2 <= int(self.spec_rows) <= 8:
@@ -587,7 +656,62 @@ class SDKOptions:
         """A copy with some options replaced."""
         return replace(self, **kw)
 
+    def scheme_for(self, fused: bool = False) -> str:
+        """The mask scheme of a model on the standard (``fused=False``) or the fused schedule
+        (:func:`resolve_mask_scheme`)."""
+        return resolve_mask_scheme(self.mask_scheme, self.factory_weights, fused)
+
+    @property
+    def scheme(self) -> str:
+        """The mask scheme on the standard schedule (``mask_scheme`` with ``"auto"`` resolved)."""
+        return self.scheme_for(False)
+
+    def workers_for(self, scheme: str) -> int:
+        """Factory worker processes for ``scheme``."""
+        return self.mask_workers if self.mask_workers is not None else default_mask_workers(scheme=scheme)
+
+    def threads_for(self, scheme: str) -> int:
+        """Threads per factory worker for ``scheme``."""
+        return self.mask_threads if self.mask_threads is not None else default_mask_threads(scheme)
+
+    def nice_for(self, scheme: str) -> int:
+        """Niceness increment of the factory processes for ``scheme``."""
+        if self.mask_nice is not None:
+            return self.mask_nice
+        return PLAIN_MASK_NICE if scheme == "plain" else ENCRYPTED_MASK_NICE
+
+    def segment_slots_for(self, scheme: str) -> int:
+        """Steady-state segment slots for ``scheme`` (before the cap by the stock target)."""
+        if self.mask_segment_slots is not None:
+            return self.mask_segment_slots
+        return PLAIN_SEGMENT_SLOTS if scheme == "plain" else ENCRYPTED_SEGMENT_SLOTS
+
+    @staticmethod
+    def first_segment_slots_for(scheme: str) -> int:
+        """The ramp's first segment (a new or drained stock serves after it): plain 32, encrypted 64."""
+        return PLAIN_FIRST_SEGMENT_SLOTS if scheme == "plain" else 64
+
     @property
     def workers(self) -> int:
-        """Effective factory workers per model."""
-        return self.mask_workers if self.mask_workers is not None else default_mask_workers()
+        """Effective factory workers per model (standard schedule)."""
+        return self.workers_for(self.scheme)
+
+    @property
+    def threads(self) -> int:
+        """Effective threads per factory worker (standard schedule)."""
+        return self.threads_for(self.scheme)
+
+    @property
+    def nice(self) -> int:
+        """Effective niceness increment of the factory processes (standard schedule)."""
+        return self.nice_for(self.scheme)
+
+    @property
+    def segment_slots(self) -> int:
+        """Effective steady-state segment slots (standard schedule)."""
+        return self.segment_slots_for(self.scheme)
+
+    @property
+    def first_segment_slots(self) -> int:
+        """The ramp's first segment (standard schedule)."""
+        return self.first_segment_slots_for(self.scheme)

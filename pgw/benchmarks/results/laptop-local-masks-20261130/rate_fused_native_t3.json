@@ -1,0 +1,7 @@
+{
+  "schedule": "fused",
+  "threads": 3,
+  "build_s": 10.71,
+  "slots": 32,
+  "slots_per_s": 3.06
+}

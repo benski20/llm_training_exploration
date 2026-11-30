@@ -66,9 +66,11 @@ We store no prompts or answers because we never receive them.
   vectors held in your process, plus a range check. With the default settings a wrong result passes one check with probability at most
   2^-20 per call, and a single detected failure stops the request with `integrity_check_failed`. See the
   [security whitepaper](../security/whitepaper.md#5-integrity-the-freivalds-bound) for the bound.
-* **Masks made with our help.** When our service helps generate masks, every row it contributes is
+* **Masks made with our help.** By default on the standard schedule your machine makes the masks itself (`plain`)
+  and our service is not involved. When our service helps generate masks (`pks-v3`: the fused schedule's default, or
+  chosen), every row it contributes is
   self-checked in your process with at least 40 bits of soundness against errors we could choose, before
-  any mask is used. The one-time setup material is built in your process by default on the standard schedule (`hint="auto"`, i.e. `"local"`; on the fused schedule `"auto"` means `"provider"`); with
+  any mask is used. Its one-time setup material is built in your process on the standard schedule (`hint="auto"`, i.e. `"local"`; on the fused schedule `"auto"` means `"provider"`); with
   `hint="provider"` we compute its expensive part for seeds your process chose, and your process accepts it
   only after a check with at least 40 bits of soundness against the public weights.
 * **Model data.** Every downloaded file is checked against the model fingerprint, and the library pins the
@@ -119,6 +121,6 @@ How masks are generated is selected with the client option `mask_scheme`
 
 | scheme | how masks are made | setup in your cache | status |
 |---|---|---|---|
-| `pks-v3` (default for the client library) | encrypted with a compact ring-LWE scheme; our GPU computes on ciphertexts; your process decrypts and self-checks | about 2 GB at 7B | **pending external review** (see [Security model](security.md)) |
+| `plain` (the client library's default on the standard schedule, `mask_scheme="auto"`) | computed on your machine without our help, no encryption assumption, no network | the model's int8 weights (several GB at 7B; kept anyway for the checks) | uses your idle CPU: at 7B on 4 vCPUs about 30 mask slots/s with AMX, 3.6 with AVX2 only |
+| `pks-v3` (the default on the fused schedule; opt-in elsewhere) | encrypted with a compact ring-LWE scheme; our GPU computes on ciphertexts; your process decrypts and self-checks | about 2 GB at 7B | **pending external review** (see [Security model](security.md)); about 13 MB of network per mask slot at 7B |
 | `mlwe` | encrypted with module-LWE, the scheme of our server deployments | much larger one-time setup (tens of GB at 7B) | default of our server-side deployments; no external audit yet |
-| `plain` | computed without our help, no encryption assumption | the model's int8 weights (several GB at 7B) | slowest; most CPU and disk |

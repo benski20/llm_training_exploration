@@ -235,9 +235,11 @@ def doctor_report(cache_dir: Path | None = None, state_dir: Path | None = None, 
     except ImportError:
         checks.append(_check("pks-v3 kernels", None, "pgw_ntt not installed (mask factory uses slower kernels)"))
     cpus = available_cpus() or 1
-    from pgw.sdk.options import default_mask_workers
+    from pgw.sdk.options import default_mask_threads, default_mask_workers
 
-    checks.append(_check("cpus", cpus >= 2, f"{cpus} CPU(s); default mask workers {default_mask_workers(cpus)}"))
+    checks.append(_check("cpus", cpus >= 2, f"{cpus} CPU(s); default mask factory (plain) "
+                         f"{default_mask_workers(cpus, 'plain')} worker x {default_mask_threads('plain', cpus)} "
+                         "thread(s) at the lowest priority"))
     lay = _layout(cache_dir, state_dir)
     for label, d in (("cache dir", lay.root), ("state dir", lay.state)):
         if d.exists():
@@ -392,8 +394,17 @@ def clear_halt_cmd(model: str, key_id: str | None, state_dir: Path | None, note:
 @click.option("--cache-dir", type=click.Path(path_type=Path), default=None,
               help="Default: PGW_CACHE_DIR or ~/.cache/pgw")
 @click.option("--state-dir", type=click.Path(path_type=Path), default=None, help="Default: PGW_STATE_DIR")
-@click.option("--no-hint", is_flag=True, help="Artifacts and weights only (the factory builds the hint on first use)")
-@click.option("--threads", type=int, default=0, help="CPU threads for the hint build (default: every core)")
+@click.option("--no-hint", is_flag=True, help="pks-v3: artifacts and weights only (the factory builds the hint on "
+              "first use)")
+@click.option("--threads", type=int, default=0, help="CPU threads for the pks-v3 hint build (default: every core)")
+@click.option("--mask-scheme", type=click.Choice(["auto", "plain", "pks-v3", "mlwe"]), default=None,
+              help="As the client's mask_scheme option (default PGW_MASK_SCHEME or auto = plain); use the clients' "
+              "setting")
+@click.option("--stock-slots", type=click.IntRange(min=0), default=None,
+              help="Mask slots to make before returning (default with plain masks: one typical request, 256 prompt + "
+              "256 answer tokens, times spec_rows with speculation; encrypted schemes: 0). 0: none")
+@click.option("--stock-timeout", type=float, default=None, help="Seconds to wait for that stock (default "
+              "ready_timeout_s, 1800)")
 @click.option("--masked-head", type=click.Choice(["auto", "on", "off"]), default=None,
               help="As the client's masked_head option (default auto); use the clients' setting")
 @click.option("--pin", "pins", multiple=True, metavar="MODEL=FINGERPRINT",
@@ -403,12 +414,14 @@ def clear_halt_cmd(model: str, key_id: str | None, state_dir: Path | None, note:
               "int8 weights (no factory pack; the hint is built from the streamed weights now)")
 @click.option("--json", "as_json", is_flag=True, help="Machine-readable summary")
 def prepare_cmd(models: tuple[str, ...], cache_dir: Path | None, state_dir: Path | None, no_hint: bool, threads: int,
-                masked_head: str | None, pins: tuple[str, ...], factory_weights: str | None, as_json: bool) -> None:
-    """One-time setup of a model ahead of the first request: artifacts, weights and the pks-v3 hint, on every core,
-    resumable (run it again after an interruption). The API key comes from PGW_API_KEY and is never printed.
+                mask_scheme: str | None, stock_slots: int | None, stock_timeout: float | None, masked_head: str | None,
+                pins: tuple[str, ...], factory_weights: str | None, as_json: bool) -> None:
+    """One-time setup of a model ahead of the first request: artifacts and weights, then (plain masks, the default) a
+    small ready stock of masks made on this machine, or (pks-v3) the one-time hint on every core; resumable (run it
+    again after an interruption). The API key comes from PGW_API_KEY and is never printed.
 
-    To set up on a big host once and copy: run this there, then copy <cache>/models/<fingerprint[:16]> and
-    <cache>/keys/pks-hint.key to the same places on the application hosts (details: pgw.sdk.prepare)."""
+    To set up on a big host once and copy: run this there, then copy <cache>/models/<fingerprint[:16]> (and, pks-v3,
+    <cache>/keys/pks-hint.key) to the same places on the application hosts (details: pgw.sdk.prepare)."""
     from pgw.sdk.options import SDKOptions
     from pgw.sdk.prepare import prepare
 
@@ -424,7 +437,8 @@ def prepare_cmd(models: tuple[str, ...], cache_dir: Path | None, state_dir: Path
             raise click.BadParameter(f"--pin expects MODEL=FINGERPRINT, not {p!r}")
         fps[name.strip().lower()] = fp.strip().lower()
     opts = SDKOptions.from_env(cache_dir=cache_dir, state_dir=state_dir, masked_head=masked_head,
-                               model_fingerprints=fps or None, factory_weights=factory_weights)
+                               model_fingerprints=fps or None, factory_weights=factory_weights,
+                               mask_scheme=mask_scheme)
     last: dict[str, Any] = {"t": 0.0, "stage": ""}
 
     def say(line: str) -> None:
@@ -436,15 +450,21 @@ def prepare_cmd(models: tuple[str, ...], cache_dir: Path | None, state_dir: Path
     out = []
     for m in models:
         click.echo(f"preparing {m} ...", err=True)
-        r = prepare(m, options=opts, progress=say, build_hint=False if no_hint else None)
+        r = prepare(m, options=opts, progress=say, build_hint=False if no_hint else None, stock_slots=stock_slots,
+                    stock_timeout_s=stock_timeout)
         out.append(r)
         if not as_json:
-            click.echo(f"{r['model']}: fingerprint {r['fingerprint'][:12]}, masked head {r['masked_head']}, hint "
-                       f"{'ready' if r['hint_dir'] else 'not built (the factory builds it on first use)'}, "
+            if r["mask_scheme"] == "pks-v3":
+                masks = ("hint " + ("ready" if r["hint_dir"] else "not built (the factory builds it on first use)")
+                         + f" ({r.get('hint_dir_bytes', 0) / 1e9:.2f} GB)")
+            else:
+                masks = f"{r['mask_scheme']} masks (no hint)"
+            if r.get("stock_target_slots"):
+                masks += f", {r['stock_slots']} mask slots in stock ({r['stock_seconds']:.0f} s)"
+            click.echo(f"{r['model']}: fingerprint {r['fingerprint'][:12]}, masked head {r['masked_head']}, {masks}, "
                        f"{r['seconds']:.0f} s; pack {r.get('pack_bytes', 0) / 1e9:.2f} GB, factory pack "
                        + (f"{r.get('factory_pack_bytes', 0) / 1e9:.2f} GB" if r.get("factory_weights") != "stream"
-                          else "none (factory_weights=stream)")
-                       + f", hint {r.get('hint_dir_bytes', 0) / 1e9:.2f} GB")
+                          else "none (factory_weights=stream)"))
     if as_json:
         click.echo(json.dumps(out, indent=2))
 

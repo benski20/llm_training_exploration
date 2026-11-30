@@ -108,7 +108,7 @@ def _client(provider: Provider, root: Path, vdir: Path, name: str, *, key_models
     from pgw import OpenAI
     from pgw.sdk import LocalPackProvisioner
 
-    # the library's mask defaults: pks-v3, hint="auto" (nothing about masks is set here)
+    # the library's mask defaults: "auto" (pks-v3 on the fused schedule), hint="auto" (nothing about masks is set)
     opts: dict[str, Any] = {"cache_dir": root / "cache", "state_dir": root / "state", "mask_workers": 1,
                             "mask_segment_slots": 256, "mask_target_slots": 256, "mask_low_water_slots": 128,
                             "timeout": 600, "ready_timeout_s": 900}

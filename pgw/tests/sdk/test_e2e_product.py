@@ -223,10 +223,10 @@ def test_usage_and_request_log_without_content(prov: Provider, st: dict[str, Any
         assert h.get("/platform/keys").status_code == 200
 
 
-def test_default_scheme_pks_v3_with_local_hint(prov: Provider, st: dict[str, Any],
+def test_pks_v3_with_local_hint(prov: Provider, st: dict[str, Any],
                                                product_pack: dict[str, Any]) -> None:
-    """The library's defaults: pks-v3 masks from the provider's encrypted maskgen, with the one-time hint built on
-    the client from the factory pack (``hint="local"``); bit-identical to the gateway path. Real model only (the
+    """pks-v3 (opt-in): masks from the provider's encrypted maskgen, with the one-time hint built on the client from
+    the factory pack (``hint="local"``, the standard schedule's ``auto``); bit-identical to the gateway path. Real model only (the
     tiny model's 260-token LM head is not a pks-v3 shape; tests/sdk/test_e2e_cpu.py covers it without the head)."""
     if not product_pack["real"]:
         pytest.skip("needs Qwen2.5-0.5B-Instruct in the local Hugging Face cache")
@@ -236,7 +236,7 @@ def test_default_scheme_pks_v3_with_local_hint(prov: Provider, st: dict[str, Any
         pytest.skip("opt-in (PGW_SDK_E2E_PKS=1): needs > 16 GB of memory for the CPU provider's pks-v3 maskgen")
     from pgw.sdk.options import SDKOptions
 
-    assert SDKOptions().mask_scheme == "pks-v3" and SDKOptions().hint == "local"
+    assert SDKOptions(mask_scheme="pks-v3").scheme == "pks-v3" and SDKOptions().hint == "auto"
     root = st["root"] / "defaults"
     # masked_head off: keeps the provider's memory down (the GPU provider serves the head routinely)
     c = _client(prov, {**st, "root": root}, product_pack, mask_scheme="pks-v3", mask_target_slots=48,

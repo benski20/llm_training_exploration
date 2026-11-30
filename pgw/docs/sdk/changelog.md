@@ -3,6 +3,23 @@
 All notable changes to the PGW client library (`pgw-sdk`). Versions follow semantic versioning; while the
 major version is 0, minor versions may change interfaces, and such changes are listed here.
 
+## Unreleased: local masks by default
+
+* **Masks are made on your machine by default** (`mask_scheme="auto"`, the new default): `plain` on the standard
+  schedule, i.e. `W8 r` from the fingerprint-checked public weights in a background process, with no help from our
+  service, no network for masks and no one-time hint (no hint is built or fetched). The fused schedule (model
+  variants such as `qwen2.5-7b-instruct-fast`) and `factory_weights="stream"` keep `pks-v3`. `"pks-v3"`, `"mlwe"`
+  and `"plain"` remain selectable (`PGW_MASK_SCHEME`); `pks-v3` is still used only with the library's explicit
+  acknowledgement. Why: on a 4-vCPU laptop at 7B, `pks-v3` moved about 13 MB of network per mask slot and made 0.59
+  slots/s after a 19-minute hint build; plain makes about 30 slots/s with AMX and 3.6 with AVX2 only.
+* Plain factory sizing: 1 worker with every CPU but one, at the lowest priority (`nice 19`), 128-slot segments (the
+  first 32), low water one segment under the target (topped up while idle and during answers); a request waiting
+  for masks gets the next segment sized to its shortfall. New options `mask_threads`, `mask_nice`,
+  `mask_segment_slots` default to these (encrypted schemes: as before).
+* `pgw sdk prepare` makes a ready stock of plain masks (one typical request: 256 prompt + 256 answer tokens, times
+  `spec_rows` with speculation; `--stock-slots`, `--stock-timeout`, `--mask-scheme`), so the first chat does not
+  wait for masks.
+
 ## Unreleased: customer mask box
 
 * **New: the customer mask box.** One machine your organisation owns (on premises or in your own cloud account)

@@ -8,9 +8,10 @@ laptop, prompts and answers exist in plaintext only there, and the laptop still 
 ## Why
 
 Every token position (prompt tokens included) needs one mask slot. Without a box, each laptop makes its own masks
-in a low-priority background process, with the heavy products done by our GPUs on encrypted data (pks-v3). The
-laptop's share still costs about 35-46 ms of CPU per slot at 7B on the standard schedule, and 3-4x that on the
-fused schedule (`qwen2.5-7b-instruct-fast`, the default 7B). A 4-vCPU laptop cannot keep up with a busy user.
+in a low-priority background process: on the standard schedule by default entirely on the laptop (`plain`: about 30
+slots/s at 7B on 4 vCPUs with AMX, 3.6 with AVX2 only), on the fused schedule (`qwen2.5-7b-instruct-fast`, the
+default 7B) with the heavy products done by our GPUs on encrypted data (pks-v3), whose laptop share still costs
+3-4x the 35-46 ms of CPU per slot of the standard schedule, plus about 13 MB of network per K32 product. A 4-vCPU laptop cannot keep up with a busy user.
 Masks do not depend on prompts, so one machine can make them ahead of time for everyone, and its CPUs are shared
 by all laptops (most of which are idle most of the time).
 
