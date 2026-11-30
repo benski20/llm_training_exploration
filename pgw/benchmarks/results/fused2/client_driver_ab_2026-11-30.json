@@ -1,0 +1,385 @@
+{
+ "what": "client (gateway) local work per trip of the native fused2 driver, base (575ba1c) vs this change, benchmarks/fused2_driver_cpu_bench.py --layers 2 --tokens 24 --head-fold, PGW_BENCH_VOCAB=32768, PGW_FUSED2_MASK_PIPELINE=0 (kernel A/B), interleaved base/final x2; 4-vCPU Xeon shared with other jobs (load average 15-21): absolute numbers are inflated and noisy, compare within a pair",
+ "runs": {
+  "ab1/base/1": {
+   "preset": "7b",
+   "per_kind": {
+    "pair A (o + gate_up)": {
+     "trips": 48,
+     "before_lane_us": 84.6,
+     "after_lane_us": 539.9,
+     "local_us": 624.6,
+     "unmask_us": 162.9,
+     "checks_us": 192.1,
+     "float_us": 184.7
+    },
+    "pair B (down + next qkv)": {
+     "trips": 48,
+     "before_lane_us": 228.6,
+     "after_lane_us": 408.1,
+     "local_us": 636.6,
+     "unmask_us": 174.7,
+     "checks_us": 157.4,
+     "float_us": 75.6
+    },
+    "local qkv0 (per pass)": {
+     "before_lane_us": 10999.7,
+     "float_us": 51.5
+    }
+   },
+   "wall_ms_per_pass_median": 44.269,
+   "env": ""
+  },
+  "ab1/base/2": {
+   "preset": "7b",
+   "per_kind": {
+    "pair A (o + gate_up)": {
+     "trips": 48,
+     "before_lane_us": 89.4,
+     "after_lane_us": 555.3,
+     "local_us": 644.7,
+     "unmask_us": 187.2,
+     "checks_us": 184.0,
+     "float_us": 183.8
+    },
+    "pair B (down + next qkv)": {
+     "trips": 48,
+     "before_lane_us": 666.5,
+     "after_lane_us": 445.0,
+     "local_us": 1111.5,
+     "unmask_us": 173.6,
+     "checks_us": 183.6,
+     "float_us": 87.5
+    },
+    "local qkv0 (per pass)": {
+     "before_lane_us": 8821.2,
+     "float_us": 62.9
+    }
+   },
+   "wall_ms_per_pass_median": 50.849,
+   "env": ""
+  },
+  "ab1/final/1": {
+   "preset": "7b",
+   "per_kind": {
+    "pair A (o + gate_up)": {
+     "trips": 48,
+     "before_lane_us": 79.1,
+     "after_lane_us": 505.6,
+     "local_us": 584.8,
+     "unmask_us": 153.1,
+     "checks_us": 143.7,
+     "float_us": 208.3
+    },
+    "pair B (down + next qkv)": {
+     "trips": 48,
+     "before_lane_us": 231.6,
+     "after_lane_us": 347.6,
+     "local_us": 579.1,
+     "unmask_us": 80.2,
+     "checks_us": 168.3,
+     "float_us": 98.5
+    },
+    "local qkv0 (per pass)": {
+     "before_lane_us": 2684.9,
+     "float_us": 74.7
+    }
+   },
+   "wall_ms_per_pass_median": 49.539,
+   "env": ""
+  },
+  "ab1/final/2": {
+   "preset": "7b",
+   "per_kind": {
+    "pair A (o + gate_up)": {
+     "trips": 48,
+     "before_lane_us": 67.8,
+     "after_lane_us": 454.3,
+     "local_us": 522.2,
+     "unmask_us": 135.7,
+     "checks_us": 124.0,
+     "float_us": 194.2
+    },
+    "pair B (down + next qkv)": {
+     "trips": 48,
+     "before_lane_us": 206.7,
+     "after_lane_us": 306.5,
+     "local_us": 513.1,
+     "unmask_us": 67.7,
+     "checks_us": 143.6,
+     "float_us": 94.5
+    },
+    "local qkv0 (per pass)": {
+     "before_lane_us": 1716.7,
+     "float_us": 63.2
+    }
+   },
+   "wall_ms_per_pass_median": 42.763,
+   "env": ""
+  },
+  "ab_split4/base/1": {
+   "preset": "7b",
+   "per_kind": {
+    "pair A (o + gate_up)": {
+     "trips": 48,
+     "before_lane_us": 93.8,
+     "after_lane_us": 723.0,
+     "local_us": 816.9,
+     "unmask_us": 230.4,
+     "checks_us": 228.8,
+     "float_us": 263.5
+    },
+    "pair B (down + next qkv)": {
+     "trips": 48,
+     "before_lane_us": 252.9,
+     "after_lane_us": 457.6,
+     "local_us": 710.5,
+     "unmask_us": 168.3,
+     "checks_us": 196.9,
+     "float_us": 92.0
+    },
+    "local qkv0 (per pass)": {
+     "before_lane_us": 11915.1,
+     "float_us": 61.8
+    }
+   },
+   "wall_ms_per_pass_median": 52.719,
+   "env": "PGW_FUSED2_SPLIT=4"
+  },
+  "ab_split4/base/2": {
+   "preset": "7b",
+   "per_kind": {
+    "pair A (o + gate_up)": {
+     "trips": 48,
+     "before_lane_us": 88.9,
+     "after_lane_us": 1644.2,
+     "local_us": 1733.1,
+     "unmask_us": 371.7,
+     "checks_us": 800.1,
+     "float_us": 472.1
+    },
+    "pair B (down + next qkv)": {
+     "trips": 48,
+     "before_lane_us": 250.6,
+     "after_lane_us": 601.4,
+     "local_us": 852.0,
+     "unmask_us": 239.3,
+     "checks_us": 233.1,
+     "float_us": 128.6
+    },
+    "local qkv0 (per pass)": {
+     "before_lane_us": 12005.0,
+     "float_us": 52.5
+    }
+   },
+   "wall_ms_per_pass_median": 49.139,
+   "env": "PGW_FUSED2_SPLIT=4"
+  },
+  "ab_split4/final/1": {
+   "preset": "7b",
+   "per_kind": {
+    "pair A (o + gate_up)": {
+     "trips": 48,
+     "before_lane_us": 62.7,
+     "after_lane_us": 758.1,
+     "local_us": 820.9,
+     "unmask_us": 222.3,
+     "checks_us": 193.3,
+     "float_us": 342.3
+    },
+    "pair B (down + next qkv)": {
+     "trips": 48,
+     "before_lane_us": 180.0,
+     "after_lane_us": 421.1,
+     "local_us": 601.1,
+     "unmask_us": 130.5,
+     "checks_us": 172.6,
+     "float_us": 117.7
+    },
+    "local qkv0 (per pass)": {
+     "before_lane_us": 1626.1,
+     "float_us": 52.7
+    }
+   },
+   "wall_ms_per_pass_median": 40.732,
+   "env": "PGW_FUSED2_SPLIT=4"
+  },
+  "ab_split4/final/2": {
+   "preset": "7b",
+   "per_kind": {
+    "pair A (o + gate_up)": {
+     "trips": 48,
+     "before_lane_us": 66.8,
+     "after_lane_us": 971.1,
+     "local_us": 1037.9,
+     "unmask_us": 275.7,
+     "checks_us": 246.5,
+     "float_us": 448.5
+    },
+    "pair B (down + next qkv)": {
+     "trips": 48,
+     "before_lane_us": 206.4,
+     "after_lane_us": 338.6,
+     "local_us": 545.0,
+     "unmask_us": 99.6,
+     "checks_us": 160.6,
+     "float_us": 78.0
+    },
+    "local qkv0 (per pass)": {
+     "before_lane_us": 1763.5,
+     "float_us": 60.5
+    }
+   },
+   "wall_ms_per_pass_median": 39.619,
+   "env": "PGW_FUSED2_SPLIT=4"
+  },
+  "ab05/base/1": {
+   "preset": "0.5b",
+   "per_kind": {
+    "pair A (o + gate_up)": {
+     "trips": 48,
+     "before_lane_us": 20.3,
+     "after_lane_us": 115.2,
+     "local_us": 135.5,
+     "unmask_us": 33.8,
+     "checks_us": 38.9,
+     "float_us": 42.3
+    },
+    "pair B (down + next qkv)": {
+     "trips": 48,
+     "before_lane_us": 54.3,
+     "after_lane_us": 272.6,
+     "local_us": 326.9,
+     "unmask_us": 146.3,
+     "checks_us": 67.0,
+     "float_us": 59.0
+    },
+    "local qkv0 (per pass)": {
+     "before_lane_us": 624.3,
+     "float_us": 19.3
+    }
+   },
+   "wall_ms_per_pass_median": 9.398,
+   "env": ""
+  },
+  "ab05/base/2": {
+   "preset": "0.5b",
+   "per_kind": {
+    "pair A (o + gate_up)": {
+     "trips": 48,
+     "before_lane_us": 21.9,
+     "after_lane_us": 112.0,
+     "local_us": 134.0,
+     "unmask_us": 37.2,
+     "checks_us": 32.2,
+     "float_us": 42.5
+    },
+    "pair B (down + next qkv)": {
+     "trips": 48,
+     "before_lane_us": 56.0,
+     "after_lane_us": 346.9,
+     "local_us": 402.9,
+     "unmask_us": 232.7,
+     "checks_us": 60.4,
+     "float_us": 53.6
+    },
+    "local qkv0 (per pass)": {
+     "before_lane_us": 602.3,
+     "float_us": 19.4
+    }
+   },
+   "wall_ms_per_pass_median": 11.497,
+   "env": ""
+  },
+  "ab05/final/1": {
+   "preset": "0.5b",
+   "per_kind": {
+    "pair A (o + gate_up)": {
+     "trips": 48,
+     "before_lane_us": 13.6,
+     "after_lane_us": 76.1,
+     "local_us": 89.7,
+     "unmask_us": 18.7,
+     "checks_us": 20.9,
+     "float_us": 36.3
+    },
+    "pair B (down + next qkv)": {
+     "trips": 48,
+     "before_lane_us": 37.5,
+     "after_lane_us": 122.9,
+     "local_us": 160.4,
+     "unmask_us": 33.8,
+     "checks_us": 40.7,
+     "float_us": 48.1
+    },
+    "local qkv0 (per pass)": {
+     "before_lane_us": 220.7,
+     "float_us": 16.6
+    }
+   },
+   "wall_ms_per_pass_median": 8.342,
+   "env": ""
+  },
+  "ab05/final/2": {
+   "preset": "0.5b",
+   "per_kind": {
+    "pair A (o + gate_up)": {
+     "trips": 48,
+     "before_lane_us": 14.8,
+     "after_lane_us": 175.0,
+     "local_us": 189.8,
+     "unmask_us": 19.9,
+     "checks_us": 25.4,
+     "float_us": 129.5
+    },
+    "pair B (down + next qkv)": {
+     "trips": 48,
+     "before_lane_us": 43.4,
+     "after_lane_us": 168.1,
+     "local_us": 211.5,
+     "unmask_us": 51.6,
+     "checks_us": 53.6,
+     "float_us": 62.6
+    },
+    "local qkv0 (per pass)": {
+     "before_lane_us": 557.2,
+     "float_us": 18.8
+    }
+   },
+   "wall_ms_per_pass_median": 10.873,
+   "env": ""
+  }
+ },
+ "sdk_variant_profile_qwen05b": {
+  "before": {
+   "summary": {
+    "decode_ms_per_token": 235.8096554999065,
+    "decode_mean_ms_per_token": 270.76735234795314,
+    "trips_per_token": 40.25,
+    "native_local_us_per_trip": 571.2101485507246,
+    "native_remote_us_per_trip": 4785.137193581781,
+    "provider_compute_us_per_trip": 4518.794513457557,
+    "native_run_ms_per_token": 250.36207029188517,
+    "client_cpu_ms_per_token": 99.74021772916686,
+    "passes": 66.5,
+    "parts_ms_per_token": {
+     "head.logits_from": 0.04833912529041603,
+     "head.logits_from_n": 1.0,
+     "sampler.sample": 0.34349616726103704,
+     "sampler.sample_n": 1.0,
+     "native.masks": 13.197218249539825,
+     "native.masks_n": 0.9583333333333334,
+     "native.book": 0.11713287282570188,
+     "native.book_n": 2.7083333333333335,
+     "native.run": 215.4436597087018,
+     "native.run_n": 0.9583333333333334,
+     "model.forward_batch": 216.6888809591304,
+     "model.forward_batch_n": 0.9583333333333334
+    },
+    "outside_native_ms_per_token": 20.40528205606796,
+    "lane_floor_ms": null
+   },
+   "logprobs_sha": "a23818533787a73b"
+  }
+ }
+}
