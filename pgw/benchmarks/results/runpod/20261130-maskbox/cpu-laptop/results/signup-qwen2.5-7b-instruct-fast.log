@@ -1,0 +1,17 @@
+[chat_check     0.0s] installing: pip install --no-input --progress-bar off playwright (up to 900s)
+[chat_check    30.0s]   still installing (870s left)
+[chat_check    32.0s] installing: playwright install --with-deps chromium (up to 868s)
+[chat_check    62.0s]   still installing (838s left)
+[chat_check    92.0s]   still installing (808s left)
+[chat_check   122.0s]   still installing (778s left)
+[chat_check   152.0s]   still installing (748s left)
+[chat_check   178.9s] PASS signup_page_loads: https://194.68.245.236:22092/platform/signup
+[chat_check   178.9s] PASS code_removed_from_address_bar
+[chat_check   179.3s] PASS signed_in_on_keys_page: https://194.68.245.236:22092/platform/keys
+[chat_check   179.4s] PASS access_token_shown_once
+[chat_check   180.1s] PASS sdk_key_created
+[chat_check   180.7s] PASS mask_box_key_created
+[chat_check   181.0s] PASS key_and_token_not_shown_again
+[chat_check   181.1s] PASS no_secret_in_any_url
+[chat_check   181.1s] PASS no_page_errors
+[chat_check   181.1s] signup check: PASS

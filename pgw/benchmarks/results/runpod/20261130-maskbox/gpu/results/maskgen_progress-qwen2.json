@@ -1,0 +1,12 @@
+{
+ "samples": 1458,
+ "stalled_samples": 0,
+ "oldest_running_s": 13.2,
+ "oldest_waiting_s": 0.0,
+ "slowest_item_s": 14.395,
+ "bound_s": 30.0,
+ "max_running": 1,
+ "max_waiting": 0,
+ "done": 516,
+ "failed": 0
+}

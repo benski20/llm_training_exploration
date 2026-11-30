@@ -1,0 +1,46 @@
+{
+  "ok": false,
+  "checks": {
+    "pgw_installed": {
+      "ok": true,
+      "detail": null
+    },
+    "playwright_installed": {
+      "ok": true,
+      "detail": null
+    },
+    "app_started": {
+      "ok": true,
+      "detail": null
+    },
+    "ready": {
+      "ok": false,
+      "detail": "pgw chat exited -9 during setup: 2026-11-30 14:28:07,476 INFO pgw.gateway.runtime: model qwen2.5-7b-instruct-fast: strict speculation with the llama.cpp draft qwen2.5-0.5b-instruct-q8_0.gguf (4 threads) | 2026-11-30 14:28:07,476 INFO pgw.gateway.runtime: model runtime started | 2026-11-30 14:28:07,484 INFO pgw.sdk.engine: model qwen2.5-7b-instruct-fast: masks from the mask box at 213.173.111.109:30458 (lane 659a34193c88b0c0); no local mask factory | 2026-11-30 14:28:15,597 INFO pgw.modelpack.loader: verified 5 file(s) of model pack qwen2.5-7b-instruct (linears,plain,tokenizer) | 2026-11-30 14:28:15,597 INFO pgw.modelpack.loader: opened model pack qwen2.5-7b-instruct fp=f7c6fb4f5f8f components=linears,plain,tokenizer verify=full | 2026-11-30 14:28:15,597 INFO pgw.factory.runtime: factory loaded pack qwen2.5-7b-instruct (f7c6fb4f5f8f) from factory-pack | 2026-11-30 14:28:32,275 INFO pgw.modelpack.table_cache: derived tables hybridweights-1ecce87eb42f72b3f83cf9c2: mapped from the cache | 2026-11-30 14:28:46,815 INFO pgw.factory.runtime: factory: fused2 masks for f7c6fb4f5f8f (lane 0c709ec90c22, K56A12C53, cpu)"
+    },
+    "key_not_in_app_log": {
+      "ok": true,
+      "detail": "29 lines checked"
+    }
+  },
+  "timings": {
+    "install_s": 0.643,
+    "app_link_s": 1.601,
+    "total_s": 101.567
+  },
+  "console_errors": [],
+  "started_at": "2026-11-30T14:27:15Z",
+  "model": "qwen2.5-7b-instruct-fast",
+  "max_tokens": 32,
+  "prompts": [
+    "Say hello in one short sentence.",
+    "Now say it in French."
+  ],
+  "host": {
+    "cpus": 192,
+    "python": "3.12.16",
+    "pgw": "0.1.0",
+    "memory_gb": 755.2
+  },
+  "peak_rss_mb": 7240.1,
+  "chat_exit_code": -9
+}

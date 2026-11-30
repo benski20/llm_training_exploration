@@ -1,0 +1,4 @@
+[pod-job 13:31:11] control port 8888; role gpu; steps None; TTL 14:50:36 UTC
+[pod-job 13:32:06] large file qwen2.5-7b-instruct-fast.f16.safetensors accepted (950534784 bytes)
+[pod-job 13:32:34] bundle accepted (40013148 bytes); starting the job
+[pod-job 14:29:46] job exited with 0

@@ -1,0 +1,173 @@
+[pgw-runpod 13:35:39] provider boot: models qwen2.5-7b-instruct-fast, public URL https://194.68.245.236:22092, lane port 22093, TTL until 14:50:36 UTC
+[pgw-runpod 13:35:39] /workspace/pgw: the volume refuses chown; data kept on the container disk at /var/lib/pgw-data (service stays uid 10001)
+[pgw-runpod 13:35:39] packing qwen2.5-7b-instruct (Qwen/Qwen2.5-7B-Instruct@a09a35458c70) into the volume (first boot only)
+Warning: You are sending unauthenticated requests to the HF Hub. Please set a HF_TOKEN to enable higher rate limits and faster downloads.
+Parse safetensors files:   0%|          | 0/4 [00:00<?, ?it/s]Parse safetensors files:  25%|██▌       | 1/4 [00:00<00:00,  3.05it/s]Parse safetensors files: 100%|██████████| 4/4 [00:00<00:00, 11.96it/s]
+  0.qkv
+  0.o
+  0.gate_up
+  0.down
+  1.qkv
+  1.o
+  1.gate_up
+  1.down
+  2.qkv
+  2.o
+  2.gate_up
+  2.down
+  3.qkv
+  3.o
+  3.gate_up
+  3.down
+  4.qkv
+  4.o
+  4.gate_up
+  4.down
+  5.qkv
+  5.o
+  5.gate_up
+  5.down
+  6.qkv
+  6.o
+  6.gate_up
+  6.down
+  7.qkv
+  7.o
+  7.gate_up
+  7.down
+  8.qkv
+  8.o
+  8.gate_up
+  8.down
+  9.qkv
+  9.o
+  9.gate_up
+  9.down
+  10.qkv
+  10.o
+  10.gate_up
+  10.down
+  11.qkv
+  11.o
+  11.gate_up
+  11.down
+  12.qkv
+  12.o
+  12.gate_up
+  12.down
+  13.qkv
+  13.o
+  13.gate_up
+  13.down
+  14.qkv
+  14.o
+  14.gate_up
+  14.down
+  15.qkv
+  15.o
+  15.gate_up
+  15.down
+  16.qkv
+  16.o
+  16.gate_up
+  16.down
+  17.qkv
+  17.o
+  17.gate_up
+  17.down
+  18.qkv
+  18.o
+  18.gate_up
+  18.down
+  19.qkv
+  19.o
+  19.gate_up
+  19.down
+  20.qkv
+  20.o
+  20.gate_up
+  20.down
+  21.qkv
+  21.o
+  21.gate_up
+  21.down
+  22.qkv
+  22.o
+  22.gate_up
+  22.down
+  23.qkv
+  23.o
+  23.gate_up
+  23.down
+  24.qkv
+  24.o
+  24.gate_up
+  24.down
+  25.qkv
+  25.o
+  25.gate_up
+  25.down
+  26.qkv
+  26.o
+  26.gate_up
+  26.down
+  27.qkv
+  27.o
+  27.gate_up
+  27.down
+packed qwen2.5-7b-instruct fingerprint f7c6fb4f5f8fbc5e4149972c07afdc749de8e5f9adc604d30edb7eb94b834b67 {"shards": 4, "fetched_bytes": 15231271888, "fetch_s": 48.51153456303291, "compute_s": 226.80151799914893, "peak_work_bytes": 16155541504, "peak_rss_bytes": 7687507968, "peak_rss_anon_bytes": 4301471744, "spill_peak_bytes": 135794688, "resumed_items": 0, "hash_only": false, "seconds": 235.44385951093864}
+[pgw-runpod 13:39:37] packed qwen2.5-7b-instruct in 238s
+[pgw-runpod 13:39:48] variant qwen2.5-7b-instruct-fast: tables rebuilt and verified in 11s
+{"ts": "2026-11-30T13:39:50.115Z", "level": "INFO", "logger": "pgw.service.server", "msg": "starting pgw-service on 0.0.0.0:8443 (tls=True, mtls=False, packs=1, loop=uvloop, malloc_tuning=True)"}
+{"ts": "2026-11-30T13:39:50.474Z", "level": "INFO", "logger": "pgw.service.auth", "msg": "tenant auth: 0 token(s), 0 certificate subject(s)"}
+{"ts": "2026-11-30T13:39:50.575Z", "level": "INFO", "logger": "pgw.service.app", "msg": "developer console mounted at /platform"}
+{"ts": "2026-11-30T13:39:50.618Z", "level": "INFO", "logger": "uvicorn.error", "msg": "Started server process [8687]", "color_message": "Started server process [\u001b[36m%d\u001b[0m]"}
+{"ts": "2026-11-30T13:39:50.618Z", "level": "INFO", "logger": "uvicorn.error", "msg": "Waiting for application startup."}
+[2026-11-30 13:39:50 +0000] [8687] [INFO] Running on http://127.0.0.1:9090 (CTRL + C to quit)
+{"ts": "2026-11-30T13:39:50.619Z", "level": "INFO", "logger": "hypercorn.error", "msg": "Running on http://127.0.0.1:9090 (CTRL + C to quit)"}
+{"ts": "2026-11-30T13:39:52.912Z", "level": "INFO", "logger": "pgw.modelpack.loader", "msg": "verified 4 file(s) of model pack qwen2.5-7b-instruct (linears)"}
+{"ts": "2026-11-30T13:39:52.912Z", "level": "INFO", "logger": "pgw.modelpack.loader", "msg": "opened model pack qwen2.5-7b-instruct fp=f7c6fb4f5f8f components=linears verify=full"}
+{"ts": "2026-11-30T13:39:52.936Z", "level": "INFO", "logger": "pgw.service.registry", "msg": "memory plan: qwen2.5-7b-instruct fits on cuda:0"}
+/opt/pgw/lib/python3.12/site-packages/triton/knobs.py:504: UserWarning: TRITON_DEFAULT_FP_FUSION is unset: defaulting to FP fusion ENABLED for backward compatibility in Triton 3.9. The default will change to DISABLED in Triton 3.10; set TRITON_DEFAULT_FP_FUSION=1 to keep fusion enabled or =0 to adopt the new default early and silence this warning.
+  warn_once(FP_FUSION_DEFAULT_WARNING)
+{"ts": "2026-11-30T13:40:03.140Z", "level": "INFO", "logger": "pgw.core.triton_gemv", "msg": "fused ring GEMV self-check passed on cuda:0 (up to 16 rows; 0 table rules; stream variant up to 0 rows)"}
+{"ts": "2026-11-30T13:40:18.774Z", "level": "INFO", "logger": "pgw.service.registry", "msg": "masked LM head for qwen2.5-7b-instruct: served as fp=f44352906cd8 (28.lm_head, 152064 x 3584 int8, base fp=f7c6fb4f5f8f)"}
+{"ts": "2026-11-30T13:40:18.775Z", "level": "INFO", "logger": "pgw.service.registry", "msg": "loaded model qwen2.5-7b-instruct fp=f7c6fb4f5f8f linears=112 rings=K32A12C27,K40A12,K48A20,K32A8 devices=cuda:0 backend=cuda_int8 bytes=6536413184 in 28.14s"}
+{"ts": "2026-11-30T13:40:18.775Z", "level": "INFO", "logger": "pgw.service.app", "msg": "serving qwen2.5-7b-instruct fp=f7c6fb4f5f8f"}
+{"ts": "2026-11-30T13:40:18.799Z", "level": "INFO", "logger": "pgw.modelpack.loader", "msg": "opened model pack qwen2.5-7b-instruct fp=f7c6fb4f5f8f components=linears,plain,tokenizer verify=fingerprint"}
+{"ts": "2026-11-30T13:44:53.042Z", "level": "INFO", "logger": "pgw.modelpack.loader", "msg": "opened model pack qwen2.5-7b-instruct fp=f7c6fb4f5f8f components=linears,plain,tokenizer verify=fingerprint"}
+{"ts": "2026-11-30T13:52:15.401Z", "level": "INFO", "logger": "pgw.service.fused2_lane", "msg": "model variant qwen2.5-7b-instruct-fast (cb5c301482ff) on base f7c6fb4f5f8f: lane 0c709ec90c22, 49 trips per pass"}
+{"ts": "2026-11-30T13:53:18.940Z", "level": "INFO", "logger": "pgw.service.fused2_lane", "msg": "fused2 lane entry da863fd1c937 (base f7c6fb4f5f8f, K56A12C53, 58 items) on cuda:0"}
+{"ts": "2026-11-30T13:53:19.407Z", "level": "INFO", "logger": "pgw.service.fused2_lane", "msg": "fused2 lane entry 0c709ec90c22 (base f7c6fb4f5f8f, K56A12C53, 51 items) on cuda:0"}
+{"ts": "2026-11-30T13:53:19.407Z", "level": "INFO", "logger": "pgw.service.fused2_lane", "msg": "fused2 lane: 2 entries in 780.6 s"}
+{"ts": "2026-11-30T13:53:19.412Z", "level": "WARNING", "logger": "pgw.service.lane", "msg": "TCP lane: net.ipv4.tcp_slow_start_after_idle=1 here; over a WAN the first replies after an idle gap take 2-4 extra round trips. Set it to 0 for this service's network namespace (docs/sdk/wan.md)"}
+{"ts": "2026-11-30T13:53:50.341Z", "level": "INFO", "logger": "pgw.service.lane", "msg": "trip lane listening on TLS port 8444 (max rows 8, graphs 4472)"}
+{"ts": "2026-11-30T13:53:50.344Z", "level": "INFO", "logger": "pgw.service.app", "msg": "compute service ready: 2 model(s), devices=['cuda:0'], startup 839.73s"}
+{"ts": "2026-11-30T13:53:50.344Z", "level": "INFO", "logger": "uvicorn.error", "msg": "Application startup complete."}
+{"ts": "2026-11-30T13:53:50.349Z", "level": "INFO", "logger": "uvicorn.error", "msg": "Uvicorn running on https://0.0.0.0:8443 (Press CTRL+C to quit)", "color_message": "Uvicorn running on \u001b[1m%s://%s:%d\u001b[0m (Press CTRL+C to quit)"}
+[pgw-runpod 13:53:50] provider ready at https://194.68.245.236:22092 (CA sha256 524ac2194689e3a2...)
+{"ts": "2026-11-30T13:53:52.854Z", "level": "INFO", "logger": "pgw.service.accounts", "msg": "accounts org.created org=pgw-bench key=None actor=admin:bootstrap {\"daily_token_quota\": null}"}
+{"ts": "2026-11-30T13:53:52.857Z", "level": "INFO", "logger": "pgw.service.accounts", "msg": "accounts key.created org=pgw-bench key=sk_16964e6f1f0459f8 actor=admin:bootstrap {\"env\": \"test\", \"expires_at\": null, \"models\": [\"qwen2.5-7b-instruct\", \"qwen2.5-7b-instruct-fast\"], \"name\": \"bench-qwen2.5-7b-instruct-fast\"}"}
+{"ts": "2026-11-30T13:57:02.774Z", "level": "INFO", "logger": "pgw.service.accounts", "msg": "accounts org.created org=pilot-co-bbc21d key=None actor=signup:sl_e0ca1064e2ea {\"daily_token_quota\": null, \"link_id\": \"sl_e0ca1064e2ea\"}"}
+{"ts": "2026-11-30T13:57:02.775Z", "level": "INFO", "logger": "pgw.service.accounts", "msg": "accounts admin_token.created org=pilot-co-bbc21d key=None actor=signup:sl_e0ca1064e2ea {\"name\": \"console\", \"token_id\": \"at_1c7566e0bb0a\"}"}
+{"ts": "2026-11-30T13:57:02.775Z", "level": "INFO", "logger": "pgw.service.accounts", "msg": "accounts signup_link.used org=pilot-co-bbc21d key=None actor=signup:sl_e0ca1064e2ea {\"link_id\": \"sl_e0ca1064e2ea\", \"max_uses\": 1, \"use\": 1}"}
+{"ts": "2026-11-30T13:57:03.615Z", "level": "INFO", "logger": "pgw.service.accounts", "msg": "accounts key.created org=pilot-co-bbc21d key=sk_3bebbbdbdbc07042 actor=console:console-admin:dc2c929a {\"env\": \"live\", \"expires_at\": null, \"models\": [], \"name\": \"laptop\"}"}
+{"ts": "2026-11-30T13:57:04.229Z", "level": "INFO", "logger": "pgw.service.accounts", "msg": "accounts key.created org=pilot-co-bbc21d key=sk_fb4f402076b3de83 actor=console:console-admin:dc2c929a {\"env\": \"live\", \"expires_at\": null, \"models\": [], \"name\": \"maskbox\"}"}
+{"ts": "2026-11-30T13:57:12.371Z", "level": "INFO", "logger": "pgw.service.accounts", "msg": "accounts sdk.enroll.ok org=pilot-co-bbc21d key=sk_fb4f402076b3de83 actor=None {\"cert_serial\": \"328d9d13496efe5e23c4723633c6119d23686205\", \"installation_id\": \"in_f05cbf390f04\", \"models\": [\"qwen2.5-7b-instruct\", \"qwen2.5-7b-instruct-fast\"], \"name\": \"pgw-maskbox\", \"token_id\": \"tk_a2280f42702f\"}"}
+{"ts": "2026-11-30T13:57:31.873Z", "level": "INFO", "logger": "pgw.service.auth", "msg": "tokens file reloaded: 1 token(s)"}
+{"ts": "2026-11-30T13:57:31.873Z", "level": "WARNING", "logger": "pgw.wire.server", "msg": "pgw wire /pgw/v1/models rejected", "request_id": null, "code": "unauthenticated"}
+{"ts": "2026-11-30T13:57:43.825Z", "level": "INFO", "logger": "pgw.service.accounts", "msg": "accounts sdk.enroll.ok org=pilot-co-bbc21d key=sk_3bebbbdbdbc07042 actor=None {\"cert_serial\": \"748b3af45d32dc09de0d48bf6f4e0ef8ae734a20\", \"installation_id\": \"in_61c5f78b7644\", \"models\": [\"qwen2.5-7b-instruct\", \"qwen2.5-7b-instruct-fast\"], \"name\": \"ad08fda69174\", \"token_id\": \"tk_22043e9a86fc\"}"}
+{"ts": "2026-11-30T13:57:44.013Z", "level": "INFO", "logger": "pgw.service.auth", "msg": "tokens file reloaded: 2 token(s)"}
+{"ts": "2026-11-30T13:57:44.878Z", "level": "INFO", "logger": "pgw.modelpack.loader", "msg": "opened model pack qwen2.5-7b-instruct fp=f7c6fb4f5f8f components=linears verify=fingerprint"}
+{"ts": "2026-11-30T14:08:05.328Z", "level": "INFO", "logger": "pgw.service.provision", "msg": "provision: hint operands on cuda:0 (self-check passed)"}
+{"ts": "2026-11-30T14:08:05.328Z", "level": "INFO", "logger": "pgw.service.provision", "msg": "provision: hint job for 0c709ec90c22 (99 linears, tenant sdk.fb4f402076b3de83, cuda:0)"}
+{"ts": "2026-11-30T14:23:42.036Z", "level": "INFO", "logger": "pgw.service.pks_provider", "msg": "maskgen v3: provider hint recomputed per item on cuda:0 (self-test passed)"}
+{"ts": "2026-11-30T14:29:00.741Z", "level": "INFO", "logger": "pgw.service.app", "msg": "compute service draining: no new requests admitted"}
+{"ts": "2026-11-30T14:29:00.741Z", "level": "INFO", "logger": "pgw.service.server", "msg": "shutdown requested; draining"}
+{"ts": "2026-11-30T14:29:00.829Z", "level": "INFO", "logger": "uvicorn.error", "msg": "Shutting down"}
+{"ts": "2026-11-30T14:29:00.930Z", "level": "INFO", "logger": "uvicorn.error", "msg": "Waiting for application shutdown."}
+{"ts": "2026-11-30T14:29:01.263Z", "level": "INFO", "logger": "pgw.service.batcher", "msg": "batch scheduler stopped (drain=True, batches=0, mean_rows=0.0)"}
+{"ts": "2026-11-30T14:29:01.268Z", "level": "INFO", "logger": "pgw.service.app", "msg": "compute service stopped"}
+{"ts": "2026-11-30T14:29:01.268Z", "level": "INFO", "logger": "uvicorn.error", "msg": "Application shutdown complete."}
+{"ts": "2026-11-30T14:29:01.302Z", "level": "INFO", "logger": "uvicorn.error", "msg": "Finished server process [8687]", "color_message": "Finished server process [\u001b[36m%d\u001b[0m]"}
+[pgw-runpod 14:29:45] service exited with status 0

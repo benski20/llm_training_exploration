@@ -1,0 +1,3 @@
+[pod-job 13:20:50] control port 8888; role cpu; steps None; TTL 14:50:36 UTC
+[pod-job 13:32:42] bundle accepted (40013148 bytes); starting the job
+[pod-job 14:29:38] job exited with 0

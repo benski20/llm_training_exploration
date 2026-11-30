@@ -1,0 +1,84 @@
+2026-11-30 13:57:11,941 INFO pgw.maskstore.keys: created KEK file /workspace/maskbox/signing.key (kek_id c6e64f0257bc4c86)
+2026-11-30 13:57:12,396 INFO pgw.sdk.session: enrolled SDK key fb4f402076b3de83 with https://194.68.245.236:22092 as tenant sdk.fb4f402076b3de83 (2 model(s))
+2026-11-30 13:57:12,410 INFO pgw.maskbox.server: mask box 3cbbea06c18147c2 serving on 0.0.0.0:8470 (advertised 213.173.111.109:30458, certificate pin 7c39da0b8d5de2b4dcb04d2591e7fb39)
+mask box 3cbbea06c18147c2 on 0.0.0.0:8470, advertised as 213.173.111.109:30458; certificate pin 7c39da0b8d5de2b4dcb04d2591e7fb39; signing key 855b7a75664b1a24
+create pairing codes with: pgw maskbox pairing-code --state /workspace/maskbox
+2026-11-30 14:00:06,099 INFO pgw.maskbox.server: mask box: laptop fb17ce634e66485d paired (ad08fda69174)
+2026-11-30 14:04:07,755 INFO pgw.maskstore.store: initialised new mask store adf32392 at /workspace/maskbox/laptops/fb17ce634e66485d/export/.staging
+2026-11-30 14:04:07,755 WARNING pgw.maskstore.store: key provider RecipientWrapProvider cannot MAC: generation journal and row authentication disabled; rollback detection relies on the monotonic counter (none)
+2026-11-30 14:04:07,755 WARNING pgw.maskstore.store: mask store /workspace/maskbox/laptops/fb17ce634e66485d/export/.staging runs WITHOUT rollback protection (allow_no_rollback_witness)
+2026-11-30 14:04:07,756 INFO pgw.maskstore.store: opened mask store /workspace/maskbox/laptops/fb17ce634e66485d/export/.staging (store adf32392, generation 0)
+2026-11-30 14:04:45,777 INFO pgw.modelpack.loader: verified 1 file(s) of model pack qwen2.5-7b-instruct (plain,tokenizer)
+2026-11-30 14:06:23,988 INFO pgw.modelpack.loader: verified 5 file(s) of model pack qwen2.5-7b-instruct (linears,plain,tokenizer)
+2026-11-30 14:06:23,988 INFO pgw.modelpack.loader: opened model pack qwen2.5-7b-instruct fp=f7c6fb4f5f8f components=linears,plain,tokenizer verify=full
+2026-11-30 14:06:24,007 INFO pgw.modelpack.loader: opened model pack qwen2.5-7b-instruct fp=f7c6fb4f5f8f components=linears,plain,tokenizer verify=fingerprint
+2026-11-30 14:06:24,007 INFO pgw.provision.client: provisioned qwen2.5-7b-instruct (fp f7c6fb4f5f8f): artifacts 2.20 GB, hint 0.00 GB (None), 136 s
+2026-11-30 14:06:35,842 INFO pgw.modelpack.loader: verified 5 file(s) of model pack qwen2.5-7b-instruct (linears,plain,tokenizer)
+2026-11-30 14:06:35,842 INFO pgw.modelpack.loader: opened model pack qwen2.5-7b-instruct fp=f7c6fb4f5f8f components=linears,plain,tokenizer verify=full
+2026-11-30 14:06:35,842 INFO pgw.factory.runtime: factory loaded pack qwen2.5-7b-instruct (f7c6fb4f5f8f) from factory-pack
+2026-11-30 14:07:58,364 INFO pgw.modelpack.table_cache: derived tables hybridweights-1ecce87eb42f72b3f83cf9c2: derived in 77.1 s and written (8623 MB)
+2026-11-30 14:08:05,022 INFO pgw.maskstore.keys: created KEK file /workspace/maskbox/provider-state/sessions/fb4f402076b3de83/pks-hint.key (kek_id f5a1fce657c5bb55)
+2026-11-30 14:08:05,022 INFO pgw.factory.runtime: factory: created the hint key /workspace/maskbox/provider-state/sessions/fb4f402076b3de83/pks-hint.key (keep it outside the hint directory)
+2026-11-30 14:08:36,656 INFO pgw.hemask.pks_backend: building pks-v3 hint: 13.qkv-h (31 s)
+2026-11-30 14:09:09,950 INFO pgw.hemask.pks_backend: building pks-v3 hint: 17.qkv+gate_up-t (65 s)
+2026-11-30 14:09:42,100 INFO pgw.hemask.pks_backend: building pks-v3 hint: 20.qkv+gate_up-t (97 s)
+2026-11-30 14:10:16,390 INFO pgw.hemask.pks_backend: building pks-v3 hint: 22.qkv+gate_up-t+sqkv (131 s)
+2026-11-30 14:11:16,447 INFO pgw.hemask.pks_backend: building pks-v3 hint: 24.qkv+gate_up-t+sqkv (191 s)
+2026-11-30 14:11:47,007 INFO pgw.hemask.pks_backend: building pks-v3 hint: 25.qkv+gate_up-t+sqkv (222 s)
+2026-11-30 14:12:17,465 INFO pgw.hemask.pks_backend: building pks-v3 hint: 0.o-h (252 s)
+2026-11-30 14:12:56,411 INFO pgw.hemask.pks_backend: building pks-v3 hint: 1.gate_up-h (291 s)
+2026-11-30 14:13:36,781 INFO pgw.hemask.pks_backend: building pks-v3 hint: 3.gate_up-h (331 s)
+2026-11-30 14:14:17,259 INFO pgw.hemask.pks_backend: building pks-v3 hint: 5.gate_up-h (372 s)
+2026-11-30 14:14:57,448 INFO pgw.hemask.pks_backend: building pks-v3 hint: 7.gate_up-h (412 s)
+2026-11-30 14:15:37,706 INFO pgw.hemask.pks_backend: building pks-v3 hint: 9.gate_up-h (452 s)
+2026-11-30 14:16:17,168 INFO pgw.hemask.pks_backend: building pks-v3 hint: 11.gate_up-h (492 s)
+2026-11-30 14:16:57,704 INFO pgw.hemask.pks_backend: building pks-v3 hint: 13.gate_up-h (532 s)
+2026-11-30 14:17:37,771 INFO pgw.hemask.pks_backend: building pks-v3 hint: 15.gate_up-h (572 s)
+2026-11-30 14:18:18,275 INFO pgw.hemask.pks_backend: building pks-v3 hint: 18.gate_up-h (613 s)
+2026-11-30 14:18:58,758 INFO pgw.hemask.pks_backend: building pks-v3 hint: 21.gate_up-h (653 s)
+2026-11-30 14:19:32,904 INFO pgw.hemask.pks_backend: building pks-v3 hint: 2.down-h (688 s)
+2026-11-30 14:20:06,980 INFO pgw.hemask.pks_backend: building pks-v3 hint: 10.down-h (722 s)
+2026-11-30 14:20:37,101 INFO pgw.hemask.pks_backend: building pks-v3 hint: 16.down-h+sa (752 s)
+2026-11-30 14:21:08,108 INFO pgw.hemask.pks_backend: building pks-v3 hint: 21.down-h+sa (783 s)
+2026-11-30 14:21:46,755 INFO pgw.hemask.pks_backend: building pks-v3 hint: 25.o+down-s+sa (821 s)
+2026-11-30 14:23:25,885 INFO pgw.hemask.pks_backend: building pks-v3 hint: 28.lm_head-p (921 s)
+2026-11-30 14:23:25,887 INFO pgw.hemask.pks_backend: pks-v3 hint for 0c709ec90c22 built in 921 s: 2.42 GB in /workspace/maskbox/provider-cache/models/cb5c301482ffbbe0/hint-fused/0c709ec90c224c15-pks-v3-n8192
+2026-11-30 14:23:25,942 INFO pgw.provision.client: pks-v3 hint for 0c709ec90c22 from the provider's verified H: 99 linears, 45.16 GB of H, check 108.7 s, 920.9 s in total
+2026-11-30 14:23:27,126 INFO pgw.factory.runtime: factory: encrypted mask generation for 0c709ec90c22 via https://194.68.245.236:22092 (scheme pks-v3, compact hint 2.42 GB)
+2026-11-30 14:23:27,134 INFO pgw.hemask.pks_backend: encrypted mask factory: scheme pks-v3 (reply ring 8192, hint 2.42 GB, pgw_pks:avx512ifma; worst noise bound 2^12.42 < 2^13.98)
+2026-11-30 14:23:27,134 INFO pgw.factory.fused2_he: fused2 factory: K56 masks by the top-digit plan on the encrypted pks-v3 factory (he-topdigits:pks-v3:K32x3/4)
+2026-11-30 14:23:27,134 INFO pgw.factory.runtime: factory: fused2 masks for f7c6fb4f5f8f (lane 0c709ec90c22, K56A12C53, encrypted digit split)
+2026-11-30 14:23:53,285 INFO pgw.maskbox.server: mask box: lane 659a34193c88b0c0 (qwen2.5-7b-instruct-fast fused2 K56A12C53) ready on cpu in 1185.4s
+2026-11-30 14:26:25,088 INFO pgw.maskstore.store: committed segment 459f82e43bea42aa9695b38c727dbff2: 0c709ec90c22 K56A12C53, 128 slots, 1418.2 MB
+2026-11-30 14:26:25,090 INFO pgw.factory.sinks: exported segment 459f82e43bea42aa9695b38c727dbff2 (128 slots, 1418.2 MB) to outbox
+2026-11-30 14:26:25,090 INFO pgw.factory.fused2_gen: fused2 segment 459f82e43bea42aa9695b38c727dbff2: 128 slots in 151.80 s (0.8 slots/s, cpu/he-topdigits:pks-v3:K32x3/4)
+2026-11-30 14:26:25,090 INFO pgw.maskbox.server: mask box: segment 459f82e43bea42aa9695b38c727dbff2 for laptop fb17ce634e66485d (qwen2.5-7b-instruct-fast): 128 slots in 151.80s (0.8 slots/s)
+2026-11-30 14:28:09,214 INFO pgw.maskstore.store: committed segment 2ee3f35263b44236806224ef9804389a: 0c709ec90c22 K56A12C53, 128 slots, 1418.2 MB
+2026-11-30 14:28:09,242 INFO pgw.factory.sinks: exported segment 2ee3f35263b44236806224ef9804389a (128 slots, 1418.2 MB) to outbox
+2026-11-30 14:28:09,242 INFO pgw.factory.fused2_gen: fused2 segment 2ee3f35263b44236806224ef9804389a: 128 slots in 104.15 s (1.2 slots/s, cpu/he-topdigits:pks-v3:K32x3/4)
+2026-11-30 14:28:09,243 INFO pgw.maskbox.server: mask box: segment 2ee3f35263b44236806224ef9804389a for laptop fb17ce634e66485d (qwen2.5-7b-instruct-fast): 128 slots in 104.15s (1.2 slots/s)
+2026-11-30 14:29:00,851 INFO pgw.wire.client: pgw wire retry
+2026-11-30 14:29:00,925 INFO pgw.wire.client: pgw wire retry
+2026-11-30 14:29:00,988 INFO pgw.wire.client: pgw wire retry
+2026-11-30 14:29:01,079 INFO pgw.maskstore.store: aborted segment 71477dd4bede4e48a8fb031b7308986c
+2026-11-30 14:29:01,079 ERROR pgw.maskbox.server: mask box: segment for laptop fb17ce634e66485d lane 659a34193c88b0c0 failed: compute service transport error (ConnectError)
+2026-11-30 14:29:06,183 INFO pgw.wire.client: pgw wire retry
+2026-11-30 14:29:06,234 INFO pgw.wire.client: pgw wire retry
+2026-11-30 14:29:06,316 INFO pgw.wire.client: pgw wire retry
+2026-11-30 14:29:06,458 INFO pgw.maskstore.store: aborted segment 04c92ba7c13f4fe796359a19d108b4f7
+2026-11-30 14:29:06,458 ERROR pgw.maskbox.server: mask box: segment for laptop fb17ce634e66485d lane 659a34193c88b0c0 failed: compute service transport error (ConnectError)
+2026-11-30 14:29:11,535 INFO pgw.wire.client: pgw wire retry
+2026-11-30 14:29:11,603 INFO pgw.wire.client: pgw wire retry
+2026-11-30 14:29:11,679 INFO pgw.wire.client: pgw wire retry
+2026-11-30 14:29:11,818 INFO pgw.maskstore.store: aborted segment f32829cea40440a7b2a97c213eca625f
+2026-11-30 14:29:11,818 ERROR pgw.maskbox.server: mask box: segment for laptop fb17ce634e66485d lane 659a34193c88b0c0 failed: compute service transport error (ConnectError)
+2026-11-30 14:29:16,902 INFO pgw.wire.client: pgw wire retry
+2026-11-30 14:29:16,961 INFO pgw.maskstore.store: aborted segment b3d66174a01641c583ece8fb76ebc189
+2026-11-30 14:29:16,961 ERROR pgw.maskbox.server: mask box: segment for laptop fb17ce634e66485d lane 659a34193c88b0c0 failed: compute service transport error (ConnectError)
+2026-11-30 14:29:22,050 INFO pgw.maskstore.store: aborted segment cb302d9f85b244e88f5cfe636a86f2db
+2026-11-30 14:29:22,051 ERROR pgw.maskbox.server: mask box: segment for laptop fb17ce634e66485d lane 659a34193c88b0c0 failed: compute service transport error (ConnectError)
+2026-11-30 14:29:27,150 INFO pgw.wire.client: pgw wire retry
+2026-11-30 14:29:27,240 INFO pgw.maskstore.store: aborted segment 9a5f2b63709b4a60ba39ec4ba141b542
+2026-11-30 14:29:27,240 ERROR pgw.maskbox.server: mask box: segment for laptop fb17ce634e66485d lane 659a34193c88b0c0 failed: compute service transport error (ConnectError)
+2026-11-30 14:29:32,337 INFO pgw.maskstore.store: aborted segment b97bca87a695452b85aee22b89a36702
+2026-11-30 14:29:32,337 ERROR pgw.maskbox.server: mask box: segment for laptop fb17ce634e66485d lane 659a34193c88b0c0 failed: compute service transport error (ConnectError)

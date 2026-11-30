@@ -1,0 +1,31 @@
+debconf: delaying package configuration, since apt-utils is not installed
+setup: python dependencies and pgw in 103 s
+/tmp/rustup-init: OK
+
+  1.89.0-x86_64-unknown-linux-gnu installed - rustc 1.89.0 (29483883e 2025-08-04)
+
+
+Rust is installed now. Great!
+
+To get started you need Cargo's bin directory (/opt/cargo/bin) in your PATH
+environment variable. This has not been done automatically.
+
+To configure your current shell, you need to source
+the corresponding env file under /opt/cargo.
+
+This is usually done by running one of the following (note the leading DOT):
+. "/opt/cargo/env"            # For sh/bash/zsh/ash/dash/pdksh
+source "/opt/cargo/env.fish"  # For fish
+source $"/opt/cargo/env.nu"  # For nushell
+native ok; torch 2.15.0+cpu cuda False
+setup: done in 178 s
+$ /opt/pgw/bin/python deploy/runpod/signup_check.py --link-file /workspace/pgw-client/signup.link --org-name 'Pilot Co' --out /workspace/job/results/signup-qwen2.5-7b-instruct-fast --key-out /workspace/pgw-client/signup.key --box-key-out /workspace/pgw-client/signup.key.maskbox
+signup check qwen2.5-7b-instruct-fast: rc 0
+sdk qwen2.5-7b-instruct-fast: using the key made through the sign-up link
+sdk qwen2.5-7b-instruct-fast: paired with the customer's mask box
+$ /opt/pgw/bin/python deploy/runpod/rtt_probe.py https://194.68.245.236:22092 --ca-sha256 524ac2194689e3a2fb4e84dcc8b8fd193c5ed09a28f0fdd7662bd045452b98f8 -n 200
+$ /opt/pgw/bin/python deploy/runpod/endpoint_probe.py https://194.68.245.236:22092 --ca-sha256 524ac2194689e3a2fb4e84dcc8b8fd193c5ed09a28f0fdd7662bd045452b98f8 --out /workspace/job/results/endpoints-qwen2.5-7b-instruct-fast.json
+$ /opt/pgw/bin/python deploy/runpod/sdk_remote_bench.py --model qwen2.5-7b-instruct-fast --tokens 64 --spec-rows 4 --mask-store-gb 6 --cache /workspace/pgw-client --spec off,draft --conc 1,4 --stages setup,spec,conc --out /workspace/job/results/sdk-qwen2.5-7b-instruct-fast
+$ /opt/pgw/bin/python deploy/runpod/chat_check.py --model qwen2.5-7b-instruct-fast --out /workspace/job/results/chat-qwen2.5-7b-instruct-fast --ready-timeout 1040
+chat check qwen2.5-7b-instruct-fast: rc 1
+step 0-sdk: rc -9 in 53.4 min

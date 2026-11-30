@@ -1,0 +1,46 @@
+{
+  "ok": true,
+  "checks": {
+    "signup_page_loads": {
+      "ok": true,
+      "detail": "https://194.68.245.236:22092/platform/signup"
+    },
+    "code_removed_from_address_bar": {
+      "ok": true,
+      "detail": ""
+    },
+    "signed_in_on_keys_page": {
+      "ok": true,
+      "detail": "https://194.68.245.236:22092/platform/keys"
+    },
+    "access_token_shown_once": {
+      "ok": true,
+      "detail": ""
+    },
+    "sdk_key_created": {
+      "ok": true,
+      "detail": ""
+    },
+    "mask_box_key_created": {
+      "ok": true,
+      "detail": ""
+    },
+    "key_and_token_not_shown_again": {
+      "ok": true,
+      "detail": ""
+    },
+    "no_secret_in_any_url": {
+      "ok": true,
+      "detail": ""
+    },
+    "no_page_errors": {
+      "ok": true,
+      "detail": ""
+    }
+  },
+  "timings": {},
+  "console_errors": [],
+  "started_at": "2026-11-30T13:54:03Z",
+  "tls_warning_expected": true,
+  "signup_to_key_s": 2.2
+}

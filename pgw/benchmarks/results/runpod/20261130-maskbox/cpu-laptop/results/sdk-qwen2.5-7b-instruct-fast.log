@@ -1,0 +1,8 @@
+[13:57:41] stage setup
+[13:58:43] setup 60s: {"state": "provisioning", "progress": "weights: 1165.2 / 6525.3 MB", "error": null}
+[13:59:43] setup 120s: {"state": "provisioning", "progress": "weights: 6029.8 / 6525.3 MB", "error": null}
+Warning: You are sending unauthenticated requests to the HF Hub. Please set a HF_TOKEN to enable higher rate limits and faster downloads.
+[14:00:43] setup 180s: {"state": "connecting", "progress": "model variant tables: surrogate.safetensors", "error": null}
+[14:01:43] setup 240s: {"state": "connecting", "progress": "model variant tables: surrogate.safetensors", "error": null}
+[14:02:43] setup 300s: {"state": "connecting", "progress": "model variant tables: surrogate.safetensors", "error": null}
+[14:03:43] setup 360s: {"state": "connecting", "progress": "model variant tables: surrogate.safetensors", "error": null}
