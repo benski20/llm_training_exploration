@@ -118,7 +118,10 @@ def chat_command(model: str | None, port: int, no_browser: bool, no_history: boo
         try:
             backend = SDKBackend(OpenAI(api_key=key, **opts))
         except Exception as exc:
-            raise click.ClickException(getattr(exc, "message", None) or type(exc).__name__) from None
+            # the library's errors carry a user-facing message; anything else: its type and first line (key redacted)
+            detail = getattr(exc, "message", None) or (
+                f"{type(exc).__name__}: {str(exc).splitlines()[0][:300] if str(exc) else ''}".rstrip(": "))
+            raise click.ClickException(detail.replace(key, "<your key>")) from None
         del key
     server = ChatServer(backend, store, port=port, default_model=model, max_tokens=max_tokens,
                         history_dir=history_dir if not no_history else None, demo=demo)

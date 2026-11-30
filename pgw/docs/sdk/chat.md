@@ -127,4 +127,8 @@ The web app lives in `pgw/chat/` (React + TypeScript + Vite) and is built into `
 selects a state). The server is `src/pgw/chat/server.py` (standard library only); its API is documented in the
 module. Tests: `tests/chat/` (server security, status mapping, the build, a Chromium smoke test, and an end-to-end
 test against the CPU test provider that checks the streamed answer is bit-identical to the library's with the same
-schedule).
+schedule). `tests/chat/test_chat_check_local.py` runs the real `pgw chat` command against the CPU test provider
+through `deploy/runpod/chat_check.py`, the browser check a live run uses on a client machine
+(`PGW_API_KEY=... python deploy/runpod/chat_check.py --model M --out DIR`: two streamed turns in headless Chromium,
+time to first token, phone and laptop layouts, console errors, the key nowhere in the page or logs, peak memory;
+`results.json` and screenshots in `DIR`).
