@@ -103,7 +103,8 @@ def ph_provider(pack288: Path, pki: dict[str, Any], variant288: tuple[Path, Any]
         stop_provider(p)
 
 
-def _client(provider: Provider, root: Path, vdir: Path, name: str, **kw: Any) -> Any:
+def _client(provider: Provider, root: Path, vdir: Path, name: str, *, key_models: list[str] | None = None,
+            **kw: Any) -> Any:
     from pgw import OpenAI
     from pgw.sdk import LocalPackProvisioner
 
@@ -113,7 +114,8 @@ def _client(provider: Provider, root: Path, vdir: Path, name: str, **kw: Any) ->
                             "timeout": 600, "ready_timeout_s": 900}
     opts.update(kw)
     prov = LocalPackProvisioner({MODEL: provider.pack_dir}, variants={VARIANT: vdir})
-    return OpenAI(api_key=provider.new_key(name), provisioner=prov, **opts)
+    key = provider.new_key(name, **({"models": key_models} if key_models else {}))  # a scoped key, as issued
+    return OpenAI(api_key=key, provisioner=prov, **opts)
 
 
 def _factory_text(c: Any) -> str:
@@ -148,7 +150,8 @@ def test_variant_with_the_default_masks_uses_the_provider_verified_hint(
 
     vdir, v = variant288
     root = tmp_path_factory.mktemp("sdk-ph-variant")
-    c = _client(ph_provider, root, vdir, "ph-variant")
+    # the key is scoped to the variant alone (live 2026-11-30: its lane fingerprint was refused for such a key)
+    c = _client(ph_provider, root, vdir, "ph-variant", key_models=[VARIANT])
     try:
         r = c.chat.completions.create(model=VARIANT, messages=PROMPT, **GREEDY)
         assert r.model == VARIANT

@@ -391,6 +391,18 @@ def create_app(
 
             acc.fused_hint = _fused_hint
             acc.variants = lambda: [v for v, _ in served_variants(state)]  # the console's catalogue lists them
+
+            def _lane_names(fp: str) -> set[str]:
+                # a fused2 lane entry's public name: the variant's own, or the base model's (its served pack)
+                e = (getattr(state.lane, "fused2", None) or {}).get(fp)
+                if e is None:
+                    return set()
+                if getattr(e, "variant", None) is not None:
+                    return {str(e.variant.name)}
+                m = state.registry.get(e.base_fingerprint) if e.base_fingerprint else None
+                return {str(m.name)} if m is not None else set()
+
+            acc.lane_names = _lane_names
             state.accounts = acc
             state.handler.accounts = acc
             if state.handler.authenticator is not None:

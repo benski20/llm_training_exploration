@@ -579,3 +579,27 @@ def test_lane_counters_are_metered_and_revoked_tenants_reported(tmp_path: Path, 
         acc.admit(t, pack_fp, 0)
     assert ei.value.code == ErrorCode.UNAUTHENTICATED
     acc.admit("not-an-sdk-tenant", pack_fp, 10**9)  # other tenants pass untouched
+
+
+def test_key_scope_names_a_fused2_lane_entry_by_its_model_name(tmp_path: Path) -> None:
+    """A model variant's trip-lane fingerprint is no registry pack: the key's scope sees the variant's own name (live
+    2026-11-30: a key for ``qwen2.5-7b-instruct-fast`` was refused on its own lane)."""
+    from types import SimpleNamespace
+
+    from pgw.service.accounts import Accounts, tenant_for_key
+
+    st = _store(tmp_path)
+    st.create_org("acme")
+    _, rec = st.create_key("acme", "k", "https://x", b"\x01" * 32, models=["qwen2.5-7b-instruct-fast"])
+    acc = Accounts(st, SimpleNamespace())
+    tenant = tenant_for_key(rec.key_hex)
+    with pytest.raises(PGWError) as ei:  # no lane mapping: unknown fingerprint, refused
+        acc.admit(tenant, "ab" * 32, 0)
+    assert ei.value.code == ErrorCode.PERMISSION_DENIED
+    lanes = {"cd" * 32: {"qwen2.5-7b-instruct-fast"}, "ef" * 32: {"qwen2.5-7b-instruct"}}
+    acc.lane_names = lambda fp: lanes.get(fp, set())
+    acc.admit(tenant, "cd" * 32, 0)  # the variant's lane: in scope
+    with pytest.raises(PGWError):  # the base model's lane: not in this key's scope
+        acc.admit(tenant, "ef" * 32, 0)
+    with pytest.raises(PGWError):
+        acc.admit(tenant, "ab" * 32, 0)

@@ -765,6 +765,10 @@ class Accounts:
         #: ``() -> [ModelVariant]``: the model variants this service serves (``PGW_SERVICE_VARIANTS``; listed in the
         #: console's catalogue under their own name, like enrollment does); set by the app
         self.variants: Callable[[], list[Any]] | None = None
+        #: ``(fingerprint) -> model names``: the public names of a fused2 trip-lane entry (a variant's lane
+        #: fingerprint is not a registry pack; its name is the variant's, a base entry's is its base model's); set
+        #: by the app
+        self.lane_names: Callable[[str], set[str]] | None = None
         #: content-free request log and session reports (``pgw.service.requestlog``); set by the app
         self.request_log: Any = None
         self._lock = threading.RLock()
@@ -941,7 +945,13 @@ class Accounts:
             raise AuthError("credentials revoked or expired")
         if st.allowed is not None:
             info = self._model(fingerprint) if model_name is None else _ModelInfo(model_name, "", 1)
-            if info is None or info.name not in st.allowed:
+            names = {info.name} if info is not None else set()
+            if model_name is None and not names & st.allowed and self.lane_names is not None:
+                try:  # a fused2 lane entry (base or model variant) under its public model name
+                    names |= set(self.lane_names(fingerprint))
+                except Exception:  # an unknown entry stays refused
+                    log.debug("lane name lookup failed for %s", fingerprint[:12], exc_info=True)
+            if not names & st.allowed:
                 raise PGWError("this SDK key is not allowed to use this model", code=ErrorCode.PERMISSION_DENIED)
         if st.rec.daily_token_quota is not None or st.org_quota is not None:
             which = self.over_quota(tenant)
