@@ -162,7 +162,7 @@ SESSIONS["wan"] = {
 #: 7B and its fast variant: pack, rebuild the variant, derive the gateway's fused weights with the SVDs on the GPU.
 SESSIONS["sigmas"] = {
     "what": "spectral-norm tables of qwen2.5-7b-instruct and its fast variant (GPU pod only, no client)",
-    "gpu": "NVIDIA A40", "gpu_count": 1, "client_vcpus": 0, "volume_gb": 40, "minutes": 30,
+    "gpu": "NVIDIA A40", "gpu_count": 1, "client_vcpus": 0, "volume_gb": 40, "minutes": 45,
     "steps": [{"kind": "sigmas", "model": "qwen2.5-7b-instruct-fast"}]}
 SETUP_MIN = 15
 MARGIN_MIN = 10

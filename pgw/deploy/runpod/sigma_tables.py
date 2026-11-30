@@ -34,11 +34,19 @@ def main(argv: list[str] | None = None) -> int:
     from pgw.modelpack.variant import hybrid_weights, load_variant
     from pgw.service.fused2_lane import fused2_fingerprint
 
-    if torch.cuda.is_available():  # float64 SVDs on the GPU (the values are upper bounds; any exact SVD will do)
+    if torch.cuda.is_available():
+        # float32 SVDs on the GPU (float64 is ~64x slower on an A40): a backward-stable SVD's value is within about
+        # n * 2^-24 (~1e-3 at n = 18944) of the true norm, so a 1% margin keeps every value a valid upper bound;
+        # the bound is only used as a tolerance, so it is 1% looser than the float64 one and nothing else changes
         orig = torch.linalg.matrix_norm
+        done = [0]
 
         def on_gpu(x: torch.Tensor, *args: object, **kw: object) -> torch.Tensor:
-            return orig(x.to("cuda"), *args, **kw).cpu()  # type: ignore[arg-type]
+            v = orig(x.to("cuda", torch.float32), *args, **kw).to(torch.float64).cpu() * 1.01  # type: ignore[arg-type]
+            done[0] += 1
+            if done[0] % 10 == 0:
+                print(f"  {done[0]} spectral norms", flush=True)
+            return v
 
         torch.linalg.matrix_norm = on_gpu  # type: ignore[assignment]
     out = Path(a.out)
