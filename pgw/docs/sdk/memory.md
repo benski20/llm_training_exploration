@@ -81,6 +81,13 @@ and the factory sets `PGW_FACTORY_FUSED2_TABLES_CACHE_DIR`, both to the same dir
 - **Disk.** The file costs disk, about the size of the int8 linears (7.1 GB at 7B). With `shared_tables=False`
   each process derives in memory as before, with the row-blocked derivation.
 
+**Not changed (mask paths):**
+
+- With `mask_scheme="plain"` (development only), the fused factory's local CPU products
+  (`pgw.factory.fused2_gen`, `PreparedWeight(cache_float=True)`) keep a transposed float32 copy of every matrix.
+  That is 4x the tables, about 28 GB at 7B.
+- The default `pks-v3` factory gets its products from the encrypted backend and makes no such copy.
+
 ## Float head not loaded with the folded head
 
 With the fused schedule and the head folded into the last trip, the provider returns every logit, so the gateway
@@ -124,17 +131,20 @@ Measured on Qwen2.5-0.5B-Instruct with `benchmarks/kv_quant_quality.py`, 2026-11
 | cache | KV bytes per token (0.5B) | top-1 agreement vs exact | mean / max KL | max abs logit diff | GSM8K-20 correct |
 |---|---|---|---|---|---|
 | exact (float32) | 6,144 | reference | | | 5 / 20 |
-| int8 (q8_0 blocks of 32) | 1,728 (3.56x less) | 0.965 (1,723 / 1,785) | 0.014 / 0.59 | 6.8 | 6 / 20 |
+| bf16 (`native-bf16kv`) | 3,072 (2x less) | 0.999 (1,783 / 1,785) | 0.00007 / 0.0018 | 0.38 | 5 / 20 (18 of 20 answers token-identical) |
+| int8 (q8_0 blocks of 32) | 1,728 (3.56x less) | 0.965 (1,723 / 1,785) | 0.014 / 0.59 | 6.8 | 6 / 20 (none token-identical) |
 
-The GSM8K scores are low because of the 320-token cap and the 0.5B model. What matters here is the difference,
-and it is within the noise of single questions: one question flipped each way. Free-running answers diverge
-textually after the first differing token, so no GSM8K answer was token-identical.
+The GSM8K scores are low because of the 320-token cap and the 0.5B model. What matters here is the difference.
+int8 is within the noise of single questions: one question flipped each way. bf16 changed the text of only 2 of
+the 20 answers and none of the results.
 
-**Speed caveat.** Measured on a shared, heavily loaded 4-vCPU sandbox, so take it as a rough indication only.
-- The int8 cache runs attention through the Python path and dequantizes the whole prefix of every layer on every
-  pass.
-- The int8-only GSM8K phase (20 answers, up to 320 tokens) took about 30 minutes.
-- The exact phase took about 7 minutes. It also included the int8 engine's first 64 positions.
+**Speed caveat.** Measured on a shared, heavily loaded 4-vCPU sandbox, so take it as a rough indication only. The
+free-running GSM8K phase (20 answers, up to 320 tokens, batched) took:
 
-So, until a native int8 attention kernel exists, `"int8"` trades per-token speed for memory. `"bf16"` keeps the
-native drivers.
+- 461 s with the bf16 cache on the native float path;
+- 1,810 s with the int8 cache, whose attention runs through the Python path and dequantizes the whole prefix of
+  every layer on every pass.
+
+Until a native int8 attention kernel exists, `"int8"` trades per-token speed for memory. `"bf16"` keeps the native
+float path and decode drivers. It is also about 200x closer to the reference by KL, so it is the candidate for a
+lighter default.
