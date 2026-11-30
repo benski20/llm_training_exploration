@@ -148,6 +148,9 @@ def run_job(root: str, env: dict[str, str]) -> None:
 
 class Handler(http.server.BaseHTTPRequestHandler):
     root = "/workspace/job"
+    #: socket timeout: a body the proxy stopped forwarding (Cloudflare 524) ends the request instead of holding the
+    #: bundle state at "receiving" forever; the sender retries
+    timeout = 120
     env: ClassVar[dict[str, str]] = {}
 
     def log_message(self, fmt: str, *a: object) -> None:  # no request logging (tokens are in headers only)
@@ -182,7 +185,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if n < 0 or n > limit:
             self._json(413, {"error": f"body must have a Content-Length of at most {limit} bytes"})
             return None
-        return self.rfile.read(n)
+        try:
+            body = self.rfile.read(n)
+        except OSError:  # incl. TimeoutError: the sender (or the proxy) stopped mid-body
+            return None
+        return body if len(body) == n else None
 
     def do_GET(self) -> None:
         path = self.path.split("?", 1)[0]

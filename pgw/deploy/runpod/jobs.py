@@ -693,7 +693,10 @@ def upload(session: str, st: dict[str, Any], *, timeout_min: float) -> int:
                               f"{body[:200].decode(errors='replace')}")
                 code, body = control(p["id"], rec["job_token"], "/bundle", method="PUT", body=data, timeout=300)
                 print(f"  {role} pod {p['id']}: bundle -> HTTP {code} {body[:200].decode(errors='replace')}")
-                break
+                if code == 200:
+                    break
+                # a dropped upload (proxy 524 / reset): the pod times the body out and waits for the bundle again;
+                # the next round sees its state ("waiting-bundle" -> resend, anything else -> it got it)
             if time.time() - t0 > timeout_min * 60:
                 print(f"  {role} pod {p['id']}: control port not reachable after {timeout_min:.0f} min (last: {code} "
                       f"{body[:120]!r}); retry with: jobs.py upload {session}, or stop it", file=sys.stderr)
