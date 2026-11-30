@@ -25,10 +25,16 @@ from pgw.core.errors import ConfigError, FingerprintMismatchError
 
 log = logging.getLogger(__name__)
 
-__all__ = ["DRAFT_MODELS", "default_tree", "draft_model_for", "resolve_draft_pack"]
+__all__ = ["DRAFT_GGUFS", "DRAFT_MODELS", "default_tree", "draft_model_for", "resolve_draft_gguf", "resolve_draft_pack"]
 
 #: Target model family prefix -> draft model (a pinned model of the same tokenizer).
 DRAFT_MODELS: dict[str, str] = {"qwen2.5-": "qwen2.5-0.5b-instruct"}
+
+#: Draft model -> (Hugging Face repository, GGUF file) of its llama.cpp draft (``draft_engine``); the file's
+#: SHA-256 pin is :data:`pgw.engine.draft_llamacpp.KNOWN_GGUF_SHA256`.
+DRAFT_GGUFS: dict[str, tuple[str, str]] = {
+    "qwen2.5-0.5b-instruct": ("Qwen/Qwen2.5-0.5B-Instruct-GGUF", "qwen2.5-0.5b-instruct-q8_0.gguf"),
+}
 
 
 def default_tree(rows: int) -> list[tuple[int, int]]:
@@ -121,5 +127,62 @@ def resolve_draft_pack(model: str, *, cache_dir: Path | None, draft_pack_path: P
                           "draft_pack_path or use speculation='lookup'") from exc
     full.close()
     (work / "full").rename(out)  # _full_from_hf packs into <work>/full
+    shutil.rmtree(work, ignore_errors=True)
+    return out
+
+
+def resolve_draft_gguf(model: str, *, cache_dir: Path | None) -> Path:
+    """The pinned llama.cpp draft GGUF of target ``model``, all fail-closed (SHA-256 against
+    :data:`pgw.engine.draft_llamacpp.KNOWN_GGUF_SHA256`): a copy under ``PGW_GGUF_DIR``, else the cached copy
+    (``<cache>/models/draft-gguf/<sha[:16]>/<file>``), else downloaded from its Hugging Face repository into
+    the cache. The provider is not involved.
+
+    Raises:
+        ConfigError: llama-cpp-python is not installed, no GGUF for this draft, no cache directory, the download
+            failed, or a file does not have the pinned SHA-256.
+    """
+    import importlib.util
+    import os
+
+    if importlib.util.find_spec("llama_cpp") is None:
+        raise ConfigError("llama-cpp-python is not installed (pip install 'pgw-sdk[llamacpp]')")
+    from pgw.engine.draft_llamacpp import KNOWN_GGUF_SHA256, file_sha256
+
+    draft = draft_model_for(model)
+    if draft not in DRAFT_GGUFS:
+        raise ConfigError(f"no llama.cpp draft GGUF is pinned for {draft!r}")
+    repo, fname = DRAFT_GGUFS[draft]
+    pin = KNOWN_GGUF_SHA256[fname]
+    env = os.environ.get("PGW_GGUF_DIR", "").strip()
+    if env and (Path(env) / fname).is_file():
+        p = Path(env) / fname
+        if file_sha256(p) != pin:
+            raise ConfigError(f"{p} does not have the pinned SHA-256 {pin[:12]}...")
+        return p
+    if cache_dir is None:
+        raise ConfigError("the llama.cpp draft needs a cache directory for its GGUF")
+    root = Path(cache_dir)
+    root = root if root.name == "models" else root / "models"
+    out = root / "draft-gguf" / pin[:16] / fname
+    if out.is_file():
+        if file_sha256(out) == pin:
+            return out
+        log.warning("draft GGUF %s does not have the pinned SHA-256: fetching it again", out)
+        out.unlink()
+    work = out.parent / "download"
+    shutil.rmtree(work, ignore_errors=True)
+    work.mkdir(parents=True, mode=0o700)
+    log.info("speculation: fetching the draft GGUF %s from %s (first use only)", fname, repo)
+    try:
+        from huggingface_hub import hf_hub_download
+
+        got = Path(hf_hub_download(repo, fname, local_dir=str(work)))
+    except Exception as exc:
+        shutil.rmtree(work, ignore_errors=True)
+        raise ConfigError(f"cannot fetch the draft GGUF {fname} from {repo} ({type(exc).__name__}: {exc})") from exc
+    if file_sha256(got) != pin:
+        shutil.rmtree(work, ignore_errors=True)
+        raise ConfigError(f"the downloaded {fname} does not have the pinned SHA-256 {pin[:12]}...")
+    got.rename(out)
     shutil.rmtree(work, ignore_errors=True)
     return out

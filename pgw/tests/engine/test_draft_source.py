@@ -110,3 +110,51 @@ def test_chain_only_source_refuses_trees(pack4: InMemoryPack, tiny_tokenizer: Ch
                   drafter=SourceDrafter(Garbage()), spec_tree=((0, 0), (1, 0), (0, 1)))
     with pytest.raises(ConfigError, match="propose"):
         SourceDrafter(object())  # type: ignore[arg-type]
+
+
+def test_branch_shape() -> None:
+    from pgw.engine.draft_source import branch_shape
+    from pgw.sdk.draft_models import default_tree
+
+    assert branch_shape([(0, 0), (1, 0), (2, 0)]) == [(0, 1), (0, 2), (0, 3)]
+    assert branch_shape(default_tree(6)) == [(0, 1), (0, 2), (0, 3), (1, 1), (1, 2)]
+    for bad in ([(0, 1)], [(0, 0), (0, 0)], [(0, 0), (1, 1)], [(0, 0), (0, 1), (1, 0), (1, 0)]):
+        with pytest.raises(ConfigError, match="greedy branches"):
+            branch_shape(bad)
+
+
+def _gguf() -> Any:
+    import os
+    from pathlib import Path
+
+    pytest.importorskip("llama_cpp")
+    p = Path(os.environ.get("PGW_GGUF_DIR", ".")) / "qwen2.5-0.5b-instruct-q8_0.gguf"
+    if not p.is_file():
+        pytest.skip("no qwen2.5-0.5b-instruct-q8_0.gguf under PGW_GGUF_DIR")
+    return p
+
+
+@pytest.mark.parametrize("tree", [None, ((0, 0), (1, 0), (0, 1))], ids=["chain", "tree"])
+def test_llamacpp_source_on_masked_fused2_is_exact(pack4: InMemoryPack, tiny_tokenizer: ChatTokenizer,  # noqa: F811
+                                                   tree: Any) -> None:
+    """The real llama.cpp draft (another model and vocabulary than the tiny target: drafts are mostly wrong) behind
+    SourceDrafter: the answer is plain decoding's, every decode pass has spec_rows rows."""
+    from pgw.engine.draft_source import LlamaCppDraftSource
+
+    path = _gguf()
+    prompt = LONG * 2
+    ref = Generator(_fused2(pack4, False)[0], tiny_tokenizer).generate(prompt, PARAMS)
+    src = LlamaCppDraftSource.from_file(path, n_threads=2, n_ctx=256, tree_width=2,
+                                        vocab_limit=pack4.arch.vocab_size)
+    try:
+        model, prov = _fused2(pack4, True)
+        drafter = SourceDrafter(src, target_vocab=pack4.arch.vocab_size)
+        gen = Generator(model, tiny_tokenizer, spec_rows=4, spec_strict=True, drafter=drafter, spec_tree=tree)
+        out = gen.generate(prompt, PARAMS)
+        assert out.token_ids == ref.token_ids
+        assert drafter.stats["failed"] == 0 and drafter.stats["calls"] == out.completion_tokens - 1
+        for key, n in _rows_per_pass(prov, len(prompt)).items():
+            assert all(x == 4 for x in n[1:]), (key, n)
+            assert len(n) == out.completion_tokens
+    finally:
+        src.close()

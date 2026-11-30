@@ -1269,11 +1269,15 @@ class ModelRuntime:
                     target_vocab=getattr(self.model.arch, "vocab_size", None))
             elif c.draft_head_path is not None:
                 spec["drafter"] = self._load_draft_head()
+            source = None
+            if c.draft_gguf_path is not None:
+                source = self._load_draft_gguf()
             if self.draft_source_factory is not None:
+                source = self.draft_source_factory(c)
+            if source is not None:
                 from pgw.engine.draft_source import SourceDrafter
 
-                spec["drafter"] = SourceDrafter(self.draft_source_factory(c),
-                                                target_vocab=getattr(self.model.arch, "vocab_size", None))
+                spec["drafter"] = SourceDrafter(source, target_vocab=getattr(self.model.arch, "vocab_size", None))
         #: the pipelined drafter (``spec_pipeline_steps``), for its counters in the admin speed status
         self.spec_drafter = spec.get("drafter")
         self.generator = Generator(
@@ -1339,6 +1343,23 @@ class ModelRuntime:
                 raise ConfigError(f"model {self.name!r}: fused2_decode_native = 'on' but pgw_fast has no Fused2Driver")
         self.fused2_info["native_decode"] = native
         self._f2_weights = None  # the full public weights (int8 matrices) are not kept on the gateway
+
+    def _load_draft_gguf(self) -> Any:
+        """The llama.cpp draft (``draft_backend = 'llamacpp'``): the pinned GGUF on this machine's CPU, plaintext,
+        never sent anywhere. Fails at start-up (missing llama-cpp-python, a file that is not the pinned one, a
+        spec_tree it cannot draft)."""
+        from pgw.engine.draft_source import LlamaCppDraftSource, branch_shape
+
+        c = self.config
+        width = 1
+        if c.spec_tree is not None:
+            width = 1 + max(b for b, _ in branch_shape([(int(p), int(r)) for p, r in c.spec_tree]))
+        threads = max(1, min(4, (os.cpu_count() or 2) // 2))
+        src = LlamaCppDraftSource.from_file(c.draft_gguf_path, n_threads=threads, n_ctx=4096, tree_width=width,
+                                            vocab_limit=getattr(getattr(self.model, "arch", None), "vocab_size", None))
+        log.info("model %s: strict speculation with the llama.cpp draft %s (%d threads)", self.name,
+                 getattr(c.draft_gguf_path, "name", c.draft_gguf_path), threads)
+        return src
 
     def _load_draft_head(self) -> Any:
         """The target-feature draft head (``draft_backend = 'feature_head'``): plaintext, local to the gateway;

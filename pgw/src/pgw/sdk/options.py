@@ -289,6 +289,12 @@ class SDKOptions:
         spec_rows: Rows per verify pass with ``speculation`` (2-8; default 3: up to 2 drafts per pass).
         draft_head_path: Your own draft head file for ``speculation="draft_head"`` (default: the pinned head
             shipped for the model).
+        draft_engine: How ``speculation="draft"`` / ``"tree"`` runs the draft model: ``"auto"`` (default) = the
+            pinned Qwen2.5-0.5B-Instruct q8_0 GGUF on llama.cpp when ``llama-cpp-python`` is installed
+            (``pip install "pgw-sdk[llamacpp]"``) and the GGUF is cached or can be fetched from its Hugging Face
+            repository (checked against the pinned SHA-256), else the pgw (torch / native int8) draft pack, with
+            a warning in the log naming why; ``"llamacpp"`` = the GGUF only (start-up fails with a clear error when
+            it is unavailable); ``"torch"`` = the pgw draft pack only. Answers are the same either way.
         draft_pack_path: Your own draft model pack (a pgw pack directory of the target's tokenizer) for
             ``speculation="draft"`` / ``"tree"`` (default: the pinned Qwen2.5-0.5B-Instruct pack).
         spec_pass_gap_ms: With ``speculation``: the least time from the end of one pass to the start of the next
@@ -356,6 +362,7 @@ class SDKOptions:
     spec_rows: int = 3
     draft_head_path: Path | None = None
     draft_pack_path: Path | None = None
+    draft_engine: Literal["auto", "llamacpp", "torch"] = "auto"
     spec_pass_gap_ms: float = 8.0
     log_level: str | None = None
     schedule: Literal["standard", "fused", "auto"] = "standard"
@@ -466,6 +473,10 @@ class SDKOptions:
             raise ValueError("draft_head_path is used only with speculation='draft_head'")
         if self.speculation == "tree" and int(self.spec_rows) < 3:
             raise ValueError("speculation='tree' needs spec_rows >= 3 (a tree of at least 2 draft nodes)")
+        if self.draft_engine not in ("auto", "llamacpp", "torch"):
+            raise ValueError("draft_engine must be 'auto', 'llamacpp' or 'torch'")
+        if self.draft_engine == "llamacpp" and self.draft_pack_path is not None:
+            raise ValueError("draft_pack_path is a pgw pack: use draft_engine='torch' or 'auto' with it")
         if self.draft_pack_path is not None and self.speculation not in DRAFT_MODEL_MODES:
             raise ValueError("draft_pack_path is used only with speculation='draft' or 'tree'")
         if not 0.0 <= float(self.spec_pass_gap_ms) <= 1000.0:

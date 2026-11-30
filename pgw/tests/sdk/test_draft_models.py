@@ -134,3 +134,60 @@ def test_options() -> None:
     with pytest.raises(ValueError, match="spec_rows >= 3"):
         SDKOptions(speculation="tree", spec_rows=2).validate()
     SDKOptions(speculation="draft", spec_rows=2).validate()  # a chain of one draft is fine
+
+
+def test_resolve_draft_gguf_fail_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import importlib.util
+
+    from pgw.sdk import draft_models
+
+    pytest.importorskip("llama_cpp")
+    fname = draft_models.DRAFT_GGUFS[DRAFT][1]
+    (tmp_path / fname).write_bytes(b"not the pinned file")
+    monkeypatch.setenv("PGW_GGUF_DIR", str(tmp_path))
+    with pytest.raises(ConfigError, match="pinned SHA-256"):
+        draft_models.resolve_draft_gguf("qwen2.5-7b-instruct", cache_dir=tmp_path)
+    monkeypatch.setenv("PGW_GGUF_DIR", "")
+    with pytest.raises(ConfigError, match="cache directory"):
+        draft_models.resolve_draft_gguf("qwen2.5-7b-instruct", cache_dir=None)
+    real = importlib.util.find_spec
+    monkeypatch.setattr(importlib.util, "find_spec", lambda n, *a: None if n == "llama_cpp" else real(n, *a))
+    with pytest.raises(ConfigError, match="llama-cpp-python"):
+        draft_models.resolve_draft_gguf("qwen2.5-7b-instruct", cache_dir=tmp_path)
+
+
+def test_draft_engine_choice(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+                             ) -> None:
+    """auto: the GGUF when it resolves, else the pack with a warning; llamacpp: an error; torch: the pack."""
+    from types import SimpleNamespace
+
+    from pgw.sdk import draft_models
+    from pgw.sdk.engine import Engine
+    from pgw.sdk.options import SDKOptions
+
+    gguf = tmp_path / "d.gguf"
+    state = {"ok": True}
+
+    def fake_gguf(model: str, *, cache_dir: Path | None) -> Path:
+        if not state["ok"]:
+            raise ConfigError("no GGUF here")
+        return gguf
+
+    monkeypatch.setattr(draft_models, "resolve_draft_gguf", fake_gguf)
+
+    def eng(**kw: Any) -> Any:
+        return SimpleNamespace(options=SDKOptions(speculation="draft", **kw), layout=None,
+                               _draft_pack=lambda m: tmp_path / "pack")
+
+    assert Engine._pick_draft_engine(eng(), "qwen2.5-7b-instruct") == {"draft_gguf_path": gguf,
+                                                                       "draft_backend": "llamacpp"}
+    assert Engine._pick_draft_engine(eng(draft_engine="torch"), "qwen2.5-7b-instruct")["draft_pack_path"] == (
+        tmp_path / "pack")
+    state["ok"] = False
+    with caplog.at_level("WARNING"):
+        cfg = Engine._pick_draft_engine(eng(), "qwen2.5-7b-instruct")
+    assert cfg["draft_pack_path"] == tmp_path / "pack" and "llama.cpp draft is unavailable" in caplog.text
+    with pytest.raises(ConfigError, match="no GGUF"):
+        Engine._pick_draft_engine(eng(draft_engine="llamacpp"), "qwen2.5-7b-instruct")
+    with pytest.raises(ValueError, match="draft_engine"):
+        SDKOptions(speculation="draft", draft_engine="nope").validate()  # type: ignore[arg-type]

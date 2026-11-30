@@ -790,7 +790,7 @@ class Engine:
         apply_native_env(self.options.native)
         session = await self._route(h, session, prov.fingerprint)
         if self.options.speculation in ("draft", "tree"):  # the draft pack, off the loop
-            await asyncio.to_thread(self._draft_pack, h.name)
+            await asyncio.to_thread(self._draft_model_config, h.name)
         cfg = self._model_config(h, session, prov)
         self._settings.validate_policy([cfg])
         h.state = "connecting"
@@ -1044,7 +1044,30 @@ class Engine:
         """``speculation="draft"`` / ``"tree"``: the local draft model (``pgw.sdk.draft_models``: ``draft_pack_path``,
         else the pinned Qwen2.5-0.5B pack, derived once from its public checkpoint and fingerprint-checked). Fails at
         start-up with a clear error; never falls back to another mode."""
-        return {"draft_pack_path": self._draft_pack(str(model)), "draft_backend": "auto"}
+        memo: dict[str, dict[str, Any]] = self.__dict__.setdefault("_draft_cfgs", {})
+        key = str(model)
+        if key not in memo:
+            memo[key] = self._pick_draft_engine(key)
+        return dict(memo[key])
+
+    def _pick_draft_engine(self, model: str) -> dict[str, Any]:
+        """``draft_engine``: the llama.cpp GGUF (``"llamacpp"``, or ``"auto"`` when available), else the pgw pack.
+        ``"auto"`` logs a warning naming why it uses the pack; ``"llamacpp"`` raises instead."""
+        o = self.options
+        engine = getattr(o, "draft_engine", "auto")
+        if engine != "torch" and o.draft_pack_path is None:
+            from pgw.sdk.draft_models import resolve_draft_gguf
+
+            layout = getattr(self, "layout", None)
+            try:
+                gguf = resolve_draft_gguf(model, cache_dir=None if layout is None else layout.models_dir)
+                return {"draft_gguf_path": gguf, "draft_backend": "llamacpp"}
+            except ConfigError as exc:
+                if engine == "llamacpp":
+                    raise
+                log.warning("speculation=%r: the llama.cpp draft is unavailable (%s); using the pgw draft pack "
+                            "(same answers, slower drafting)", o.speculation, exc.message)
+        return {"draft_pack_path": self._draft_pack(model), "draft_backend": "auto"}
 
     def _draft_pack(self, model: str) -> Path:
         """The verified draft pack of ``model`` (resolved once per client and model)."""

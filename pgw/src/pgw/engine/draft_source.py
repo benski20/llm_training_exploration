@@ -49,7 +49,7 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
-__all__ = ["DraftSource", "SourceDrafter", "TreeDraftSource"]
+__all__ = ["DraftSource", "LlamaCppDraftSource", "SourceDrafter", "TreeDraftSource", "branch_shape"]
 
 
 @runtime_checkable
@@ -141,3 +141,92 @@ class SourceDrafter:
             reset = getattr(self.source, "reset", None)
             if callable(reset):
                 reset()
+
+
+def branch_shape(nodes: Sequence[tuple[int, int]]) -> list[tuple[int, int]]:
+    """``(branch, depth)`` per draft node of a tree made of greedy branches from the pending token: every node is
+    either a child of node 0 (rank r = branch r, depth 1, ranks 0..w-1 each once) or the rank-0 child of the newest
+    node of its branch. :func:`pgw.sdk.draft_models.default_tree` trees and chains have this shape.
+
+    Raises:
+        ConfigError: another shape.
+    """
+    from pgw.core.errors import ConfigError
+
+    where: list[tuple[int, int]] = []
+    tip: dict[int, int] = {}  # branch -> its newest node
+    for i, (par, rank) in enumerate(nodes, start=1):
+        if par == 0:
+            if rank != len(tip):
+                raise ConfigError("this draft source drafts trees of greedy branches from the pending token only "
+                                  "(children of node 0 with ranks 0, 1, ... then rank-0 chains)")
+            where.append((rank, 1))
+            tip[rank] = i
+            continue
+        b, d = where[par - 1]
+        if rank != 0 or tip.get(b) != par:
+            raise ConfigError("this draft source drafts trees of greedy branches from the pending token only "
+                              "(children of node 0 with ranks 0, 1, ... then rank-0 chains)")
+        where.append((b, d + 1))
+        tip[b] = i
+    return where
+
+
+class LlamaCppDraftSource:
+    """:class:`TreeDraftSource` over :class:`pgw.engine.draft_llamacpp.LlamaCppDrafter` (a GGUF draft on llama.cpp).
+
+    Chains: ``LlamaCppDrafter.propose`` (exactly ``k`` decode steps). Trees: trees of greedy branches from the
+    pending token (:func:`branch_shape`), drafted as ``propose_tree(context, width, max depth)`` (width x depth
+    decode rows whatever the text) and mapped onto the node order. Context ids outside the draft vocabulary (a
+    strict-mode dummy pass feeds a random filler of the target vocabulary) are replaced by id 0, so every pass
+    runs the same decode steps instead of failing fast.
+    """
+
+    def __init__(self, drafter: Any) -> None:
+        self.drafter = drafter
+        self.n_vocab = int(drafter.n_vocab)
+        self._shapes: dict[tuple[tuple[int, int], ...], tuple[int, int, list[tuple[int, int]]]] = {}
+
+    @classmethod
+    def from_file(cls, path: Any, *, n_threads: int = 4, n_ctx: int = 4096, expected_sha256: str | None = None,
+                  tree_width: int = 2, vocab_limit: int | None = None) -> LlamaCppDraftSource:
+        """Load the GGUF (SHA-256 pinned: ``expected_sha256``, else the known pin of its file name, else refused).
+
+        Raises:
+            ConfigError: llama-cpp-python missing, the file missing, unknown or not the pinned one.
+        """
+        from pathlib import Path
+
+        from pgw.core.errors import ConfigError
+        from pgw.engine.draft_llamacpp import KNOWN_GGUF_SHA256, LlamaCppDrafter
+
+        pin = expected_sha256 or KNOWN_GGUF_SHA256.get(Path(path).name)
+        if pin is None:
+            raise ConfigError(f"draft GGUF {Path(path).name!r} has no pinned SHA-256 (known: "
+                              + ", ".join(sorted(KNOWN_GGUF_SHA256)) + ")")
+        return cls(LlamaCppDrafter.from_file(path, n_threads=n_threads, n_ctx=n_ctx, expected_sha256=pin,
+                                             tree_width=tree_width, vocab_limit=vocab_limit))
+
+    def _ids(self, context_ids: Sequence[int]) -> list[int]:
+        n = self.n_vocab
+        return [int(t) if 0 <= int(t) < n else 0 for t in context_ids]
+
+    def propose(self, context_ids: Sequence[int], k: int) -> list[int]:
+        return [int(t) for t in self.drafter.propose(self._ids(context_ids), int(k))]
+
+    def propose_tree(self, context_ids: Sequence[int], nodes: Sequence[tuple[int, int]]) -> list[int]:
+        key = tuple((int(p), int(r)) for p, r in nodes)
+        if key not in self._shapes:
+            where = branch_shape(key)
+            self._shapes[key] = (1 + max(b for b, _ in where), max(d for _, d in where), where)
+        width, depth, where = self._shapes[key]
+        got = self.drafter.propose_tree(self._ids(context_ids), width, depth)
+        # BFS order: depth 1 = branches 0..w-1, then one node per branch per level (width > 1); a chain otherwise
+        tok = {(i % width, i // width + 1): int(t) for i, (_, t) in enumerate(got)}
+        return [tok.get(bd, -1) for bd in where]
+
+    def reset(self) -> None:
+        self.drafter.reset()
+
+    def close(self) -> None:
+        self.drafter.close()

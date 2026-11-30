@@ -282,6 +282,19 @@ def test_spec_tree_config() -> None:
             _cfg(**{**F2, "lane": "auto", **strict, **bad})
 
 
+def test_llamacpp_draft_config() -> None:
+    strict = {"spec_rows": 4, "spec_strict_passes": True, "spec_tokens": 3, "head_mode": "provider_int8",
+              "draft_backend": "llamacpp", "draft_gguf_path": Path("/d.gguf")}
+    ok = _cfg(**{**F2, "lane": "auto", **strict, "spec_tree": [(0, 0), (1, 0), (0, 1)]})
+    assert ok.speculates and ok.draft_gguf_path == Path("/d.gguf")
+    for bad, match in (({"draft_backend": "auto"}, "go together"),
+                       ({"draft_pack_path": Path("/draft")}, "excludes"),
+                       ({"spec_lookup": 3}, "excludes"),
+                       ({"spec_rows": None, "spec_strict_passes": False}, "spec_rows")):
+        with pytest.raises(ValidationError, match=match):
+            _cfg(**{**F2, "lane": "auto", **strict, **bad})
+
+
 def test_fused2_refuses_the_mask_ring(tmp_path: Path) -> None:
     from pgw.core.errors import ConfigError
     from pgw.gateway import GatewaySettings
