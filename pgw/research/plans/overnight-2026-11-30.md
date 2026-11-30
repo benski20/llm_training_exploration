@@ -60,3 +60,27 @@ Constraints:
 Laptop use must feel close to an API: pip install, set key, first answer after ~1-2 min of setup, no multi-GB
 download, no long CPU job. Candidate: ship the weight-free fused/variant gateway tables precomputed and pinned (like
 the sigma tables) and move the factory's weight-dependent work to the provider under encryption (workstream D).
+
+## Update 03:15 UTC
+
+- **Diffusion: rejected on measurements.**
+  - Evidence in `research/results/diffusion-2026-11-30`.
+  - Decision memo: `research/plans/architecture-decision-2026-11-30.md`.
+- **PGW Chat browser checks: done.**
+  - Local e2e passes; four bugs fixed.
+  - `chat_check.py` is wired into the combined run.
+  - The platform test now covers laptop widths.
+- **Combined session configured** (`jobs.py launch combined`, `575ba1c`); not launched.
+- **Agents restarted after an interruption:**
+  - tree speculation, from `b0f1b79`;
+  - laptop-light masks, from `4c111c3`;
+  - llama.cpp draft backend, fresh;
+  - Kaggle speculation measurement, resumed.
+- **New: llama.cpp lessons, due ~07:15 UTC.**
+  - Client per-token hot path: profile plus native/SIMD, exact.
+  - Client memory: mmap and shared weights, plus an opt-in int8 KV cache.
+- **Timeline:**
+  - Merge everything around 07:15–07:30.
+  - Run the local full suites.
+  - One combined live run, ~07:30–08:45.
+  - Client document and architecture decision finalised by ~09:30.
