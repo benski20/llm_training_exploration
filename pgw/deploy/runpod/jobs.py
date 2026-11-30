@@ -1311,6 +1311,14 @@ def sdk_client_bench(step: dict[str, Any], res: Path, py: str, info: dict[str, A
                "--out", str(res / f"sdk-{model}-{rr['name']}")]
         rc |= _run(cmd, res / f"sdk-{model}-{rr['name']}.log", env={**env, **rr.get("env", {})},
                    timeout=max(60.0, (minutes_left() - 3) * 60))
+    if step.get("chat_check") and minutes_left() > 8:  # PGW Chat in a headless browser against the same provider
+        crc = _run([py, "deploy/runpod/chat_check.py", "--model", model, "--out", str(res / f"chat-{model}"),
+                    "--ready-timeout", str(int(max(120.0, (minutes_left() - 6) * 60)))],
+                   res / f"chat-{model}.log",  # the bench's cache and state: the setup is not redone
+                   env={**env, "PGW_CACHE_DIR": "/workspace/pgw-client/c", "PGW_STATE_DIR": "/workspace/pgw-client/s"},
+                   timeout=max(60.0, (minutes_left() - 3) * 60))
+        print(f"chat check {model}: rc {crc}", flush=True)
+        rc |= crc
     if local:
         return rc
     if client_name():
