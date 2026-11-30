@@ -46,12 +46,30 @@ outbound route at all after the pack is on disk.
 
 ## Sizing
 
-Encrypted (default): CPU cores for the client-side share of the work today's laptops do
-([scaling](../../docs/sdk/scaling.md#mask-cost-per-slot-by-component)): about **35 / 112 / 166 ms of one core per
-slot at 7B / 32B / 72B** on the standard schedule, 3-4x the 7B figure on the fused schedule
-(`qwen2.5-7b-instruct-fast`). One user decoding at ~30 tokens/s needs 33-40 slots/s: about 1.3 cores at 7B
-standard, 3.5-5.6 at 7B fused, 4 at 32B, 6 at 72B (about 2.5x that with long prompts). Size for the users' average
-demand: laptops keep a stock and are mostly idle. A 32-core box at 7B fused makes ~230-300 slots/s.
+Encrypted (default): CPU cores for the client-side share of the work today's laptops do. The box runs one worker
+process per available CPU (`--workers`, one thread each, `--threads`); its rate is about cores / (CPU per slot).
+
+| 7B | CPU per slot, one core | slots/s per core | 16-vCPU box | cores for one user decoding (~40 slots/s) |
+|---|---|---|---|---|
+| standard (`qwen2.5-7b-instruct`) | 35 ms (measured) | ~28 | ~400 slots/s (estimate) | ~1.4 (estimate) |
+| fused (`qwen2.5-7b-instruct-fast`, default) | 1.0-1.2 s (measured: 1.22 s in `benchmarks/fused2_he_split_bench.py`, one thread; 0.8-1.2 slots/s on the live 16-vCPU box's one process) | 0.8-1.0 | 13-16 slots/s (estimate; the live box made 1.0 with one process) | ~40-50 (estimate) |
+
+32B / 72B standard: 112 / 166 ms per slot (measured, [scaling](../../docs/sdk/scaling.md#mask-cost-per-slot-by-component)).
+"One user decoding" is a streaming answer at ~30 tokens/s with the default speculation (4 masks per pass of ~3
+tokens); prompt tokens cost one mask each. Size for the users' *average* demand: laptops keep a stock and pull
+ahead of time. On the fused 7B a CPU box covers about 50-65 chat turns an hour per 16 vCPUs (~900 masks a turn;
+estimate); for many busy users choose the standard schedule, more cores, or `plain` on a GPU.
+
+Memory: each worker holds its own generator (measured at 0.5B: ~640 MB private per worker; the pack, tables and
+hint are memory-mapped and shared). At 7B budget ~1.5-2 GB private per worker plus page cache for the pack
+(7.6 GB), the fused tables (8.6 GB) and the hint (2.4 GB) (estimate); lower `--workers` on a box short of memory.
+
+First start (7B fused, 16 vCPUs): the live run of 2026-11-30 took 22 min to its first mask, 15 of them streaming
+45 GB of the provider's `H` for the pks-v3 hint. The box now builds that hint itself on CPUs with an exact int8
+GEMM (AMX / AVX-512 VNNI; `--hint auto`), makes segments in all its worker processes and starts each laptop with
+a 64-slot segment: expect about 7-11 min to the first mask on the first start (download ~2 min, fused tables
+~1.3 min, hint ~1-4 min, lane and worker builds ~2 min, first segment ~1 min; estimate) and 2-3 min on later
+starts (everything cached). Details: [first start](../../docs/sdk/mask-box.md#first-start).
 
 Plain (GPU): the GPU mask service's measured T4 rates (7B 164-174 slots/s, 32B 55-58, 72B 30-40; L4 / A10G about
 1.5-1.9x), [customer-cloud sizing](../customer-cloud/README.md#sizing).

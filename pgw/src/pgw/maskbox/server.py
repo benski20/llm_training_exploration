@@ -16,8 +16,9 @@ Production
     imported by exactly one laptop. Back-pressure: a laptop's outbox holds at most ``stock_slots`` per lane; among
     the (laptop, lane) pairs below that, the box makes the next segment for the one with the lowest stock (its
     outbox, the segments being made for it right now and the store stock it reported on its last poll). A laptop
-    with little stock gets small segments first (64 slots, doubling with its stock up to ``segment_slots``), so its
-    first masks arrive within one small segment's time instead of a full one's.
+    with little stock gets small segments first (64 slots, 256 on the encrypted standard schedule: one pks-v3
+    group; doubling with its stock up to ``segment_slots``), so its first masks arrive within one small segment's
+    time instead of a full one's.
 
 API (``https://<box>:8470/pgw/v1/maskbox``; self-signed certificate, pinned by laptops)
     ``GET /hello`` (no auth): the box id. ``POST /pair`` (pairing secret in the body): registers the laptop and
@@ -57,6 +58,8 @@ _REPORT_FRESH_S = 120.0
 _LANE_PAUSE_S = 5.0
 #: the smallest segment of the ramp (64 fused slots fill exactly one 256-row pks-v3 group with the top-digit plan)
 _RAMP_SLOTS = 64
+#: rows of one pks-v3 maskgen group: the encrypted standard schedule's smallest efficient segment
+_HE_GROUP_SLOTS = 256
 
 
 @dataclass
@@ -114,6 +117,7 @@ class _Lane:
     clock: _BusyClock = field(default_factory=lambda: _BusyClock())
     bytes_up: int = 0
     bytes_down: int = 0
+    worker_build_s: list[float] = field(default_factory=list)  # each worker build of this lane (seconds)
 
     def public(self) -> dict[str, Any]:
         busy = self.clock.seconds()
@@ -123,6 +127,7 @@ class _Lane:
                 "segments": self.segments, "slots": self.slots, "slots_per_s": rate,
                 "worker_seconds": round(self.seconds, 3), "provider_bytes_up": self.bytes_up,
                 "provider_bytes_down": self.bytes_down,
+                "worker_build_s": [round(x, 1) for x in self.worker_build_s[-64:]] or None,
                 "device": str(getattr(self.gen, "device", "")) or None, "build_s": self.built_s or None}
 
 
@@ -467,15 +472,22 @@ class MaskBox:
                 best = (prio, (lid, rec, ln))
         return best[1] if best is not None else None
 
+    def _ramp_floor(self, ln: _Lane) -> int:
+        """The smallest segment of the ramp: 64 slots, except on the encrypted standard schedule, where one K32
+        mask per slot fills a pks-v3 group (256 rows of every maskgen item) only at 256 slots (smaller segments pay
+        for the whole group at the provider and on the box: 2-3.5x the provider CPU per slot measured at 32 slots)."""
+        if self.provider is not None and ln.spec.schedule != "fused2":
+            return _HE_GROUP_SLOTS
+        return _RAMP_SLOTS
+
     def _segment_slots(self, lid: str, rec: dict[str, Any], ln: _Lane) -> int:
         """The next segment's size: ``segment_slots`` (at most ``stock_slots``), smaller while the laptop has little
-        stock (a ramp from 64 slots, doubling with its stock), and no more than its outbox has room for."""
+        stock (a ramp from :meth:`_ramp_floor`, doubling with its stock)."""
         full = max(16, min(int(self.cfg.segment_slots), int(self.cfg.stock_slots)))
         with contextlib.suppress(Exception):
             full = min(full, int(ln.gen.max_segment_slots()))
-        queued, have, cap, _rep = self._stock(lid, rec, ln)
-        slots = min(full, max(_RAMP_SLOTS, int(queued + have)), max(16, cap - queued))
-        return max(16, slots)
+        queued, have, _cap, _rep = self._stock(lid, rec, ln)
+        return max(16, min(full, max(self._ramp_floor(ln), int(queued + have))))
 
     def _schedule_builds(self, active: list[tuple[str, dict[str, Any], _Lane]]) -> None:
         now = time.time()
@@ -515,7 +527,7 @@ class MaskBox:
         return jid
 
     def _end(self, jid: int, *, seg: str | None, seconds: float, error: str | None = None,
-             nbytes: tuple[int, int] = (0, 0)) -> None:
+             nbytes: tuple[int, int] = (0, 0), build_s: float = 0.0) -> None:
         with self._mu:
             job = self._jobs.pop(jid, None)
             if job is None:
@@ -536,6 +548,8 @@ class MaskBox:
                 ln.slots += slots
                 ln.bytes_up += nbytes[0]
                 ln.bytes_down += nbytes[1]
+                if build_s > 0:
+                    ln.worker_build_s.append(build_s)
                 self._made[(lid, key)] = self._made.get((lid, key), 0) + slots
                 self.slots_made += slots
                 ln.error = None
@@ -565,7 +579,8 @@ class MaskBox:
         """A worker's answer (from the pool's reader thread)."""
         if msg.get("t") == "done":
             self._end(int(msg["id"]), seg=str(msg.get("segment")), seconds=float(msg.get("seconds", 0.0)),
-                      nbytes=(int(msg.get("bytes_up", 0)), int(msg.get("bytes_down", 0))))
+                      nbytes=(int(msg.get("bytes_up", 0)), int(msg.get("bytes_down", 0))),
+                      build_s=float(msg.get("build_s", 0.0)))
         elif msg.get("t") == "error":
             self._end(int(msg["id"]), seg=None, seconds=float(msg.get("seconds", 0.0)),
                       error=str(msg.get("message") or "worker error"))

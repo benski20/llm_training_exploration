@@ -1,0 +1,29 @@
+{
+ "model": "qwen2.5-0.5b-instruct",
+ "schedule": "standard",
+ "hint": "auto",
+ "cpus": 4,
+ "provider": "CPU test provider on the same machine",
+ "runs": [
+  {
+   "workers": 0,
+   "threads": 1,
+   "first_start": true,
+   "legacy": true,
+   "lane_ready_s": 35.1,
+   "lane_build_s": 34.9,
+   "first_segment_s": 110.8,
+   "warm_s": 189.5,
+   "seconds": 30.1,
+   "slots": 0,
+   "slots_per_s": 0.0,
+   "box_cpu_s_per_slot": 1.81,
+   "provider_cpu_s_per_slot": 52.55,
+   "segments": 2,
+   "private_mb_per_worker": [
+    1537
+   ],
+   "worker_build_s": null
+  }
+ ]
+}

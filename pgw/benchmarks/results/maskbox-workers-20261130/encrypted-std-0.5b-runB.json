@@ -1,0 +1,83 @@
+{
+ "model": "qwen2.5-0.5b-instruct",
+ "schedule": "standard",
+ "hint": "auto",
+ "cpus": 4,
+ "provider": "CPU test provider on the same machine",
+ "runs": [
+  {
+   "workers": 4,
+   "threads": 1,
+   "first_start": true,
+   "legacy": false,
+   "lane_ready_s": 83.2,
+   "lane_build_s": 83.1,
+   "first_segment_s": 210.3,
+   "warm_s": 326.3,
+   "seconds": 240.3,
+   "slots": 1152,
+   "slots_per_s": 4.795,
+   "box_cpu_s_per_slot": 0.03,
+   "provider_cpu_s_per_slot": 0.438,
+   "segments": 16,
+   "private_mb_per_worker": [
+    641,
+    644,
+    643,
+    637
+   ],
+   "worker_build_s": [
+    1.1,
+    1.0,
+    1.2,
+    1.4
+   ]
+  },
+  {
+   "workers": 1,
+   "threads": 1,
+   "first_start": false,
+   "legacy": false,
+   "lane_ready_s": 1.7,
+   "lane_build_s": 1.4,
+   "first_segment_s": 61.4,
+   "warm_s": 142.1,
+   "seconds": 240.5,
+   "slots": 256,
+   "slots_per_s": 1.065,
+   "box_cpu_s_per_slot": 0.048,
+   "provider_cpu_s_per_slot": 1.605,
+   "segments": 4,
+   "private_mb_per_worker": [
+    1502
+   ],
+   "worker_build_s": [
+    1.0
+   ]
+  },
+  {
+   "workers": 2,
+   "threads": 1,
+   "first_start": false,
+   "legacy": false,
+   "lane_ready_s": 1.5,
+   "lane_build_s": 1.1,
+   "first_segment_s": 94.3,
+   "warm_s": 191.1,
+   "seconds": 240.3,
+   "slots": 512,
+   "slots_per_s": 2.131,
+   "box_cpu_s_per_slot": 0.042,
+   "provider_cpu_s_per_slot": 0.898,
+   "segments": 8,
+   "private_mb_per_worker": [
+    638,
+    645
+   ],
+   "worker_build_s": [
+    0.8,
+    0.9
+   ]
+  }
+ ]
+}

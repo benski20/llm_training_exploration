@@ -1,0 +1,38 @@
+qkv {"check_init_s": 0.05, "weights_s_per_row": 16.2, "h_check_s_per_row": 123.9, "finish_s_per_row": 29.8, "local_gemm_s_per_row": 125.1, "gemm_init_s": 0.049} (per_row in us) {"check_init": 0.13, "weights": 48.92, "h_check": 444.76, "finish": 106.93, "local_gemm": 376.62, "gemm_init": 0.15} (cpu; per row in us)
+o {"check_init_s": 0.047, "weights_s_per_row": 3.4, "h_check_s_per_row": 87.9, "finish_s_per_row": 36.5, "local_gemm_s_per_row": 105.8, "gemm_init_s": 0.047} (per_row in us) {"check_init": 0.06, "weights": 3.44, "h_check": 336.66, "finish": 116.54, "local_gemm": 249.86, "gemm_init": 0.14} (cpu; per row in us)
+gate_up {"check_init_s": 0.049, "weights_s_per_row": 5.0, "h_check_s_per_row": 99.5, "finish_s_per_row": 40.3, "local_gemm_s_per_row": 106.6, "gemm_init_s": 0.056} (per_row in us) {"check_init": 0.05, "weights": 5.82, "h_check": 380.22, "finish": 110.01, "local_gemm": 216.61, "gemm_init": 0.2} (cpu; per row in us)
+down {"check_init_s": 0.223, "weights_s_per_row": 32.5, "h_check_s_per_row": 85.9, "finish_s_per_row": 35.3, "local_gemm_s_per_row": 425.0, "gemm_init_s": 0.312} (per_row in us) {"check_init": 0.28, "weights": 64.15, "h_check": 334.67, "finish": 109.06, "local_gemm": 1050.88, "gemm_init": 1.01} (cpu; per row in us)
+head {"check_init_s": 0.048, "weights_s_per_row": 4.8, "h_check_s_per_row": 83.6, "finish_s_per_row": 42.7, "local_gemm_s_per_row": 99.5, "gemm_init_s": 0.052} (per_row in us) {"check_init": 0.06, "weights": 4.71, "h_check": 316.88, "finish": 144.67, "local_gemm": 251.87, "gemm_init": 0.18} (cpu; per row in us)
+{
+ "model": "7b",
+ "path": "new",
+ "cpus": 4,
+ "hint_rows": 1542656,
+ "totals_s": {
+  "check_init_s": 10.4,
+  "weights_s": 11.7,
+  "h_check_s": 151.7,
+  "finish_s": 60.3,
+  "local_gemm_s": 197.6,
+  "gemm_init_s": 13.1
+ },
+ "client_provider_path_s": 234.1,
+ "verify_s": 173.8,
+ "client_local_build_s": 271.0,
+ "bytes_GB": {
+  "h_bytes": 44.23,
+  "weight_bytes": 6.53,
+  "hint_bytes": 2.37
+ },
+ "cpu_seconds": {
+  "check_init": 14.5,
+  "weights": 20.0,
+  "h_check": 576.3,
+  "finish": 175.1,
+  "local_gemm": 447.2,
+  "gemm_init": 42.2
+ },
+ "cpu_seconds_provider_path": 785.9,
+ "cpu_seconds_local_build": 664.5,
+ "cpu_us_per_hint_row_local": 430.8
+}
