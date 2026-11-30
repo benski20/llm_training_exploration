@@ -159,6 +159,19 @@ SESSIONS["wan"] = {
                "mask_store_gb": 8, "stages": "setup,spec", "runs": 2, "mask_scheme": "plain"},
               {"kind": "sdk", "model": "qwen2.5-7b-instruct", "spec": "off,draft_head", "conc": "1", "tokens": 64,
                "mask_store_gb": 16, "stages": "setup,spec", "runs": 2, "mask_scheme": "plain"}]}
+#: ``combined``: tonight's one live test of everything together: the provider (A40) with the developer platform and
+#: a sign-in token, a laptop-class client (4 vCPU / 8 GB) in a nearby region: endpoint probe + RTT, the client
+#: library at the default 7B (setup with the shipped spectral-norm tables and laptop-light masks, then speculation
+#: off / draft / tree, then concurrency 1 and 4), then PGW Chat in a headless browser on the same key and cache.
+SESSIONS["combined"] = {
+    "what": "combined live test: provider + platform token; laptop-class client: endpoints, SDK setup, speculation "
+            "off/draft/tree, concurrency 1/4, PGW Chat in a headless browser",
+    "gpu": "NVIDIA A40", "gpu_count": 1, "client_vcpus": 4, "volume_gb": 40, "client_disk_gb": 40, "minutes": 75,
+    "clients": [{"name": "near", "dc": "EU-NL-1", "tokens": 64}],
+    "steps": [{"kind": "sdk", "model": "qwen2.5-7b-instruct-fast", "spec": "off,draft,tree", "conc": "1,4",
+               "tokens": 64, "mask_store_gb": 6, "stages": "setup,spec,conc", "client_budget_min": 55,
+               "chat_check": True, "operator_orgs": ["pilot"],
+               "service_env": {"PGW_PLATFORM_ENABLED": "1"}}]}
 #: ``live``: a provider for clients to use (no measurement): the default 7B with the developer platform on, one
 #: sign-in token per ``operator_orgs`` entry in the fetched ``operator.json``, serving until the TTL (``--ttl-min``).
 SESSIONS["live"] = {
