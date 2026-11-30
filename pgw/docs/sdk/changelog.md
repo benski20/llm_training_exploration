@@ -3,6 +3,23 @@
 All notable changes to the PGW client library (`pgw-sdk`). Versions follow semantic versioning; while the
 major version is 0, minor versions may change interfaces, and such changes are listed here.
 
+## Unreleased: client memory (laptop-class clients)
+
+* **Fused schedule and model variants: shared tables.** The public fused tables are derived once into the model
+  cache and memory-mapped by the client process and every mask-factory process: one copy in the page cache
+  instead of one private copy per process. The derivation runs in row blocks instead of whole-matrix float64
+  copies. Everything is bit-identical. Measured on the 0.5B variant: setup peaks of 4.6 GB per process went down
+  to 1.5 GB for the client and 0.9 GB for the factory. New option `shared_tables` (default `True`). See
+  [memory](memory.md).
+* **No float LM head with the folded head.** With the head folded into the last trip, the client no longer loads
+  its unused float LM head, and a bfloat16 embedding table stays memory-mapped. Bit-identical.
+* **New option `kv_cache`** (default `"exact"`).
+  * `"bf16"` (opt-in): bfloat16 KV storage, 2x less memory, the native decode drivers kept.
+  * `"int8"` (opt-in): q8_0 blocks, 3.56x less memory, Python attention path.
+
+  Both change answers slightly, so they are not bit-identical to the reference. Masking and every integrity check
+  are unchanged.
+
 ## Unreleased: alternatives (`n`) and the line check in PGW Chat
 
 * `chat.completions.create(..., n=K)` (2 to 8) returns K alternative answers decoded together in fixed-width
