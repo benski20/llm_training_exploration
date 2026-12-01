@@ -1,0 +1,151 @@
+{
+ "model": "qwen2.5-32b-instruct",
+ "seconds": 300.0,
+ "stock_start": 0,
+ "stock_end": 1248,
+ "steps": [
+  [
+   53.1,
+   32
+  ],
+  [
+   69.1,
+   96
+  ],
+  [
+   92.1,
+   224
+  ],
+  [
+   116.1,
+   352
+  ],
+  [
+   140.1,
+   480
+  ],
+  [
+   164.1,
+   608
+  ],
+  [
+   187.1,
+   736
+  ],
+  [
+   211.1,
+   864
+  ],
+  [
+   235.1,
+   992
+  ],
+  [
+   259.2,
+   1120
+  ],
+  [
+   282.2,
+   1248
+  ]
+ ],
+ "cpus": 32,
+ "mask_threads": "default",
+ "mask_box": false,
+ "slots_per_s": 5.31,
+ "mb_per_slot_on_disk": 21.3,
+ "status": {
+  "masked_head": true,
+  "ring": "K32A12C27",
+  "schedule": "standard",
+  "schedule_decision": {
+   "requested": "standard",
+   "schedule": "standard",
+   "reason": "requested",
+   "link": null,
+   "est_ms_standard": null,
+   "est_ms_fused": null,
+   "fused_served": false,
+   "decided_at": 1796135882.5648637
+  },
+  "masks_available": 1248,
+  "factory": {
+   "owner": true,
+   "running": true,
+   "starts": 1,
+   "consecutive_failures": 0,
+   "last_child_error": null,
+   "workers": 1,
+   "threads": 12,
+   "scheme": "plain",
+   "replans": 0,
+   "factory_weights": "pack",
+   "target_slots": 4162,
+   "low_water_slots": 4034,
+   "totals": {
+    "7bdaee50418ed8753b4429321e5b081369b16b9cb84063b76b3948abdfc5acb5/K32A12C27": {
+     "seconds": 241.6463192579995,
+     "segments": 11,
+     "slots": 1248
+    }
+   },
+   "provider_integrity_failures": 0,
+   "last_run_at": 1796136183.8388994,
+   "last_error": null,
+   "halted": false,
+   "throughput": {
+    "7bdaee50418ed8753b4429321e5b081369b16b9cb84063b76b3948abdfc5acb5/K32A12C27": 5.405704624168215
+   },
+   "disk_limited": null,
+   "in_progress": {
+    "fingerprint": "7bdaee50418ed8753b4429321e5b081369b16b9cb84063b76b3948abdfc5acb5",
+    "pid": 3057901,
+    "ring": "K32A12C27",
+    "slots": 128,
+    "started_at": 1796136183.846925
+   },
+   "nudges": 0,
+   "health": {
+    "phase": "producing",
+    "setup": null,
+    "segment": {
+     "slots": 128,
+     "running_s": 18.2,
+     "eta_s": 5.4
+    },
+    "stalled": null,
+    "segment_s": 23.7,
+    "progress_at": 1796136202.0323627,
+    "failing_for_s": null,
+    "last_error": null,
+    "provider": {
+     "reachable": null,
+     "down_for_s": null,
+     "error": null,
+     "checked_ok_at": null
+    },
+    "stall_s": 120.0,
+    "updated_at": 1796136202.0886,
+    "maskgen": null,
+    "maskgen_stall_s": 30.0
+   }
+  },
+  "mask_supply": {
+   "scheme": "plain",
+   "workers": 1,
+   "threads": 12,
+   "stock_slots": 1248,
+   "target_slots": 4162,
+   "production_slots_per_s": 4.64,
+   "demand_slots_per_s": 0.0,
+   "segment_slots_per_s": 5.41,
+   "requests_waiting_for_masks": 0,
+   "short": false,
+   "autoscale": false,
+   "assist": "off",
+   "scale_steps": 0,
+   "updated_at": 1796136197.6856105,
+   "warning": null
+  }
+ }
+}

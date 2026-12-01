@@ -1,0 +1,43 @@
+cpu: Intel(R) Xeon(R) 6975P-C; 32 cpus; amx_bf16 amx_int8 amx_tile avx2 avx512_vnni avx512f avx_vnni; torch 2.15.0+cpu
+native kernel: isa avx512vnni
+  [pgw.factory.kernels] native plain-mask kernel ok (isa avx512vnni)
+  [pgw.core.ringmm] CPU int8 GEMM 0.015 ms vs float64 0.018 ms: int8 is slow on this CPU, using cpu_f64
+auto backend at K32: cpu_native
+
+32b: hidden 5120, mlp 27648, 64 layers, 31.2 GMAC per slot; timing q, k, v, o, gate, up, down (488 MMAC per slot)
+  backend                  threads  slots  seconds   GMAC/s  /thread  slots/s
+  auto                          12    128    0.185    337.8     28.1    10.82
+  auto                          24    128    0.163    383.1     16.0    12.28
+  auto                          12    256    0.360    346.9     28.9    11.12
+  auto                          24    256    0.326    382.3     15.9    12.25
+  cpu_int8                      12    128    0.044   1417.6    118.1    45.43
+  cpu_int8                      24    128    0.048   1308.1     54.5    41.92
+  cpu_int8                      12    256    0.137    913.3     76.1    29.27
+  cpu_int8                      24    256    0.113   1106.6     46.1    35.46
+  cpu_native                    12    128    0.184    339.4     28.3    10.88
+  cpu_native                    24    128    0.163    382.9     16.0    12.27
+  cpu_native                    12    256    0.356    350.4     29.2    11.23
+  cpu_native                    24    256    0.323    386.5     16.1    12.39
+  cpu_f64                       12    128    0.253    246.8     20.6     7.91
+  cpu_f64                       24    128    0.268    233.1      9.7     7.47
+  cpu_f64                       12    256    0.585    213.4     17.8     6.84
+  cpu_f64                       24    256    0.617    202.4      8.4     6.49
+
+7b: hidden 3584, mlp 18944, 28 layers, 6.5 GMAC per slot; timing q, k, v, o, gate, up, down (233 MMAC per slot)
+  backend                  threads  slots  seconds   GMAC/s  /thread  slots/s
+  auto                          12    128    0.089    336.5     28.0    51.57
+  auto                          24    128    0.080    371.5     15.5    56.93
+  auto                          12    256    0.180    331.6     27.6    50.81
+  auto                          24    256    0.165    362.3     15.1    55.53
+  cpu_int8                      12    128    0.051    590.2     49.2    90.45
+  cpu_int8                      24    128    0.037    797.9     33.2   122.27
+  cpu_int8                      12    256    0.090    660.7     55.1   101.25
+  cpu_int8                      24    256    0.081    734.1     30.6   112.50
+  cpu_native                    12    128    0.090    330.3     27.5    50.62
+  cpu_native                    24    128    0.082    365.8     15.2    56.06
+  cpu_native                    12    256    0.184    323.9     27.0    49.63
+  cpu_native                    24    256    0.165    361.9     15.1    55.46
+  cpu_f64                       12    128    0.116    256.2     21.4    39.26
+  cpu_f64                       24    128    0.137    217.0      9.0    33.25
+  cpu_f64                       12    256    0.341    175.1     14.6    26.84
+  cpu_f64                       24    256    0.343    174.0      7.2    26.66
