@@ -197,6 +197,97 @@ def check_flags(r: np.ndarray, wr: np.ndarray, cu: np.ndarray, cw: np.ndarray, m
         cw64.fill(0)
 
 
+class _FusedChecks:
+    """The check vectors of one linear as rows of :meth:`pgw.factory.kernels.RingKernel.matmul_checks`, and what
+    turns the sums back into the segment's ``u W8`` and the self-check's ``(cu, cw)``.
+
+    Exactly the vectors and values of the separate path (:func:`pgw.factory.kernels.ring_vecmat`,
+    :func:`pgw.factory.kernels.prime_vecmat`, :meth:`MaskGenerator._private_check`), in this order:
+
+    * ring check format: the ``checks`` vectors ``u`` (stream ``"u"``), one row each, read modulo ``2^32``;
+      ``u W8 = sums mod 2^K``. They also serve the self-check, as before.
+    * prime-field format: the ``checks`` vectors (stream ``"u-p31"``, in ``[0, p)``) as two rows each, the low 16
+      bits and the high 15, whose sums are exact integers; ``u W8 = (lo + 2^16 hi) mod p``. Then the two private
+      self-check vectors ``v`` (fresh seed, never stored), one row each; ``v W8 = sums mod 2^K``.
+
+    :meth:`make` returns ``None`` when the rows do not fit one call (the caller then takes the separate path).
+    """
+
+    def __init__(self, gen: MaskGenerator, limbs: np.ndarray, checks: int, prime: bool, u: torch.Tensor | None,
+                 v: torch.Tensor | None):
+        self.gen = gen
+        self.limbs = limbs
+        self.checks = checks
+        self.prime = prime
+        self.u = u  # ring format with a self-check: the vectors, for cu
+        self.v = v  # private self-check vectors
+
+    @classmethod
+    def make(cls, gen: MaskGenerator, spec: LinearSpec, seed: bytes, checks: int,
+             exp: SeedExpander) -> _FusedChecks | None:
+        k = gen.ring.k
+        prime = bool(checks) and gen.check_field is not None
+        private = bool(gen.self_check_rows) and (prime or not checks)
+        n_priv = gen._private_vectors(spec) if private else 0
+        rows = (2 * checks if prime else checks) + n_priv
+        if rows == 0 or rows > RingKernel.MAX_CHECK_ROWS or k > 32 or gen.weight_free:
+            return None
+        limbs = np.zeros((rows, spec.out_features), dtype=np.int32)
+        u: torch.Tensor | None = None
+        v: torch.Tensor | None = None
+        if prime:
+            from pgw.core.freivalds import prime_check_vectors
+
+            up = prime_check_vectors(seed, checks, spec.out_features, spec.id.key)
+            un = up.numpy()
+            limbs[0:2 * checks:2] = un & 0xFFFF
+            limbs[1:2 * checks:2] = un >> 16
+            up.zero_()
+        elif checks:
+            u = exp.ring_uniform((checks, spec.out_features), k, "u", spec.id.key)
+            limbs[:checks] = u.numpy().astype(np.uint32).view(np.int32)
+            if not gen.self_check_rows:
+                u.zero_()
+                u = None
+        if n_priv:
+            v = SeedExpander(new_seed()).ring_uniform((n_priv, spec.out_features), k, "v")
+            limbs[rows - n_priv:] = v.numpy().astype(np.uint32).view(np.int32)
+        return cls(gen, limbs, checks, prime, u, v)
+
+    def finish(self, sums: np.ndarray) -> tuple[torch.Tensor, np.ndarray | None, np.ndarray | None]:
+        """``(uw, cu, cw)`` from the kernel's sums (which are zeroed)."""
+        gen, checks = self.gen, self.checks
+        mask = gen.ring.mask
+        cu: np.ndarray | None = None
+        cw: np.ndarray | None = None
+        try:
+            if self.prime:
+                from pgw.core.freivalds import P31
+
+                lo, hi = sums[0:2 * checks:2], sums[1:2 * checks:2]  # exact: |.| < 2^16 * 2^7 * m
+                uw = torch.from_numpy(np.mod(np.mod(lo, P31) + np.mod(hi, P31) * (1 << 16), P31).astype(np.int64))
+                n_first = 2 * checks
+            else:
+                uw = torch.from_numpy((sums[:checks] & mask).astype(np.int64))
+                n_first = checks
+                if self.u is not None:  # the segment's own vectors check the output, as on the separate path
+                    cu, cw = _u64(self.u.t()), _u64(uw.t())
+            if self.v is not None:
+                dt = np.uint32 if gen.ring.k <= 32 else np.uint64
+                cu = np.ascontiguousarray(self.v.t().numpy().astype(dt))
+                cw = np.ascontiguousarray((sums[n_first:] & mask).T.astype(dt))
+            return uw, cu, cw
+        finally:
+            sums.fill(0)
+
+    def wipe(self) -> None:
+        self.limbs.fill(0)
+        for t in (self.u, self.v):
+            if t is not None:
+                t.zero_()
+        self.u = self.v = None
+
+
 class _RemoteKernel:
     """Adapter giving :class:`pgw.hemask.HEMaskBackend` the ``RingKernel.matmul`` interface."""
 
@@ -793,8 +884,12 @@ class MaskGenerator:
         t_start = time.perf_counter()
         ti = 0
 
-        def launch(kern: Any, lid: LinearId, w: torch.Tensor, task: tuple[int, int, int]) -> _Chunk:
-            """Queue the GEMMs of one chunk (and on CUDA its copy back); returns before they finish on a GPU."""
+        fused_sums: list[np.ndarray] = []
+
+        def launch(kern: Any, lid: LinearId, w: torch.Tensor, task: tuple[int, int, int],
+                   limbs: np.ndarray | None = None) -> _Chunk:
+            """Queue the GEMMs of one chunk (and on CUDA its copy back); returns before they finish on a GPU.
+            ``limbs``: the linear's check rows, multiplied in the same pass (their sums land in ``fused_sums``)."""
             nonlocal pending
             _, start, rows = task
             r: torch.Tensor | None = None
@@ -832,7 +927,11 @@ class MaskGenerator:
                     return _Chunk(lid, start, rows, r, None, None, time.perf_counter() - t0, None, job=job,
                                   nbytes=self.remote.job_bytes(lid.key, rows))
                 try:
-                    wr = kern.matmul(r, self.ring)
+                    if limbs is not None:
+                        wr, sums = kern.matmul_checks(r, self.ring, limbs)
+                        fused_sums.append(sums)
+                    else:
+                        wr = kern.matmul(r, self.ring)
                 except BaseException:
                     r.zero_()
                     raise
@@ -901,7 +1000,13 @@ class MaskGenerator:
                 t0 = time.perf_counter()
                 cu: np.ndarray | None = None
                 cw: np.ndarray | None = None
-                if check_item is not None:
+                # check vectors in the product's own pass over the weight (CPU, AMX): see _FusedChecks
+                plan = (_FusedChecks.make(self, spec, bytes(seed), checks, exp)
+                        if check_item is None and self.remote is None and dev_prng is None and slots > 0
+                        and isinstance(kern, RingKernel) and kern.supports_checks(self.ring) else None)
+                if plan is not None:
+                    uw = None  # set by the first chunk
+                elif check_item is not None:
                     # pre-drawn at a fingerprint-checked W8 pass (pgw.factory.checkstock): the same u (SPEC 7.3)
                     # from this seed and the same u W8 as computed below
                     uw = check_item.uw_tensor(lid.key)
@@ -922,7 +1027,7 @@ class MaskGenerator:
                     u.zero_()
                 else:
                     uw = torch.zeros((0, spec.in_features), dtype=torch.int64)
-                if cu is None and self.self_check_rows:  # private check vectors, never stored
+                if plan is None and cu is None and self.self_check_rows:  # private check vectors, never stored
                     cu, cw = self._private_check(spec, w)
                 stats.check_seconds += time.perf_counter() - t0
                 if dev_prng is not None:
@@ -938,7 +1043,20 @@ class MaskGenerator:
                         while inflight and (len(inflight) >= he_depth or outstanding_bytes()
                                             + self.remote.job_bytes(lid.key, rows_next) > he_budget):
                             yield finish(inflight.pop(0))
-                    c = launch(kern, lid, w, task)
+                    if plan is not None:
+                        try:
+                            c = launch(kern, lid, w, task, plan.limbs)
+                            t0 = time.perf_counter()
+                            ctx = (spec, *plan.finish(fused_sums.pop()))
+                            stats.check_seconds += time.perf_counter() - t0
+                        finally:
+                            plan.wipe()
+                            for left in fused_sums:
+                                left.fill(0)
+                            fused_sums.clear()
+                            plan = None
+                    else:
+                        c = launch(kern, lid, w, task)
                     c.ctx = ctx
                     inflight.append(c)
                     if not he_depth and len(inflight) > lag:
