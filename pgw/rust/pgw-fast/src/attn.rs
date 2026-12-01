@@ -1137,6 +1137,36 @@ pub(crate) fn auto_threads(rows: usize, start: usize, threads: usize) -> usize {
     }
 }
 
+/// Query-head elements a decode-sized pass must attend over before it uses the pool below
+/// [`AUTO_THREADS_MIN_CONTEXT`] (`PGW_ATTN_MIN_WORK`, read at each call; default 2^20; 0 = never): the
+/// cost of a pass is proportional to `rows x context x heads x head size`, so a wide model pays the
+/// hand-off at a much shorter context than a narrow one (one thread, per layer: Qwen2.5-32B about 0.85 us
+/// per position, 216 us at 256 positions and 1.2 ms at 1024; 7B about 0.5 us per position).
+fn attn_min_work() -> usize {
+    std::env::var("PGW_ATTN_MIN_WORK").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(1 << 20)
+}
+
+/// [`auto_threads`] for the decode drivers, which know the model's dimensions: below the context rule a
+/// pass also uses the pool when its work (`rows x (start + rows) x nh x hd`) reaches [`attn_min_work`],
+/// with two threads at the threshold and one more for every half threshold of work (at most 8, half the
+/// CPUs and the pass's (row, KV head) units). Bits do not depend on it.
+pub(crate) fn auto_threads_work(rows: usize, start: usize, dm: Dims, threads: usize) -> usize {
+    let t = auto_threads(rows, start, threads);
+    if threads > 0 || t > 1 {
+        return t;
+    }
+    let min = attn_min_work();
+    let work = rows * (start + rows) * dm.nh * dm.hd;
+    // half the CPUs at most: the decode thread's helpers and a co-located mask factory need the others
+    // (4 shared vCPUs, 32B, 300 positions, per layer: one thread 426 us, two 250, three 324)
+    let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    let cap = (cpus / 2).min(8).min(rows * dm.kvh);
+    if min == 0 || work < min || cap < 2 {
+        return 1;
+    }
+    (work / (min / 2).max(1)).clamp(2, cap)
+}
+
 /// RoPE on one head vector into `out`: `x * cos + cat(x2, x1) * cat(-sin1, sin2)` (float32).
 #[inline]
 fn rope_head(x: &[f32], cos: &[f32], sin: &[f32], out: &mut [f32]) {

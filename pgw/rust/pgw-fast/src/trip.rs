@@ -100,8 +100,34 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(trip_freivalds_output, m)?)?;
     m.add_function(wrap_pyfunction!(trip_freivalds_submit, m)?)?;
     m.add_function(wrap_pyfunction!(trip_prime_output, m)?)?;
+    m.add_function(wrap_pyfunction!(trip_quant512, m)?)?;
     m.add_class::<TripCheck>()?;
     Ok(())
+}
+
+/// The AVX-512 row kernel of the common trip shape ([`quant512`]) is off (tests compare both kernels).
+static QUANT512_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `PGW_TRIP_QUANT512=0` (read once) keeps the generic row kernel.
+fn quant512_env() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(std::env::var("PGW_TRIP_QUANT512").ok().as_deref().map(str::trim), Some("0" | "false" | "no" | "off"))
+    })
+}
+
+/// ``trip_quant512(on=None)``: whether the AVX-512 row kernel of ``trip_prepare_into`` / ``TripLease`` is
+/// in use (it needs AVX-512 F/DQ/VL/BW and applies to K = 32 capped rings with A <= 16); ``on`` switches
+/// it for this process (tests and benchmarks: the bits are the same either way). Returns the setting
+/// before the call.
+#[pyfunction]
+#[pyo3(signature = (on = None))]
+fn trip_quant512(on: Option<bool>) -> bool {
+    let before = quant512_env() && !QUANT512_OFF.load(std::sync::atomic::Ordering::Relaxed) && crate::layer::wide512();
+    if let Some(v) = on {
+        QUANT512_OFF.store(!v, std::sync::atomic::Ordering::Relaxed);
+    }
+    before
 }
 
 // ---- width plan ----------------------------------------------------------------------------------
@@ -368,6 +394,116 @@ struct Scratch {
     q: Vec<i64>,
     xw: Vec<u64>,
     ubuf: Vec<u64>,
+    /// `q` candidates of the AVX-512 row kernel (`2 x n`, [`quant512`]).
+    q16: Vec<i16>,
+}
+
+/// The rows of this call take the AVX-512 row kernel ([`quant512`]): a public property of the call
+/// (ring, plan, outputs asked for, check format, CPU), never of the values.
+#[allow(clippy::too_many_arguments)]
+fn fast_rows<W: Word, const NB: usize>(
+    prm: PrepareParams,
+    plan: &WidthPlan,
+    half: Option<InputHalf<'_>>,
+    field: u64,
+    want_xhat: bool,
+) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let half_ok = match half {
+            None => true,
+            Some(h) => field != 0 && matches!(h.uw, Src::U32(_)),
+        };
+        std::mem::size_of::<W>() == 4
+            && NB == 4
+            && prm.k == 32
+            && prm.cap != 0
+            && prm.a <= 16
+            && plan.sum == SumPath::Int
+            && plan.w <= 2
+            && !want_xhat
+            && half_ok
+            && quant512_env()
+            && !QUANT512_OFF.load(std::sync::atomic::Ordering::Relaxed)
+            && crate::layer::wide512()
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (prm, plan, half, field, want_xhat);
+        false
+    }
+}
+
+/// [`prepare_row`] for the rows [`fast_rows`] accepts, with the [`quant512`] kernels: the same width
+/// selection (window, sums, masks), payload, scale and prime input half. `None`: no width of the
+/// window fits although the row is not in overflow (provably unreachable): the caller runs
+/// [`prepare_row`], which takes the full descending search.
+///
+/// # Safety
+/// [`fast_rows`] holds for the call (AVX-512 F/DQ/VL/BW, `K = 32`, `A <= 16`, `payload` of `4 n` bytes).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl,avx512bw")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn prepare_row_fast(
+    xr: &[f32],
+    rr: &[i64],
+    prm: PrepareParams,
+    plan: &WidthPlan,
+    half: Option<InputHalf<'_>>,
+    sc: &mut Scratch,
+    payload: &mut [u8],
+    rhs: Option<&mut [u64]>,
+) -> Option<Result<f64, RowErr>> {
+    let n = xr.len();
+    let bits = row_amax_bits(xr);
+    if bits >= INF_BITS {
+        return Some(Err(RowErr::NonFinite));
+    }
+    let amax = f64::from(f32::from_bits(bits));
+    let tau = sumsq(xr).sqrt() / if amax > 0.0 { amax } else { 1.0 };
+    let start = plan.start(tau);
+    let w = plan.w as usize;
+    let limit = (1u64 << prm.cap) as f64;
+    let (mut s, mut qm) = ([1.0f64; 2], [1.0f64; 2]);
+    for wi in 0..w {
+        qm[wi] = qmax_of(start + wi as u32);
+        s[wi] = if amax > 0.0 { amax / qm[wi] } else { 1.0 };
+    }
+    if sc.q16.len() < 2 * n {
+        sc.q16.resize(2 * n, 0);
+    }
+    let (q0, q1) = sc.q16[..2 * n].split_at_mut(n);
+    let sums = if w == 2 {
+        quant512::quant_widths::<2>(xr, s, qm, q0, q1)
+    } else {
+        quant512::quant_widths::<1>(xr, s, qm, q0, q1)
+    };
+    let (mut chosen, mut s_sel, mut any) = (0usize, 0u64, false);
+    for wi in 0..w {
+        let ss = sums[wi] as f64; // the plan's integer sum (`SumPath::Int`), as `quant_exact_ss`
+        let fit = ss.sqrt() * prm.wnorm * NORM_SLACK <= limit;
+        let mk = 0u64.wrapping_sub(u64::from(fit));
+        chosen = (chosen & !(mk as usize)) | (wi & mk as usize);
+        s_sel = (s_sel & !mk) | (s[wi].to_bits() & mk);
+        any |= fit;
+    }
+    if !any {
+        if start <= 2 {
+            return Some(Err(RowErr::Overflow));
+        }
+        return None;
+    }
+    let m1 = 0i16.wrapping_sub(chosen as i16);
+    let xq: &mut [u32] = words_mut::<u32>(&mut sc.ubuf, n);
+    quant512::mask_pack(q0, if w == 2 { q1 } else { q0 }, m1, rr, payload, xq);
+    if let (Some(h), Some(rh)) = (half, rhs) {
+        if let Src::U32(uw) = h.uw {
+            // SAFETY: u32 -> i32 reinterpretation of the same words (same size and alignment).
+            let xqi = std::slice::from_raw_parts(xq.as_ptr().cast::<i32>(), n);
+            crate::prime::input_half_row(uw, xqi, rh);
+        }
+    }
+    Some(Ok(f64::from_bits(s_sel)))
 }
 
 thread_local! {
@@ -424,9 +560,8 @@ fn prepare_block<W: Word, const NB: usize>(
 ) -> Option<(usize, RowErr)> {
     {
         let w = plan.w as usize;
-        if sc.q.len() < w * n {
-            sc.q.resize(w * n, 0);
-        }
+        let fast = fast_rows::<W, NB>(prm, plan, half, field, !out.xhat.is_empty());
+        let mut generic = !fast; // some row took the generic kernel (its scratch is wiped below)
         let mut err = None;
         let rows = out.sx.len();
         for t in 0..rows {
@@ -434,19 +569,27 @@ fn prepare_block<W: Word, const NB: usize>(
             let rr = &r[t * n..(t + 1) * n];
             let xh = if out.xhat.is_empty() { None } else { Some(&mut out.xhat[t * n..(t + 1) * n]) };
             let c = half.map_or(0, |h| h.c);
-            let rh = if c == 0 { None } else { Some(&mut out.rhs[t * c..(t + 1) * c]) };
-            let res = prepare_row::<W, NB>(
-                xr,
-                rr,
-                prm,
-                plan,
-                half,
-                field,
-                sc,
-                &mut out.payload[t * n * NB..(t + 1) * n * NB],
-                xh,
-                rh,
-            );
+            let mut rh = if c == 0 { None } else { Some(&mut out.rhs[t * c..(t + 1) * c]) };
+            let pl = &mut out.payload[t * n * NB..(t + 1) * n * NB];
+            #[cfg(target_arch = "x86_64")]
+            let got = if fast {
+                // SAFETY: `fast_rows` checked the CPU and the shapes this kernel needs.
+                unsafe { prepare_row_fast(xr, rr, prm, plan, half, sc, pl, rh.as_deref_mut()) }
+            } else {
+                None
+            };
+            #[cfg(not(target_arch = "x86_64"))]
+            let got: Option<Result<f64, RowErr>> = None;
+            let res = match got {
+                Some(res) => res,
+                None => {
+                    generic = true;
+                    if sc.q.len() < w * n {
+                        sc.q.resize(w * n, 0);
+                    }
+                    prepare_row::<W, NB>(xr, rr, prm, plan, half, field, sc, pl, xh, rh)
+                }
+            };
             match res {
                 Ok(s) => out.sx[t] = s,
                 Err(e) => {
@@ -463,10 +606,19 @@ fn prepare_block<W: Word, const NB: usize>(
             }
         }
         // the used parts only (the buffers keep the size of the largest call so far)
-        wipe(&mut sc.q[..w * n]);
-        let xw_used = (n * std::mem::size_of::<W>()).div_ceil(8).min(sc.xw.len());
+        if fast {
+            let q16_used = (2 * n).min(sc.q16.len());
+            wipe(&mut sc.q16[..q16_used]);
+            let ub_used = (n * 4).div_ceil(8).min(sc.ubuf.len()); // the rows' xq
+            wipe(&mut sc.ubuf[..ub_used]);
+        }
+        if generic {
+            let q_used = (w * n).min(sc.q.len());
+            wipe(&mut sc.q[..q_used]);
+        }
+        let xw_used = if generic { (n * std::mem::size_of::<W>()).div_ceil(8).min(sc.xw.len()) } else { 0 };
         wipe(&mut sc.xw[..xw_used]);
-        if half.is_some() {
+        if half.is_some() && generic {
             // the prime half keeps the row's xq (n u32 words) there
             let ub_bytes = if field != 0 {
                 (n * 4).max(BLOCK * std::mem::size_of::<W>())
@@ -1807,6 +1959,8 @@ fn trip_prime_output<'py>(
     Ok(py.allow_threads(|| crate::prime::output_half_split(ys, ws, us, rs, c, m, k, bound, split)))
 }
 
+#[cfg(target_arch = "x86_64")]
+mod quant512;
 pub mod split;
 
 #[cfg(test)]

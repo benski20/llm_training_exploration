@@ -196,6 +196,20 @@ def test_next_trips_pad_asked_for_as_a_trip_leaves(qwen_pack: InMemoryPack, stor
     assert runs[1][4] > 0  # pads asked for by the driver were ready and used
 
 
+@pytest.mark.parametrize("min_work", ["1", "0"])
+def test_attention_threads_chosen_by_work_keep_the_bits(qwen_pack: InMemoryPack, store_template: Path,  # noqa: F811
+                                                        monkeypatch: pytest.MonkeyPatch,
+                                                        ref_native: dict[str, torch.Tensor], min_work: str) -> None:
+    """The driver's attention uses the pool once a pass attends over enough query-head elements
+    (``PGW_ATTN_MIN_WORK``; 1: every pass of this small model, 0: never below the context rule): the logits are
+    the plain reference's and the provider payloads those of the driver without it."""
+    base, base_sent, base_stats, _ = _run(qwen_pack, store_template, monkeypatch, False)
+    monkeypatch.setenv("PGW_ATTN_MIN_WORK", min_work)
+    out, sent, stats, (passes, snap) = _run(qwen_pack, store_template, monkeypatch, True)
+    _same(ref_native, out)
+    assert passes and sent == base_sent and stats == base_stats and snap["integrity_failures"] == 0
+
+
 class _Tamper(LocalComputeClient):
     def __init__(self, pack: Any, after: int):
         super().__init__(pack, record=True)

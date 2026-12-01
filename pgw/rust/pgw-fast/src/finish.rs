@@ -392,11 +392,13 @@ pub(crate) const BLOCK: usize = 2048;
 const WORK_PER_THREAD: usize = 1 << 19;
 
 /// Overwrite a buffer of secret-derived words with zeros (not elided by the optimiser).
+///
+/// One vectorised fill (a volatile write per word cost about a cycle per word: tens of microseconds per
+/// trip at 32B widths), kept by the optimiser because the buffer's address then escapes through
+/// `black_box`, which it must assume reads the memory (as `tripnative::zero_bytes`).
 pub(crate) fn wipe<T: Copy + Default>(buf: &mut [T]) {
-    for v in buf.iter_mut() {
-        // SAFETY: `v` is a valid, aligned, exclusive reference.
-        unsafe { std::ptr::write_volatile(v, T::default()) };
-    }
+    buf.fill(T::default());
+    std::hint::black_box(buf.as_mut_ptr());
     std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
 }
 
