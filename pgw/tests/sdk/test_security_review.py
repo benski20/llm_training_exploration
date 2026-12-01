@@ -314,3 +314,64 @@ def test_strict_passes_start_no_earlier_than_the_gap_floor(tmp_path: Path) -> No
         assert len(spans) == 3
     with pytest.raises(ValueError):
         SDKOptions(speculation="lookup", spec_pass_gap_ms=-1).validate()
+
+
+def test_pass_gap_preparation_runs_inside_the_wait_and_keeps_the_floor() -> None:
+    """The next pass's client-only preparation (``TransformerModel.prepare_pass``: its mask leases) runs inside the
+    pass gap, on the model's plaintext thread, with the floor as its deadline: each pass still starts no earlier
+    than the floor after the previous pass ended, whether the preparation is short, longer than the wait or
+    fails, and the passes (their inputs, order and results) are the same. ``PGW_SPEC_GAP_PREPARE=0`` /
+    ``prepare=False`` leaves the wait idle; without a wait (the first pass) nothing is prepared."""
+    import asyncio
+    import itertools
+    import time
+    from types import SimpleNamespace
+
+    from pgw.sdk.engine import pace_passes
+
+    floor = 0.03
+
+    def run(prepare: bool | None, work: float, fail: bool = False) -> tuple[list[float], list[Any], list[Any]]:
+        spans: list[tuple[float, float]] = []
+        prepared: list[Any] = []
+        seen: list[Any] = []
+
+        async def forward(seqs: Any) -> Any:
+            t0 = time.monotonic()
+            seen.append(list(seqs))
+            await asyncio.sleep(0.002)
+            spans.append((t0, time.monotonic()))
+            return seqs
+
+        def prep(seqs: Any, deadline: float) -> tuple[int, int]:
+            # the deadline is the floor: the end of the previous pass + the gap
+            prepared.append((list(seqs), deadline - spans[-1][1], time.monotonic() - spans[-1][1]))
+            time.sleep(work)
+            if fail:
+                raise RuntimeError("left to the pass")
+            return 1, 0
+
+        async def run_plain(fn: Any, *a: Any) -> Any:
+            return await asyncio.to_thread(fn, *a)
+
+        model = SimpleNamespace(aforward_batch=forward, prepare_pass=prep, run_plain=run_plain)
+        pace_passes(model, floor, prepare=prepare)
+        pace_passes(model, floor, prepare=prepare)  # once per model
+
+        async def passes() -> list[Any]:
+            return [await model.aforward_batch([i]) for i in range(4)]
+
+        out = asyncio.run(passes())
+        assert out == [[i] for i in range(4)] and seen == out
+        return [b[0] - a[1] for a, b in itertools.pairwise(spans)], prepared, out
+
+    gaps, prepared, _ = run(None, 0.004)
+    assert min(gaps) >= floor - 0.001 and max(gaps) < floor + 0.02  # the floor, not the floor plus the work
+    assert [p[0] for p in prepared] == [[1], [2], [3]]  # the pass about to run; not the first (no wait)
+    assert all(0 <= p[1] - floor < 0.01 and p[2] < 0.02 for p in prepared)  # early in the wait, to the floor
+    gaps, prepared, _ = run(None, 0.05)  # longer than the wait: the pass starts when it is done, never earlier
+    assert min(gaps) >= 0.05 and len(prepared) == 3
+    gaps, prepared, _ = run(None, 0.001, fail=True)  # a failure is left to the pass
+    assert min(gaps) >= floor - 0.001 and len(prepared) == 3
+    gaps, prepared, _ = run(False, 0.0)
+    assert min(gaps) >= floor - 0.001 and not prepared

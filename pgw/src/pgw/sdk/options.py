@@ -407,6 +407,9 @@ class SDKOptions:
             application, and the application waking up when the answer is complete) differs a little between the
             answer's passes and the dummy passes after it; this floor hides it from the provider's view of pass
             timing (security review 2026-11, S20). It adds the floor minus the usual gap (a few ms) per pass.
+            The wait is used: the next pass's client-only set-up (the mask leases of its trips) runs in it, on the
+            pass's own thread (``pgw.sdk.engine.pace_passes``; ``PGW_SPEC_GAP_PREPARE=0`` leaves the wait idle).
+            Nothing is sent by it, and the pass still starts no earlier than the floor.
         schedule: The masked linear schedule [``PGW_SCHEDULE``] (:mod:`pgw.sdk.schedule`): ``"standard"``
             (default: ``4 x layers + 1`` round trips per token, K32), ``"fused"`` (opt-in: ``2 x layers`` round
             trips per token, the LM head folded into the last trip, K56 values: 1.75x the bytes per element; for

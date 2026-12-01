@@ -574,3 +574,92 @@ def test_trips_whose_rows_span_two_store_chunks(qwen_pack: InMemoryPack, store_t
                 assert client.n >= which
                 payloads = [x.numpy().tobytes() for _, x in client.received]
                 assert len(set(payloads)) == len(payloads)
+
+
+@pytest.mark.parametrize("windows", [(12, 6, False), (40, 16, True)])
+def test_leases_prepared_in_the_pass_gap(qwen_pack: InMemoryPack, store_template: Path,  # noqa: F811
+                                         monkeypatch: pytest.MonkeyPatch, windows: tuple[int, int, bool]) -> None:
+    """The pass gap of speculation (``spec_pass_gap_ms``) prepares the next pass's mask leases on the pass's own
+    thread (``TransformerModel.prepare_pass``): the logits, the provider payloads (every byte, in order: the same
+    masks on the same rows in the same trips) and the noise statistics are those of the passes without it; the
+    passes then find their leases attached (none is made inside a pass), leases prepared ahead are used, no row
+    is taken by the preparation, and the rows taken and slots reserved at the end are the same."""
+    import time
+
+    from pgw.maskstore import store as store_mod
+
+    first, window, chunked = windows
+
+    def run(prepare: bool) -> tuple[list[torch.Tensor], list[Any], Any, dict[str, int], list[int], Any]:
+        monkeypatch.setenv("PGW_TRIP_FAST", "1")
+        monkeypatch.setenv("PGW_TRIP_NATIVE", "1")
+        monkeypatch.setenv("PGW_NOISE_ASYNC_SAMPLED", "0")
+        monkeypatch.setenv("PGW_DECODE_NATIVE", "1")
+        st = _Store(store_template, qwen_pack)
+        client = LocalComputeClient(qwen_pack, record=True)
+        noise = _Seeded()
+        model = _masked(qwen_pack, client=client, trip_engine=True, sync_trips=True, noise_monitor=noise)
+        model.set_float_ops("native")
+        model.sync_decode = True
+        be = model.backend
+        be.freivalds_rate = 1.0
+        counts0 = dict(store_mod.LEASE_COUNTS)
+        in_pass = [False]
+        made_in_pass: list[int] = []
+        real_new = store_mod.MaskReservation._new_lease_locked
+
+        def spy_new(self: Any, *a: Any, **k: Any) -> Any:
+            got = real_new(self, *a, **k)
+            if got is not None and in_pass[0]:
+                made_in_pass.append(1)
+            return got
+
+        monkeypatch.setattr(store_mod.MaskReservation, "_new_lease_locked", spy_new)
+        prepared = [0, 0]
+        outs = []
+        lids = [lid for layer in model._lids for lid in layer]
+        try:
+            res = st.windowed(120, first, window, chunked=chunked)
+            cache = model.new_cache(256)
+            outs.append(model.forward_batch([hooks.SequenceInput(hooks._ids(8, 1), cache, res)])[0])
+            # 2-row passes, then 1-row and 3-row passes: leases end inside, at and across chunks, extents and parts
+            for i, rows in enumerate([2] * 22 + [1, 1, 3, 2, 2, 1, 3, 3, 2, 2]):
+                seqs = [hooks.SequenceInput([11 + i + j for j in range(rows)], cache, res)]
+                if prepare:
+                    taken = [int(res.taken(lid)) for lid in lids]
+                    got = model.prepare_pass(seqs, time.monotonic() + 30.0)
+                    prepared[0] += got[0]
+                    prepared[1] += got[1]
+                    assert taken == [int(res.taken(lid)) for lid in lids]  # the preparation takes no row
+                in_pass[0] = True
+                try:
+                    outs.append(model.forward_batch(seqs)[0])
+                finally:
+                    in_pass[0] = False
+            be._join_noise()
+            be.join_checks()
+            end = (int(res.slots), [int(res.taken(lid)) for lid in lids])
+        finally:
+            monkeypatch.setattr(store_mod.MaskReservation, "_new_lease_locked", real_new)
+            model.close()
+            st.close()
+        rep = noise.report()
+        stats = (rep.calls, rep.sampled_calls, rep.samples, rep.rows_checked, rep.duplicate_rows, rep.windows)
+        sent = [(lid, tuple(x.shape), x.numpy().tobytes()) for lid, x in client.received]
+        counts = {k: v - counts0.get(k, 0) for k, v in store_mod.LEASE_COUNTS.items()}
+        assert be.stats.snapshot()["integrity_failures"] == 0
+        return outs, sent, stats, counts, [*prepared, len(made_in_pass)], end
+
+    base, base_sent, base_stats, base_counts, base_prep, base_end = run(False)
+    assert base_counts["ahead"] == 0 and base_prep[2] > 0  # without it the passes make their leases themselves
+    out, sent, stats, counts, prep, end = run(True)
+    assert len(out) == len(base)
+    for a, b in zip(out, base, strict=True):
+        assert torch.equal(a, b)  # the same logits, bit for bit (so the same tokens)
+    assert sent == base_sent  # the same trips: every payload byte, in order
+    assert stats == base_stats
+    assert end == base_end  # the same rows taken, the same slots reserved
+    assert prep[0] > 0 and prep[2] == 0  # every lease of a decode pass was ready before the pass started
+    if chunked:  # the next part is reserved ahead: leases prepared ahead in a gap were attached
+        assert counts["ahead"] > 0 and counts["ahead_used"] > 0
+    assert counts["inline"] + counts["ahead_used"] == base_counts["inline"]  # the same leases, made earlier
