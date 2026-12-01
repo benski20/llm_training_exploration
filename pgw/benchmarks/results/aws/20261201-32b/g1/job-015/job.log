@@ -1,0 +1,74 @@
+== before
+2: enp39s0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 9001 qdisc mq state UP mode DEFAULT group default qlen 1000
+qdisc mq 0: root 
+qdisc fq_codel 0: parent :4 limit 10240p flows 1024 quantum 1514 target 5ms interval 100ms memory_limit 32Mb ecn drop_batch 64 
+qdisc fq_codel 0: parent :3 limit 10240p flows 1024 quantum 1514 target 5ms interval 100ms memory_limit 32Mb ecn drop_batch 64 
+qdisc fq_codel 0: parent :2 limit 10240p flows 1024 quantum 1514 target 5ms interval 100ms memory_limit 32Mb ecn drop_batch 64 
+qdisc fq_codel 0: parent :1 limit 10240p flows 1024 quantum 1514 target 5ms interval 100ms memory_limit 32Mb ecn drop_batch 64 
+Adaptive RX: on  TX: n/a
+rx-usecs:	20
+rx-usecs-irq:	n/a
+tx-usecs:	64
+tx-usecs-irq:	n/a
+rx-usecs-low:	n/a
+tx-usecs-low:	n/a
+rx-usecs-high:	n/a
+tx-usecs-high:	n/a
+tcp-segmentation-offload: off
+generic-segmentation-offload: on
+generic-receive-offload: on
+large-receive-offload: off [fixed]
+net.ipv4.tcp_slow_start_after_idle = 1
+net.ipv4.tcp_congestion_control = cubic
+net.core.busy_read = 0
+net.core.busy_poll = 0
+net.ipv4.tcp_autocorking = 1
+net.core.default_qdisc = fq_codel
+net.ipv4.tcp_limit_output_bytes = 4194304
+net.core.rps_sock_flow_entries = 0
+default via 172.31.0.1 proto dhcp src 172.31.8.159 metric 100 
+172.31.0.0/20 proto kernel scope link src 172.31.8.159 metric 100 
+172.31.0.1 proto dhcp scope link src 172.31.8.159 metric 100 
+172.31.0.2 proto dhcp scope link src 172.31.8.159 metric 100 
+Current hardware settings:
+RX:		n/a
+TX:		n/a
+Other:		n/a
+Combined:	4
+RTNETLINK answers: No such device
+RTNETLINK answers: No such device
+Actual changes:
+tx-generic-segmentation: on
+tx-tcp-segmentation: off [requested on]
+tx-tcp-ecn-segmentation: off [requested on]
+tx-tcp-mangleid-segmentation: off [requested on]
+tx-tcp6-segmentation: off [requested on]
+tx-tcp-accecn-segmentation: off [requested on]
+/opt/pgw-jobs/job-015.sh: line 57: echo: write error: Value too large for defined data type
+/opt/pgw-jobs/job-015.sh: line 57: echo: write error: Value too large for defined data type
+/opt/pgw-jobs/job-015.sh: line 57: echo: write error: Value too large for defined data type
+/opt/pgw-jobs/job-015.sh: line 57: echo: write error: Value too large for defined data type
+2,6c2,6
+< qdisc mq 0: root 
+< qdisc fq_codel 0: parent :4 limit 10240p flows 1024 quantum 1514 target 5ms interval 100ms memory_limit 32Mb ecn drop_batch 64 
+< qdisc fq_codel 0: parent :3 limit 10240p flows 1024 quantum 1514 target 5ms interval 100ms memory_limit 32Mb ecn drop_batch 64 
+< qdisc fq_codel 0: parent :2 limit 10240p flows 1024 quantum 1514 target 5ms interval 100ms memory_limit 32Mb ecn drop_batch 64 
+< qdisc fq_codel 0: parent :1 limit 10240p flows 1024 quantum 1514 target 5ms interval 100ms memory_limit 32Mb ecn drop_batch 64 
+---
+> qdisc mq 8004: root 
+> qdisc fq_codel 0: parent 8004:4 limit 10240p flows 1024 quantum 9015 target 5ms interval 100ms memory_limit 32Mb ecn drop_batch 64 
+> qdisc fq_codel 0: parent 8004:3 limit 10240p flows 1024 quantum 9015 target 5ms interval 100ms memory_limit 32Mb ecn drop_batch 64 
+> qdisc fq_codel 0: parent 8004:2 limit 10240p flows 1024 quantum 9015 target 5ms interval 100ms memory_limit 32Mb ecn drop_batch 64 
+> qdisc fq_codel 0: parent 8004:1 limit 10240p flows 1024 quantum 9015 target 5ms interval 100ms memory_limit 32Mb ecn drop_batch 64 
+8c8
+< rx-usecs:	20
+---
+> rx-usecs:	0
+10c10
+< tx-usecs:	64
+---
+> tx-usecs:	0
+26c26
+< net.ipv4.tcp_limit_output_bytes = 4194304
+---
+> net.ipv4.tcp_limit_output_bytes = 1048576

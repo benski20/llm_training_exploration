@@ -1,0 +1,5 @@
+{"model": "qwen2.5-32b-instruct", "seconds": 120.0, "stock_start": 862, "stock_end": 862, "steps": [], "cpus": 32, "mask_threads": "default", "mask_box": false}
+               total        used        free      shared  buff/cache   available
+Mem:              61           1           6           0          54          60
+33G	/workspace/pgw-client/c/models
+24G	/workspace/pgw-client/c/sessions

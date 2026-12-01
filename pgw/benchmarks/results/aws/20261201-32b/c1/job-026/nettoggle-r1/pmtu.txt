@@ -1,0 +1,3 @@
+--- 172.31.8.159 ping statistics ---
+3 packets transmitted, 3 received, 0% packet loss, time 2059ms
+rtt min/avg/max/mdev = 0.194/0.206/0.216/0.009 ms

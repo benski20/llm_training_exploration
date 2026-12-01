@@ -7,13 +7,16 @@
 #   SLOTS: a space list of slots; a slot is one name or several joined with "+":
 #     base ssai fq pfifo initcwnd gro tso coal busy bbr dctcp autocork rfs notsq      (system, both sides)
 #     s_quickack s_busypoll s_sockbuf s_nospin s_srvnospin                             (socket, the probe's options)
-#   SLOT (seconds, 20), XSIZES (the curve), X1 (the trip-like exchange, default 20480:25600), STUB_US (158), GAP_US (308).
+#   SLOT (seconds, 20), TESTS: a space list of label/sizes/stub us/gap us/count measured in every slot (default: the
+#   size curve back to back, and a trip-like 20480:25600 exchange with a 158 us stub and a 308 us gap).
 set -uo pipefail
 cd /opt/pgw-src/current
 out="$PGW_JOB_RESULT_DIR/nettoggle-${NAME:-x}"; mkdir -p "$out"
 dev="$(ip -o route get 10.255.255.255 | sed -E 's/.* dev ([^ ]+).*/\1/')"
 route="$(ip route show dev "$dev" scope link | head -1 | sed -E 's/ initcwnd [0-9]+| initrwnd [0-9]+//g')"
 SLOT="${SLOT:-20}"
+rxu="$(ethtool -c "$dev" | awk '/^rx-usecs:/{print $2}')"; txu="$(ethtool -c "$dev" | awk '/^tx-usecs:/{print $2}')"
+tlob="$(sysctl -n net.ipv4.tcp_limit_output_bytes)"
 read -r -a slots <<< "${SLOTS:-base}"
 
 state() {
@@ -38,7 +41,7 @@ apply() {  # $1 = name, $2 = on | off
     tso:on) ethtool -K "$dev" tso off gso off ;;
     tso:off) ethtool -K "$dev" tso on gso on ;;
     coal:on) ethtool -C "$dev" adaptive-rx off rx-usecs 0 tx-usecs 0 || ethtool -C "$dev" adaptive-rx off rx-usecs 0 ;;
-    coal:off) ethtool -C "$dev" adaptive-rx on ;;
+    coal:off) ethtool -C "$dev" adaptive-rx on rx-usecs "$rxu" tx-usecs "$txu" || ethtool -C "$dev" adaptive-rx on rx-usecs "$rxu" ;;
     busy:on) sysctl -q -w net.core.busy_read=50 net.core.busy_poll=50 ;;
     busy:off) sysctl -q -w net.core.busy_read=0 net.core.busy_poll=0 ;;
     bbr:on) modprobe tcp_bbr; sysctl -q -w net.ipv4.tcp_congestion_control=bbr ;;
@@ -47,7 +50,7 @@ apply() {  # $1 = name, $2 = on | off
     autocork:on) sysctl -q -w net.ipv4.tcp_autocorking=0 ;;
     autocork:off) sysctl -q -w net.ipv4.tcp_autocorking=1 ;;
     notsq:on) sysctl -q -w net.ipv4.tcp_limit_output_bytes=16777216 ;;
-    notsq:off) sysctl -q -w net.ipv4.tcp_limit_output_bytes=1048576 ;;
+    notsq:off) sysctl -q -w net.ipv4.tcp_limit_output_bytes="$tlob" ;;
     rfs:on) sysctl -q -w net.core.rps_sock_flow_entries=32768
             for q in /sys/class/net/"$dev"/queues/rx-*; do echo 4096 > "$q/rps_flow_cnt"; echo ffffffff > "$q/rps_cpus"; done ;;
     rfs:off) for q in /sys/class/net/"$dev"/queues/rx-*; do echo 0 > "$q/rps_flow_cnt"; echo 0 > "$q/rps_cpus"; done
@@ -93,9 +96,10 @@ for slot in "${slots[@]}"; do
     sleep 3
     x="--host $host --port 8446 --nonce-file /workspace/xchg-nonce.hex --out $out/exchanges.jsonl $(sockargs "$slot")"
     # shellcheck disable=SC2086
-    python3 deploy/aws/xchg_probe.py client $x --label "$slot" --sizes "${XSIZES:-64,1000,1400,3000,9000,18000,36000,72000}" --count 600
-    # shellcheck disable=SC2086
-    python3 deploy/aws/xchg_probe.py client $x --label "$slot/trip" --sizes "${X1:-20480:25600}" --count 1500 --stub-us "${STUB_US:-158}" --gap-us "${GAP_US:-308}"
+    for t in ${TESTS:-curve/64,1000,1400,3000,9000,18000,36000,72000/0/0/600 trip/20480:25600/158/308/1500}; do
+      IFS=/ read -r tl ts tstub tgap tn <<< "$t"
+      python3 deploy/aws/xchg_probe.py client $x --label "$slot/$tl" --sizes "$ts" --count "$tn" --stub-us "$tstub" --gap-us "$tgap"
+    done
   fi
   until_t "$(python3 -c "print($T0 + ($i + 1) * $SLOT - 2)")"
   for p in ${slot//+/ }; do apply "$p" off; done

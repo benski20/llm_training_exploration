@@ -1,0 +1,117 @@
+== before
+2: enp39s0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 9001 qdisc mq state UP mode DEFAULT group default qlen 1000
+qdisc mq 0: root 
+qdisc fq_codel 0: parent :8 limit 10240p flows 1024 quantum 1514 target 5ms interval 100ms memory_limit 32Mb ecn drop_batch 64 
+qdisc fq_codel 0: parent :7 limit 10240p flows 1024 quantum 1514 target 5ms interval 100ms memory_limit 32Mb ecn drop_batch 64 
+qdisc fq_codel 0: parent :6 limit 10240p flows 1024 quantum 1514 target 5ms interval 100ms memory_limit 32Mb ecn drop_batch 64 
+qdisc fq_codel 0: parent :5 limit 10240p flows 1024 quantum 1514 target 5ms interval 100ms memory_limit 32Mb ecn drop_batch 64 
+qdisc fq_codel 0: parent :4 limit 10240p flows 1024 quantum 1514 target 5ms interval 100ms memory_limit 32Mb ecn drop_batch 64 
+Adaptive RX: on  TX: n/a
+rx-usecs:	20
+rx-usecs-irq:	n/a
+tx-usecs:	64
+tx-usecs-irq:	n/a
+rx-usecs-low:	n/a
+tx-usecs-low:	n/a
+rx-usecs-high:	n/a
+tx-usecs-high:	n/a
+tcp-segmentation-offload: off
+generic-segmentation-offload: on
+generic-receive-offload: on
+large-receive-offload: off [fixed]
+net.ipv4.tcp_slow_start_after_idle = 1
+net.ipv4.tcp_congestion_control = cubic
+net.core.busy_read = 0
+net.core.busy_poll = 0
+net.ipv4.tcp_autocorking = 1
+net.core.default_qdisc = fq_codel
+net.ipv4.tcp_limit_output_bytes = 4194304
+net.core.rps_sock_flow_entries = 0
+default via 172.31.0.1 proto dhcp src 172.31.11.58 metric 100 
+172.31.0.0/20 proto kernel scope link src 172.31.11.58 metric 100 
+172.31.0.1 proto dhcp scope link src 172.31.11.58 metric 100 
+172.31.0.2 proto dhcp scope link src 172.31.11.58 metric 100 
+Current hardware settings:
+RX:		n/a
+TX:		n/a
+Other:		n/a
+Combined:	8
+--- 172.31.8.159 ping statistics ---
+3 packets transmitted, 3 received, 0% packet loss, time 2059ms
+rtt min/avg/max/mdev = 0.194/0.206/0.216/0.009 ms
+base                       64:64=77  1000:1000=81  1400:1400=87  3000:3000=77  9000:9000=126  18000:18000=141  36000:36000=128  72000:72000=207
+base/trip                  20480:25600=171
+ssai                       64:64=77  1000:1000=261  1400:1400=87  3000:3000=81  9000:9000=108  18000:18000=144  36000:36000=136  72000:72000=238
+ssai/trip                  20480:25600=126
+fq                         64:64=130  1000:1000=80  1400:1400=82  3000:3000=84  9000:9000=142  18000:18000=142  36000:36000=162  72000:72000=210
+fq/trip                    20480:25600=163
+pfifo                      64:64=75  1000:1000=84  1400:1400=80  3000:3000=83  9000:9000=92  18000:18000=106  36000:36000=128  72000:72000=209
+pfifo/trip                 20480:25600=159
+RTNETLINK answers: No such device
+initcwnd                   64:64=74  1000:1000=81  1400:1400=82  3000:3000=81  9000:9000=98  18000:18000=118  36000:36000=129  72000:72000=217
+initcwnd/trip              20480:25600=148
+RTNETLINK answers: No such device
+gro                        64:64=79  1000:1000=79  1400:1400=98  3000:3000=82  9000:9000=131  18000:18000=192  36000:36000=161  72000:72000=214
+gro/trip                   20480:25600=156
+tso                        64:64=81  1000:1000=74  1400:1400=77  3000:3000=98  9000:9000=136  18000:18000=110  36000:36000=162  72000:72000=207
+tso/trip                   20480:25600=156
+Actual changes:
+tx-generic-segmentation: on
+tx-tcp-segmentation: off [requested on]
+tx-tcp-ecn-segmentation: off [requested on]
+tx-tcp-mangleid-segmentation: off [requested on]
+tx-tcp6-segmentation: off [requested on]
+tx-tcp-accecn-segmentation: off [requested on]
+coal                       64:64=79  1000:1000=82  1400:1400=79  3000:3000=75  9000:9000=98  18000:18000=108  36000:36000=131  72000:72000=166
+coal/trip                  20480:25600=127
+busy                       64:64=78  1000:1000=85  1400:1400=80  3000:3000=85  9000:9000=104  18000:18000=102  36000:36000=120  72000:72000=186
+busy/trip                  20480:25600=119
+bbr                        64:64=73  1000:1000=76  1400:1400=79  3000:3000=84  9000:9000=138  18000:18000=123  36000:36000=167  72000:72000=174
+bbr/trip                   20480:25600=146
+dctcp                      64:64=77  1000:1000=80  1400:1400=77  3000:3000=81  9000:9000=99  18000:18000=109  36000:36000=136  72000:72000=185
+dctcp/trip                 20480:25600=127
+autocork                   64:64=86  1000:1000=77  1400:1400=83  3000:3000=80  9000:9000=101  18000:18000=152  36000:36000=131  72000:72000=146
+autocork/trip              20480:25600=137
+rfs                        64:64=79  1000:1000=84  1400:1400=86  3000:3000=93  9000:9000=109  18000:18000=156  36000:36000=132  72000:72000=163
+rfs/trip                   20480:25600=159
+notsq                      64:64=76  1000:1000=81  1400:1400=75  3000:3000=78  9000:9000=99  18000:18000=115  36000:36000=129  72000:72000=195
+notsq/trip                 20480:25600=128
+s_quickack                 64:64=91  1000:1000=89  1400:1400=85  3000:3000=85  9000:9000=102  18000:18000=105  36000:36000=129  72000:72000=161
+s_quickack/trip            20480:25600=164
+s_busypoll                 64:64=73  1000:1000=74  1400:1400=78  3000:3000=84  9000:9000=100  18000:18000=110  36000:36000=124  72000:72000=194
+s_busypoll/trip            20480:25600=150
+s_sockbuf                  64:64=77  1000:1000=81  1400:1400=85  3000:3000=84  9000:9000=130  18000:18000=111  36000:36000=129  72000:72000=170
+s_sockbuf/trip             20480:25600=125
+s_nospin                   64:64=80  1000:1000=76  1400:1400=88  3000:3000=79  9000:9000=98  18000:18000=103  36000:36000=122  72000:72000=170
+s_nospin/trip              20480:25600=170
+s_srvnospin                64:64=86  1000:1000=82  1400:1400=81  3000:3000=86  9000:9000=138  18000:18000=157  36000:36000=135  72000:72000=162
+s_srvnospin/trip           20480:25600=127
+base                       64:64=82  1000:1000=77  1400:1400=80  3000:3000=86  9000:9000=103  18000:18000=105  36000:36000=135  72000:72000=170
+base/trip                  20480:25600=158
+2,7c2,7
+< qdisc mq 0: root 
+< qdisc fq_codel 0: parent :8 limit 10240p flows 1024 quantum 1514 target 5ms interval 100ms memory_limit 32Mb ecn drop_batch 64 
+< qdisc fq_codel 0: parent :7 limit 10240p flows 1024 quantum 1514 target 5ms interval 100ms memory_limit 32Mb ecn drop_batch 64 
+< qdisc fq_codel 0: parent :6 limit 10240p flows 1024 quantum 1514 target 5ms interval 100ms memory_limit 32Mb ecn drop_batch 64 
+< qdisc fq_codel 0: parent :5 limit 10240p flows 1024 quantum 1514 target 5ms interval 100ms memory_limit 32Mb ecn drop_batch 64 
+< qdisc fq_codel 0: parent :4 limit 10240p flows 1024 quantum 1514 target 5ms interval 100ms memory_limit 32Mb ecn drop_batch 64 
+---
+> qdisc mq 8004: root 
+> qdisc fq_codel 0: parent 8004:8 limit 10240p flows 1024 quantum 9015 target 5ms interval 100ms memory_limit 32Mb ecn drop_batch 64 
+> qdisc fq_codel 0: parent 8004:7 limit 10240p flows 1024 quantum 9015 target 5ms interval 100ms memory_limit 32Mb ecn drop_batch 64 
+> qdisc fq_codel 0: parent 8004:6 limit 10240p flows 1024 quantum 9015 target 5ms interval 100ms memory_limit 32Mb ecn drop_batch 64 
+> qdisc fq_codel 0: parent 8004:5 limit 10240p flows 1024 quantum 9015 target 5ms interval 100ms memory_limit 32Mb ecn drop_batch 64 
+> qdisc fq_codel 0: parent 8004:4 limit 10240p flows 1024 quantum 9015 target 5ms interval 100ms memory_limit 32Mb ecn drop_batch 64 
+9c9
+< rx-usecs:	20
+---
+> rx-usecs:	0
+11c11
+< tx-usecs:	64
+---
+> tx-usecs:	0
+27c27
+< net.ipv4.tcp_limit_output_bytes = 4194304
+---
+> net.ipv4.tcp_limit_output_bytes = 1048576
+180

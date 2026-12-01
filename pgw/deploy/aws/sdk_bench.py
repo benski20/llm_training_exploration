@@ -315,6 +315,8 @@ def _spec_body(args: argparse.Namespace, mode: str, refs: dict[str, Any], c: Any
                 **{f"{k}_ms_per_pass": round(v, 2) for k, v in br.items()},
                 "lane_trips_per_pass": round(trips_pass, 2),
                 "lane_blocked_frac": round(dec.get("ch_blocked", 0.0) / ch_trips, 3),
+                "lane_striped_up_frac": round(dec.get("ch_striped_up", 0.0) / ch_trips, 3),
+                "lane_striped_down_frac": round(dec.get("ch_striped_down", 0.0) / ch_trips, 3),
                 "tokens_per_pass": round(tpp, 2),
                 "draft_ms_per_token": round((sb.get("draft_ms", 0.0) - sa.get("draft_ms", 0.0)) / n_dec, 2),
                 "stock_before": stock_a, "stock_after": stock_b,

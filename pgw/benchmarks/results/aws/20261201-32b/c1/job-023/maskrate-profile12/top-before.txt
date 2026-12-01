@@ -1,0 +1,4 @@
+top - 13:16:00 up 51 min,  0 user,  load average: 20.32, 11.75, 6.88
+Tasks: 397 total,   1 running, 396 sleeping,   0 stopped,   0 zombie
+%Cpu(s):  0.3 us,  0.0 sy,  0.0 ni, 99.7 id,  0.0 wa,  0.0 hi,  0.0 si,  0.0 st 
+MiB Mem :  63248.0 total,  16269.7 free,   1638.0 used,  46047.7 buff/cache     
