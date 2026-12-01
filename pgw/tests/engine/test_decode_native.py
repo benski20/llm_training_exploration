@@ -203,7 +203,7 @@ def test_attention_threads_chosen_by_work_keep_the_bits(qwen_pack: InMemoryPack,
     """The driver's attention uses the pool once a pass attends over enough query-head elements
     (``PGW_ATTN_MIN_WORK``; 1: every pass of this small model, 0: never below the context rule): the logits are
     the plain reference's and the provider payloads those of the driver without it."""
-    base, base_sent, base_stats, _ = _run(qwen_pack, store_template, monkeypatch, False)
+    _base, base_sent, base_stats, _ = _run(qwen_pack, store_template, monkeypatch, False)
     monkeypatch.setenv("PGW_ATTN_MIN_WORK", min_work)
     out, sent, stats, (passes, snap) = _run(qwen_pack, store_template, monkeypatch, True)
     _same(ref_native, out)
