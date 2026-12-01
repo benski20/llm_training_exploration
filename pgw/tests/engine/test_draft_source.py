@@ -158,3 +158,48 @@ def test_llamacpp_source_on_masked_fused2_is_exact(pack4: InMemoryPack, tiny_tok
             assert len(n) == out.completion_tokens
     finally:
         src.close()
+
+
+def test_draft_threads_and_cpus_from_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``PGW_DRAFT_THREADS`` / ``PGW_DRAFT_CPUS``: the draft model's thread count and the CPUs its threads run on.
+    Inside ``pinned`` the calling thread and the threads it starts (as llama.cpp starts its workers) are
+    restricted to those CPUs; afterwards the caller has its previous set again."""
+    import os
+    import threading
+
+    from pgw.core.errors import ConfigError
+    from pgw.engine.draft_llamacpp import draft_cpus, draft_threads, pinned
+
+    monkeypatch.delenv("PGW_DRAFT_THREADS", raising=False)
+    monkeypatch.delenv("PGW_DRAFT_CPUS", raising=False)
+    assert draft_cpus() == () and draft_threads(3) == 3
+    monkeypatch.setenv("PGW_DRAFT_THREADS", "6")
+    assert draft_threads(3) == 6
+    for bad in ("0", "x", "1000"):
+        monkeypatch.setenv("PGW_DRAFT_THREADS", bad)
+        with pytest.raises(ConfigError):
+            draft_threads(3)
+    monkeypatch.delenv("PGW_DRAFT_THREADS")
+    if not hasattr(os, "sched_setaffinity"):
+        monkeypatch.setenv("PGW_DRAFT_CPUS", "0-1")
+        assert draft_cpus() == () and draft_threads(3) == 3
+        return
+    mine = sorted(os.sched_getaffinity(0))
+    monkeypatch.setenv("PGW_DRAFT_CPUS", f"{mine[0]}-{mine[0]}, {mine[-1]}, 4095")  # 4095: not ours, dropped
+    want = tuple(sorted({mine[0], mine[-1]}))
+    assert draft_cpus() == want and draft_threads(3) == len(want)
+    for bad in ("a-b", "3-1", "-2", "5000"):
+        monkeypatch.setenv("PGW_DRAFT_CPUS", bad)
+        with pytest.raises(ConfigError):
+            draft_cpus()
+    before = os.sched_getaffinity(0)
+    seen: list[set[int]] = []
+    with pinned((mine[0],)):
+        assert os.sched_getaffinity(0) == {mine[0]}
+        t = threading.Thread(target=lambda: seen.append(os.sched_getaffinity(0)))
+        t.start()
+        t.join()
+    assert seen == [{mine[0]}]
+    assert os.sched_getaffinity(0) == before
+    with pinned(()):  # nothing to pin: unchanged
+        assert os.sched_getaffinity(0) == before

@@ -1068,6 +1068,11 @@ class MaskedBackend(LinearBackend):
         self.pipeline_blocks = 4
         #: Rows x features from which a TripEngine call spreads over the native pool (prefill).
         self.trip_pool_min_elems = 1 << 16
+        #: The same for a decode-sized call (at most :attr:`decode_max_rows` rows; ``PGW_DECODE_POOL_MIN_ELEMS``,
+        #: default 2^20: never at 7B widths): a few rows stay on the calling thread. Handing them to the pool
+        #: costs a wake-up per trip, and the pool's workers share their cores with the mask factory (the LM
+        #: head's finish of one row, 152064 values, was always on the pool). Timing only: the same bits.
+        self.decode_pool_min_elems = max(1, _env_int_default("PGW_DECODE_POOL_MIN_ELEMS", 1 << 20))
         #: ``PGW_TRIP_SPLIT`` (default 0 = off): on the native per-trip path, split each trip's prepare (and
         #: its ``r`` keystream) by input-column blocks and its finish / prime output half by output columns
         #: over this many tasks of the persistent native pool, for trips of at least
@@ -1362,6 +1367,12 @@ class MaskedBackend(LinearBackend):
             bits = prime_soundness_bits(self.ring, n, checks) if prime else soundness_bits(self.ring, n, checks)
             hit = self._soundness_memo[key] = float(bits)
         return hit
+
+    def _pool_threads(self, rows: int, elems: int) -> int:
+        """Native threads of one trip's prepare or finish: 1 (the calling thread) or 0 (the pool decides)."""
+        if 0 < rows <= self.decode_max_rows:
+            return 0 if elems >= self.decode_pool_min_elems else 1
+        return 0 if elems >= int(self.trip_pool_min_elems) else 1
 
     def _should_check(self) -> bool:
         if self.freivalds_rate >= 1.0:
@@ -1756,7 +1767,7 @@ class MaskedBackend(LinearBackend):
         prep_into = native.fast.trip_prepare_into
         wn = float(meta.wnorm or 0.0)
         defer_lid = self._defer_ok(lid)
-        threads = 0 if t * n >= int(self.trip_pool_min_elems) else 1
+        threads = self._pool_threads(t, t * n)
         max_item = self.max_rows_per_item
         chunks: list[_Chunk] = []
         sx_list: list[np.ndarray] = []
@@ -1968,7 +1979,7 @@ class MaskedBackend(LinearBackend):
         sampled = bool(plan_call()) if plan_call is not None else noise is not None
         # prime-field leases check synchronously inside ticket.finish (never deferred)
         defer = check and not lease.field and self._defer_ok(lid)
-        threads = 0 if t * n >= int(self.trip_pool_min_elems) else 1
+        threads = self._pool_threads(t, t * n)
         noise_async = False
         dup = None
         if noise is not None:
@@ -2410,7 +2421,7 @@ class MaskedBackend(LinearBackend):
         fin = None
         if drive:
             scale, bias, bound = self._consts(lid, meta)
-            threads = 0 if rows * meta.out_features >= int(self.trip_pool_min_elems) else 1
+            threads = self._pool_threads(rows, rows * meta.out_features)
             split = (self.trip_split if self.trip_split >= 2
                      and rows * meta.out_features >= self.trip_split_min_elems else 0)
             try:
@@ -2454,7 +2465,7 @@ class MaskedBackend(LinearBackend):
                 bytes_down = len(y)
                 yb = y if isinstance(y, bytes) else np.frombuffer(y, dtype=np.uint8)
                 scale, bias, bound = self._consts(lid, meta)
-                threads = 0 if rows * meta.out_features >= int(self.trip_pool_min_elems) else 1
+                threads = self._pool_threads(rows, rows * meta.out_features)
                 try:
                     if self.trip_split >= 2 and rows * meta.out_features >= self.trip_split_min_elems:
                         status, bad, out, pending = tk.finish(yb, scale, bias, bound, prep.defer, threads,
