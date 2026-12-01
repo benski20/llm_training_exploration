@@ -81,10 +81,10 @@ pub(crate) fn qmax_of(bits: u32) -> f64 {
 
 /// `2^52 + 2^51`: adding and subtracting it rounds any `|v| < 2^51` to an integer, ties to even
 /// (IEEE round-to-nearest-even), without SSE4.1 `roundsd` / a libm `roundeven` call.
-const ROUND_MAGIC: f64 = 6_755_399_441_055_744.0;
+pub(crate) const ROUND_MAGIC: f64 = 6_755_399_441_055_744.0;
 
 /// `ROUND_MAGIC + q` for an integer `|q| < 2^51` has the bit pattern `MAGIC_BITS + q`.
-const MAGIC_BITS: i64 = 0x4338_0000_0000_0000;
+pub(crate) const MAGIC_BITS: i64 = 0x4338_0000_0000_0000;
 
 /// `ROUND_MAGIC + clip(rint(v / s), -qmax, qmax)`, with `rint` exactly as numpy computes it.
 ///
@@ -623,7 +623,7 @@ pub mod pool {
     }
 
     #[cfg(target_os = "linux")]
-    fn pin_to(cpu: usize) {
+    pub(crate) fn pin_to(cpu: usize) {
         // SAFETY: a zeroed cpu_set_t is a valid empty set; the index is checked against its size;
         // sched_setaffinity(0, ...) only changes the calling thread's mask.
         unsafe {
@@ -636,7 +636,7 @@ pub mod pool {
     }
 
     #[cfg(not(target_os = "linux"))]
-    fn pin_to(_cpu: usize) {}
+    pub(crate) fn pin_to(_cpu: usize) {}
 
     /// Lifetime-erased task function. Only called for task indices `< n`, while the submitting
     /// caller waits in [`Pool::run`], so the borrow it points to is alive at every call.

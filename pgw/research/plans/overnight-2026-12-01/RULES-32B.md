@@ -2,7 +2,7 @@
 
 Read RULES.md in this directory first: every hard rule there still applies (privacy and integrity never
 weakened, bit-identical answers, own worktree, commit trailers, no secrets, small targeted test runs, clean up
-temporary files: delete /tmp/pytest-of-root after your test runs, the disk has about 7 GB free).
+temporary files: run pytest with your own --basetemp=/dev/shm/<your-name>-pytest and delete that directory afterwards (never delete /tmp/pytest-of-root: other agents may be using it), the disk has about 7 GB free).
 
 Where we are (measured live on AWS, us-east-2b, same zone, no placement group; details in
 pgw/benchmarks/results/aws/20261201-useast2-7b/README.md and pgw/STATUS.md, last section):

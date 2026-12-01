@@ -5299,3 +5299,14 @@ Open: 25 tokens/s on chat (the client's per-row cost and the 113 sequential trip
 needs native decoding and cheaper masks before it helps; 32B needs fewer trips and a mask box; mask store and
 model files must fit the client's page cache (client time per token nearly doubles otherwise); cross-account
 networking and its data-transfer cost are unverified; provider prefetch and zero copy are still opt-in settings.
+
+*Correction, 2026-12-01 (later the same day), to the fused-variant row and the "Open" paragraph above:* the
+variant does decode on the native path (its own channel and driver; the status readout and the benchmark's
+counters looked at the standard backend and showed false / zero; fixed in `status()`), and its mask slot is
+10.8 MB at 7B (1.75 times the standard 6.2 MB), not about 60 MB: the stock stopped at 336 slots because supply
+was slow, not because the store was full. The slow pks-v3 supply and long first use are real. Analysis in
+`benchmarks/results/fused-32b-20261201/README.md`: with the client in the provider's zone the fused schedule
+cannot beat the standard one (fewer trips save 7 ms at 7B and 17 ms at 32B; 1.75 times the bytes and a heavier
+GPU step cost more); it breaks even at about 0.1-0.3 ms per round trip and is for slower links. Plain local
+masks now work on the fused schedule with the int8 kernel (`mask_scheme="plain"`, no float copies, no pks-v3
+setup); not yet measured live.

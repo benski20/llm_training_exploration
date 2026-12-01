@@ -13,7 +13,18 @@ crate-type = ["rlib"]
 
 [dependencies]
 libc = "0.2"
-# tls.rs: the TCP lane is TLS 1.3 only (rustls with the `ring` provider, as pgw-fast's lane client; no
-# aws-lc / cmake). `ring` also hashes the client certificate a ticket is bound to.
+# tls.rs: the TCP lane is TLS 1.3 only (rustls). Record protection, key exchange and signatures come from AWS-LC
+# on Unix (`tls::crypto_provider`: the same suites and groups as before; AES-GCM in one stitched VAES pass,
+# several times `ring`'s rate on the lane's 16 KB records) and from `ring` elsewhere or with
+# `PGW_LANE_TLS_CRYPTO=ring`. `ring` also hashes the client certificate a ticket is bound to.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 ring = "0.17"
+
+# AWS-LC through aws-lc-rs, as pgw-fast's segment writer links it (non-FIPS, statically linked, built by the `cc`
+# crate: a C compiler, no cmake, Go, NASM or bindgen on Linux / macOS). One copy in the build.
+[target.'cfg(unix)'.dependencies]
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
+
+# tls.rs's record benchmark (ignored test): AWS-LC's AEAD next to ring's.
+[target.'cfg(unix)'.dev-dependencies]
+aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys"] }

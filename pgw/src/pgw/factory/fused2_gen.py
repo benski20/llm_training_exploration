@@ -9,8 +9,10 @@ encrypted segments in the mask store's fused2 format (:mod:`pgw.maskstore.format
 * per fused2 linear (pass order ``0.qkv/f2, 0.o, 0.gate_up/f2, 0.down, 1.qkv/f2, ...``) and slot, the row
   ``r = SeedExpander(seed).ring_uniform_rows(n, K, slot, 1, "r", key)`` (``r_x`` for a trip's first linear, ``v``
   for a pair's second) and the exact single-stage product ``W r mod 2^K`` (``W1 r_x`` or ``W2' v``): wrapping
-  64-bit integer arithmetic only (:class:`pgw.core.ringmm.PreparedWeight`: ``cpu_f64`` exact digit GEMMs on the
-  CPU, ``cuda_int8`` tensor-core digit GEMMs on a customer GPU, the GPU mask service's arithmetic);
+  64-bit integer arithmetic only (on the CPU ``cpu_int8``: ``K/8`` int8 digit GEMMs on the int8 matrix itself
+  where the CPU's int8 GEMM is exact and fast (AMX; :class:`pgw.factory.kernels.RingKernel`, no float copy of a
+  weight), else ``cpu_f64`` exact float64 digit GEMMs (:class:`pgw.core.ringmm.PreparedWeight`); ``cuda_int8``
+  tensor-core digit GEMMs on a customer GPU, the GPU mask service's arithmetic);
 * per linear the secret p61 check words ``uW = (u * hmul) W mod (2^61 - 1)`` with
   ``u = u64le(stream("u-p61", key)) mod p`` (:func:`pgw.maskstore.fused2.p61_check_vectors`), exact integers.
 
@@ -113,19 +115,73 @@ _UW_LIMB = 21
 _UW_BLOCK = 4096
 
 
-def p61_uw(u: torch.Tensor, w8: torch.Tensor, hmul: torch.Tensor | None) -> torch.Tensor:
+#: Offset of the balanced base-256 digits of a 64-bit word: the digits of ``v`` are the bytes of ``v + C``, each
+#: minus 128.
+_UW_OFFSET = 0x8080808080808080
+#: Rows of ``W`` per int8 GEMM of the p61 product (int32-exact: ``128 * 128 * rows < 2^31``).
+_UW_INT8_ROWS = 65536
+
+
+def _p61_uw_int8(uh: np.ndarray, w8: torch.Tensor) -> torch.Tensor:
+    """``uh W8 mod p`` for ``uh`` int64 ``(c, m)`` in ``[0, p)`` by int8 GEMMs on the int8 matrix itself (no float
+    copy of ``W8``): ``uh = sum_i 256^i d_i`` with the 8 balanced digits ``d_i`` in ``[-128, 127]``, one
+    ``torch._int_mm`` of the stacked ``(8 c, rows)`` digit planes per block of at most :data:`_UW_INT8_ROWS` rows
+    of ``W8`` (every int32 partial sum is at most ``128 * 128 * 65536 = 2^30``), summed over the blocks in int64
+    (below ``2^14 m``), each plane reduced mod ``p`` and multiplied by ``256^i`` as a 61-bit rotation
+    (``2^61 = 1 mod p``). The same integers as the float64 path (tested, extreme operands included)."""
+    c, m = uh.shape
+    v = uh.view(np.uint64) + np.uint64(_UW_OFFSET)  # uh < 2^61: no wrap
+    planes = np.ascontiguousarray(v.view(np.uint8).reshape(c, m, 8).transpose(2, 0, 1)) ^ np.uint8(0x80)
+    d8 = torch.from_numpy(planes.view(np.int8).reshape(8 * c, m))
+    acc = torch.zeros((8 * c, int(w8.shape[1])), dtype=torch.int64)
+    for r0 in range(0, m, _UW_INT8_ROWS):
+        r1 = min(m, r0 + _UW_INT8_ROWS)
+        acc += torch._int_mm(d8[:, r0:r1].contiguous(), w8[r0:r1])
+    parts = np.mod(acc.numpy(), np.int64(P61)).astype(np.uint64).reshape(8, c, -1)  # [0, p)
+    out = np.zeros(parts.shape[1:], dtype=np.uint64)
+    p = np.uint64(P61)
+    for i in range(8):
+        s = np.uint64(8 * i)
+        rot = parts[i] if i == 0 else (((parts[i] & ((np.uint64(1) << (np.uint64(61) - s)) - np.uint64(1))) << s)
+                                       | (parts[i] >> (np.uint64(61) - s)))
+        out = (out + rot) % p  # both below 2^61: no wrap
+    res = torch.from_numpy(out.astype(np.int64))
+    for a in (v, planes, parts, out):
+        a.fill(0)
+    d8.zero_()
+    acc.zero_()
+    return res
+
+
+def p61_uw(u: torch.Tensor, w8: torch.Tensor, hmul: torch.Tensor | None, *, method: str = "auto") -> torch.Tensor:
     """``(u * hmul) W8 mod p`` (int64 ``(c, n)`` in ``[0, p)``), exact.
 
-    ``u * hmul mod p`` (Python integers on the ``(c, m)`` vector) is split in three 21-bit limbs; each limb times
-    the int8 weight is one float64 BLAS product whose every partial sum is an integer below ``2^21 * 128 * m <
-    2^53`` (``m < 2^25``), so it is exact in any summation order; the three ``(c, n)`` results are recombined mod
-    ``p`` in Python integers. ``W8`` is converted to float64 in blocks of rows (bounded memory)."""
+    ``method = "auto"``: int8 GEMMs (:func:`_p61_uw_int8`) where the CPU's ``torch._int_mm`` is exact and fast
+    (:func:`pgw.core.ringmm.cpu_int8_fast`), else ``"f64"``; ``"int8"`` / ``"f64"`` force one.
+
+    ``"f64"``: ``u * hmul mod p`` (Python integers on the ``(c, m)`` vector) is split in three 21-bit limbs; each
+    limb times the int8 weight is one float64 BLAS product whose every partial sum is an integer below ``2^21 * 128
+    * m < 2^53`` (``m < 2^25``), so it is exact in any summation order; the three ``(c, n)`` results are recombined
+    mod ``p`` in Python integers. ``W8`` is converted to float64 in blocks of rows (bounded memory)."""
     m = int(w8.shape[0])
     if m >= 1 << 25:
         raise ConfigError("out_features too large for the exact float64 p61 product")
+    if method not in ("auto", "int8", "f64"):
+        raise ConfigError(f"unknown p61 product method {method!r}")
     uh = u.numpy().astype(np.int64)
     if hmul is not None:
         uh = (uh.astype(object) * hmul.numpy().astype(np.int64).astype(object)[None, :] % P61).astype(np.int64)
+    if method != "f64" and w8.device.type == "cpu" and w8.dtype == torch.int8:
+        from pgw.core.ringmm import cpu_int8_available, cpu_int8_fast
+
+        if method == "int8" and not cpu_int8_available():
+            raise ConfigError("the int8 p61 product needs a CPU whose torch._int_mm is exact")
+        if method == "int8" or cpu_int8_fast():
+            uh = np.ascontiguousarray(uh)
+            try:
+                return _p61_uw_int8(uh, w8)
+            finally:
+                uh.fill(0)
     lm = (1 << _UW_LIMB) - 1
     limbs = np.stack([(uh >> (_UW_LIMB * i)) & lm for i in range(3)]).astype(np.float64)  # (3, c, m)
     c = uh.shape[0]
@@ -152,7 +208,8 @@ class Fused2MaskGenerator:
             provider-only file is enough: scales and norms are not used).
         ring: The fused2 ring (e.g. ``K56A12C53``).
         device: ``"cpu"`` (plain CPU factory), ``"cuda"`` (the GPU mask service's device) or ``"auto"``.
-        backend: :class:`PreparedWeight` backend (``auto``: ``cuda_int8`` on CUDA, ``cpu_f64`` on the CPU).
+        backend: Product backend (``auto``: ``cuda_int8`` on CUDA; on the CPU ``cpu_int8`` where the int8 GEMM is
+            exact and fast (AMX), else ``cpu_f64``: :meth:`cpu_backend`).
         lane_fingerprint: The fused2 lane fingerprint the segments carry (default: computed from ``weights``
             with :func:`pgw.service.fused2_lane.fused2_fingerprint`; it binds every ``w8`` and ``hmul``).
         self_check_rows: Rows per chunk verified with private ring vectors before writing (``-1``: all rows;
@@ -204,7 +261,8 @@ class Fused2MaskGenerator:
         if he is not None and self.device.type != "cpu":
             raise ConfigError("the encrypted (digit-split) fused2 factory runs on the CPU ")
         self.specs = fused2_specs(weights)
-        self._pw: dict[str, PreparedWeight] = {}
+        self._pw: dict[str, Any] = {}
+        self._cpu_backend: str | None = None
         self._priv: dict[str, tuple[np.ndarray, np.ndarray]] = {}  # private ring self-check vectors per linear
         self._lock = threading.Lock()
         self.last_stats = Fused2GenStats(device=str(self.device))
@@ -230,11 +288,36 @@ class Fused2MaskGenerator:
         return max(1, min(cs, MAX_CHUNK_BYTES // widest))
 
     # ---- arithmetic -------------------------------------------------------------------------------------
-    def _prepared(self, key: str) -> PreparedWeight:
+    def cpu_backend(self) -> str:
+        """The product kernel on the CPU. ``auto``: ``cpu_int8`` where ``torch._int_mm`` is exact on extreme
+        operands and fast (AMX: :func:`pgw.core.ringmm.cpu_int8_fast`), i.e. ``K/8`` int8 digit GEMMs straight on
+        the public int8 matrix (no float copy of any weight: the generator's memory is the tables', which a
+        memory-mapped table cache shares with the gateway); else ``cpu_f64`` (exact float64 digit GEMMs, a float64
+        copy of every linear: 8x the int8 weights, kept for the life of the generator)."""
+        if self._cpu_backend is None:
+            name = self.backend
+            if name == "auto":
+                from pgw.core.ringmm import cpu_int8_fast
+
+                name = "cpu_int8" if cpu_int8_fast() else "cpu_f64"
+            elif name == "cpu_native":  # K <= 32 only (pgw_pks.ringmm_wrap32): the fused2 rings are wider
+                name = "cpu_f64"
+            self._cpu_backend = name
+        return self._cpu_backend
+
+    def _prepared(self, key: str) -> Any:
         pw = self._pw.get(key)
         if pw is None:
-            pw = self._pw[key] = PreparedWeight(self.lins[key].w8, device=self.device, backend=self.backend,  # type: ignore[arg-type]
-                                                cache_float=self.device.type == "cpu")
+            if self.device.type == "cpu" and self.cpu_backend() == "cpu_int8":
+                from pgw.factory.kernels import RingKernel, resolve_backend
+
+                # raises BackendUnavailableError when torch._int_mm is not exact on this CPU (never silently wrong)
+                pw = RingKernel(self.lins[key].w8, resolve_backend(self.device, "cpu_int8", self.ring.k))
+            else:
+                pw = PreparedWeight(self.lins[key].w8, device=self.device,
+                                    backend=self.cpu_backend() if self.device.type == "cpu" else self.backend,  # type: ignore[arg-type]
+                                    cache_float=self.device.type == "cpu")
+            self._pw[key] = pw
         return pw
 
     def products(self, key: str, r: torch.Tensor) -> torch.Tensor:
@@ -242,6 +325,8 @@ class Fused2MaskGenerator:
         if self.he is not None:
             return cast(torch.Tensor, self.he.matmul(key, r))
         pw = self._prepared(key)
+        if not isinstance(pw, PreparedWeight):  # RingKernel (cpu_int8): the digit planes of r, K/8 int8 GEMMs
+            return cast(torch.Tensor, pw.matmul(r, self.ring))
         x = r.to(self.device, non_blocking=True) if self.device.type != "cpu" else r
         y = pw.matmul(x, self.ring.k)
         if self.device.type != "cpu":
@@ -406,8 +491,9 @@ class Fused2MaskGenerator:
                 self._scrub()
             st.seconds = time.perf_counter() - t0
             st.segment_id = seg_id
+            first = next(iter(self._pw.values())) if self._pw else None
             st.backend = (self.he.resolved_backend if self.he is not None else
-                          next(iter(self._pw.values())).resolved_backend if self._pw else "")
+                          "" if first is None else str(getattr(first, "resolved_backend", None) or first.backend))
             if self.he is not None:
                 st.extra["he"] = dict(self.he.stats)
                 st.extra["he_backend"] = dict(getattr(self.he.backend, "stats", {}) or {})
@@ -503,6 +589,7 @@ def _shape_weights(model: str, layers: int) -> Any:
         return out
 
     w.linears = linears
+    w.all_linears = linears
     return w
 
 
@@ -552,6 +639,7 @@ def main(argv: list[str] | None = None) -> None:  # pragma: no cover - process e
     b.add_argument("--ring", default="K56A12C53")
     b.add_argument("--device", default="auto")
     b.add_argument("--chunk-rows", type=int, default=64)
+    b.add_argument("--backend", default="auto", help="auto, cpu_int8, cpu_f64, cuda_int8")
     b.add_argument("--json", default="")
     b.add_argument("--store-root", default="", help="also encrypt + write into a fresh store here (disk!)")
     args = ap.parse_args(argv)
@@ -572,7 +660,7 @@ def main(argv: list[str] | None = None) -> None:  # pragma: no cover - process e
         return
     w = _shape_weights(args.model, args.layers)
     gen = Fused2MaskGenerator(w, args.ring, device=args.device, lane_fingerprint="00" * 32,
-                              chunk_rows=args.chunk_rows)
+                              chunk_rows=args.chunk_rows, backend=args.backend)
     t0 = time.perf_counter()
     gen.products(gen.specs[0].id, torch.zeros((1, gen.specs[0].in_features), dtype=torch.int64))  # warm-up
     for s in gen.specs:

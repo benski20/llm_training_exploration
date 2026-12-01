@@ -679,7 +679,50 @@ mod chan {
         tls: Option<TlsParams>,
         /// The further connections of a striped session ([`pgw_lane::stripe`]); empty: one connection.
         extra: Vec<TlsConn>,
+        /// `PGW_LANE_STRIPE_THREADS`: the further connections, each owned by its thread (`extra` is then
+        /// empty): parts are sealed and written, read and opened at the same time on several cores.
+        workers: Vec<stripe::PartWorker>,
+        /// How long a worker polls for its reply part, and for its next job, before it sleeps.
+        worker_spin: Duration,
         stripe_threshold: u32,
+    }
+
+    /// `PGW_LANE_STRIPE_THREADS` (opt-in, default off): a striped session gives each further connection its
+    /// own thread ([`pgw_lane::stripe::PartWorker`]). Nothing changes on the wire.
+    pub fn stripe_threads_env() -> bool {
+        std::env::var("PGW_LANE_STRIPE_THREADS")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"))
+    }
+
+    /// `PGW_LANE_STRIPE_SPIN_US` (default 1000, at most 100000): how long each worker thread of a striped
+    /// session polls without sleeping for its reply part and, after a trip, for the next one. While a token
+    /// is in flight (trips less than this apart) every worker keeps a core busy; 0: they sleep between
+    /// parts (a thread wake-up per part).
+    fn stripe_spin_env() -> Duration {
+        let us = std::env::var("PGW_LANE_STRIPE_SPIN_US").ok().and_then(|v| v.trim().parse::<u64>().ok());
+        Duration::from_micros(us.unwrap_or(1000).min(100_000))
+    }
+
+    impl stripe::PartIo for TlsConn {
+        fn seal(&mut self, parts: &[&[u8]]) -> io::Result<()> {
+            TlsConn::seal(self, parts)
+        }
+
+        fn flush_dontwait(&mut self) -> io::Result<bool> {
+            TlsConn::flush_dontwait(self)
+        }
+
+        fn read_dontwait(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.read_plain(buf, true)
+        }
+
+        fn fd(&self) -> std::os::fd::RawFd {
+            self.sock.as_raw_fd()
+        }
+
+        fn close(&mut self) {
+            self.shut();
+        }
     }
 
     impl Channel {
@@ -699,6 +742,8 @@ mod chan {
                 scratch: Vec::new(),
                 tls: None,
                 extra: Vec::new(),
+                workers: Vec::new(),
+                worker_spin: Duration::ZERO,
                 stripe_threshold: stripe::DEFAULT_THRESHOLD,
             }
         }
@@ -706,10 +751,15 @@ mod chan {
         /// Connections of this session (1: not striped).
         pub fn stripes(&self) -> usize {
             if self.conn.is_some() {
-                1 + self.extra.len()
+                1 + self.extra.len() + self.workers.len()
             } else {
                 0
             }
+        }
+
+        /// Worker threads of this striped session (0: none; one per further connection otherwise).
+        pub fn stripe_threads(&self) -> usize {
+            self.workers.len()
         }
 
         /// The threshold of a striped session in bytes (bodies smaller than it use the primary alone).
@@ -737,8 +787,8 @@ mod chan {
             if self.conn.is_none() {
                 return Err(LaneError::Closed);
             }
-            if !self.extra.is_empty() {
-                return Ok(1 + self.extra.len() as u16);
+            if !self.extra.is_empty() || !self.workers.is_empty() {
+                return Ok(1 + (self.extra.len() + self.workers.len()) as u16);
             }
             let Some(params) = self.tls.clone() else { return Ok(1) };
             if want < 2 || self.framing != Framing::Service || !matches!(self.conn, Some(Conn::Tls(_))) {
@@ -806,6 +856,13 @@ mod chan {
                 self.extra.push(c);
             }
             self.stripe_threshold = stripe::effective_threshold(thr);
+            if stripe_threads_env() {
+                // each further connection to its own thread from here on
+                self.worker_spin = stripe_spin_env();
+                for c in self.extra.drain(..) {
+                    self.workers.push(stripe::PartWorker::spawn(c, self.worker_spin)?);
+                }
+            }
             Ok(granted)
         }
 
@@ -1030,7 +1087,7 @@ mod chan {
             if roots.is_empty() {
                 return Err(LaneError::Protocol("CA bundle holds no certificate".into()));
             }
-            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let provider = Arc::new(pgw_lane::tls::crypto_provider());
             let builder = rustls::ClientConfig::builder_with_provider(provider)
                 .with_protocol_versions(&[&rustls::version::TLS13])
                 .map_err(|e| LaneError::Protocol(format!("TLS config: {e}")))?
@@ -1265,6 +1322,7 @@ mod chan {
             for mut c in self.extra.drain(..) {
                 c.shut();
             }
+            self.workers.clear(); // each thread closes its connection and ends
             if let Some(c) = self.conn.take() {
                 match c {
                     Conn::Uds(s) => {
@@ -1294,6 +1352,9 @@ mod chan {
             start: Instant,
             timeout: Duration,
         ) -> Result<(u8, u32), LaneError> {
+            if !self.workers.is_empty() {
+                return self.trip_striped_par(key, rows, hdr, id, bodies, out, start, timeout);
+            }
             let deadline = start + timeout;
             let conns = 1 + self.extra.len();
             let total: usize = bodies.iter().map(|b| b.len()).sum();
@@ -1386,6 +1447,171 @@ mod chan {
             self.account(spin, waited, start.elapsed(), blocked, r.queue_us, r.compute_us);
             self.stats.striped_up += u64::from(count > 1);
             self.stats.striped_down += u64::from(reply_parts > 1);
+            Ok((status::OK, r.compute_us))
+        }
+
+        /// [`Self::trip_striped`] with a thread per further connection (`PGW_LANE_STRIPE_THREADS`): each
+        /// seals and writes its part of the request and reads and opens its part of the reply while this
+        /// thread does the primary's. The reply's part count is the public function of its length that the
+        /// service uses ([`stripe::part_count`]; `out.len()` is the reply's length), so the workers wait for
+        /// their parts from the moment the request leaves; the primary's part header must name that count.
+        /// The same bytes on the same connections as the one-thread session; the same failure rules (a part
+        /// that does not answer, a close or a timeout on any connection is an error, which closes the
+        /// session). A refusal has no body: the workers' waits are withdrawn, and a part that arrived
+        /// anyway is an error.
+        #[allow(clippy::too_many_arguments)]
+        fn trip_striped_par(
+            &mut self,
+            key: u32,
+            rows: u16,
+            hdr: &[u8],
+            id: [u8; 16],
+            bodies: &[&[u8]],
+            out: &mut [u8],
+            start: Instant,
+            timeout: Duration,
+        ) -> Result<(u8, u32), LaneError> {
+            let deadline = start + timeout;
+            let conns = 1 + self.workers.len();
+            let total: usize = bodies.iter().map(|b| b.len()).sum();
+            let count = stripe::part_count(total, self.stripe_threshold, conns);
+            let out_len = out.len();
+            let reply_count = if out_len == 0 { 1 } else { stripe::part_count(out_len, self.stripe_threshold, conns) };
+            let posted = count.max(reply_count) - 1;
+            let out_ptr = out.as_mut_ptr();
+            for i in 1..=posted {
+                let send = (i < count).then(|| {
+                    let (a, b) = stripe::part_range(total, count, i);
+                    stripe::PartSend {
+                        header: PartHeader::of(id, total, count, i).encode(),
+                        slices: stripe::slices_in(bodies, a, b).iter().map(|s| (s.as_ptr(), s.len())).collect(),
+                    }
+                });
+                let recv = (i < reply_count).then(|| {
+                    let (a, b) = stripe::part_range(out_len, reply_count, i);
+                    stripe::PartRecv {
+                        header: true,
+                        id,
+                        total: out_len,
+                        index: i,
+                        count: reply_count,
+                        conns,
+                        // SAFETY: `a <= out_len`: inside (or one past) `out`.
+                        buf: unsafe { out_ptr.add(a) },
+                        len: b - a,
+                        spin: self.worker_spin,
+                    }
+                });
+                // SAFETY: `bodies` and `out` are borrowed for this whole call; the pieces of `out` are
+                // disjoint (this thread only touches part 0 below); every job is finished before returning.
+                unsafe { self.workers[i - 1].post(stripe::PartJob { send, recv, deadline }) };
+            }
+            let mine_len = if out_len == 0 { 0 } else { stripe::part_range(out_len, reply_count, 0).1 };
+            // SAFETY: part 0 of `out`, which no worker was given.
+            let mine = unsafe { std::slice::from_raw_parts_mut(out_ptr, mine_len) };
+            let res = self.trip_par_primary(key, rows, hdr, id, bodies, total, count, mine, out_len, reply_count,
+                                            start, deadline, timeout);
+            let ok_reply = matches!(res, Ok((status::OK, _)));
+            let mut werr: Option<LaneError> = None;
+            for (k, w) in self.workers[..posted].iter().enumerate() {
+                if !ok_reply {
+                    w.cancel_recv();
+                }
+                let had_recv = k + 1 < reply_count;
+                match w.finish() {
+                    Ok(true) if ok_reply || !had_recv => {}
+                    Ok(false) if !ok_reply => {}
+                    Ok(_) => {
+                        werr.get_or_insert(LaneError::Protocol("reply part without its reply".into()));
+                    }
+                    Err(e) => {
+                        werr.get_or_insert(e.into());
+                    }
+                }
+            }
+            match (res, werr) {
+                (Err(e), _) => Err(e),
+                (Ok(_), Some(e)) => Err(e),
+                (Ok(v), None) => Ok(v),
+            }
+        }
+
+        /// The primary's share of [`Self::trip_striped_par`]: the request header and part 0 out, the reply
+        /// header and part 0 (`mine`) in.
+        #[allow(clippy::too_many_arguments)]
+        fn trip_par_primary(
+            &mut self,
+            key: u32,
+            rows: u16,
+            hdr: &[u8],
+            id: [u8; 16],
+            bodies: &[&[u8]],
+            total: usize,
+            count: usize,
+            mine: &mut [u8],
+            out_len: usize,
+            reply_count: usize,
+            start: Instant,
+            deadline: Instant,
+            timeout: Duration,
+        ) -> Result<(u8, u32), LaneError> {
+            let conns = 1 + self.workers.len();
+            self.set_nb(false)?;
+            let rto = self.read_to;
+            let wto = Some(match self.write_to {
+                Some(t) if t <= timeout && t * 10 >= timeout * 9 => t,
+                _ => timeout.max(Duration::from_millis(1)),
+            });
+            self.timeouts(rto, wto)?;
+            {
+                let Some(Conn::Tls(primary)) = self.conn.as_mut() else { return Err(LaneError::Closed) };
+                let (a, b) = stripe::part_range(total, count, 0);
+                let ph = PartHeader::of(id, total, count, 0).encode();
+                let mut parts: Vec<&[u8]> = Vec::with_capacity(bodies.len() + 2);
+                parts.push(hdr);
+                parts.push(&ph);
+                parts.extend(stripe::slices_in(bodies, a, b));
+                primary.seal(&parts)?;
+                primary.flush()?;
+            }
+            super::wait_prefetch::run();
+            let sent = Instant::now();
+            let spin = self.spin_for(key, rows);
+            let spin_until = if spin.is_zero() { None } else { Some(sent + spin) };
+            let mut rb = [0u8; SVC_REPLY_LEN];
+            let blocked = self.read_hybrid(&mut rb, spin_until, None, deadline)?;
+            let waited = sent.elapsed();
+            let r = SvcReply::parse(&rb).ok_or_else(|| LaneError::Protocol("not a lane reply".into()))?;
+            if r.request_id != id {
+                return Err(LaneError::Protocol("reply does not answer the request".into()));
+            }
+            if r.status.code() != 0 {
+                if r.body_len != 0 {
+                    return Err(LaneError::Protocol("refusal with a body".into()));
+                }
+                return Ok((map_service_status(r.status.code()), r.compute_us));
+            }
+            if r.body_len as usize != out_len {
+                return Err(LaneError::Protocol("reply body has the wrong length".into()));
+            }
+            if out_len != 0 {
+                let (spin_left, extend) = self.body_spin(spin_until);
+                let mut pb = [0u8; PART_HEADER_LEN];
+                let mut body_blocked = self.read_hybrid(&mut pb, spin_left, extend, deadline)?;
+                // the count the workers were told to expect, or the session ends
+                PartHeader::parse(&pb)
+                    .filter(|p| p.answers(&id, out_len, 0, reply_count, conns))
+                    .ok_or_else(|| LaneError::Protocol("reply part does not answer the request".into()))?;
+                body_blocked |= self.read_hybrid(mine, spin_left, extend, deadline)?;
+                if body_blocked {
+                    self.stats.body_blocked += 1;
+                }
+            }
+            self.set_nb(false)?;
+            self.learn(key, rows, waited);
+            self.account(spin, waited, start.elapsed(), blocked, r.queue_us, r.compute_us);
+            self.stats.striped_up += u64::from(count > 1);
+            self.stats.striped_down += u64::from(reply_count > 1);
             Ok((status::OK, r.compute_us))
         }
 
@@ -1603,7 +1829,7 @@ mod chan {
             if self.shm.is_some() {
                 return self.trip_shm(h, &hdr, body, out, start, deadline);
             }
-            if !self.extra.is_empty() {
+            if !self.extra.is_empty() || !self.workers.is_empty() {
                 let (key, id) = (u32::from(h.linear), h.request_id);
                 return self.trip_striped(key, h.rows, &hdr, id, &[body], out, start, timeout);
             }
@@ -1727,7 +1953,7 @@ mod chan {
             parts.push(&hdr);
             parts.push(&table);
             parts.extend_from_slice(bodies);
-            if !self.extra.is_empty() {
+            if !self.extra.is_empty() || !self.workers.is_empty() {
                 return self.trip_striped(key, total as u16, &hdr, request_id, &parts[1..], out, start, timeout);
             }
             self.set_nb(false)?;
@@ -2159,6 +2385,13 @@ mod chan {
             py.allow_threads(|| self.inner.lock().unwrap_or_else(|p| p.into_inner()).stripes())
         }
 
+        /// Threads that own a further connection of this striped session (`PGW_LANE_STRIPE_THREADS`; 0: this
+        /// thread handles every connection). While a token is in flight each keeps a core busy.
+        #[getter]
+        fn stripe_threads(&self, py: Python<'_>) -> usize {
+            py.allow_threads(|| self.inner.lock().unwrap_or_else(|p| p.into_inner()).stripe_threads())
+        }
+
         /// The striped session's threshold in bytes (bodies smaller than it use one connection).
         #[getter]
         fn stripe_threshold(&self, py: Python<'_>) -> u32 {
@@ -2288,6 +2521,14 @@ fn rid_of(b: &[u8]) -> PyResult<[u8; 16]> {
     b.try_into().map_err(|_| PyValueError::new_err("request_id must be 16 bytes"))
 }
 
+/// The cryptography of lane TLS sessions configured from now on in this process: `"aws-lc"` or `"ring"`
+/// (`pgw_lane::tls::crypto_provider`; `PGW_LANE_TLS_CRYPTO=ring` selects ring).
+#[cfg(unix)]
+#[pyfunction]
+fn lane_tls_crypto() -> &'static str {
+    pgw_lane::tls::crypto_name()
+}
+
 /// `pgw.wire.lane.pack_request` (golden-vector tests).
 #[pyfunction]
 fn lane_pack_request<'py>(
@@ -2365,6 +2606,8 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<TripChannel>()?;
     #[cfg(unix)]
     m.add_function(wrap_pyfunction!(lane_map_service_status, m)?)?;
+    #[cfg(unix)]
+    m.add_function(wrap_pyfunction!(lane_tls_crypto, m)?)?;
     m.add_function(wrap_pyfunction!(lane_pack_request, m)?)?;
     m.add_function(wrap_pyfunction!(lane_unpack_request, m)?)?;
     m.add_function(wrap_pyfunction!(lane_pack_reply, m)?)?;

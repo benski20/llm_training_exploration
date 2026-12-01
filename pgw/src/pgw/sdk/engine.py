@@ -323,6 +323,15 @@ class ModelHandle:
                                  "trip_native": bool(getattr(be, "trip_native", False)),
                                  "decode_native": bool(getattr(be, "decode_native", False)),
                                  "prime_check": bool(getattr(be, "prime_check", False))}
+                if getattr(rt, "fused2", False):
+                    # the fused schedule has its own backend (the four attributes above are the standard one's):
+                    # its trips run on the native lane channel and, with the driver installed, its decode passes
+                    # in pgw_fast.Fused2Driver; every trip is checked over F_(2^61-1). Counters: out["fused2"]
+                    f2p = getattr(rt, "_f2_provider", None)
+                    out["native"] = {"trip_engine": False, "schedule": "fused",
+                                     "trip_native": hasattr(getattr(f2p, "ch", None), "trip"),
+                                     "decode_native": getattr(be, "native_decode", None) is not None,
+                                     "prime_check": True}
                 with contextlib.suppress(Exception):
                     out["backend"] = {k: v for k, v in be.stats.snapshot().items()
                                       if isinstance(v, int | float | str | bool)}

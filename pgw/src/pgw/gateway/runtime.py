@@ -2015,9 +2015,23 @@ class ModelRuntime:
         if nd is not None:
             out["native_passes"] = int(nd.totals[0])
             out["native_trips"] = int(nd.totals[2])
+            # the driver's own split of its passes: its work between trips, and the trips (lane + provider)
+            out["native_local_us"] = round(nd.totals[3] / 1e3, 1)
+            out["native_lane_us"] = round(nd.totals[4] / 1e3, 1)
+            out["native_compute_us"] = int(nd.totals[5])
         prov = self._f2_provider
         if prov is not None:
             out["lane_calls"] = int(getattr(prov, "calls", 0))
+            # the fused lane channel's own counters (the standard schedule's are the service client's
+            # channel_stats): trips, request-to-reply and whole-trip time, the provider's queue and compute time
+            stats = getattr(getattr(prov, "ch", None), "stats", None)
+            if callable(stats):
+                try:
+                    for k, v in dict(stats()).items():
+                        if isinstance(v, int | float) and not isinstance(v, bool):
+                            out["channel_" + str(k)] = v
+                except Exception as exc:  # pragma: no cover - status never fails on a closing channel
+                    log.debug("fused2 channel counters unavailable: %r", exc)
         out["check"] = "p61 range + Freivalds, both stages, every trip"
         return out
 

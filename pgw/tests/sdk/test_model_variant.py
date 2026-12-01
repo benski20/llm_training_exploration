@@ -210,6 +210,8 @@ def test_variant_trips_per_token(vclient: Any, variant: tuple[Path, Any]) -> Non
     assert be.f2.checks >= be.f2.trips > 0
     st = vclient.status()["models"][VARIANT]
     assert st["fused2"]["native_decode"] is True
+    assert st["native"]["decode_native"] is True and st["native"]["trip_native"] is True
+    assert st["fused2"]["channel_trips"] > 0
 
 
 def test_variant_tamper_is_caught(vprovider: Provider, variant: tuple[Path, Any],

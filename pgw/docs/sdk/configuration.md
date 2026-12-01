@@ -195,6 +195,9 @@ together with conversation prefix reuse (the choices share the prompt among them
 | `PGW_SDK_FACTORY_HANG_S` | `300` | a mask factory process without a heartbeat for this long is killed and restarted |
 | `PGW_LANE_STRIPES` | unset (off) | `lane_stripes`: `on` = 4 connections, or a number from 2 to 8 |
 | `PGW_LANE_STRIPE_THRESHOLD` | `24576` | with `PGW_LANE_STRIPES`: messages smaller than this many bytes stay on one connection |
+| `PGW_LANE_STRIPE_THREADS` | unset (off) | with `PGW_LANE_STRIPES`: `1` gives every further connection its own thread in your process, so the parts of a message are encrypted and sent, received and decrypted at the same time on several cores. The same bytes on the same connections; our service needs no matching setting. Each such thread keeps one core busy while an answer is being generated (`lane_stripes - 1` cores); not measured on a real network yet |
+| `PGW_LANE_STRIPE_SPIN_US` | `1000` | with `PGW_LANE_STRIPE_THREADS`: how long each of those threads polls without sleeping for its part of a reply and for the next round trip; `0` = they sleep in between (no busy core, a thread wake-up per part) |
+| `PGW_LANE_TLS_CRYPTO` | unset (AWS-LC) | `ring` = the TLS records of the round-trip connection are encrypted by the `ring` library, as before 2026-12-01, instead of AWS-LC. The same TLS 1.3 cipher suites and checks either way |
 | `PGW_NATIVE` | `1` | `0` disables all native extensions (pure-Python path: same results, much slower). For diagnosis only |
 | `PGW_NTT` | `1` | `0` disables only the native NTT products of mask generation |
 | `PGW_PKS_NATIVE` | `1` | `0` disables only the native `pks-v3` kernels |
@@ -236,7 +239,9 @@ of 3.3 / 6.2 MB). On a consumer link the bytes often cost more than the round tr
 limit; `"auto"` weighs both. Mask generation
 for the fused schedule costs more client and service CPU per token (the `pks-v3` factory makes each 56-bit mask from
 3-4 ordinary 32-bit products), and its first use builds a second one-time mask hint. `mask_scheme="auto"` keeps
-`pks-v3` on the fused schedule: plain fused masks (`mask_scheme="plain"`) work, but the local 56-bit generator holds
+`pks-v3` on the fused schedule. Plain fused masks (`mask_scheme="plain"`) work and need no one-time mask setup: on a
+CPU with AMX they are made with int8 products on the shared fused tables (7 per mask where the standard schedule
+needs 4, no extra memory; `benchmarks/results/fused-32b-20261201`); on other CPUs the local 56-bit generator holds
 float copies of every fused linear (6.4 GB peak at 0.5B, beyond a laptop at 7B) and made 3-7.5 mask slots/s at 0.5B
 on 3 cores, 4-20x fewer than plain masks on the standard schedule. The service must offer it:
 `client.status()["models"][model]` shows `schedule` and, with `"auto"`, the decision.

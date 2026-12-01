@@ -164,6 +164,52 @@ def test_driver_over_the_native_lane(qwen_pack: InMemoryPack, store_template: Pa
     assert runs[1][3] == runs[0][3]
 
 
+def test_next_trips_pad_asked_for_as_a_trip_leaves(qwen_pack: InMemoryPack, store_template: Path,  # noqa: F811
+                                                   monkeypatch: pytest.MonkeyPatch,
+                                                   ref_native: dict[str, torch.Tensor]) -> None:
+    """Over a native lane the driver asks the ``r`` helper for the next trip's one-time pad as each trip's request
+    leaves (``PGW_TRIP_R_NEXT``, default on) instead of every lease scheduling its own next row a token ahead: the
+    same keystream of the same rows, so the logits equal the plain reference and the provider receives the same
+    bytes in the same order with the same noise statistics either way; pads derived ahead are used."""
+    from pgw.core.native import fast
+    from pgw.wire.lane import native_channel_class
+
+    if native_channel_class() is None:
+        pytest.skip("pgw_fast without the native lane channel")
+    runs = []
+    for mode in ("0", "1"):
+        monkeypatch.setenv("PGW_TRIP_R_NEXT", mode)
+        with tempfile.TemporaryDirectory(prefix="pgwd") as d:
+            lane = _Lane(qwen_pack, d)
+            try:
+                fast.decode_phase_ns(True)
+                out, _, stats, (passes, snap) = _run(qwen_pack, store_template, monkeypatch, True, client=lane.client)
+                ph = fast.decode_phase_ns(True)
+                runs.append((lane.payloads(), [x.numpy().tobytes() for _, x in lane.local.received], stats,
+                             lane.client.lane_stats.trips, int(ph[25]), int(ph[26])))
+            finally:
+                lane.client.close()
+            _same(ref_native, out)
+            assert passes and snap["integrity_failures"] == 0
+    assert runs[1][:4] == runs[0][:4]
+    assert runs[1][5] == runs[0][5] > 0  # the same prepares
+    assert runs[1][4] > 0  # pads asked for by the driver were ready and used
+
+
+@pytest.mark.parametrize("min_work", ["1", "0"])
+def test_attention_threads_chosen_by_work_keep_the_bits(qwen_pack: InMemoryPack, store_template: Path,  # noqa: F811
+                                                        monkeypatch: pytest.MonkeyPatch,
+                                                        ref_native: dict[str, torch.Tensor], min_work: str) -> None:
+    """The driver's attention uses the pool once a pass attends over enough query-head elements
+    (``PGW_ATTN_MIN_WORK``; 1: every pass of this small model, 0: never below the context rule): the logits are
+    the plain reference's and the provider payloads those of the driver without it."""
+    base, base_sent, base_stats, _ = _run(qwen_pack, store_template, monkeypatch, False)
+    monkeypatch.setenv("PGW_ATTN_MIN_WORK", min_work)
+    out, sent, stats, (passes, snap) = _run(qwen_pack, store_template, monkeypatch, True)
+    _same(ref_native, out)
+    assert passes and sent == base_sent and stats == base_stats and snap["integrity_failures"] == 0
+
+
 class _Tamper(LocalComputeClient):
     def __init__(self, pack: Any, after: int):
         super().__init__(pack, record=True)
@@ -663,6 +709,70 @@ def test_leases_prepared_in_the_pass_gap(qwen_pack: InMemoryPack, store_template
     if chunked:  # the next part is reserved ahead: leases prepared ahead in a gap were attached
         assert counts["ahead"] > 0 and counts["ahead_used"] > 0
     assert counts["inline"] + counts["ahead_used"] == base_counts["inline"]  # the same leases, made earlier
+
+
+def test_one_answer_passes_renew_leases_on_the_lease_ahead_thread(qwen_pack: InMemoryPack, store_template: Path,  # noqa: F811
+                                                                  monkeypatch: pytest.MonkeyPatch) -> None:
+    """With ``PGW_TRIP_LEASE_AHEAD`` the one-answer driver passes hand each linear's next lease to the lease-ahead
+    thread (``PGW_DECODE_LEASE_AHEAD``, default on): leases prepared there are attached, and the logits, the
+    provider payloads (every byte, in order), the noise statistics, the rows taken and the slots reserved are
+    those of the passes that renew their leases themselves."""
+    import time
+
+    from pgw.maskstore import store as store_mod
+
+    def run(ahead: bool) -> tuple[list[torch.Tensor], list[Any], Any, dict[str, int], Any]:
+        monkeypatch.setenv("PGW_TRIP_FAST", "1")
+        monkeypatch.setenv("PGW_TRIP_NATIVE", "1")
+        monkeypatch.setenv("PGW_NOISE_ASYNC_SAMPLED", "0")
+        monkeypatch.setenv("PGW_DECODE_NATIVE", "1")
+        monkeypatch.setenv("PGW_DECODE_LEASE_AHEAD", "1" if ahead else "0")
+        monkeypatch.setattr(store_mod, "TRIP_DECRYPT_AHEAD", True)
+        monkeypatch.setattr(store_mod, "TRIP_LEASE_AHEAD", True)
+        st = _Store(store_template, qwen_pack)
+        client = LocalComputeClient(qwen_pack, record=True)
+        noise = _Seeded()
+        model = _masked(qwen_pack, client=client, trip_engine=True, sync_trips=True, noise_monitor=noise)
+        model.set_float_ops("native")
+        model.sync_decode = True
+        be = model.backend
+        be.freivalds_rate = 1.0
+        counts0 = dict(store_mod.LEASE_COUNTS)
+        outs = []
+        lids = [lid for layer in model._lids for lid in layer]
+        try:
+            res = st.windowed(120, 40, 16, chunked=True)
+            cache = model.new_cache(256)
+            outs.append(model.forward_batch([hooks.SequenceInput(hooks._ids(8, 1), cache, res)])[0])
+            for i in range(40):  # one-row passes across chunks, extents and parts
+                outs.append(model.forward_batch([hooks.SequenceInput([11 + i], cache, res)])[0])
+                give_up = time.monotonic() + 10.0
+                while be._ahead_jobs and time.monotonic() < give_up:  # the lease-ahead thread between passes
+                    time.sleep(0.001)
+            be._join_noise()
+            be.join_checks()
+            end = (int(res.slots), [int(res.taken(lid)) for lid in lids])
+        finally:
+            model.close()
+            st.close()
+        rep = noise.report()
+        stats = (rep.calls, rep.sampled_calls, rep.samples, rep.rows_checked, rep.duplicate_rows, rep.windows)
+        sent = [(lid, tuple(x.shape), x.numpy().tobytes()) for lid, x in client.received]
+        counts = {k: v - counts0.get(k, 0) for k, v in store_mod.LEASE_COUNTS.items()}
+        assert be.stats.snapshot()["integrity_failures"] == 0
+        return outs, sent, stats, counts, end
+
+    base, base_sent, base_stats, base_counts, base_end = run(False)
+    out, sent, stats, counts, end = run(True)
+    assert len(out) == len(base)
+    for a, b in zip(out, base, strict=True):
+        assert torch.equal(a, b)  # the same logits, bit for bit
+    assert sent == base_sent  # the same trips: every payload byte, in order
+    assert stats == base_stats
+    assert end == base_end  # the same rows taken, the same slots reserved
+    assert counts["ahead_used"] > base_counts["ahead_used"]  # renewals left the plaintext thread
+    assert counts["inline"] < base_counts["inline"]
+    assert counts["inline"] + counts["ahead_used"] == base_counts["inline"] + base_counts["ahead_used"]
 
 
 def test_call_wider_than_the_lease_byte_bound_is_leased(qwen_pack: InMemoryPack, store_template: Path,  # noqa: F811

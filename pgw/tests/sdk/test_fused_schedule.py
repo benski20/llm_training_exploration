@@ -145,6 +145,13 @@ def test_fused_trips_per_token_and_checks(plain_client: Any) -> None:
     assert k6 >= t6 >= 2 * L * 5
     st = plain_client.status()["models"][MODEL]
     assert st["fused2"]["native_decode"] is True and st["fused2"].get("native_passes", 0) >= 5
+    # the status names the fused path's own native state and channel counters (not the standard backend's, which
+    # read false / zero on this schedule)
+    assert st["native"] == {"trip_engine": False, "schedule": "fused", "trip_native": True, "decode_native": True,
+                            "prime_check": True}
+    f2 = st["fused2"]
+    assert f2["channel_trips"] >= f2["native_trips"] > 0 and f2["channel_trip_us"] > 0
+    assert f2["native_local_us"] > 0 and f2["native_lane_us"] > 0
 
 
 def test_tamper_is_caught_fail_closed(fprovider: Provider, tmp_path_factory: pytest.TempPathFactory) -> None:

@@ -93,6 +93,11 @@ class NativeDecode:
             "PGW_DECODE_NATIVE_HOLD", "1").strip().lower() not in ("0", "false", "no", "off")
         #: ``(trip index, lease)`` of the trip held in the driver (prepared, statistics run, not sent).
         self._held: tuple[int, Any] | None = None
+        #: One-answer passes prepare each linear's next lease on the lease-ahead thread (with
+        #: ``PGW_TRIP_LEASE_AHEAD``; the driver's native stretches run without the GIL, so the renewal leaves this
+        #: thread). ``PGW_DECODE_LEASE_AHEAD=0`` keeps it on this thread. Timing only (same rows, same values).
+        self.lease_ahead = os.environ.get("PGW_DECODE_LEASE_AHEAD", "1").strip().lower() not in (
+            "0", "false", "no", "off")
         #: [driver calls, trips run natively, native local ns (prepare + finish + float ops), lane ns, run CPU s]
         self.totals = [0, 0, 0, 0, 0.0]
         #: Several answers per pass (``PGW_DECODE_NATIVE_MULTI``, :meth:`run_multi`): on when set and built.
@@ -288,7 +293,7 @@ class NativeDecode:
                 leases.append(held[1])
                 flags.append(left.pop(idx) & ~(2 | 8))
                 continue
-            lease = be._trip_lease_for(res, leases_map, lid, meta, t)
+            lease = be._trip_lease_for(res, leases_map, lid, meta, t, ahead=self.lease_ahead)
             if lease is None:  # this trip takes the ordinary path (after the driver ran the ones before it)
                 no_lease = idx
                 end = idx

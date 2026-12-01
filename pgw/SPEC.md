@@ -680,7 +680,9 @@ sends the service anything it does not already see (`docs/operations/install-on-
   half joined before the session's next payload; the model's last linear always checked synchronously)
   and synchronous decode passes. `auto`/`required` take UDS tickets only.
 - `lane = "tls"`: decode calls over the service's TCP+TLS trip lane (`PGW_SERVICE_LANE=tcp`,
-  `PGW_SERVICE_LANE_PORT`): TLS 1.3 only (rustls on both ends; the service's own certificate; the gateway
+  `PGW_SERVICE_LANE_PORT`): TLS 1.3 only (rustls on both ends, its cryptography from AWS-LC on Unix or, with
+  `PGW_LANE_TLS_CRYPTO=ring` and elsewhere, from `ring`: the same suites and groups, either end interoperates
+  with either; the service's own certificate; the gateway
   verifies it against `service_ca_file` as the `service_url` host and connects only to that host, on the
   ticket's port, and only when `https://<host>:<port>` is on the gateway's `egress_allowlist`, else the lane is
   not used; ALPN `pgw-lane/1`). The ticket comes from `lane/open` on the regular channel (bearer token

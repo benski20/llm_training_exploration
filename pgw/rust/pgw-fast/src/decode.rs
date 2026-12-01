@@ -21,7 +21,7 @@
 //! The pass state (residual stream, the next trip's input) lives here between calls and is zeroed when
 //! the pass ends ([`DecodeDriver::end`]) or a new one begins.
 
-use crate::attn::{auto_threads, rope_attend, Dims};
+use crate::attn::{auto_threads, auto_threads_work, rope_attend, Dims};
 use crate::finish::{wipe, RoRing, Src};
 use crate::lane::{LaneError, RequestHeader, TripChannel};
 use crate::layer::{add_rows, rms_rows, silu_rows};
@@ -327,7 +327,7 @@ impl DecodeDriver {
                         tree_attend(tr, &p.y[..t * ycols], cos, sin, kl, vl, t, dm, &mut p.x[..t * nh * hd],
                                     cfg.attn_threads, cfg.attn_block);
                     } else {
-                        let threads = auto_threads(t, p.start, cfg.attn_threads);
+                        let threads = auto_threads_work(t, p.start, dm, cfg.attn_threads);
                         rope_attend(&p.y[..t * ycols], cos, sin, kl, vl, t, p.start, dm, &mut p.x[..t * nh * hd],
                                     threads, cfg.attn_block);
                     }
@@ -394,6 +394,23 @@ fn src_prefetch(s: Option<&Src<'_>>) {
     }
 }
 
+/// `PGW_TRIP_R_NEXT` (read at each driver call; default on): the driver asks for each trip's `r` as the
+/// trip before it leaves, instead of every lease scheduling its own next row a token ahead. Timing only.
+fn r_next_enabled() -> bool {
+    !matches!(std::env::var("PGW_TRIP_R_NEXT").ok().as_deref().map(str::trim), Some("0" | "false" | "no" | "off"))
+}
+
+/// `PGW_TRIP_WAIT_PREFETCH_WIDE` (read once; default on, with `PGW_LANE_WAIT_PREFETCH`): a trip's wait also
+/// warms the finish's rescale constants, the next norm's weights and, for a qkv trip, the layer's keys and
+/// values of the context. Cache hints only.
+fn wide_prefetch() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(std::env::var("PGW_TRIP_WAIT_PREFETCH_WIDE").ok().as_deref().map(str::trim),
+                  Some("0" | "false" | "no" | "off"))
+    })
+}
+
 fn ns(d: Duration) -> u64 {
     u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)
 }
@@ -428,11 +445,24 @@ fn run_loop<T: crate::attn::Kv>(
             Some((s, bad, at))
         }
     };
+    // with a lane, the r of a trip is asked for as the trip before it leaves (`TripLease::r_ahead_now`);
+    // only the first trip of a call, which no trip of this call precedes, keeps the lease's own schedule
+    // (made by that lease's previous prepare). PGW_TRIP_R_NEXT=0: every lease schedules its own.
+    let r_by_driver = lane.is_some() && r_next_enabled();
+    struct RestoreR(bool);
+    impl Drop for RestoreR {
+        fn drop(&mut self) {
+            crate::tripnative::set_r_by_driver(self.0);
+        }
+    }
+    let _restore = RestoreR(crate::tripnative::set_r_by_driver(false));
     while p.pos < end {
         let pos = p.pos;
         let tr = &trips[pos - base];
         let lin = tr.lin;
         let (n, m) = (lin.n, lin.m);
+        // a trip that is not this call's first is itself asked for by the trip before it next time
+        crate::tripnative::set_r_by_driver(r_by_driver && pos > base);
         // the previous trip's deferred check: joined before any row is taken or payload built
         if let Some((s, bad, at)) = join(&mut pending, st) {
             p.pos = at;
@@ -543,6 +573,37 @@ fn run_loop<T: crate::attn::Kv>(
             src_prefetch(tr.u.as_ref());
             if let Some(nx) = trips.get(pos + 1 - base) {
                 src_prefetch(nx.uw.as_ref());
+            }
+            // the finish's rescale constants (m floats per linear, read once a token: never in a cache)
+            if !wide_prefetch() {
+                // PGW_TRIP_WAIT_PREFETCH_WIDE=0: W r and the check vectors only
+            } else {
+            crate::lane::wait_prefetch::add_slice(&lin.scale);
+            if let Some(b) = lin.bias.as_deref() {
+                crate::lane::wait_prefetch::add_slice(b);
+            }
+            // the float work right after the reply: the next norm's weights; for a qkv trip this layer's
+            // keys and values of the context so far (the attention reads all of them)
+            let (l, s) = (pos / 4, pos % 4);
+            match s {
+                0 => {
+                    if let Some((kc, vc)) = kv.as_ref() {
+                        let lsz = kc.len() / cfg.layers;
+                        let used = (p.start * cfg.kvh * cfg.hd).min(lsz);
+                        crate::lane::wait_prefetch::add_slice(&kc[l * lsz..l * lsz + used]);
+                        crate::lane::wait_prefetch::add_slice(&vc[l * lsz..l * lsz + used]);
+                    }
+                }
+                1 => crate::lane::wait_prefetch::add_slice(cfg.post_norm[l]),
+                3 if l + 1 < cfg.layers => crate::lane::wait_prefetch::add_slice(cfg.in_norm[l + 1]),
+                _ => {}
+            }
+            }
+        }
+        if r_by_driver {
+            // the next trip's one-time pad: derived on the helper thread while this trip is away
+            if let Some(nx) = trips.get(pos + 1 - base) {
+                nx.lease.r_ahead_now(t);
             }
         }
         let res = lane.ch.trip_raw(&hdr, &p.payload, &mut p.reply, lane.timeout);

@@ -427,3 +427,128 @@ def test_top_digits_pks_v3_equals_plain_bit_for_bit(f2w: Any, maskgen_model: Any
     # stacked planes: chunks of 5 and 2 slots x 3-4 planes fit one 256-slot group: ONE ordinary v3 request per linear
     # and chunk (the digit split above sends 7)
     assert len(seen) == 2 * len(he.plans)
+
+
+# ---- the plain CPU factory's product kernel (int8 digit GEMMs, no float copy of the weights) -----------------------
+def _extreme_rows(n: int, k: int) -> torch.Tensor:
+    """Ring rows that stress every digit plane: 0, 2^K - 1, the balanced digits' extremes, random."""
+    g = torch.Generator().manual_seed(11)
+    top = (1 << k) - 1
+    rows = [torch.zeros(n, dtype=torch.int64), torch.full((n,), top, dtype=torch.int64),
+            torch.full((n,), int("7f" * (k // 8), 16), dtype=torch.int64),
+            torch.full((n,), int("80" * (k // 8), 16), dtype=torch.int64),
+            torch.randint(0, top + 1, (n,), dtype=torch.int64, generator=g),
+            torch.randint(0, top + 1, (n,), dtype=torch.int64, generator=g)]
+    return torch.stack(rows)
+
+
+def test_plain_cpu_int8_products_equal_reference_and_f64(f2w: Any) -> None:
+    """``cpu_int8`` (K/8 int8 digit GEMMs on the int8 matrix itself) gives the canonical ``W r mod 2^56`` of the
+    numpy uint64 reference and of ``cpu_f64`` on extreme and random rows of every fused2 linear, and holds no float
+    copy of a weight."""
+    from pgw.core.ringmm import PreparedWeight, cpu_int8_available
+    from pgw.factory.kernels import RingKernel
+
+    if not cpu_int8_available():
+        pytest.skip("torch._int_mm is not exact on this CPU")
+    g8 = Fused2MaskGenerator(f2w, RING, backend="cpu_int8", lane_fingerprint="00" * 32)
+    g64 = Fused2MaskGenerator(f2w, RING, backend="cpu_f64", lane_fingerprint="00" * 32)
+    assert g8.cpu_backend() == "cpu_int8" and g64.cpu_backend() == "cpu_f64"
+    for s in g8.specs:
+        lin = g8.lins[s.id]
+        r = _extreme_rows(s.in_features, RING.k)
+        got = g8.products(s.id, r)
+        assert got.dtype == torch.int64 and int(got.min()) >= 0 and int(got.max()) < (1 << RING.k)
+        assert np.array_equal(got.numpy().view(np.uint64), reference_wr(r, lin.w8, RING.k)), s.id
+        assert torch.equal(got, g64.products(s.id, r)), s.id
+    assert all(isinstance(pw, RingKernel) and pw.backend == "cpu_int8" for pw in g8._pw.values())
+    assert all(pw._w.dtype == torch.int8 and pw._fallback is None for pw in g8._pw.values())  # no float copy
+    assert all(isinstance(pw, PreparedWeight) for pw in g64._pw.values())
+    assert g8.startup_check(linears=0)["ok"]
+
+
+def test_plain_cpu_int8_segments_equal_f64_bit_for_bit(f2w: Any, tmp_path: Path) -> None:
+    """The same seed gives the same segment (rows, products, p61 words) whichever exact kernel made the products."""
+    from pgw.core.ringmm import cpu_int8_available
+    from pgw.maskstore import MaskStore, StaticKeyProvider
+
+    if not cpu_int8_available():
+        pytest.skip("torch._int_mm is not exact on this CPU")
+    seed = bytes(range(32))
+    taken = []
+    for name in ("cpu_int8", "cpu_f64"):
+        gen = Fused2MaskGenerator(f2w, RING, backend=name)
+        store = MaskStore.open(tmp_path / name, StaticKeyProvider(b"\x07" * 32), low_water_slots=0)
+        try:
+            gen.generate_into_store(store, 9, seed=seed, chunk_slots=4)
+            assert gen.last_stats.backend == name
+            with store.reserve(gen.fingerprint, RING, 9, schedule="fused2") as res:
+                rows = {}
+                for s in gen.specs:
+                    n, r, wr, chk = res.take_checked(s.id, 9, True)
+                    assert n == 9
+                    rows[s.id] = (r.clone(), wr.clone(), np.array(chk[1]).copy(), np.array(chk[2]).copy())
+                taken.append(rows)
+        finally:
+            store.close()
+    a, b = taken
+    assert a.keys() == b.keys()
+    for key in a:
+        assert torch.equal(a[key][0], b[key][0]) and torch.equal(a[key][1], b[key][1]), key
+        assert np.array_equal(a[key][2], b[key][2]) and np.array_equal(a[key][3], b[key][3]), key
+
+
+def test_p61_check_words_int8_equal_f64_and_integers() -> None:
+    """``(u * hmul) W mod p`` by int8 GEMMs: the float64 path's integers and Python's, extreme operands included
+    (``u = p - 1``, weights ``127`` / ``-128``, multipliers 255, more rows than one int8 block)."""
+    from pgw.core.ringmm import cpu_int8_available
+    from pgw.factory import fused2_gen
+    from pgw.factory.fused2_gen import P61, p61_uw
+
+    if not cpu_int8_available():
+        pytest.skip("torch._int_mm is not exact on this CPU")
+    g = torch.Generator().manual_seed(5)
+    for m, n, c, block in ((7, 5, 1, 65536), (300, 40, 2, 65536), (1000, 9, 1, 128)):
+        w = torch.randint(-128, 128, (m, n), dtype=torch.int8, generator=g)
+        if m == 300:
+            w[:150] = 127
+            w[150:] = -128
+        u = torch.randint(0, P61, (c, m), dtype=torch.int64, generator=g)
+        u[0, : m // 2] = P61 - 1
+        hm = torch.randint(1, 256, (m,), dtype=torch.int64, generator=g)
+        hm[:3] = 255
+        old = fused2_gen._UW_INT8_ROWS
+        fused2_gen._UW_INT8_ROWS = block
+        try:
+            for h in (None, hm):
+                a = p61_uw(u, w, h, method="int8")
+                assert torch.equal(a, p61_uw(u, w, h, method="f64"))
+                assert int(a.min()) >= 0 and int(a.max()) < P61
+                want = [[sum(int(u[i, j]) * (1 if h is None else int(h[j])) * int(w[j, k]) for j in range(m)) % P61
+                         for k in range(n)] for i in range(c)]
+                assert a.tolist() == want
+        finally:
+            fused2_gen._UW_INT8_ROWS = old
+    with pytest.raises(ConfigError):
+        p61_uw(u, w, None, method="nope")
+
+
+def test_plain_cpu_backend_choice(f2w: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    """``auto``: int8 only where the int8 GEMM is exact and fast; ``cpu_native`` (K <= 32) falls back to float64;
+    an explicit ``cpu_int8`` on a CPU whose int8 GEMM is not exact is refused, never silently wrong."""
+    import sys
+
+    import pgw.factory.kernels as kernels
+    from pgw.core.errors import BackendUnavailableError
+
+    ringmm = sys.modules["pgw.core.ringmm"]  # pgw.core exports a function of the same name
+
+    monkeypatch.setattr(ringmm, "cpu_int8_fast", lambda: False)
+    assert Fused2MaskGenerator(f2w, RING, lane_fingerprint="00" * 32).cpu_backend() == "cpu_f64"
+    monkeypatch.setattr(ringmm, "cpu_int8_fast", lambda: True)
+    assert Fused2MaskGenerator(f2w, RING, lane_fingerprint="00" * 32).cpu_backend() == "cpu_int8"
+    assert Fused2MaskGenerator(f2w, RING, backend="cpu_native", lane_fingerprint="00" * 32).cpu_backend() == "cpu_f64"
+    monkeypatch.setattr(kernels, "cpu_int8_available", lambda: False)
+    gen = Fused2MaskGenerator(f2w, RING, backend="cpu_int8", lane_fingerprint="00" * 32)
+    with pytest.raises(BackendUnavailableError):
+        gen.products(gen.specs[0].id, torch.zeros((1, gen.specs[0].in_features), dtype=torch.int64))
