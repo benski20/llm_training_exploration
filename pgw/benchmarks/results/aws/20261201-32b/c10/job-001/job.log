@@ -1,0 +1,88 @@
+== PGW endpoint bootstrap 2026-12-01T20:34:24Z
+
+Installed:
+  mpdecimal-2.5.1-3.amzn2023.0.3.x86_64                                         
+  python3.12-3.12.16-2.amzn2023.0.1.x86_64                                      
+  python3.12-libs-3.12.16-2.amzn2023.0.1.x86_64                                 
+  python3.12-pip-23.2.1-4.amzn2023.0.12.noarch                                  
+  python3.12-pip-wheel-23.2.1-4.amzn2023.0.12.noarch                            
+  python3.12-setuptools-68.2.2-4.amzn2023.0.3.noarch                            
+
+/opt/pgw-release/pgw_sdk-0.1.0-cp311-abi3-linux_x86_64.whl: OK
+
+[notice] A new release of pip is available: 23.2.1 -> 26.3
+[notice] To update, run: python3.12 -m pip install --upgrade pip
+pgw 0.1.0 (protocol v1)
+Created symlink /etc/systemd/system/multi-user.target.wants/pgw-idle-hold.service → /etc/systemd/system/pgw-idle-hold.service.
+installed and started pgw-idle-hold.service
+Machine: 8 CPUs, 15 GB memory.
+Connection: 0.14 ms to the service, same data centre. The fastest settings are on.
+      catalog
+      artifacts: 8.4 / 2198.4 MB
+      artifacts: 545.3 / 2198.4 MB
+      artifacts: 1082.1 / 2198.4 MB
+      artifacts: 1626.9 / 2198.4 MB
+      artifacts: 2172.1 / 2198.4 MB
+      weights: 67.9 / 6525.3 MB
+      weights: 436.7 / 6525.3 MB
+      weights: 767.0 / 6525.3 MB
+      weights: 1135.9 / 6525.3 MB
+      weights: 1466.2 / 6525.3 MB
+      weights: 1835.0 / 6525.3 MB
+      weights: 2194.7 / 6525.3 MB
+      weights: 2563.5 / 6525.3 MB
+      weights: 2893.8 / 6525.3 MB
+      weights: 3262.6 / 6525.3 MB
+      weights: 3592.9 / 6525.3 MB
+      weights: 3961.8 / 6525.3 MB
+      weights: 4292.1 / 6525.3 MB
+      weights: 4631.6 / 6525.3 MB
+      weights: 4961.9 / 6525.3 MB
+      weights: 5330.7 / 6525.3 MB
+      weights: 5661.0 / 6525.3 MB
+      weights: 6029.8 / 6525.3 MB
+      weights: 6389.5 / 6525.3 MB
+      done: 1 / 1 models
+Model: qwen2.5-7b-instruct downloaded and verified.
+      catalog
+      done: 1 / 1 models
+      masks: 0/528 slots in stock
+      masks: 0/528 slots in stock
+      masks: 0/528 slots in stock; first-time setup in progress: starting the mask factory (loading the public weights; plain masks need no one-time hint)
+      masks: 0/528 slots in stock; first-time setup in progress: making the first mask segment on this computer (32 slots, running for 3 s)
+      masks: 32/528 slots in stock (2.2 slots/s)
+      masks: 96/528 slots in stock (5.9 slots/s)
+      masks: 96/528 slots in stock (5.2 slots/s)
+      masks: 224/528 slots in stock (11.0 slots/s)
+      masks: 224/528 slots in stock (10.0 slots/s)
+      masks: 224/528 slots in stock (9.2 slots/s)
+      masks: 352/528 slots in stock (13.4 slots/s)
+      masks: 352/528 slots in stock (12.4 slots/s)
+      masks: 480/528 slots in stock (15.8 slots/s)
+      masks: 480/528 slots in stock (14.8 slots/s)
+Masks: ready, enough for about 1 answer; more are made in the background.
+Warning: this machine makes masks too slowly for full speed. Fix: use a machine with AMX and about 18 CPUs (on AWS: c7i.8xlarge or a newer Intel type of that size).
+Ready. Expect about 12.5 tokens per second.
+
+    from pgw import OpenAI
+    reply = OpenAI().chat.completions.create(model="qwen2.5-7b-instruct", messages=[{"role": "user", "content": "Say hello."}])
+    print(reply.choices[0].message.content)
+Created symlink /etc/systemd/system/multi-user.target.wants/pgw-endpoint.service → /etc/systemd/system/pgw-endpoint.service.
+READY: the endpoint answers on port 8001. Warning: this machine makes masks too slowly for full speed. Fix: use a machine with AMX and about 18 CPUs (on AWS: c7i.8xlarge or a newer Intel type of that size). Ready. Expect about 12.5 tokens per second. 
+bootstrap.sh: rc 0 after 164 s
+PASS  bootstrap.sh ended with READY
+PASS  the service is active and enabled
+PASS  the service runs as user pgw, not root
+PASS  the root helper is running
+PASS  GET /healthz answers without a token
+PASS  a request without the token is refused
+PASS  a chat answer comes back with the token
+PASS  the key is in no log, unit, settings file or process list
+PASS  the token is in no log, unit or settings file
+PASS  the key in memory is readable by pgw only
+PASS  the service comes back after it is killed (systemd)
+Machine: 8 CPUs, 15 GB memory.
+Connection: 0.14 ms to the service, same data centre. The fastest settings are on.
+Warning: this machine makes masks too slowly for full speed. Fix: use a machine with AMX and about 18 CPUs (on AWS: c7i.8xlarge or a newer Intel type of that size).
+Ready. Expect about 12.5 tokens per second.
+runinstances_test: 0 check(s) failed

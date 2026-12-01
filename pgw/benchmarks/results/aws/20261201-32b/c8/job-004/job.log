@@ -1,0 +1,60 @@
+  perl-encoding-4:3.00-520.amzn2023.0.2.x86_64                                  
+  perl-encoding-warnings-0.13-477.amzn2023.0.11.noarch                          
+  perl-experimental-0.036-3.amzn2023.0.1.noarch                                 
+  perl-fields-2.27-477.amzn2023.0.11.noarch                                     
+  perl-filetest-1.03-477.amzn2023.0.11.noarch                                   
+  perl-inc-latest-2:0.500-18.amzn2023.0.2.noarch                                
+  perl-less-0.03-477.amzn2023.0.11.noarch                                       
+  perl-lib-0.65-477.amzn2023.0.11.x86_64                                        
+  perl-libnetcfg-4:5.32.1-477.amzn2023.0.11.noarch                              
+  perl-local-lib-2.000024-11.amzn2023.0.2.noarch                                
+  perl-locale-1.09-477.amzn2023.0.11.noarch                                     
+  perl-macros-4:5.32.1-477.amzn2023.0.11.noarch                                 
+  perl-meta-notation-5.32.1-477.amzn2023.0.11.noarch                            
+  perl-open-1.12-477.amzn2023.0.11.noarch                                       
+  perl-perlfaq-5.20210520-1.amzn2023.0.2.noarch                                 
+  perl-ph-5.32.1-477.amzn2023.0.11.x86_64                                       
+  perl-sigtrap-1.09-477.amzn2023.0.11.noarch                                    
+  perl-sort-2.04-477.amzn2023.0.11.noarch                                       
+  perl-threads-1:2.25-458.amzn2023.0.4.x86_64                                   
+  perl-threads-shared-1.61-458.amzn2023.0.3.x86_64                              
+  perl-utils-5.32.1-477.amzn2023.0.11.noarch                                    
+  perl-version-7:0.99.29-1.amzn2023.0.3.x86_64                                  
+  perl-vmsish-1.04-477.amzn2023.0.11.noarch                                     
+  python3-pyparsing-2.4.7-6.amzn2023.0.2.noarch                                 
+  python3.12-devel-3.12.16-2.amzn2023.0.1.x86_64                                
+  rhash-1.4.0-3.amzn2023.0.2.x86_64                                             
+  sombok-2.4.0-14.amzn2023.0.2.x86_64                                           
+  systemtap-sdt-devel-5.4-1.amzn2023.0.2.x86_64                                 
+  systemtap-sdt-dtrace-5.4-1.amzn2023.0.2.x86_64                                
+
+/tmp/rustup-init: OK
+
+  1.89.0-x86_64-unknown-linux-gnu installed - rustc 1.89.0 (29483883e 2025-08-04)
+
+
+Rust is installed now. Great!
+
+To get started you need Cargo's bin directory (/opt/cargo/bin) in your PATH
+environment variable. This has not been done automatically.
+
+To configure your current shell, you need to source
+the corresponding env file under /opt/cargo.
+
+This is usually done by running one of the following (note the leading DOT):
+. "/opt/cargo/env"            # For sh/bash/zsh/ash/dash/pdksh
+source "/opt/cargo/env.fish"  # For fish
+source $"/opt/cargo/env.nu"  # For nushell
+  Created wheel for pgw-sdk: filename=pgw_sdk-0.1.0-cp311-abi3-linux_x86_64.whl size=23352930 sha256=95841000ca40aff6132404b79732f9e901d0f5bca2c5c6df9e068306e2281701
+  Stored in directory: /root/.cache/pip/wheels/3c/df/86/ac7d2f44c9bcddfb467fc30afec6f95b10ba9d3502ce3219a1
+Successfully built pgw-sdk
+ok:   pgw_fast needs glibc up to 2.34 (limit 2.34)
+ok:   pgw_ntt needs glibc up to 2.34 (limit 2.34)
+ok:   pgw_pks needs glibc up to 2.34 (limit 2.34)
+built on: Amazon Linux 2023.12.20261127
+ldd (GNU libc) 2.34
+Python 3.12.16
+rustc 1.89.0 (29483883e 2025-08-04)
+Tag: cp311-abi3-linux_x86_64
+95841000ca40aff6132404b79732f9e901d0f5bca2c5c6df9e068306e2281701  pgw_sdk-0.1.0-cp311-abi3-linux_x86_64.whl
+wheel: pgw_sdk-0.1.0-cp311-abi3-linux_x86_64.whl, 23352930 bytes, built in 91 s

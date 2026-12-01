@@ -1,0 +1,49 @@
+== PGW endpoint bootstrap 2026-12-01T20:18:51Z
+
+Installed:
+  mpdecimal-2.5.1-3.amzn2023.0.3.x86_64                                         
+  python3.12-3.12.16-2.amzn2023.0.1.x86_64                                      
+  python3.12-libs-3.12.16-2.amzn2023.0.1.x86_64                                 
+  python3.12-pip-23.2.1-4.amzn2023.0.12.noarch                                  
+  python3.12-pip-wheel-23.2.1-4.amzn2023.0.12.noarch                            
+  python3.12-setuptools-68.2.2-4.amzn2023.0.3.noarch                            
+
+/opt/pgw-release/pgw_sdk-0.1.0-cp311-abi3-linux_x86_64.whl: OK
+
+[notice] A new release of pip is available: 23.2.1 -> 26.3
+[notice] To update, run: python3.12 -m pip install --upgrade pip
+pgw 0.1.0 (protocol v1)
+Created symlink /etc/systemd/system/multi-user.target.wants/pgw-idle-hold.service → /etc/systemd/system/pgw-idle-hold.service.
+installed and started pgw-idle-hold.service
+Machine: 8 CPUs, 15 GB memory.
+Connection: 0.13 ms to the service, same data centre. The fastest settings are on.
+Error: No module named 'fastapi'
+FAILED: PGW bootstrap failed at line 132; see /var/log/pgw/bootstrap.log (CloudWatch stream <instance>/bootstrap)
+bootstrap.sh: rc 1 after 70 s
+FAIL  bootstrap.sh ended with READY
+FAIL  the service is active and enabled
+error: process ID out of range
+
+Usage:
+ ps [options]
+
+ Try 'ps --help <simple|list|output|threads|misc|all>'
+  or 'ps --help <s|l|o|t|m|a>'
+ for additional help text.
+
+For more details see ps(1).
+FAIL  the service runs as user pgw, not root
+PASS  the root helper is running
+FAIL  GET /healthz answers without a token
+FAIL  a request without the token is refused
+FAIL  a chat answer comes back with the token
+grep: /etc/systemd/system/pgw-endpoint.service: No such file or directory
+PASS  the key is in no log, unit, settings file or process list
+grep: /etc/systemd/system/pgw-endpoint.service: No such file or directory
+PASS  the token is in no log, unit or settings file
+PASS  the key in memory is readable by pgw only
+Failed to kill unit pgw-endpoint.service: Unit pgw-endpoint.service not loaded.
+FAIL  the service comes back after it is killed (systemd)
+Machine: 8 CPUs, 15 GB memory.
+Connection: 0.13 ms to the service, same data centre. The fastest settings are on.
+runinstances_test: 7 check(s) failed
