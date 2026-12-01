@@ -125,6 +125,9 @@ class FactoryPlan:
     #: the CPUs the child (and its workers) may run on (the same-zone profile's thread split,
     #: :mod:`pgw.sdk.profile`: away from the decode CPUs); empty: no pinning
     cpus: tuple[int, ...] = ()
+    #: request-aware production (:mod:`pgw.sdk.maskyield`): where the client processes tell the factory to pause or
+    #: slow down while a request decodes; ``None``: never paced (``mask_yield=False``)
+    yield_dir: Path | None = None
 
 
 #: pks-v3 encrypts in groups of 256 slots and amortises the upload's public NTTs over the groups of one request:
@@ -171,6 +174,8 @@ def factory_env(plan: FactoryPlan) -> dict[str, str]:
     }
     if plan.demand_file is not None:
         env["PGW_FACTORY_DEMAND_FILE"] = str(plan.demand_file)
+    if plan.yield_dir is not None:
+        env["PGW_FACTORY_YIELD_DIR"] = str(plan.yield_dir)
     if plan.schedule == "fused2":
         # K56 pair masks (fused2 + the folded head, migration 8 bits: the provider's and the gateway's derivation);
         # encrypted: the top-digit plan (3-4 ordinary K32 products per mask; pgw.factory.fused2_he)

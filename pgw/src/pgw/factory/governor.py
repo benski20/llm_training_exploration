@@ -6,7 +6,9 @@ The factory is throughput-oriented but often shares a GPU or CPU with other work
 * ``max_slots_per_hour`` caps the production rate (no credit accumulates while idle, so there is
   no burst beyond the current chunk),
 * ``duty_cycle`` idles ``work * (1 - d) / d`` seconds after ``work`` seconds of compute,
-* a ``stop_event`` aborts generation promptly (the partial segment is discarded by the writer).
+* a ``stop_event`` aborts generation promptly (the partial segment is discarded by the writer),
+* a ``gate`` (:class:`pgw.factory.pacing.YieldGate`, the client library's factory) pauses or slows production
+  while a decode runs on the same machine.
 """
 
 from __future__ import annotations
@@ -16,6 +18,7 @@ import os
 import threading
 import time
 from collections.abc import Callable
+from typing import Any
 
 import torch
 
@@ -61,6 +64,8 @@ class Throttle:
         self._sleep = sleep or self._wait
         self._next_free: float | None = None
         self.slept_s = 0.0
+        #: request-aware pacing (:class:`pgw.factory.pacing.YieldGate`), or ``None``
+        self.gate: Any = None
 
     def _wait(self, seconds: float) -> None:
         self.stop_event.wait(seconds)
@@ -96,6 +101,8 @@ class Throttle:
         if delay > 0:
             self.slept_s += delay
             self._sleep(delay)
+        if self.gate is not None:  # a decode on this machine: wait between two chunks, or go on with fewer threads
+            self.slept_s += self.gate.pace(work_seconds, slots, self.stop_event)
         self.check()
 
 

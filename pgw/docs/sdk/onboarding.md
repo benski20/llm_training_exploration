@@ -60,6 +60,7 @@ Everything below is detail: read it when you want to know why, or when `pgw setu
 |---|---|---|
 | the mask method, workers, threads and stock | from the model's size, the machine and the measured connection ([the mask rule](#the-mask-rule)) | `mask_workers`, `mask_threads`, `mask_target_slots` |
 | growing the mask supply under load | when answers wait for masks for 20 s ([below](#kept-healthy-while-it-runs)) | `PGW_MASK_AUTOSCALE=0` |
+| when the mask factory works | between requests at full rate; during a request only as much as the stock needs ([below](#the-mask-factory-yields-to-a-running-answer)) | `PGW_MASK_YIELD=0` |
 | the machine settings of a same-data-centre connection | from the connection test ([below](#the-same-zone-server-profile)) | `PGW_PROFILE=off` |
 | the provider's matching settings | set by our service at start, or by the root helper on its host when the service does not run as root ([Configuration](configuration.md#the-providers-side)) | nothing to do |
 
@@ -372,6 +373,40 @@ the client.
 Every integrity check stays as it is: scaling only changes how many processes and threads make masks.
 `PGW_MASK_AUTOSCALE=0` turns the scaler off. `mask_workers`, `mask_threads` and `mask_target_slots`
 ([configuration](configuration.md#mask-generation-on-your-machine)) override the saved plan.
+
+## The mask factory yields to a running answer
+
+Making masks and decoding an answer use the same memory. At Qwen2.5-32B on a 32-CPU client in our zone, an
+answer ran at 6.75 tokens per second while the mask factory was producing beside it and at 7.52 with the
+factory idle: every step on your machine was about 20 % slower. One answer uses one mask slot per token, and
+the factory makes several times that, so it does not have to work at the same time as the answer.
+
+While a request is decoding, the client looks at the stock twice a second and tells the factory one of three
+things:
+
+| the stock | the factory |
+|---|---|
+| covers what the running answers take in the next seconds, and the next request | pauses (inside the segment it is making, within about 20 ms), until the request ends |
+| covers the running answers but not the next request too (a long answer, several answers at once, speculation, a small stock) | keeps producing on fewer threads, at a rate just above what the answers take |
+| is below what the running answers take before a new segment can be ready, or a request waits for masks, or the answers take about as much as the factory can make | runs at full rate, as if the feature were off |
+
+When the last request ends the factory is back at full rate at once and fills the stock in the gap. "The next
+request" is the largest request of the last ten minutes (its prompt plus `max_tokens`);
+`PGW_MASK_YIELD_RESERVE_SLOTS` sets it by hand. A client that stops for any reason stops being obeyed after 3
+seconds, so the factory can never be left paused.
+
+The masks, their order in a segment, the checks of every mask and the one-time use of every slot are the same:
+a paused segment is the same segment, finished later. Only when the work happens changes.
+
+`pgw status --verbose` and `status()["models"][model]["mask_yield"]` show what it did:
+
+```text
+request-aware production: on (now: idle); the factory was paused 41.2 s and slowed 3.0 s for requests and made 12 slots while they ran; lowest stock during a request 388 slots
+```
+
+`PGW_MASK_YIELD=0` turns it off. A larger stock (`mask_store_gb`, `mask_target_slots`) lets the factory pause
+through more of every answer: with a stock of at least twice a request's prompt plus `max_tokens` it pauses for
+the whole of a typical answer.
 
 ## More throughput: mask workers in a container
 

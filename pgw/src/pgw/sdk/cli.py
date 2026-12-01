@@ -130,6 +130,11 @@ def supply_lines(name: str, m: dict[str, Any], plan: dict[str, Any] | None = Non
                f"no client running (last seen {_age(sup.get('updated_at'))})")
             + (f"; a full segment runs at {float(sup['segment_slots_per_s']):.1f} slots/s"
                if sup.get("segment_slots_per_s") else ""))
+        from pgw.sdk.maskyield import yield_line
+
+        yl = yield_line(sup.get("yield"))
+        if yl is not None:
+            out.append(yl)
         if sup.get("last_scale"):
             out.append(f"scaled automatically: {sup['last_scale']}")
         if live and sup.get("warning"):

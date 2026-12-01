@@ -17,7 +17,9 @@ What it does, in one process (the native switches are process-wide), one cache d
    run discarded: TTFT, decode tokens/s, trips per decoded token (the runtime's counters; prompt trips subtracted),
    tokens per pass, the provider's ``compute_us`` per trip, lane fixed cost seen from here, client CPU per token
    (this process, the mask factory children, and the whole box), the split of a token's wall time (provider device,
-   provider queue, lane, client) and the mask stock before and after. ``mode:rows`` (``draft:2,draft:4``) runs a
+   provider queue, lane, client), the mask stock before and after, and what request-aware mask production did
+   during the answer (``mask_yield``: seconds the factory was paused and slowed, slots it made meanwhile;
+   ``PGW_MASK_YIELD=0`` turns the policy off for an A/B). ``mode:rows`` (``draft:2,draft:4``) runs a
    mode with that ``spec_rows`` as its own stage ``spec_<mode>_r<rows>``. Every mode must give the same tokens and
    log-probabilities as ``off`` (strict speculation is exact): checked and recorded. ``draft_head`` uses the head
    the library ships pinned for the model (``pgw.sdk.draft_heads``) unless ``--draft-head`` names another file; a
@@ -162,6 +164,25 @@ def _stock(c: Any, model: str) -> int:
     return 0
 
 
+def _yield(c: Any, model: str) -> dict[str, Any]:
+    """Request-aware mask production's counters (``mask_yield`` of the model's status; ``{}`` with a mask box)."""
+    with contextlib.suppress(Exception):
+        y = c.status()["models"][model].get("mask_yield")
+        return dict(y) if isinstance(y, dict) else {}
+    return {}
+
+
+def _yield_delta(a: dict[str, Any], b: dict[str, Any]) -> dict[str, Any]:
+    """What the mask factory did during one answer: seconds paused and slowed for it, slots it made while the
+    answer ran, the lowest stock so far."""
+    if not b.get("enabled"):
+        return {"enabled": False}
+    out: dict[str, Any] = {"enabled": True, "stock_low_slots": b.get("stock_low_slots")}
+    for k in ("paused_s", "slowed_s", "slots_during_requests", "slots_made", "pauses", "full_overrides"):
+        out[k] = round(float(b.get(k) or 0) - float(a.get(k) or 0), 1)
+    return out
+
+
 def wait_stock(c: Any, model: str, slots: int, timeout_s: float, plateau_s: float = 180.0) -> float:
     """Wait until the stock holds ``slots``, or stops growing for ``plateau_s`` (a full store: its capacity can be
     below the target, as on a laptop's small store), or ``timeout_s``."""
@@ -281,9 +302,11 @@ def _spec_body(args: argparse.Namespace, mode: str, refs: dict[str, Any], c: Any
         for i in range(args.runs + 1):
             a = _counters(rt)
             sa, stock_a = spec_now(), _stock(c, args.model)
+            ya = _yield(c, args.model)
             ca = _cpu_snapshot()
             times, lp = _stream(c, args.model, msgs, args.tokens)
             cb = _cpu_snapshot()
+            yb = _yield(c, args.model)
             c._engine.call(rt.generator.wait_drained(), timeout_s=600)  # strict speculation's due dummy passes
             d = _delta(a, _counters(rt))
             sb, stock_b = spec_now(), _stock(c, args.model)
@@ -317,7 +340,7 @@ def _spec_body(args: argparse.Namespace, mode: str, refs: dict[str, Any], c: Any
                 "lane_blocked_frac": round(dec.get("ch_blocked", 0.0) / ch_trips, 3),
                 "tokens_per_pass": round(tpp, 2),
                 "draft_ms_per_token": round((sb.get("draft_ms", 0.0) - sa.get("draft_ms", 0.0)) / n_dec, 2),
-                "stock_before": stock_a, "stock_after": stock_b,
+                "stock_before": stock_a, "stock_after": stock_b, "mask_yield": _yield_delta(ya, yb),
                 "ttft_ms": round(1e3 * (times[1] - times[0]), 1),
                 "decode_tok_s": round(n_dec / max(1e-9, times[-1] - times[1]), 2),
                 "decode_ms_per_token_p50": round(1e3 * statistics.median(gaps), 2) if gaps else None,
@@ -336,6 +359,7 @@ def _spec_body(args: argparse.Namespace, mode: str, refs: dict[str, Any], c: Any
     with contextlib.suppress(Exception):
         out["spec_stats"] = rt.status().get("speed", {}).get("spec_stats")
     out["stock_after"] = _stock(c, args.model)
+    out["mask_yield"] = _yield(c, args.model)
     out["stage_s"] = round(time.perf_counter() - t_stage, 1)
     R["stages"][f"spec_{mode}" + (f"_r{spec_rows}" if spec_rows else "")] = out
     save()

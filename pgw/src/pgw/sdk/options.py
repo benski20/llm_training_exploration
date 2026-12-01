@@ -258,6 +258,16 @@ class SDKOptions:
             outruns production while the stock is low, for 20 s, the client gives its mask factory every CPU of this
             machine (and, with ``mask_assist="auto"``, may switch to provider-assisted masks); one log line says so
             and ``status()`` shows it (:mod:`pgw.sdk.sizing`). ``False``: the factory keeps its configured size.
+        mask_yield: [``PGW_MASK_YIELD``] ``True`` (default): request-aware mask production
+            (:mod:`pgw.sdk.maskyield`). While a request decodes, the mask factory pauses (between two weight chunks
+            of the segment it is making) as long as the stock covers the running answers and the next request,
+            runs on fewer threads at a rate just above consumption when it does not, and at full rate when a
+            request waits for masks and in the gaps between requests. The same masks, the same checks; only when
+            they are made changes. ``False``: the factory produces whenever its stock is below the mark, beside a
+            decode too.
+        mask_yield_reserve_slots: [``PGW_MASK_YIELD_RESERVE_SLOTS``] The stock kept for the next request before
+            the factory pauses during a request (default: the largest entitlement of a recent request, i.e. its
+            prompt plus ``max_tokens``; ``0``: pause whenever the running answers are covered).
         mask_assist: [``PGW_MASK_ASSIST``] ``"off"`` (default) or ``"auto"``: allow the client to switch a plain
             factory that cannot keep up, on every CPU, to provider-assisted ``pks-v3`` masks (the provider computes
             ``W8 r`` on encrypted ``r``; pending external review, see ``mask_scheme``). It switches only when the link
@@ -476,6 +486,8 @@ class SDKOptions:
     mask_threads: int | None = None
     mask_nice: int | None = None
     mask_autoscale: bool = True
+    mask_yield: bool = True
+    mask_yield_reserve_slots: int | None = None
     mask_assist: Literal["off", "auto"] = "off"
     mask_store_gb: float = 8.0
     mask_target_slots: int | None = None
@@ -608,6 +620,12 @@ class SDKOptions:
         auto = os.environ.get("PGW_MASK_AUTOSCALE", "").strip().lower()
         if auto:
             base["mask_autoscale"] = auto not in ("0", "false", "off", "no")
+        yld = os.environ.get("PGW_MASK_YIELD", "").strip().lower()
+        if yld:
+            base["mask_yield"] = yld not in ("0", "false", "off", "no")
+        res = _env_int("PGW_MASK_YIELD_RESERVE_SLOTS", None)
+        if res is not None:
+            base["mask_yield_reserve_slots"] = res
         assist = os.environ.get("PGW_MASK_ASSIST", "").strip()
         if assist:
             base["mask_assist"] = assist

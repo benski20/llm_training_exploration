@@ -768,19 +768,38 @@ class FactoryScheduler:
             st.in_progress = {"fingerprint": plan.fingerprint, "ring": plan.ring, "slots": plan.slots_per_segment,
                               "started_at": time.time(), "pid": os.getpid()}
             self._save_state()
+        gate = getattr(self.throttle, "gate", None)
+        if gate is not None:  # request-aware pacing: a segment is not begun into a pause
+            gate.begin_segment(self.stop_event)
+            self.throttle.check()
         t0 = time.perf_counter()
         kw: dict[str, Any] = {}
         if getattr(self.settings, "segment_chunk_slots", None) is not None:
             kw["store_chunk_slots"] = int(self.settings.segment_chunk_slots)
         if getattr(self.settings, "segment_chunk_bytes", None) is not None:
             kw["store_chunk_bytes"] = int(self.settings.segment_chunk_bytes)
-        seg_id: str = gen.generate_into_store(
-            self.ring_sink if ring_tier else self.sink, plan.slots_per_segment, checks=self.settings.checks,
-            chunk_slots=self.settings.chunk_slots, factory_id=self.settings.factory_id, throttle=self.throttle, **kw,
-        )
+        try:
+            seg_id: str = gen.generate_into_store(
+                self.ring_sink if ring_tier else self.sink, plan.slots_per_segment, checks=self.settings.checks,
+                chunk_slots=self.settings.chunk_slots, factory_id=self.settings.factory_id, throttle=self.throttle,
+                **kw,
+            )
+        finally:
+            if gate is not None:
+                gate.end_segment()
         dt = time.perf_counter() - t0
+        held = bool(gate is not None and gate.segment_held)
+        key = FactoryState.key(plan.fingerprint, plan.ring)
+        rate_before = st.throughput.get(key) if held else None
         # Ring segment ids stay in memory: no file (factory-state.json included) names a ring segment.
         st.record_segment(plan.fingerprint, plan.ring, plan.slots_per_segment, dt, None if ring_tier else seg_id)
+        if held:
+            # a segment that yielded to a decode says nothing about the factory's speed: the rate (what a waiting
+            # request's ETA and the client's pacing are computed from) stays the last unhindered segment's, or,
+            # before any, this segment's without its pauses
+            work = dt - float(getattr(gate, "segment_paused_s", 0.0))
+            st.throughput[key] = float(rate_before) if rate_before else (
+                plan.slots_per_segment / work if work > 0 else 0.0)
         st.last_run_at = time.time()
         st.last_error = None
         if ring_tier:

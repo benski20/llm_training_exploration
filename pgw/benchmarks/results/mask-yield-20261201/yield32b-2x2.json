@@ -1,0 +1,1189 @@
+{
+  "args": {
+    "shape": "32b",
+    "factory_layers": 2,
+    "factory_threads": 2,
+    "slow_threads": 1,
+    "slots": 128,
+    "ring": "K32A8",
+    "rounds": 5,
+    "gap_s": 4.0,
+    "conditions": "alone,beside,pause,slow",
+    "factory_cpus": "0-1",
+    "decode_cpus": "2-3",
+    "work": "/dev/shm/yield-bench",
+    "json": "/dev/shm/yield-bench/yield32b.json",
+    "yield_dir": "",
+    "child": false
+  },
+  "decode_args": [
+    "--preset",
+    "32b",
+    "--layers",
+    "2",
+    "--local",
+    "off",
+    "--masked-head",
+    "--float-ops",
+    "native",
+    "--lane-proc",
+    "--native-env",
+    "--prime",
+    "--wnorm-frac",
+    "0.3",
+    "--tokens",
+    "64",
+    "--repeat",
+    "3",
+    "--service-delay-ms",
+    "0.2",
+    "--window",
+    "8",
+    "--window-ahead",
+    "--chunked"
+  ],
+  "rows": {
+    "alone": [
+      {
+        "round": 0,
+        "native_us_per_trip": 129.1,
+        "wall_ms_per_token": 7.567,
+        "cpu_ms_per_token": 5.167,
+        "phases_us_per_trip": {
+          "qkv": {
+            "trips": 384,
+            "prepare_us": 33.1,
+            "finish_us": 23.0,
+            "float_us": 48.2
+          },
+          "o": {
+            "trips": 384,
+            "prepare_us": 25.3,
+            "finish_us": 16.5,
+            "float_us": 4.6
+          },
+          "gate_up": {
+            "trips": 384,
+            "prepare_us": 26.7,
+            "finish_us": 106.9,
+            "float_us": 59.8
+          },
+          "down": {
+            "trips": 384,
+            "prepare_us": 122.6,
+            "finish_us": 18.0,
+            "float_us": 3.6
+          },
+          "finish_split_us_per_layer": {
+            "prime_check": 88.6,
+            "unmask_rescale": 80.4
+          },
+          "finishes_copied_runs_all": [
+            0,
+            24,
+            1728
+          ],
+          "prepare_split_us_per_layer": {
+            "scan_and_rows": 24.3,
+            "derive_r": 6.2,
+            "quantize_mask_pack": 166.2,
+            "fingerprints": 2.8,
+            "r_derived_ahead": [
+              1507,
+              1728
+            ]
+          }
+        },
+        "factory_slots_per_s": 0.0,
+        "factory_paused_s": 0.0,
+        "decode_run_s": 13.0,
+        "gap_factory_slots_per_s": 319.98
+      },
+      {
+        "round": 1,
+        "native_us_per_trip": 153.1,
+        "wall_ms_per_token": 8.283,
+        "cpu_ms_per_token": 5.926,
+        "phases_us_per_trip": {
+          "qkv": {
+            "trips": 384,
+            "prepare_us": 36.6,
+            "finish_us": 29.6,
+            "float_us": 59.7
+          },
+          "o": {
+            "trips": 384,
+            "prepare_us": 31.4,
+            "finish_us": 22.0,
+            "float_us": 5.6
+          },
+          "gate_up": {
+            "trips": 384,
+            "prepare_us": 30.8,
+            "finish_us": 136.0,
+            "float_us": 71.7
+          },
+          "down": {
+            "trips": 384,
+            "prepare_us": 135.3,
+            "finish_us": 24.3,
+            "float_us": 4.9
+          },
+          "finish_split_us_per_layer": {
+            "prime_check": 118.9,
+            "unmask_rescale": 98.0
+          },
+          "finishes_copied_runs_all": [
+            0,
+            24,
+            1728
+          ],
+          "prepare_split_us_per_layer": {
+            "scan_and_rows": 31.9,
+            "derive_r": 7.0,
+            "quantize_mask_pack": 181.7,
+            "fingerprints": 3.8,
+            "r_derived_ahead": [
+              1507,
+              1728
+            ]
+          }
+        },
+        "factory_slots_per_s": 0.0,
+        "factory_paused_s": 0.0,
+        "decode_run_s": 15.9,
+        "gap_factory_slots_per_s": 287.97
+      },
+      {
+        "round": 2,
+        "native_us_per_trip": 153.8,
+        "wall_ms_per_token": 8.077,
+        "cpu_ms_per_token": 5.534,
+        "phases_us_per_trip": {
+          "qkv": {
+            "trips": 384,
+            "prepare_us": 35.9,
+            "finish_us": 26.4,
+            "float_us": 54.1
+          },
+          "o": {
+            "trips": 384,
+            "prepare_us": 29.0,
+            "finish_us": 19.2,
+            "float_us": 5.5
+          },
+          "gate_up": {
+            "trips": 384,
+            "prepare_us": 27.9,
+            "finish_us": 120.9,
+            "float_us": 67.7
+          },
+          "down": {
+            "trips": 384,
+            "prepare_us": 139.4,
+            "finish_us": 21.8,
+            "float_us": 4.3
+          },
+          "finish_split_us_per_layer": {
+            "prime_check": 104.1,
+            "unmask_rescale": 90.8
+          },
+          "finishes_copied_runs_all": [
+            0,
+            24,
+            1728
+          ],
+          "prepare_split_us_per_layer": {
+            "scan_and_rows": 30.1,
+            "derive_r": 6.0,
+            "quantize_mask_pack": 182.3,
+            "fingerprints": 3.3,
+            "r_derived_ahead": [
+              1509,
+              1728
+            ]
+          }
+        },
+        "factory_slots_per_s": 0.0,
+        "factory_paused_s": 0.0,
+        "decode_run_s": 14.5,
+        "gap_factory_slots_per_s": 255.98
+      },
+      {
+        "round": 3,
+        "native_us_per_trip": 142.0,
+        "wall_ms_per_token": 7.675,
+        "cpu_ms_per_token": 5.342,
+        "phases_us_per_trip": {
+          "qkv": {
+            "trips": 384,
+            "prepare_us": 35.7,
+            "finish_us": 25.1,
+            "float_us": 53.4
+          },
+          "o": {
+            "trips": 384,
+            "prepare_us": 26.3,
+            "finish_us": 17.2,
+            "float_us": 4.8
+          },
+          "gate_up": {
+            "trips": 384,
+            "prepare_us": 25.7,
+            "finish_us": 120.3,
+            "float_us": 67.7
+          },
+          "down": {
+            "trips": 384,
+            "prepare_us": 156.0,
+            "finish_us": 21.4,
+            "float_us": 3.8
+          },
+          "finish_split_us_per_layer": {
+            "prime_check": 100.4,
+            "unmask_rescale": 90.9
+          },
+          "finishes_copied_runs_all": [
+            0,
+            24,
+            1728
+          ],
+          "prepare_split_us_per_layer": {
+            "scan_and_rows": 26.6,
+            "derive_r": 7.3,
+            "quantize_mask_pack": 198.2,
+            "fingerprints": 3.0,
+            "r_derived_ahead": [
+              1505,
+              1728
+            ]
+          }
+        },
+        "factory_slots_per_s": 0.0,
+        "factory_paused_s": 0.0,
+        "decode_run_s": 16.0,
+        "gap_factory_slots_per_s": 223.78
+      },
+      {
+        "round": 4,
+        "native_us_per_trip": 148.7,
+        "wall_ms_per_token": 7.618,
+        "cpu_ms_per_token": 5.6,
+        "phases_us_per_trip": {
+          "qkv": {
+            "trips": 384,
+            "prepare_us": 35.1,
+            "finish_us": 27.4,
+            "float_us": 54.5
+          },
+          "o": {
+            "trips": 384,
+            "prepare_us": 27.9,
+            "finish_us": 19.3,
+            "float_us": 5.2
+          },
+          "gate_up": {
+            "trips": 384,
+            "prepare_us": 30.3,
+            "finish_us": 125.5,
+            "float_us": 71.3
+          },
+          "down": {
+            "trips": 384,
+            "prepare_us": 130.4,
+            "finish_us": 22.0,
+            "float_us": 3.9
+          },
+          "finish_split_us_per_layer": {
+            "prime_check": 107.8,
+            "unmask_rescale": 91.5
+          },
+          "finishes_copied_runs_all": [
+            0,
+            24,
+            1728
+          ],
+          "prepare_split_us_per_layer": {
+            "scan_and_rows": 31.5,
+            "derive_r": 6.6,
+            "quantize_mask_pack": 169.0,
+            "fingerprints": 3.2,
+            "r_derived_ahead": [
+              1505,
+              1728
+            ]
+          }
+        },
+        "factory_slots_per_s": 0.0,
+        "factory_paused_s": 0.0,
+        "decode_run_s": 16.0,
+        "gap_factory_slots_per_s": 351.96
+      }
+    ],
+    "beside": [
+      {
+        "round": 0,
+        "native_us_per_trip": 147.5,
+        "wall_ms_per_token": 7.599,
+        "cpu_ms_per_token": 5.378,
+        "phases_us_per_trip": {
+          "qkv": {
+            "trips": 384,
+            "prepare_us": 35.4,
+            "finish_us": 25.7,
+            "float_us": 53.3
+          },
+          "o": {
+            "trips": 384,
+            "prepare_us": 28.0,
+            "finish_us": 18.9,
+            "float_us": 5.2
+          },
+          "gate_up": {
+            "trips": 384,
+            "prepare_us": 27.4,
+            "finish_us": 120.7,
+            "float_us": 65.6
+          },
+          "down": {
+            "trips": 384,
+            "prepare_us": 135.9,
+            "finish_us": 19.8,
+            "float_us": 4.1
+          },
+          "finish_split_us_per_layer": {
+            "prime_check": 100.5,
+            "unmask_rescale": 91.0
+          },
+          "finishes_copied_runs_all": [
+            0,
+            24,
+            1728
+          ],
+          "prepare_split_us_per_layer": {
+            "scan_and_rows": 28.4,
+            "derive_r": 7.2,
+            "quantize_mask_pack": 178.3,
+            "fingerprints": 3.0,
+            "r_derived_ahead": [
+              1505,
+              1728
+            ]
+          }
+        },
+        "factory_slots_per_s": 280.55,
+        "factory_paused_s": 0.0,
+        "decode_run_s": 14.6,
+        "gap_factory_slots_per_s": 319.98
+      },
+      {
+        "round": 1,
+        "native_us_per_trip": 125.5,
+        "wall_ms_per_token": 7.35,
+        "cpu_ms_per_token": 4.449,
+        "phases_us_per_trip": {
+          "qkv": {
+            "trips": 384,
+            "prepare_us": 32.9,
+            "finish_us": 20.7,
+            "float_us": 43.2
+          },
+          "o": {
+            "trips": 384,
+            "prepare_us": 24.7,
+            "finish_us": 15.2,
+            "float_us": 4.1
+          },
+          "gate_up": {
+            "trips": 384,
+            "prepare_us": 22.0,
+            "finish_us": 102.4,
+            "float_us": 55.3
+          },
+          "down": {
+            "trips": 384,
+            "prepare_us": 120.7,
+            "finish_us": 16.6,
+            "float_us": 3.6
+          },
+          "finish_split_us_per_layer": {
+            "prime_check": 86.6,
+            "unmask_rescale": 73.6
+          },
+          "finishes_copied_runs_all": [
+            0,
+            24,
+            1728
+          ],
+          "prepare_split_us_per_layer": {
+            "scan_and_rows": 25.6,
+            "derive_r": 6.2,
+            "quantize_mask_pack": 161.1,
+            "fingerprints": 2.4,
+            "r_derived_ahead": [
+              1504,
+              1728
+            ]
+          }
+        },
+        "factory_slots_per_s": 282.32,
+        "factory_paused_s": 0.0,
+        "decode_run_s": 15.0,
+        "gap_factory_slots_per_s": 255.98
+      },
+      {
+        "round": 2,
+        "native_us_per_trip": 141.0,
+        "wall_ms_per_token": 7.213,
+        "cpu_ms_per_token": 4.777,
+        "phases_us_per_trip": {
+          "qkv": {
+            "trips": 384,
+            "prepare_us": 33.3,
+            "finish_us": 23.5,
+            "float_us": 45.7
+          },
+          "o": {
+            "trips": 384,
+            "prepare_us": 26.3,
+            "finish_us": 17.9,
+            "float_us": 4.8
+          },
+          "gate_up": {
+            "trips": 384,
+            "prepare_us": 24.9,
+            "finish_us": 105.7,
+            "float_us": 55.0
+          },
+          "down": {
+            "trips": 384,
+            "prepare_us": 127.4,
+            "finish_us": 19.0,
+            "float_us": 3.6
+          },
+          "finish_split_us_per_layer": {
+            "prime_check": 92.7,
+            "unmask_rescale": 77.8
+          },
+          "finishes_copied_runs_all": [
+            0,
+            24,
+            1728
+          ],
+          "prepare_split_us_per_layer": {
+            "scan_and_rows": 69.3,
+            "derive_r": 7.2,
+            "quantize_mask_pack": 169.1,
+            "fingerprints": 2.8,
+            "r_derived_ahead": [
+              1506,
+              1728
+            ]
+          }
+        },
+        "factory_slots_per_s": 177.57,
+        "factory_paused_s": 0.0,
+        "decode_run_s": 20.2,
+        "gap_factory_slots_per_s": 159.99
+      },
+      {
+        "round": 3,
+        "native_us_per_trip": 129.4,
+        "wall_ms_per_token": 7.846,
+        "cpu_ms_per_token": 4.412,
+        "phases_us_per_trip": {
+          "qkv": {
+            "trips": 384,
+            "prepare_us": 33.0,
+            "finish_us": 21.5,
+            "float_us": 43.0
+          },
+          "o": {
+            "trips": 384,
+            "prepare_us": 25.7,
+            "finish_us": 20.0,
+            "float_us": 4.4
+          },
+          "gate_up": {
+            "trips": 384,
+            "prepare_us": 22.5,
+            "finish_us": 104.5,
+            "float_us": 55.2
+          },
+          "down": {
+            "trips": 384,
+            "prepare_us": 122.8,
+            "finish_us": 18.1,
+            "float_us": 3.7
+          },
+          "finish_split_us_per_layer": {
+            "prime_check": 89.0,
+            "unmask_rescale": 74.6
+          },
+          "finishes_copied_runs_all": [
+            0,
+            24,
+            1728
+          ],
+          "prepare_split_us_per_layer": {
+            "scan_and_rows": 42.5,
+            "derive_r": 5.7,
+            "quantize_mask_pack": 161.3,
+            "fingerprints": 2.9,
+            "r_derived_ahead": [
+              1507,
+              1728
+            ]
+          }
+        },
+        "factory_slots_per_s": 229.8,
+        "factory_paused_s": 0.0,
+        "decode_run_s": 17.3,
+        "gap_factory_slots_per_s": 255.98
+      },
+      {
+        "round": 4,
+        "native_us_per_trip": 139.8,
+        "wall_ms_per_token": 7.201,
+        "cpu_ms_per_token": 4.853,
+        "phases_us_per_trip": {
+          "qkv": {
+            "trips": 384,
+            "prepare_us": 35.3,
+            "finish_us": 24.9,
+            "float_us": 52.2
+          },
+          "o": {
+            "trips": 384,
+            "prepare_us": 27.6,
+            "finish_us": 18.1,
+            "float_us": 4.7
+          },
+          "gate_up": {
+            "trips": 384,
+            "prepare_us": 27.8,
+            "finish_us": 122.0,
+            "float_us": 65.7
+          },
+          "down": {
+            "trips": 384,
+            "prepare_us": 130.4,
+            "finish_us": 26.3,
+            "float_us": 3.6
+          },
+          "finish_split_us_per_layer": {
+            "prime_check": 99.9,
+            "unmask_rescale": 98.1
+          },
+          "finishes_copied_runs_all": [
+            0,
+            24,
+            1728
+          ],
+          "prepare_split_us_per_layer": {
+            "scan_and_rows": 27.1,
+            "derive_r": 6.5,
+            "quantize_mask_pack": 173.5,
+            "fingerprints": 2.6,
+            "r_derived_ahead": [
+              1505,
+              1728
+            ]
+          }
+        },
+        "factory_slots_per_s": 289.36,
+        "factory_paused_s": 0.0,
+        "decode_run_s": 14.6,
+        "gap_factory_slots_per_s": 287.97
+      }
+    ],
+    "pause": [
+      {
+        "round": 0,
+        "native_us_per_trip": 133.1,
+        "wall_ms_per_token": 7.207,
+        "cpu_ms_per_token": 4.819,
+        "phases_us_per_trip": {
+          "qkv": {
+            "trips": 384,
+            "prepare_us": 32.6,
+            "finish_us": 25.1,
+            "float_us": 49.4
+          },
+          "o": {
+            "trips": 384,
+            "prepare_us": 27.0,
+            "finish_us": 17.2,
+            "float_us": 4.8
+          },
+          "gate_up": {
+            "trips": 384,
+            "prepare_us": 25.3,
+            "finish_us": 106.7,
+            "float_us": 59.6
+          },
+          "down": {
+            "trips": 384,
+            "prepare_us": 127.6,
+            "finish_us": 19.8,
+            "float_us": 4.0
+          },
+          "finish_split_us_per_layer": {
+            "prime_check": 91.8,
+            "unmask_rescale": 82.0
+          },
+          "finishes_copied_runs_all": [
+            0,
+            24,
+            1728
+          ],
+          "prepare_split_us_per_layer": {
+            "scan_and_rows": 24.3,
+            "derive_r": 7.8,
+            "quantize_mask_pack": 169.3,
+            "fingerprints": 3.0,
+            "r_derived_ahead": [
+              1504,
+              1728
+            ]
+          }
+        },
+        "factory_slots_per_s": 0.0,
+        "factory_paused_s": 13.3,
+        "decode_run_s": 13.3,
+        "gap_factory_slots_per_s": 271.98
+      },
+      {
+        "round": 1,
+        "native_us_per_trip": 132.6,
+        "wall_ms_per_token": 7.726,
+        "cpu_ms_per_token": 4.879,
+        "phases_us_per_trip": {
+          "qkv": {
+            "trips": 384,
+            "prepare_us": 32.3,
+            "finish_us": 23.9,
+            "float_us": 46.2
+          },
+          "o": {
+            "trips": 384,
+            "prepare_us": 26.2,
+            "finish_us": 19.7,
+            "float_us": 5.1
+          },
+          "gate_up": {
+            "trips": 384,
+            "prepare_us": 26.3,
+            "finish_us": 109.5,
+            "float_us": 53.9
+          },
+          "down": {
+            "trips": 384,
+            "prepare_us": 125.3,
+            "finish_us": 20.9,
+            "float_us": 4.0
+          },
+          "finish_split_us_per_layer": {
+            "prime_check": 100.5,
+            "unmask_rescale": 76.5
+          },
+          "finishes_copied_runs_all": [
+            0,
+            24,
+            1728
+          ],
+          "prepare_split_us_per_layer": {
+            "scan_and_rows": 27.6,
+            "derive_r": 5.2,
+            "quantize_mask_pack": 168.8,
+            "fingerprints": 3.0,
+            "r_derived_ahead": [
+              1509,
+              1728
+            ]
+          }
+        },
+        "factory_slots_per_s": 0.0,
+        "factory_paused_s": 16.5,
+        "decode_run_s": 16.5,
+        "gap_factory_slots_per_s": 175.99
+      },
+      {
+        "round": 2,
+        "native_us_per_trip": 128.8,
+        "wall_ms_per_token": 7.284,
+        "cpu_ms_per_token": 4.323,
+        "phases_us_per_trip": {
+          "qkv": {
+            "trips": 384,
+            "prepare_us": 32.1,
+            "finish_us": 22.4,
+            "float_us": 45.0
+          },
+          "o": {
+            "trips": 384,
+            "prepare_us": 25.3,
+            "finish_us": 15.8,
+            "float_us": 4.6
+          },
+          "gate_up": {
+            "trips": 384,
+            "prepare_us": 26.5,
+            "finish_us": 103.9,
+            "float_us": 56.0
+          },
+          "down": {
+            "trips": 384,
+            "prepare_us": 125.1,
+            "finish_us": 18.4,
+            "float_us": 4.0
+          },
+          "finish_split_us_per_layer": {
+            "prime_check": 89.3,
+            "unmask_rescale": 75.9
+          },
+          "finishes_copied_runs_all": [
+            0,
+            24,
+            1728
+          ],
+          "prepare_split_us_per_layer": {
+            "scan_and_rows": 28.6,
+            "derive_r": 5.9,
+            "quantize_mask_pack": 166.2,
+            "fingerprints": 2.7,
+            "r_derived_ahead": [
+              1506,
+              1728
+            ]
+          }
+        },
+        "factory_slots_per_s": 0.0,
+        "factory_paused_s": 15.8,
+        "decode_run_s": 15.8,
+        "gap_factory_slots_per_s": 260.62
+      },
+      {
+        "round": 3,
+        "native_us_per_trip": 127.9,
+        "wall_ms_per_token": 7.781,
+        "cpu_ms_per_token": 4.734,
+        "phases_us_per_trip": {
+          "qkv": {
+            "trips": 384,
+            "prepare_us": 31.3,
+            "finish_us": 23.3,
+            "float_us": 44.4
+          },
+          "o": {
+            "trips": 384,
+            "prepare_us": 25.6,
+            "finish_us": 15.9,
+            "float_us": 4.6
+          },
+          "gate_up": {
+            "trips": 384,
+            "prepare_us": 23.1,
+            "finish_us": 104.6,
+            "float_us": 57.1
+          },
+          "down": {
+            "trips": 384,
+            "prepare_us": 117.6,
+            "finish_us": 18.8,
+            "float_us": 3.3
+          },
+          "finish_split_us_per_layer": {
+            "prime_check": 89.6,
+            "unmask_rescale": 77.9
+          },
+          "finishes_copied_runs_all": [
+            0,
+            24,
+            1728
+          ],
+          "prepare_split_us_per_layer": {
+            "scan_and_rows": 22.5,
+            "derive_r": 5.5,
+            "quantize_mask_pack": 162.5,
+            "fingerprints": 2.4,
+            "r_derived_ahead": [
+              1509,
+              1728
+            ]
+          }
+        },
+        "factory_slots_per_s": 0.0,
+        "factory_paused_s": 15.3,
+        "decode_run_s": 15.3,
+        "gap_factory_slots_per_s": 244.6
+      },
+      {
+        "round": 4,
+        "native_us_per_trip": 138.3,
+        "wall_ms_per_token": 7.719,
+        "cpu_ms_per_token": 5.333,
+        "phases_us_per_trip": {
+          "qkv": {
+            "trips": 384,
+            "prepare_us": 33.1,
+            "finish_us": 24.5,
+            "float_us": 48.0
+          },
+          "o": {
+            "trips": 384,
+            "prepare_us": 26.8,
+            "finish_us": 18.9,
+            "float_us": 5.4
+          },
+          "gate_up": {
+            "trips": 384,
+            "prepare_us": 25.3,
+            "finish_us": 106.7,
+            "float_us": 54.2
+          },
+          "down": {
+            "trips": 384,
+            "prepare_us": 127.0,
+            "finish_us": 20.5,
+            "float_us": 4.1
+          },
+          "finish_split_us_per_layer": {
+            "prime_check": 93.9,
+            "unmask_rescale": 80.8
+          },
+          "finishes_copied_runs_all": [
+            0,
+            24,
+            1728
+          ],
+          "prepare_split_us_per_layer": {
+            "scan_and_rows": 40.0,
+            "derive_r": 6.0,
+            "quantize_mask_pack": 167.9,
+            "fingerprints": 3.1,
+            "r_derived_ahead": [
+              1506,
+              1728
+            ]
+          }
+        },
+        "factory_slots_per_s": 0.0,
+        "factory_paused_s": 16.8,
+        "decode_run_s": 16.8,
+        "gap_factory_slots_per_s": 180.63
+      }
+    ],
+    "slow": [
+      {
+        "round": 0,
+        "native_us_per_trip": 130.9,
+        "wall_ms_per_token": 7.125,
+        "cpu_ms_per_token": 5.021,
+        "phases_us_per_trip": {
+          "qkv": {
+            "trips": 384,
+            "prepare_us": 32.9,
+            "finish_us": 22.9,
+            "float_us": 47.0
+          },
+          "o": {
+            "trips": 384,
+            "prepare_us": 25.1,
+            "finish_us": 15.4,
+            "float_us": 4.6
+          },
+          "gate_up": {
+            "trips": 384,
+            "prepare_us": 22.2,
+            "finish_us": 105.6,
+            "float_us": 59.1
+          },
+          "down": {
+            "trips": 384,
+            "prepare_us": 124.3,
+            "finish_us": 18.0,
+            "float_us": 5.2
+          },
+          "finish_split_us_per_layer": {
+            "prime_check": 89.3,
+            "unmask_rescale": 78.4
+          },
+          "finishes_copied_runs_all": [
+            0,
+            24,
+            1728
+          ],
+          "prepare_split_us_per_layer": {
+            "scan_and_rows": 27.1,
+            "derive_r": 6.7,
+            "quantize_mask_pack": 161.2,
+            "fingerprints": 2.8,
+            "r_derived_ahead": [
+              1505,
+              1728
+            ]
+          }
+        },
+        "factory_slots_per_s": 209.69,
+        "factory_paused_s": 0.0,
+        "decode_run_s": 14.7,
+        "gap_factory_slots_per_s": 287.97
+      },
+      {
+        "round": 1,
+        "native_us_per_trip": 154.8,
+        "wall_ms_per_token": 8.15,
+        "cpu_ms_per_token": 5.704,
+        "phases_us_per_trip": {
+          "qkv": {
+            "trips": 384,
+            "prepare_us": 36.9,
+            "finish_us": 27.4,
+            "float_us": 60.4
+          },
+          "o": {
+            "trips": 384,
+            "prepare_us": 27.2,
+            "finish_us": 27.8,
+            "float_us": 5.5
+          },
+          "gate_up": {
+            "trips": 384,
+            "prepare_us": 29.9,
+            "finish_us": 129.6,
+            "float_us": 67.5
+          },
+          "down": {
+            "trips": 384,
+            "prepare_us": 143.3,
+            "finish_us": 22.0,
+            "float_us": 4.5
+          },
+          "finish_split_us_per_layer": {
+            "prime_check": 114.5,
+            "unmask_rescale": 98.9
+          },
+          "finishes_copied_runs_all": [
+            0,
+            24,
+            1728
+          ],
+          "prepare_split_us_per_layer": {
+            "scan_and_rows": 30.0,
+            "derive_r": 7.7,
+            "quantize_mask_pack": 186.4,
+            "fingerprints": 3.5,
+            "r_derived_ahead": [
+              1501,
+              1728
+            ]
+          }
+        },
+        "factory_slots_per_s": 186.84,
+        "factory_paused_s": 0.0,
+        "decode_run_s": 15.8,
+        "gap_factory_slots_per_s": 287.81
+      },
+      {
+        "round": 2,
+        "native_us_per_trip": 154.7,
+        "wall_ms_per_token": 8.018,
+        "cpu_ms_per_token": 4.854,
+        "phases_us_per_trip": {
+          "qkv": {
+            "trips": 384,
+            "prepare_us": 37.8,
+            "finish_us": 27.3,
+            "float_us": 57.1
+          },
+          "o": {
+            "trips": 384,
+            "prepare_us": 31.8,
+            "finish_us": 20.0,
+            "float_us": 5.3
+          },
+          "gate_up": {
+            "trips": 384,
+            "prepare_us": 30.0,
+            "finish_us": 127.2,
+            "float_us": 66.5
+          },
+          "down": {
+            "trips": 384,
+            "prepare_us": 154.6,
+            "finish_us": 23.0,
+            "float_us": 4.2
+          },
+          "finish_split_us_per_layer": {
+            "prime_check": 110.6,
+            "unmask_rescale": 92.7
+          },
+          "finishes_copied_runs_all": [
+            0,
+            24,
+            1728
+          ],
+          "prepare_split_us_per_layer": {
+            "scan_and_rows": 36.4,
+            "derive_r": 13.0,
+            "quantize_mask_pack": 191.8,
+            "fingerprints": 3.6,
+            "r_derived_ahead": [
+              1504,
+              1728
+            ]
+          }
+        },
+        "factory_slots_per_s": 183.85,
+        "factory_paused_s": 0.0,
+        "decode_run_s": 18.8,
+        "gap_factory_slots_per_s": 287.97
+      },
+      {
+        "round": 3,
+        "native_us_per_trip": 127.6,
+        "wall_ms_per_token": 8.028,
+        "cpu_ms_per_token": 4.252,
+        "phases_us_per_trip": {
+          "qkv": {
+            "trips": 384,
+            "prepare_us": 29.6,
+            "finish_us": 19.7,
+            "float_us": 40.1
+          },
+          "o": {
+            "trips": 384,
+            "prepare_us": 23.2,
+            "finish_us": 13.4,
+            "float_us": 39.5
+          },
+          "gate_up": {
+            "trips": 384,
+            "prepare_us": 21.6,
+            "finish_us": 94.1,
+            "float_us": 52.0
+          },
+          "down": {
+            "trips": 384,
+            "prepare_us": 118.3,
+            "finish_us": 15.3,
+            "float_us": 3.2
+          },
+          "finish_split_us_per_layer": {
+            "prime_check": 79.3,
+            "unmask_rescale": 68.2
+          },
+          "finishes_copied_runs_all": [
+            0,
+            24,
+            1728
+          ],
+          "prepare_split_us_per_layer": {
+            "scan_and_rows": 51.0,
+            "derive_r": 6.3,
+            "quantize_mask_pack": 154.2,
+            "fingerprints": 2.3,
+            "r_derived_ahead": [
+              1511,
+              1728
+            ]
+          }
+        },
+        "factory_slots_per_s": 167.23,
+        "factory_paused_s": 0.0,
+        "decode_run_s": 18.4,
+        "gap_factory_slots_per_s": 223.98
+      },
+      {
+        "round": 4,
+        "native_us_per_trip": 133.8,
+        "wall_ms_per_token": 9.97,
+        "cpu_ms_per_token": 4.598,
+        "phases_us_per_trip": {
+          "qkv": {
+            "trips": 384,
+            "prepare_us": 32.8,
+            "finish_us": 24.6,
+            "float_us": 46.4
+          },
+          "o": {
+            "trips": 384,
+            "prepare_us": 27.7,
+            "finish_us": 17.5,
+            "float_us": 4.8
+          },
+          "gate_up": {
+            "trips": 384,
+            "prepare_us": 26.5,
+            "finish_us": 113.4,
+            "float_us": 60.6
+          },
+          "down": {
+            "trips": 384,
+            "prepare_us": 130.0,
+            "finish_us": 20.6,
+            "float_us": 4.0
+          },
+          "finish_split_us_per_layer": {
+            "prime_check": 97.5,
+            "unmask_rescale": 126.0
+          },
+          "finishes_copied_runs_all": [
+            0,
+            24,
+            1728
+          ],
+          "prepare_split_us_per_layer": {
+            "scan_and_rows": 30.2,
+            "derive_r": 6.4,
+            "quantize_mask_pack": 172.1,
+            "fingerprints": 2.9,
+            "r_derived_ahead": [
+              1503,
+              1728
+            ]
+          }
+        },
+        "factory_slots_per_s": 183.7,
+        "factory_paused_s": 0.0,
+        "decode_run_s": 18.1,
+        "gap_factory_slots_per_s": 255.98
+      }
+    ]
+  },
+  "summary": {
+    "alone": {
+      "native_us_per_trip_median": 148.7,
+      "native_us_per_trip_best": 129.1,
+      "wall_ms_per_token_median": 7.67,
+      "wall_ms_per_token_best": 7.57,
+      "factory_slots_per_s": 0.0,
+      "gap_factory_slots_per_s": 287.97
+    },
+    "beside": {
+      "native_us_per_trip_median": 139.8,
+      "native_us_per_trip_best": 125.5,
+      "wall_ms_per_token_median": 7.35,
+      "wall_ms_per_token_best": 7.2,
+      "factory_slots_per_s": 280.55,
+      "gap_factory_slots_per_s": 255.98
+    },
+    "pause": {
+      "native_us_per_trip_median": 132.6,
+      "native_us_per_trip_best": 127.9,
+      "wall_ms_per_token_median": 7.72,
+      "wall_ms_per_token_best": 7.21,
+      "factory_slots_per_s": 0.0,
+      "gap_factory_slots_per_s": 244.6
+    },
+    "slow": {
+      "native_us_per_trip_median": 133.8,
+      "native_us_per_trip_best": 127.6,
+      "wall_ms_per_token_median": 8.03,
+      "wall_ms_per_token_best": 7.12,
+      "factory_slots_per_s": 183.85,
+      "gap_factory_slots_per_s": 287.81
+    }
+  }
+}
