@@ -1,0 +1,11 @@
+{
+ "url": "https://185.226.156.221:38236",
+ "n": 200,
+ "tcp_connect_ms": 0.354,
+ "tls_handshake_ms": 1.766,
+ "rtt_p50_ms": 0.516,
+ "rtt_p90_ms": 0.568,
+ "rtt_p99_ms": 0.871,
+ "rtt_min_ms": 0.451,
+ "per_token_floor_ms_at_26_trips": 13.4
+}

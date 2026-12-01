@@ -227,6 +227,29 @@ fused2 and speculation change the count, not the per-trip cost).
 | ticket refresh | a ticket only opens connections; open connections never need one. After a lane failure the client uses the stream channel for `retry_s` (30 s), then opens a new ticket | none |
 | WebSocket fallback | one RTT per trip like the lane (same TCP behaviour, keep-alive pings every 20 s already); 0.1-2 ms more CPU per trip | none |
 
+## The other extreme: a link inside one data centre
+
+With your process in the provider's data centre (0.2 ms round trip, gigabits per second) a round trip takes about
+a millisecond and nothing above dominates it. `benchmarks/lane_token_bench.py` sends one decoded token's 113 round
+trips at Qwen2.5-7B sizes (29.6 KB up and 54.6 KB down on average) through the real lane on both ends, with a
+stand-in for the GPU, and splits a round trip into device time, network round trip, the bytes on the wire and what
+the lane adds to a plain TCP exchange of the same bytes. On one 4-vCPU machine over an emulated 0.18 ms, 2 Gbit/s
+path the lane adds 35 us (TLS on both ends, framing, checks) to a 715 us plain exchange
+(`benchmarks/results/lane-20261201/README.md`). What was checked for this case:
+
+| item | finding | action |
+|---|---|---|
+| writes | one `writev` per request and per reply (a 609 KB reply included) | none needed |
+| provider reads | the TLS layer read a 30 KB request in 5 `recv` calls of at most 16 KB | **fixed**: one `recv` per request (records handed to TLS from memory, as the client already did) |
+| wake-ups inside a message | a reply the link delivers over 0.2-2.4 ms outlived the client's spin (50 us after the header): 25 % of the bodies ended in a blocking read; the provider read every body blocking | **fixed**: with the adaptive spin (`PGW_LANE_SPIN_AUTO_US`, on by default at 400) the client polls while a body's bytes keep arriving (at most the cap after the header); with `PGW_SERVICE_LANE_READ_SPIN_US` the provider does the same for a request's body. Timing only |
+| wake-ups between messages | the client blocks at once when a reply is expected later than the cap (400 us: always, on such a path); the provider blocks for the next request unless its read spin is set | on a machine with cores to spare set `PGW_LANE_SPIN_AUTO_US=4000` (client) and `PGW_SERVICE_LANE_READ_SPIN_US=1000` (provider): one busy core each while answering. On the test machine a wake-up costs next to nothing, so the gain there is zero; on hosts where a blocked thread wakes in 50-150 us it is that much twice per round trip |
+| receive windows | windows that do not grow (autotuning off) cost 80 us per round trip on a 10 Gbit/s path (the 152 KB and 608 KB replies need several window rounds); with autotuning, nothing | none in the lane; `--sockbuf` of the benchmark measures it on a path |
+| congestion control | cubic and BBR within 1 % | none |
+| several connections per message | on a path that carries more over several connections than over one (modelled: 1.45 / 3.0 Gbit/s per connection, 2.6 / 3.9 together), two connections cut a plain exchange from 732 to 628 us; on a path with one shared limit, nothing | not in the lane (a protocol change). `--remote ... --stripes 2` of the benchmark measures a real path first |
+
+The benchmark also runs between two machines (`--serve-remote` on the provider's side, `--remote` on yours) to get
+this split for a real path without the model or a GPU.
+
 ## QUIC / UDP lane: verdict
 
 Evaluated with a quinn 0.11 prototype of the lane's traffic (`rust/tools/quicbench`: one long-lived
@@ -405,3 +428,17 @@ nearest first: TCP / TLS RTT, lane trips over the real path (stub and GPU listen
 client library at 0.5B and 7B (masks from the local factory pack: the same trips). ~$16.6 at table prices (TTL 175
 min), ~$11 on an L40S; `jobs.py plan` totals $56.38 for all five sessions under the default $60 cap.
 `python deploy/runpod/jobs.py datacenters` lists RunPod's data centres (read-only catalog call) to choose others.
+
+### Same data centre, measured (RunPod EUR-IS-1, 2026-12-01)
+
+`jobs.py launch colo7b` / `colo7bfast` (RUNBOOK section 10): an RTX 4090 provider and a 16-vCPU client pod in one
+RunPod data centre, the client at the provider's public address (RunPod has no private pod-to-pod network there).
+The path: **0.18 ms** round trip, but **1.5 Gbit/s up and 3.0 Gbit/s down** on one TCP connection, so a 7B trip's
+84 KB take 0.30 ms on the wire, more than its round trip. Standard schedule, plain masks, a full stock:
+**7.7-8.9 tokens/s** without speculation (118 ms per token: GPU 12, round trips 20, bytes on the wire 33, lane
+beyond plain TCP 34, client 18) and at most 9.0 with `draft` at 2-4 rows, because every extra row carries a whole
+row of bytes: about 100 ms per row per pass against 112-130 ms for a one-row pass. The row "co-located, same DC
+(0.2 ms, 25 Gbit)" of the access table above assumes 25 Gbit/s; a RunPod pod pair is a 1.5-to-3 Gbit/s link at a
+data-centre round-trip time. The fused variant gave no decode rate that night (out of GPU memory on the 24 GB
+card; on an L40S its first-use client setup outlasted the run).
+Numbers and method: `benchmarks/results/runpod/20261201-colo7b/README.md`.

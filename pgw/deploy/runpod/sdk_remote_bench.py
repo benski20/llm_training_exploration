@@ -15,7 +15,9 @@ What it does, in one process (the native switches are process-wide), one cache d
    greedy chats per prompt kind (``chat``: open chat; ``edit``: a copy-heavy code edit, what lookup is for), first
    run discarded: TTFT, decode tokens/s, trips per decoded token (the runtime's counters; prompt trips subtracted),
    tokens per pass, the provider's ``compute_us`` per trip, lane fixed cost seen from here, client CPU per token
-   (this process, the mask factory children, and the whole box). Every mode must give the same tokens and
+   (this process, the mask factory children, and the whole box), the split of a token's wall time (provider device,
+   provider queue, lane, client) and the mask stock before and after. ``mode:rows`` (``draft:2,draft:4``) runs a
+   mode with that ``spec_rows`` as its own stage ``spec_<mode>_r<rows>``. Every mode must give the same tokens and
    log-probabilities as ``off`` (strict speculation is exact): checked and recorded. ``draft_head`` uses the head
    the library ships pinned for the model (``pgw.sdk.draft_heads``) unless ``--draft-head`` names another file; a
    model without a shipped head skips the mode (noted in the results).
@@ -129,6 +131,8 @@ def make_client(args: argparse.Namespace, **over: Any) -> Any:
                           "max_concurrent": max(8, max(args.conc_list)), "mask_admission": args.admission}
     if args.mask_workers:
         kw["mask_workers"] = args.mask_workers
+    if args.mask_threads:
+        kw["mask_threads"] = args.mask_threads
     if args.mask_scheme:  # measurement only (the wan session): the same trips, masks made locally
         kw["mask_scheme"] = args.mask_scheme
     if args.smoke:
@@ -205,29 +209,50 @@ def stage_setup(args: argparse.Namespace) -> None:
     save()
 
 
-def stage_spec(args: argparse.Namespace, mode: str, refs: dict[str, Any]) -> None:
+def parse_spec(spec: str) -> list[tuple[str, int | None]]:
+    """``--spec off,draft_head,draft:2,draft:4`` as ``[(mode, rows or None)]``: ``mode:rows`` runs the mode with that
+    ``spec_rows`` (its stage is ``spec_<mode>_r<rows>``), a bare mode with ``--spec-rows``. ``off`` comes first."""
+    out: list[tuple[str, int | None]] = []
+    for item in [x for x in spec.split(",") if x]:
+        mode, _, rows = item.partition(":")
+        if mode not in ("off", "lookup", "draft_head", "draft", "tree") or (rows and not rows.isdigit()):
+            raise SystemExit(f"unknown --spec entry {item!r}")
+        if mode != "off" and (mode, int(rows) if rows else None) not in out:
+            out.append((mode, int(rows) if rows else None))
+    return [("off", None), *out]
+
+
+def stage_spec(args: argparse.Namespace, mode: str, refs: dict[str, Any], rows: int | None = None) -> None:
     over: dict[str, Any] = {"speculation": "off"}  # explicit: with a mask box the library's default is "draft"
     if mode != "off":
-        over.update(speculation=mode, spec_rows=args.spec_rows)
+        over.update(speculation=mode, spec_rows=rows or args.spec_rows)
     if mode == "draft_head" and args.draft_head:  # else the head the library ships pinned for the model
         over["draft_head_path"] = Path(args.draft_head)
     c = make_client(args, **over)
     try:  # a failed mode must not leave its engine (and its speculation settings) to the next stage
-        _spec_body(args, mode, refs, c)
+        _spec_body(args, mode, refs, c, rows)
     finally:
         with contextlib.suppress(Exception):
             c.close()
 
 
-def _spec_body(args: argparse.Namespace, mode: str, refs: dict[str, Any], c: Any) -> None:
+def _spec_body(args: argparse.Namespace, mode: str, refs: dict[str, Any], c: Any,
+               spec_rows: int | None = None) -> None:
     from sdk_trip_profile import _counters, _delta
 
     c.warmup(args.model)
-    rows = 1 if mode == "off" else args.spec_rows
+    rows = 1 if mode == "off" else (spec_rows or args.spec_rows)
     fill = wait_stock(c, args.model, min(int(1.2 * rows * (args.tokens + 300) * 2), args.max_fill_slots),
                       args.fill_timeout)
     rt = c._engine.models[args.model].runtime
-    out: dict[str, Any] = {"stock_wait_s": fill, "spec_rows": rows}
+    out: dict[str, Any] = {"stock_wait_s": fill, "spec_rows": rows, "stock_before": _stock(c, args.model)}
+    t_stage = time.perf_counter()
+
+    def spec_now() -> dict[str, float]:
+        with contextlib.suppress(Exception):
+            return {k: float(v) for k, v in dict(rt.generator.spec_stats).items()}
+        return {}
+
     if mode == "draft_head":
         from pgw.sdk.draft_heads import PINNED_DRAFT_HEADS
 
@@ -236,6 +261,8 @@ def _spec_body(args: argparse.Namespace, mode: str, refs: dict[str, Any], c: Any
                              {"file": pin.file if pin else None, "sha256": pin.sha256 if pin else None,
                               "source": "pinned (shipped)"})
     for kind, msgs in PROMPTS.items():
+        if kind not in args.prompts.split(","):
+            continue
         _stream(c, args.model, msgs, 1)  # prompt-only trips of this prompt
         c._engine.call(rt.generator.wait_drained(), timeout_s=600)
         a0 = _counters(rt)
@@ -245,11 +272,13 @@ def _spec_body(args: argparse.Namespace, mode: str, refs: dict[str, Any], c: Any
         runs = []
         for i in range(args.runs + 1):
             a = _counters(rt)
+            sa, stock_a = spec_now(), _stock(c, args.model)
             ca = _cpu_snapshot()
             times, lp = _stream(c, args.model, msgs, args.tokens)
             cb = _cpu_snapshot()
             c._engine.call(rt.generator.wait_drained(), timeout_s=600)  # strict speculation's due dummy passes
             d = _delta(a, _counters(rt))
+            sb, stock_b = spec_now(), _stock(c, args.model)
             ref = refs.setdefault(kind, lp)
             if i == 0:
                 continue
@@ -257,7 +286,30 @@ def _spec_body(args: argparse.Namespace, mode: str, refs: dict[str, Any], c: Any
             dec = {k: d[k] - prompt_d.get(k, 0.0) for k in d}
             gaps = [t2 - t1 for t1, t2 in itertools.pairwise(times[1:])]
             ch_trips = max(1.0, dec.get("ch_trips", 0.0))
+            wall_ms = 1e3 * (times[-1] - times[1]) / n_dec
+            passes = sb.get("spec_passes", 0.0) - sa.get("spec_passes", 0.0)
+            # where a decode pass's wall time goes. A pass is one trip per linear (the channel's trips per pass);
+            # the channel's own per-trip means (the prompt's trips subtracted; with speculation the dummy passes
+            # after the answer count too: the same rows on the wire) give the time on the provider's device, in its
+            # queue, and on the lane beyond those (network both ways, TLS, frames, the provider's reply path, this
+            # side's wake-up); the rest of the pass is this client between trips (masks, unmasking, checks, float
+            # layers, sampling, drafting, the pass gap). A token costs a pass divided by the tokens per pass.
+            tpp = n_dec / passes if passes > 0 else 1.0
+            pass_ms = wall_ms * tpp
+            trips_pass = dec.get("ch_trips", 0.0) / n_dec  # with speculation: the dummy passes make it one per token
+            br = {"device": trips_pass * dec.get("ch_compute_us", 0.0) / ch_trips / 1e3,
+                  "provider_queue": trips_pass * dec.get("ch_queue_us", 0.0) / ch_trips / 1e3,
+                  "lane": trips_pass * (dec.get("ch_trip_us", 0.0) - dec.get("ch_compute_us", 0.0)
+                                        - dec.get("ch_queue_us", 0.0)) / ch_trips / 1e3}
+            br["client"] = pass_ms - sum(br.values())
             runs.append({
+                "ms_per_token": round(wall_ms, 2), "ms_per_pass": round(pass_ms, 2),
+                **{f"{k}_ms_per_pass": round(v, 2) for k, v in br.items()},
+                "lane_trips_per_pass": round(trips_pass, 2),
+                "lane_blocked_frac": round(dec.get("ch_blocked", 0.0) / ch_trips, 3),
+                "tokens_per_pass": round(tpp, 2),
+                "draft_ms_per_token": round((sb.get("draft_ms", 0.0) - sa.get("draft_ms", 0.0)) / n_dec, 2),
+                "stock_before": stock_a, "stock_after": stock_b,
                 "ttft_ms": round(1e3 * (times[1] - times[0]), 1),
                 "decode_tok_s": round(n_dec / max(1e-9, times[-1] - times[1]), 2),
                 "decode_ms_per_token_p50": round(1e3 * statistics.median(gaps), 2) if gaps else None,
@@ -275,7 +327,9 @@ def _spec_body(args: argparse.Namespace, mode: str, refs: dict[str, Any], c: Any
         log(f"spec {mode} {kind}: {out[kind]['summary']}")
     with contextlib.suppress(Exception):
         out["spec_stats"] = rt.status().get("speed", {}).get("spec_stats")
-    R["stages"][f"spec_{mode}"] = out
+    out["stock_after"] = _stock(c, args.model)
+    out["stage_s"] = round(time.perf_counter() - t_stage, 1)
+    R["stages"][f"spec_{mode}" + (f"_r{spec_rows}" if spec_rows else "")] = out
     save()
 
 
@@ -446,11 +500,13 @@ def main(argv: list[str] | None = None) -> int:
     global OUT
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--model", default="qwen2.5-7b-instruct")
-    ap.add_argument("--spec", default="off,lookup", help="comma list of off, lookup, draft_head")
+    ap.add_argument("--spec", default="off,lookup",
+                    help="comma list of off, lookup, draft_head, draft, tree; mode:rows runs it with that spec_rows")
     ap.add_argument("--spec-rows", type=int, default=3)
     ap.add_argument("--draft-head", default=None,
                     help="draft head file overriding the head shipped for the model (pgw.sdk.draft_heads)")
     ap.add_argument("--tokens", type=int, default=128)
+    ap.add_argument("--prompts", default="chat,edit", help="spec stages: the prompt kinds measured (chat, edit)")
     ap.add_argument("--runs", type=int, default=3)
     ap.add_argument("--conc", default="1,4,16")
     ap.add_argument("--conc-tokens", type=int, default=64)
@@ -458,6 +514,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--max-fill-slots", type=int, default=3000, help="cap of the stock waited for before a stage")
     ap.add_argument("--fill-timeout", type=float, default=1800.0)
     ap.add_argument("--mask-workers", type=int, default=0, help="0: the library's default")
+    ap.add_argument("--mask-threads", type=int, default=0,
+                    help="threads per factory worker; 0: the library's default (plain: every CPU but one)")
     ap.add_argument("--admission", default="entitled", choices=["entitled", "overcommit"])
     ap.add_argument("--mask-scheme", default=None, choices=["plain", "pks-v3"],
                     help="measurement only: override the library's mask scheme (plain: masks from the local factory "
@@ -476,11 +534,11 @@ def main(argv: list[str] | None = None) -> int:
     OUT = Path(args.out)
     args.cache = args.cache or str(OUT / "cache")
     args.conc_list = [int(x) for x in args.conc.split(",") if x]
-    modes = [m for m in args.spec.split(",") if m]
-    bad = [m for m in modes if m not in ("off", "lookup", "draft_head", "draft", "tree")]
+    spec_list = parse_spec(args.spec)
+    modes = list(dict.fromkeys(m for m, _ in spec_list))
     stages = set(args.stages.split(","))
-    if bad or stages - {"setup", "spec", "conc", "prefix"}:
-        raise SystemExit(f"unknown --spec mode(s) {bad} or --stages {sorted(stages)}")
+    if stages - {"setup", "spec", "conc", "prefix"}:
+        raise SystemExit(f"unknown --stages {sorted(stages)}")
     if args.draft_head and not Path(args.draft_head).is_file():  # an explicit override must exist: fail early
         raise SystemExit(f"--draft-head {args.draft_head}: no such file")
     if args.smoke and not args.preview:
@@ -530,12 +588,15 @@ def main(argv: list[str] | None = None) -> int:
                 fn()
         refs: dict[str, Any] = {}
         if "spec" in stages:
-            for m in (["off"] + [x for x in modes if x != "off"]):
-                log(f"stage spec {m}")
+            for m, rows in spec_list:
+                if m not in modes:  # draft_head without a shipped head: skipped above
+                    continue
+                log(f"stage spec {m}" + (f" rows {rows}" if rows else ""))
                 try:
-                    stage_spec(args, m, refs)
+                    stage_spec(args, m, refs, rows)
                 except Exception as exc:  # recorded; the next stage still runs
-                    R["errors"].append(f"spec {m}: {type(exc).__name__}: {str(exc)[:300]}")
+                    R["errors"].append(f"spec {m}{f':{rows}' if rows else ''}: {type(exc).__name__}: "
+                                       f"{str(exc)[:300]}")
                     save()
         crefs: dict[int, Any] = {}
         if "conc" in stages:

@@ -124,7 +124,7 @@ def graphql_create_input(spec: dict[str, Any], *, terminate_after: float | None 
     known = {"name", "imageName", "computeType", "gpuTypeIds", "gpuCount", "cloudType", "dataCenterIds",
              "containerDiskInGb", "volumeInGb", "volumeMountPath", "ports", "supportPublicIp", "dockerStartCmd",
              "interruptible", "allowedCudaVersions", "env", "cpuFlavorIds", "vcpuCount", "containerRegistryAuthId",
-             "networkVolumeId", "instanceId"}
+             "networkVolumeId", "instanceId", "globalNetworking"}
     unknown = sorted(set(spec) - known)
     if unknown:
         raise RunPodError(f"GraphQL pod create: no mapping for {', '.join(unknown)}")
@@ -170,6 +170,8 @@ def graphql_create_input(spec: dict[str, Any], *, terminate_after: float | None 
         inp["containerDiskInGb"] = int(spec["containerDiskInGb"])
     if spec.get("supportPublicIp") is not None:
         inp["supportPublicIp"] = bool(spec["supportPublicIp"])
+    if spec.get("globalNetworking"):  # REST ``globalNetworking``; a private ``<pod id>.runpod.internal`` address
+        inp["globalNetwork"] = True
     if spec.get("ports"):
         ports = spec["ports"]
         inp["ports"] = ",".join(str(p).strip() for p in ports) if isinstance(ports, list) else str(ports)

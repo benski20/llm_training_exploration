@@ -42,6 +42,7 @@ behaviour of the OpenAI client it replaces.
 | `speculation` | `PGW_SPECULATION`, else `"off"`; with a `mask_box`, `"draft"` with `spec_rows=4` ([Mask box](mask-box.md#speed-speculation-is-on-and-masks-are-made-ahead-of-time); not for `qwen2.5-0.5b-instruct`, the draft itself; off with a log line when no draft model can be had) | strict speculative decoding: each round of round trips verifies `spec_rows` rows, so one round can yield up to `spec_rows` tokens. Answers are bit-identical; the service sees the same number of rounds and rows whatever the drafts (after the answer, your process runs the remaining rounds on random data, and the next request of the same `user` waits for them). `"draft_head"` drafts with a small trained head that ships with the library for `qwen2.5-0.5b-instruct` and `qwen2.5-7b-instruct` (checked against its pinned SHA-256; it runs on your CPU only and is never sent anywhere) plus prompt lookup: about 1.5-1.9 tokens per round on open chat and code. `"lookup"` drafts from the prompt and the conversation only (no model; about 2x tokens per round on a code edit, little on open chat). `"draft"` drafts with a local draft model of the same tokenizer (Qwen2.5-0.5B-Instruct for every Qwen2.5 target, the `-fast` variants included; plaintext on your CPU, never sent anywhere; its pack is derived once from the pinned public checkpoint and checked against the release pin, else start-up fails with a clear error). `"tree"`: the same draft model proposing a fixed public token tree of `spec_rows - 1` nodes (its top-2 at the first position, then greedy chains; needs `spec_rows` >= 3), verified in one round with tree attention computed on your side. `"engine"` (**recommended**, [below](#the-speculation-engine)): prompt lookup, the draft head and (with `engine_draft_model`) the local draft model each propose candidates, and every round verifies the token tree of `spec_rows - 1` nodes with the highest estimated acceptance: a chain through a quoted span, a wide first level where the next token is open. The tree's shape stays in your process (tree attention is computed there); the service gets `spec_rows` rows per round as in every other mode. Costs `spec_rows` masks per token and `spec_rows` times the per-round traffic. When to enable it: [below](#speculative-decoding-when-to-enable-it) |
 | `spec_rows` | 3 (4 when a mask box turned speculation on) | rows per round with `speculation` (2 to 8). Public: the service sees it. Choose it once per deployment ([Choosing `spec_rows`](#choosing-spec_rows)) |
 | `engine_draft_model` | `PGW_ENGINE_DRAFT_MODEL`, else off | with `speculation="engine"`: also run the local draft model (found as for `"draft"`: `draft_engine`, `draft_pack_path`). It adds `spec_rows - 1` draft steps to your CPU work per round (about 13 ms each for the 0.5B GGUF on 4 shared vCPUs; the head and the lookup together take about 1 ms per row) |
+| `engine_draft_ahead` | `PGW_ENGINE_DRAFT_AHEAD`, else off | with `engine_draft_model`: the draft model's steps run while the round's round trips are in flight instead of between two rounds ([below](#the-speculation-engine)). During a round the draft model continues its own chain past the tokens being verified (`spec_rows` steps, every round); when the round's tokens begin that chain, the next round has the draft model's chain at no cost, otherwise the head and the lookup draft that round alone. Nothing of the draft model runs between two rounds, so the time between them does not depend on your text |
 | `draft_head_path` | the shipped head | your own draft-head file for `speculation="draft_head"` (`benchmarks/feature_head_distill.py` trains one) |
 | `draft_engine` | `"auto"` | how `"draft"` / `"tree"` run the draft model: `"auto"` = the pinned Qwen2.5-0.5B-Instruct q8_0 GGUF on llama.cpp when `llama-cpp-python` is installed (`pip install "pgw-sdk[llamacpp]"`) and the file is under `PGW_GGUF_DIR`, cached, or fetched from `Qwen/Qwen2.5-0.5B-Instruct-GGUF` (checked against its pinned SHA-256), else the pgw draft pack with a warning in the log naming why; `"llamacpp"` = the GGUF only (start-up fails when it is unavailable); `"torch"` = the pgw pack only. Same answers either way |
 | `draft_pack_path` | the pinned 0.5B pack | your own draft-model pack (a pgw pack of the target's tokenizer) for `speculation="draft"` / `"tree"` |
@@ -168,6 +169,7 @@ together with conversation prefix reuse (the choices share the prompt among them
 | `PGW_MASK_ASSIST` | `off` | `mask_assist`: `auto` lets a factory that cannot keep up switch to provider-assisted `pks-v3` masks when the link measured by `pgw setup` is fast enough |
 | `PGW_SPECULATION` | `off` (`draft` with a mask box) | `speculation` |
 | `PGW_ENGINE_DRAFT_MODEL` | off | `engine_draft_model` |
+| `PGW_ENGINE_DRAFT_AHEAD` | off | `engine_draft_ahead` |
 | `PGW_SCHEDULE` | `standard` | `schedule` |
 | `PGW_ROUTING` | `off` | `routing` |
 | `PGW_SDK_LINK_RTT_MS` | unset | `schedule="auto"`: use this round-trip time (ms) instead of measuring the link (tests, or a link you know) |
@@ -326,6 +328,24 @@ What your process spends per round, single-threaded, at 7B shapes (the shipped 7
 `draft_head`. The draft model adds about 13 ms per draft row (0.5B q8_0 GGUF on llama.cpp, 4 shared vCPUs): 37 ms at
 `spec_rows` 4, 82 ms at 8, in series with the round. That is why `engine_draft_model` is off by default.
 
+`engine_draft_ahead=True` takes those steps out of the series. The draft model's next chain needs the round's
+outcome (how many drafts were accepted and the model's own next token), so it cannot simply start earlier; what
+can start earlier is a guess. While a round is in flight the draft model continues its own chain past the tokens
+being verified: its next token (the guess for the model's next token if the whole chain is accepted) and
+`spec_rows - 1` tokens after it, always `spec_rows` steps. If the tokens the round yields begin that chain, the next
+round's draft-model chain is already there. If they do not, the draft model proposes nothing for that round and the
+head and the lookup fill the tree as they do without a draft model: drafting again at that point would make the
+time between two rounds depend on whether your text was guessed, which the service could see. So the work between
+two rounds is the same on every round (the head, the lookup, and the wait for the background steps, which
+normally end long before the round does), and the draft model costs CPU next to the round instead of time between
+rounds. Measured end to end on `qwen2.5-0.5b-instruct` with `spec_rows` 3 on one 4-vCPU machine (service on the
+same CPUs; the 0.5B pack as its own draft model, so nearly every guess holds): draft work between two rounds 165 ms
+-> 6 ms, time from round to round 462 -> 393 ms, 5.7 -> 6.4 tokens/s
+(`benchmarks/results/lane-20261201/README.md`). With a real draft model fewer guesses hold (a guess needs the whole
+chain accepted and the next token right), so expect the draft model to contribute on roughly half of the rounds
+at `spec_rows` 2 and fewer at larger `spec_rows`; it has not been measured at 7B. Not offered for `"draft"` /
+`"tree"`: without the head and the lookup a round that was not guessed would carry no drafts.
+
 What the service sees is what it sees in every strict mode: `spec_rows` rows per round, one round per generated
 token, the same bytes. The tree's shape follows your text, so it stays private: tree attention is computed in your
 process, a node the engine cannot fill is an ordinary masked filler row, and the work your process does per round
@@ -337,9 +357,10 @@ only (`tests/engine/test_spec_engine.py`). Remaining timing differences are of t
 (attention grows with the context; a row deeper in the tree attends to a few positions more than a shallow one).
 
 Not available with `kv_cache="int8"` (no tree attention there) or on model variants (their heads are trained on the
-base models; use `"draft"` or `"lookup"`). Rounds that carry a tree or read the hidden state for the head run on
-the ordinary round-trip path, not on the native decode driver (`pgw.engine.decode_native`); this is the same for
-`"draft_head"` and `"tree"`, and its cost at 7B on a fast link has not been measured.
+base models; use `"draft"` or `"lookup"`). Rounds that carry a tree (`"engine"`, `"tree"`) run on the ordinary
+round-trip path, not on the native decode driver (`pgw.engine.decode_native`): about 70 us more of your CPU per
+round trip (measured at 0.5B with 3 rows: 213 against 141 us; 45 us at 7B shapes with 1 row). Chains do run on the
+driver, `"draft_head"` included (reading the last hidden state for the head no longer leaves it).
 
 ### Choosing `spec_rows`
 

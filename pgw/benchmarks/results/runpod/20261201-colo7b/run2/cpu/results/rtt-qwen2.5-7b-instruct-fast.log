@@ -1,0 +1,11 @@
+{
+ "url": "https://157.157.221.29:30356",
+ "n": 200,
+ "tcp_connect_ms": 0.401,
+ "tls_handshake_ms": 1.692,
+ "rtt_p50_ms": 0.58,
+ "rtt_p90_ms": 0.762,
+ "rtt_p99_ms": 1.228,
+ "rtt_min_ms": 0.486,
+ "per_token_floor_ms_at_26_trips": 15.1
+}

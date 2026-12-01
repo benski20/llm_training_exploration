@@ -1,0 +1,32 @@
+debconf: delaying package configuration, since apt-utils is not installed
+setup: python dependencies and pgw in 58 s
+/tmp/rustup-init: OK
+
+  1.89.0-x86_64-unknown-linux-gnu installed - rustc 1.89.0 (29483883e 2025-08-04)
+
+
+Rust is installed now. Great!
+
+To get started you need Cargo's bin directory (/opt/cargo/bin) in your PATH
+environment variable. This has not been done automatically.
+
+To configure your current shell, you need to source
+the corresponding env file under /opt/cargo.
+
+This is usually done by running one of the following (note the leading DOT):
+. "/opt/cargo/env"            # For sh/bash/zsh/ash/dash/pdksh
+source "/opt/cargo/env.fish"  # For fish
+source $"/opt/cargo/env.nu"  # For nushell
+native ok; torch 2.15.0+cpu cuda False
+setup: done in 110 s
+$ /opt/pgw/bin/python deploy/runpod/net_probe.py client --host 157.157.221.29 --port 30358 --nonce-file /workspace/job/netprobe.nonce --bulk-mb 300 --json /workspace/job/results/netprobe.json
+step 0-netprobe: rc 0 in 2.3 min
+$ /opt/pgw/bin/python deploy/runpod/rtt_probe.py https://157.157.221.29:30356 --ca-sha256 d266cfc5c9c3e2fde9192b3e2f8a30b5002207e3e8578e3be33f6c967f1d5b3f -n 200
+$ /opt/pgw/bin/python deploy/runpod/rtt_probe.py --tcp public=157.157.221.29:30356 -n 200
+$ /opt/pgw/bin/python deploy/runpod/endpoint_probe.py https://157.157.221.29:30356 --ca-sha256 d266cfc5c9c3e2fde9192b3e2f8a30b5002207e3e8578e3be33f6c967f1d5b3f --out /workspace/job/results/endpoints-qwen2.5-7b-instruct.json
+$ /opt/pgw/bin/python deploy/runpod/sdk_remote_bench.py --model qwen2.5-7b-instruct --tokens 64 --runs 3 --mask-scheme plain --mask-store-gb 8 --cache /workspace/pgw-client --max-fill-slots 1000 --fill-timeout 300 --prompts chat --spec off,draft:2,draft:3 --conc 1 --stages setup,spec --out /workspace/job/results/sdk-qwen2.5-7b-instruct
+step 1-sdk: rc 0 in 10.3 min
+$ /opt/pgw/bin/python deploy/runpod/rtt_probe.py https://157.157.221.29:30356 --ca-sha256 d266cfc5c9c3e2fde9192b3e2f8a30b5002207e3e8578e3be33f6c967f1d5b3f -n 200
+$ /opt/pgw/bin/python deploy/runpod/rtt_probe.py --tcp public=157.157.221.29:30356 -n 200
+$ /opt/pgw/bin/python deploy/runpod/endpoint_probe.py https://157.157.221.29:30356 --ca-sha256 d266cfc5c9c3e2fde9192b3e2f8a30b5002207e3e8578e3be33f6c967f1d5b3f --out /workspace/job/results/endpoints-qwen2.5-7b-instruct-fast.json
+$ /opt/pgw/bin/python deploy/runpod/sdk_remote_bench.py --model qwen2.5-7b-instruct-fast --tokens 32 --runs 3 --mask-store-gb 8 --cache /workspace/pgw-client --max-fill-slots 420 --fill-timeout 600 --prompts chat --mask-workers 12 --spec off,draft:2 --conc 1 --stages setup,spec --out /workspace/job/results/sdk-qwen2.5-7b-instruct-fast

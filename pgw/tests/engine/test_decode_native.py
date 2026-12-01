@@ -416,3 +416,39 @@ def test_sampled_trips_stay_on_the_native_lane(qwen_pack: InMemoryPack, store_te
     assert s1 == s0 and s2 == s0  # same noise draws and statistics
     assert h1 > 0  # without the hold: each sampled decode trip came back to Python
     assert h2 == 0  # with it: none did
+
+
+def test_driver_serves_passes_that_capture_the_last_hidden_state(qwen_pack: InMemoryPack, store_template: Path,  # noqa: F811
+                                                                  monkeypatch: pytest.MonkeyPatch,
+                                                                  ref_native: dict[str, torch.Tensor]) -> None:
+    """A pass that captures the last layer's hidden state (the draft head's feature: speculation
+    ``draft_head``) runs in the driver: the captured states, the logits and the provider payloads are those
+    of the per-trip path, bit for bit. Any other captured layer keeps the per-trip path."""
+    last = qwen_pack.arch.num_layers - 1
+
+    def run(driver: bool, layers: tuple[int, ...]) -> tuple[Any, list[Any], list[torch.Tensor], list[int]]:
+        seen: list[Any] = []
+
+        class Capturing(hooks.SequenceInput):  # type: ignore[misc]
+            def __init__(self, *a: Any, **k: Any) -> None:
+                super().__init__(*a, **k)
+                self.capture_hidden = layers
+                seen.append(self)
+
+        monkeypatch.setattr(hooks, "SequenceInput", Capturing)
+        out, sent, _stats, (passes, snap) = _run(qwen_pack, store_template, monkeypatch, driver)
+        assert snap["integrity_failures"] == 0
+        assert all(set(s.hidden) == set(layers) for s in seen)
+        return out, sent, [s.hidden[layer] for s in seen for layer in layers], list(passes)  # (spies nest)
+
+    _base, base_sent, base_hidden, base_passes = run(False, (last,))
+    out, sent, hidden, passes = run(True, (last,))
+    assert not base_passes and passes  # the driver ran the decode passes
+    _same(ref_native, out)
+    assert sent == base_sent
+    assert len(hidden) == len(base_hidden) and all(torch.equal(a, b) for a, b in zip(hidden, base_hidden, strict=True))
+    if last > 0:  # an inner layer's state is not the driver's output: the per-trip path, same results
+        out2, sent2, _hidden2, passes2 = run(True, (0, last))
+        assert not passes2
+        _same(ref_native, out2)
+        assert sent2 == base_sent

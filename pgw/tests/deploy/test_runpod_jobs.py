@@ -97,7 +97,8 @@ def test_plan_fits_the_default_budget(capsys: pytest.CaptureFixture[str]) -> Non
     total = float(out.split("total (all sessions at their full TTL): $")[1].split(";")[0])
     assert 20 < total < 90  # every session at its full TTL, the one-off live sessions (combined, live, sigmas) too
     # the runbook's priority order, then the 2026-11-30 live sessions
-    assert list(jobs.SESSIONS) == ["perf", "sdk7b", "sdk32b", "72b", "l40s", "wan", "combined", "maskbox", "laptop", "live", "sigmas"]
+    assert list(jobs.SESSIONS) == ["perf", "sdk7b", "sdk32b", "72b", "l40s", "wan", "combined", "maskbox", "laptop", "live",
+                                   "sigmas", "colo7b", "colo7bfast"]
 
 
 def test_boot_payload_is_pod_job_and_the_start_command_carries_no_secret() -> None:
@@ -359,12 +360,19 @@ def test_sdk_remote_bench_cpu_smoke(tmp_path: Path) -> None:
     out = tmp_path / "sdkr"
     env = {**os.environ, "PYTHONPATH": f"{PGW / 'src'}:{PGW}"}
     r = subprocess.run([sys.executable, str(RUNPOD_DIR / "sdk_remote_bench.py"), "--smoke",  # noqa: S603
-                        "--spec", "off,lookup,draft_head", "--stages", "setup,spec,conc,prefix",
+                        "--spec", "off,lookup,lookup:2,draft_head", "--stages", "setup,spec,conc,prefix",
                         "--conc", "1,2", "--tokens", "8", "--conc-tokens", "8", "--runs", "1", "--mask-store-gb", "1",
                         "--out", str(out)], env=env, capture_output=True, text=True, timeout=900)
     assert r.returncode == 0, r.stdout[-3000:] + r.stderr[-3000:]
     res = json.loads((out / "results.json").read_text())
-    assert set(res["stages"]) == {"setup", "spec_off", "spec_lookup", "spec_draft_head", "conc_1", "conc_2", "prefix"}
+    assert set(res["stages"]) == {"setup", "spec_off", "spec_lookup", "spec_lookup_r2", "spec_draft_head", "conc_1",
+                                  "conc_2", "prefix"}
+    assert res["stages"]["spec_lookup"]["spec_rows"] == 3 and res["stages"]["spec_lookup_r2"]["spec_rows"] == 2
+    assert res["stages"]["spec_lookup_r2"]["edit"]["bit_identical_to_off"]
+    run = res["stages"]["spec_off"]["chat"]["runs"][0]  # a token's wall time, split: the parts add up to it
+    parts = [run[f"{k}_ms_per_pass"] for k in ("device", "provider_queue", "lane", "client")]
+    assert abs(sum(parts) - run["ms_per_pass"]) < 0.1 and run["tokens_per_pass"] == 1.0
+    assert run["stock_before"] > 0 and "stock_after" in res["stages"]["spec_off"]
     assert res["stages"]["spec_lookup"]["edit"]["bit_identical_to_off"]
     assert res["stages"]["spec_draft_head"]["chat"]["bit_identical_to_off"]
     assert res["stages"]["spec_draft_head"]["draft_head"]["source"] == "--draft-head"  # the smoke's tiny head
@@ -726,3 +734,171 @@ def test_upload_large_sends_parts_in_order_and_retries(tmp_path: Path, monkeypat
     assert jobs.upload_large("p", "t", "t.bin", f, part=4000, put=put)[0] == 200
     assert bytes(got) == blob
     assert calls == ["off=0", "off=4000", "off=4000", "off=8000&final=1"]
+
+
+def test_colo7b_same_dc_direct_path_and_teardown(state: Path, monkeypatch: pytest.MonkeyPatch,
+                                                 capsys: pytest.CaptureFixture[str], tmp_path: Path) -> None:
+    """``colo7b``: one A40 and one 16-vCPU client in the same data centre, plain masks, every speculation setting
+    with at least 3 runs, the TTL within an hour; ``--global-network`` falls back when RunPod refuses it; ``wait
+    --terminate`` fetches the results and leaves no pod."""
+    cfg = jobs.SESSIONS["colo7b"]
+    (step,) = cfg["steps"]
+    assert cfg["gpu"] == "NVIDIA A40" and cfg["client_vcpus"] == 16 and not cfg.get("clients")
+    assert step["model"] == "qwen2.5-7b-instruct" and step["mask_scheme"] == "plain" and step["runs"] >= 3
+    assert step["spec"].split(",") == ["off", "draft_head", "draft:2", "draft:3", "draft:4"]
+    assert jobs.session_minutes("colo7b", cfg) <= 60
+
+    class API(FakeAPI):
+        def gpu_prices(self) -> dict[str, dict[str, Any]]:
+            return {"NVIDIA A40": {"securePrice": 0.4}}
+
+        def create_pod(self, spec: dict[str, Any], *, terminate_after: float | None = None) -> dict[str, Any]:
+            if spec.get("globalNetworking") and spec["computeType"] == "CPU":
+                self.calls.append(("refused", spec["name"]))
+                raise runpod_api.RunPodError("global networking is not available here", 400)
+            return super().create_pod(spec, terminate_after=terminate_after)
+
+    api = API()
+    uploaded: set[str] = set()
+    polls: dict[str, int] = {}
+
+    def control(pod_id: str, token: str, path: str, *, method: str = "GET", body: bytes | None = None,
+                timeout: float = 90.0) -> tuple[int, bytes]:
+        if path == "/status":
+            if pod_id not in uploaded:
+                return 200, json.dumps({"state": "waiting-bundle"}).encode()
+            polls[pod_id] = polls.get(pod_id, 0) + 1  # the second poll sees the job over
+            return 200, json.dumps({"state": "running" if polls[pod_id] < 2 else "done",
+                                    "progress": {"step": "0-sdk"}}).encode()
+        if path == "/bundle":
+            uploaded.add(pod_id)
+            return 200, b"{}"
+        assert path == "/results.tar.gz"
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+            ti = tarfile.TarInfo("results/x.json")
+            ti.size = 2
+            tf.addfile(ti, io.BytesIO(b"{}"))
+        return 200, buf.getvalue()
+
+    monkeypatch.setattr(jobs, "control", control)
+    assert jobs.main(["launch", "colo7b", "--dc", "EU-SE-1", "--max-usd", "2", "--ttl-min", "60",
+                      "--global-network"], api_factory=lambda: api) == 0
+    gpu, cpu = [c[1] for c in api.calls if c[0] == "create_pod"]
+    assert gpu["dataCenterIds"] == cpu["dataCenterIds"] == ["EU-SE-1"] and gpu["cloudType"] == "SECURE"
+    assert gpu["globalNetworking"] and "globalNetworking" not in cpu and ("refused", cpu["name"]) in api.calls
+    # the client's direct path: the provider's own TCP ports with a public IP (the proxy has only the control port)
+    assert {"8443/tcp", "8444/tcp"} <= set(gpu["ports"]) and gpu["supportPublicIp"]
+    assert cpu["env"]["PGW_JOB_PEER_INTERNAL"] == "pod0.runpod.internal" and cpu["containerDiskInGb"] == 60
+    rec = json.loads((state / "jobs.json").read_text())["sessions"]["colo7b"]
+    assert rec["global_network"] == {"gpu": True, "cpu": False} and rec["est_usd"] <= 2
+    out = tmp_path / "res"
+    assert jobs.main(["wait", "colo7b", "--terminate", "--poll-s", "0.01", "--out", str(out)],
+                     api_factory=lambda: api) == 0
+    assert (out / "gpu" / "results" / "x.json").is_file() and (out / "cpu" / "results" / "x.json").is_file()
+    assert not api.pods and "clean: no pods" in capsys.readouterr().out
+    # a wait that outlives its session (stopped, or launched again under the same name) touches no pod
+    assert jobs.main(["launch", "colo7b", "--dc", "EU-SE-1", "--max-usd", "2", "--ttl-min", "60"],
+                     api_factory=lambda: api) == 0
+    polls.clear()
+    real_sleep = jobs.time.sleep
+
+    def relaunched(s: float) -> None:  # during the first poll interval: the session is stopped elsewhere
+        st = json.loads((state / "jobs.json").read_text())
+        st["sessions"]["colo7b"]["active"] = False
+        (state / "jobs.json").write_text(json.dumps(st))
+        real_sleep(0)
+
+    monkeypatch.setattr(jobs.time, "sleep", relaunched)
+    n_pods = len(api.pods)
+    assert jobs.main(["wait", "colo7b", "--terminate", "--out", str(out)], api_factory=lambda: api) == 1
+    assert len(api.pods) == n_pods and "without touching any pod" in capsys.readouterr().out
+    op, inp = runpod_api.graphql_create_input(gpu)
+    assert op == "create_gpu" and inp["globalNetwork"] is True
+    assert "globalNetwork" not in runpod_api.graphql_create_input(cpu)[1]
+
+
+def test_rtt_probe_tcp_only() -> None:
+    import rtt_probe
+
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(64)
+    try:
+        r = rtt_probe.tcp_probe("127.0.0.1", srv.getsockname()[1], 20)
+        assert r["n"] == 20 and 0 < float(str(r["connect_p50_ms"])) < 100
+    finally:
+        srv.close()
+    bad = rtt_probe.tcp_probe("no-such-pod.invalid", 8443, 3)
+    assert bad["n"] == 0 and "error" in bad
+
+
+def test_bench_spec_entries() -> None:
+    import sdk_remote_bench
+
+    assert sdk_remote_bench.parse_spec("draft_head,off,draft:2,draft:4,draft:2") == [
+        ("off", None), ("draft_head", None), ("draft", 2), ("draft", 4)]
+    with pytest.raises(SystemExit):
+        sdk_remote_bench.parse_spec("off,turbo")
+
+
+def test_net_probe_measures_a_path(tmp_path: Path) -> None:
+    """``net_probe.py``: bulk rates and trip-sized exchanges over loopback; a connection without the nonce gets
+    nothing."""
+    import threading
+
+    import net_probe
+
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    nonce = os.urandom(16)
+    th = threading.Thread(target=net_probe.serve, args=(port, nonce, 20.0, "127.0.0.1"), daemon=True)
+    th.start()
+    for _ in range(100):
+        try:
+            socket.create_connection(("127.0.0.1", port), timeout=1).close()
+            break
+        except OSError:
+            time.sleep(0.05)
+    r = net_probe.client("127.0.0.1", port, nonce, bulk_mb=8, count=40)
+    assert r["down_mbit"] > 10 and r["up4_mbit"] > 10  # type: ignore[operator]
+    ex = r["exchanges"]
+    assert set(ex) == {"rtt_64B", "mean_trip_7b", "down_7b", "gate_up_7b"}  # type: ignore[arg-type]
+    assert ex["mean_trip_7b"]["up_bytes"] == 29_000 and ex["mean_trip_7b"]["p50_ms"] > 0  # type: ignore[index]
+    assert r["token_ms_7b"] == round(113 * ex["mean_trip_7b"]["mean_ms"], 1)  # type: ignore[index]
+    with pytest.raises(OSError):  # the wrong nonce: the server closes without a byte
+        net_probe._bulk("127.0.0.1", port, bytes(16), b"D", 1 << 16, 1)
+
+
+def test_colo7bfast_probe_port_and_steps() -> None:
+    """The second same-DC session: the probe's TCP port is mapped on the GPU pod only when a step needs it, both
+    sdk steps pass the launch checks, a step's tag names its files, a ``local_client`` step leaves the client pod
+    idle."""
+    cfg = jobs.SESSIONS["colo7bfast"]
+    kinds = [s["kind"] for s in cfg["steps"]]
+    assert kinds == ["netprobe", "sdk", "sdk"]
+    assert [s["model"] for s in cfg["steps"][1:]] == ["qwen2.5-7b-instruct", "qwen2.5-7b-instruct-fast"]
+    assert "draft_head" not in cfg["steps"][2]["spec"]  # no head ships for a variant
+    assert jobs.check_sdk_steps(cfg["steps"])
+    g = jobs.gpu_spec("colo7bfast", cfg, dc="EU-RO-1", stop_at=time.time() + 60, env={})
+    assert f"{jobs.NETPROBE_PORT}/tcp" in g["ports"]
+    assert f"{jobs.NETPROBE_PORT}/tcp" not in jobs.gpu_spec("colo7b", jobs.SESSIONS["colo7b"], dc="EU-RO-1",
+                                                           stop_at=time.time() + 60, env={})["ports"]
+    assert jobs.step_tag({"tag": "local"}) == "-local" and jobs.step_tag({}) == ""
+    assert jobs.cpu_sdk({"kind": "sdk", "model": "qwen2.5-7b-instruct", "local_client": True}, Path("."), "py") == 0
+    assert set(jobs.POD_STEPS) >= {("gpu", "netprobe"), ("cpu", "netprobe")}
+
+
+def test_launch_steps_selects_a_part_of_the_session(state: Path, capsys: pytest.CaptureFixture[str],
+                                                    tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    (tmp_path / "qwen2.5-7b-instruct-fast.f16.safetensors").write_bytes(b"x")
+    monkeypatch.setenv("PGW_VARIANT_TABLES_DIR", str(tmp_path))
+    assert jobs.main(["launch", "colo7bfast", "--dc", "EUR-IS-1", "--max-usd", "5", "--steps", "2", "--dry-run"]) == 0
+    out = capsys.readouterr().out
+    plan = json.loads(json.loads(out[out.index("{"):out.index("\n{", out.index("{") + 1)])["create_gpu_pod"]["env"][
+        "PGW_JOB_PLAN"])
+    assert [s["model"] for s in plan] == ["qwen2.5-7b-instruct-fast"]
+    assert plan[0]["reruns"][0]["model"] == "qwen2.5-7b-instruct"  # the base model on the variant's provider
+    with pytest.raises(SystemExit, match="--steps"):
+        jobs.main(["launch", "colo7bfast", "--dc", "EUR-IS-1", "--max-usd", "5", "--steps", "7", "--dry-run"])

@@ -3,6 +3,21 @@
 All notable changes to the PGW client library (`pgw-sdk`). Versions follow semantic versioning; while the
 major version is 0, minor versions may change interfaces, and such changes are listed here.
 
+## Unreleased: round trips on a data-centre link
+
+* **New option `engine_draft_ahead`** (`PGW_ENGINE_DRAFT_AHEAD`, off by default; with `speculation="engine"` and
+  `engine_draft_model`): the draft model's steps run while a round's round trips are in flight instead of between
+  two rounds. The time between two rounds no longer includes the draft model and does not depend on your text.
+  See [The speculation engine](configuration.md#the-speculation-engine).
+* `speculation="draft_head"` rounds now run on the native decode driver (they left it to read the last hidden
+  state): about 70 us less of your CPU per round trip, the same answers.
+* The lane reads a message without sleeping inside it: the client's adaptive spin (`PGW_LANE_SPIN_AUTO_US`) now
+  follows a reply body while its bytes keep arriving; the provider reads a request in one `recv` and, with
+  `PGW_SERVICE_LANE_READ_SPIN_US`, polls its body the same way. Timing only: the same bytes on the wire.
+  See [WAN](wan.md#the-other-extreme-a-link-inside-one-data-centre).
+* `benchmarks/lane_token_bench.py`: one token's 113 round trips at 7B sizes through the real lane, on loopback,
+  over a shaped link, over an emulated path, or between two machines.
+
 ## Unreleased: one-command setup and automatic mask supply
 
 * **New: `pgw setup --model MODEL`** (also `pgw sdk setup`). One command from an API key to a machine that is ready

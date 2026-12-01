@@ -1,0 +1,21 @@
+{
+ "cpu_model": "AMD EPYC 4564P 16-Core Processor",
+ "os_cpu_count": 32,
+ "affinity_cpus": 16,
+ "flags": [
+  "avx2",
+  "avx512_bf16",
+  "avx512_bitalg",
+  "avx512_vbmi2",
+  "avx512_vnni",
+  "avx512_vpopcntdq",
+  "avx512bw",
+  "avx512cd",
+  "avx512dq",
+  "avx512f",
+  "avx512ifma",
+  "avx512vbmi",
+  "avx512vl"
+ ],
+ "available_cpus": 16
+}

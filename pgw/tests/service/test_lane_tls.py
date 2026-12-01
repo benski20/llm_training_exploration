@@ -223,6 +223,55 @@ def test_tls_lane_large_replies_arrive_intact(pki: dict[str, Any], spin_us: int)
         svc.stop(2.0)
 
 
+@pytest.mark.parametrize(("read_spin_us", "spin_auto_us"), [(0, 0), (2000, 4000)])
+def test_tls_lane_large_requests_arrive_intact(pki: dict[str, Any], read_spin_us: int, spin_auto_us: int) -> None:
+    """Requests of many TLS records (30 KB to ~1.9 MB: the provider's batched ``recv`` calls, records split
+    across them and across its 256 KB buffer) reach the executor byte for byte, back to back on one connection:
+    with the blocking reads, and with the provider's read spin (the body polled while it arrives) against a
+    client whose adaptive spin follows the reply body. Timing only: the same frames either way."""
+    import hashlib
+
+    widths = [(59136, 64), (7168, 64), (896, 37888)]  # (n, m): wide requests, and a small one with a wide reply
+    got: list[tuple[int, int, bytes]] = []
+
+    def execute(_model: int, linear: int, _ring: int, rows: int, body: bytes, _tenant: str, _left: float) -> bytes:
+        digest = hashlib.sha256(bytes(body)).digest()
+        got.append((linear, rows, digest))
+        m = widths[linear][1]
+        return (digest * (rows * m * 4 // 32 + 1))[: rows * m * 4]
+
+    kw: dict[str, Any] = {"read_spin_us": read_spin_us} if read_spin_us else {}
+    svc = fast.LaneService("", max_rows=8, executor=execute, tls_addr="127.0.0.1:0",
+                           tls_cert_pem=pki["server_pem"], tls_key_pem=pki["server_key"], **kw)
+    try:
+        svc.set_model(0, [(n, m, kind) for (n, m), kind in zip(widths, ("down", "o", "gate_up"), strict=True)],
+                      [("K32A12C27", 4)])
+        ticket = secrets.token_bytes(32)
+        svc.add_ticket(ticket, "t", 0, 60.0, None)
+        ch = fast.TripChannel.connect_service_tls("127.0.0.1", int(svc.port), "127.0.0.1", pki["ca_pem"], ticket,
+                                                  10.0, 8, 50, None, None)
+        if spin_auto_us:
+            ch.set_spin_auto(spin_auto_us)
+        try:
+            calls = [(0, 1), (1, 1), (0, 8), (2, 3), (1, 8), (0, 5), (2, 8), (1, 1), (0, 2)] * 3
+            for k, (li, rows) in enumerate(calls):
+                n, m = widths[li]
+                body = secrets.token_bytes(rows * n * 4)
+                out = bytearray(rows * m * 4)
+                st, _cu = ch.trip(0, li, rows, secrets.token_bytes(16), 0, body, out, 10.0)
+                assert st == 0, k
+                digest = hashlib.sha256(body).digest()
+                assert got[-1] == (li, rows, digest), k
+                assert bytes(out) == (digest * (len(out) // 32 + 1))[: len(out)], k
+            stats = ch.stats()
+            assert stats["trips"] == len(calls) == len(got)
+            assert 0 <= stats["body_blocked"] <= stats["trips"]
+        finally:
+            ch.close()
+    finally:
+        svc.stop(2.0)
+
+
 async def test_tls_lane_verifies_the_server_and_has_no_plaintext(tiny_pack_dir: Path, pki: dict[str, Any],
                                                                 pack_fp: str) -> None:
     async with running_app(_settings(tiny_pack_dir, pki)) as app:

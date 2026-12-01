@@ -1275,8 +1275,10 @@ class TransformerModel:
         first_layer = 0
         if getattr(self, "kv_cache_mode", "exact") != "exact":  # the native drivers write float KV storage
             pass
-        elif (pads is None and sched is None and not capture and getattr(self.backend, "decode_native", False)
-                and getattr(_decode_native.sync_pass, "on", False)):
+        elif (pads is None and sched is None and getattr(self.backend, "decode_native", False)
+                and getattr(_decode_native.sync_pass, "on", False)
+                # hidden states of the last layer only (the draft head's feature) are the driver's own output
+                and all(want <= {self.num_layers - 1} for want, _got in capture.values())):
             nd = _decode_native.driver_for(self)
             if nd is not None and nd.eligible(st):  # PGW_DECODE_NATIVE: every layer in the native driver
                 nd.run(st)
@@ -1284,6 +1286,8 @@ class TransformerModel:
             elif nd is not None and nd.eligible_multi(st):  # PGW_DECODE_NATIVE_MULTI: several answers at once
                 nd.run_multi(st)
                 first_layer = self.num_layers
+            if capture and first_layer == self.num_layers:
+                self._capture(capture, st, self.num_layers - 1)
         elif (pads is None and not capture and getattr(sched, "native_decode", None) is not None
               and getattr(_decode_native.sync_pass, "on", False)):
             nd2 = cast(Any, sched).native_decode  # the native fused2 driver (pgw.engine.fused2_native; opt-in)

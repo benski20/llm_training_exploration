@@ -534,6 +534,14 @@ class BuiltinDrafter:
                 if len(job.out) >= job.k:
                     p["stopped"] = True
 
+    @staticmethod
+    def rebase(state: Any, n: int) -> None:
+        """Only the first ``n`` context tokens of the last call are known to stay: a caller that passed guessed
+        tokens after them as context (:class:`pgw.engine.draft_ahead.AheadDrafter`) says so, and the next
+        catch-up compares from there."""
+        if isinstance(state, _BuiltinState):
+            state.ok = min(state.ok, max(0, int(n)))
+
     def _score(self, lg: torch.Tensor, tok: int) -> tuple[float, int, float]:
         """``(probability of tok, the most likely other token, its probability)`` under the draft's logits."""
         tv = self.target_vocab
