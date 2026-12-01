@@ -474,7 +474,10 @@ def build_sink(settings: FactorySettings, store: Any = None) -> Any:
 
 def build_scheduler(settings: FactorySettings, store: Any = None, *, metrics: Any = None) -> FactoryScheduler:
     """Packs + generators + sink + scheduler with a shared throttle."""
+    from pgw.factory.pacing import attach_gate
+
     throttle = Throttle(settings.max_slots_per_hour, settings.duty_cycle)
+    attach_gate(throttle, settings)
     packs = open_packs(settings)
     gens = build_generators(settings, packs, throttle)
     return FactoryScheduler(settings, build_sink(settings, store), gens, throttle=throttle, metrics=metrics)

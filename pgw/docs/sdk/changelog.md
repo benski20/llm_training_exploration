@@ -5,6 +5,20 @@ major version is 0, minor versions may change interfaces, and such changes are l
 
 ## Unreleased: automatic machine settings, a short setup, an AWS launch template
 
+* **The mask factory yields to a running answer (on by default).** Making masks and decoding use the same
+  memory: at Qwen2.5-32B on a 32-CPU client in our zone an answer ran at 6.75 tokens per second beside a
+  producing mask factory and at 7.52 with the factory idle. Now, while a request decodes, the factory pauses as
+  long as the stock covers the running answers and the next request, runs on fewer threads at a rate just above
+  consumption when it does not (a long answer, several answers at once, speculation), and runs at full rate
+  when a request waits for masks and between requests. The masks, the checks and the one-time use of every slot
+  are the same; a paused segment is the same segment, finished later. The speed-up itself is not measured yet:
+  on our 4-CPU test machine the factory does not slow a decode in the first place, so there was nothing to
+  recover; what was tested there is that the factory obeys (nothing made during a paused decode, full rate in
+  the gap), that long answers that outlast the stock complete, and that answers are identical with the feature
+  on and off. `pgw status --verbose` shows what it did. `PGW_MASK_YIELD=0` turns it off;
+  `PGW_MASK_YIELD_RESERVE_SLOTS` sets the stock kept for the next request. No rebuild of the native extensions
+  is needed. See [Onboarding](onboarding.md#the-mask-factory-yields-to-a-running-answer).
+
 * **Long round-trip messages leave while they are encrypted.** A request or reply of more than 64 KB used to be
   encrypted whole and then written to the network. Now its first 32 KB are written as soon as they are encrypted,
   then 64 KB, 128 KB and so on, so the other side receives and decrypts while the rest is encrypted. The same TLS

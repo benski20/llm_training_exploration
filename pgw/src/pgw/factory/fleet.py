@@ -472,6 +472,9 @@ def _worker_main(settings_json: str, k: int, n: int, root: str, store_overrides:
     apply_process_priority(s.nice, s.cpu_threads)
     store = open_store(**store_overrides)
     throttle = Throttle(s.max_slots_per_hour / n if s.max_slots_per_hour else 0.0, s.duty_cycle)
+    from pgw.factory.pacing import attach_gate
+
+    attach_gate(throttle, s, worker=k, workers=n)  # request-aware pacing: this worker's share of the thread budget
     packs = open_packs(s)
     with _hint_build_lock(s):
         gens = build_generators(s, packs, throttle, worker_index=k, workers=n)

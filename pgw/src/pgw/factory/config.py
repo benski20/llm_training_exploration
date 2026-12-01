@@ -118,6 +118,12 @@ class FactorySettings(PGWSettings):
         "for more masks than are in stock: until then, a stock below min(slots, target_slots) refills as if below "
         "low water (the client library's factory; a stale or unreadable file is ignored)",
     )
+    yield_dir: Path | None = Field(
+        None, description="Request-aware pacing (pgw.factory.pacing): a directory where consumers on this machine "
+        "write {\"threads\": n | null, \"until\": unix time} while a request decodes; the factory pauses "
+        "(threads 0) or runs on fewer threads between two weight chunks of a segment, and at full rate when no live "
+        "file is there (the client library's factory; unset: never paced)",
+    )
     # ---- resource governance ----------------------------------------------------------------
     max_slots_per_hour: float = Field(0.0, ge=0, description="Rate limit on produced slots; 0 = unlimited")
     duty_cycle: float = Field(1.0, gt=0, le=1, description="Fraction of wall time spent computing (idle in between)")

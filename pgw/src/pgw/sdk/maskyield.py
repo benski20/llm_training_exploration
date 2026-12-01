@@ -1,0 +1,373 @@
+"""Request-aware mask production: while a request decodes, the background mask factory yields.
+
+A plain-mask factory's products saturate the memory bandwidth that the decode's own loops need (live at 32B on a
+32-vCPU client in the provider's zone: 6.75 tokens/s beside a producing factory, 7.52 with the factory idle; every
+client phase of a token about 20 % faster). One stream takes one mask slot per token and the factory makes several
+times that, so there is slack to choose *when* it works: in the gaps between requests at full rate, and during a
+request only as much as the stock needs.
+
+The decision is made here, in the client process that runs the decode (:class:`YieldController`, one per model),
+every ``tick_s`` while a request is in flight, from
+
+* the stock (slots in the store that no request holds yet),
+* what the running answers may still take (their entitlement, from the gateway's
+  :class:`pgw.gateway.masks.EntitlementLedger`) and how fast they take it (slots/s, speculation rows included),
+* the reserve for the next request (the largest entitlement of a recent request), and
+* the factory's speed (its last unhindered segment).
+
+:func:`decide`:
+
+``full``
+    a request waits for masks, or the stock is below what the running answers take before a new segment can land
+    (``lead_s``: one segment at full rate plus three seconds) plus a margin, or the answers take about as much as
+    the factory can make at all. The factory is not held back at all.
+``pause``
+    the stock covers that and the reserve for the next request: the factory waits (between two weight chunks of
+    the segment it is making, :mod:`pgw.factory.pacing`) until the request ends or the stock falls below that level.
+``slow``
+    in between (a long answer, several streams, speculation rows, a small stock): the factory runs on fewer
+    threads, at a rate just above consumption (the thread count follows the measured production), so the stock
+    stops falling without the factory running at full blast beside the decode.
+
+The directive goes to the factory through its ``yield_dir`` (a file per client process, refreshed every tick, obeyed
+for at most three seconds after its last refresh: a client that stops for any reason stops holding the factory
+back). When the last request of this process ends the file is removed at once and the factory runs at full rate.
+The policy only shapes the rate: admission, reservation and the checks of every mask are what they were, and a
+stream that needs masks always gets the factory at full rate. ``PGW_MASK_YIELD=0`` (``SDKOptions.mask_yield``)
+turns it off: no directory is given to the factory and nothing is written.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import logging
+import math
+import time
+from collections import deque
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+from pgw.factory.pacing import DIRECTIVE_TTL_S, clear_directive, read_stats, write_directive
+
+__all__ = ["YieldController", "decide", "factory_full_rate", "slow_threads_for", "yield_line"]
+
+log = logging.getLogger(__name__)
+
+#: How often a controller looks at the stock and refreshes its directive while a request is in flight.
+TICK_S = 0.5
+#: Slots kept beyond the computed need before the factory is released to full rate.
+MARGIN_SLOTS = 16
+#: Production aimed at in ``slow`` mode, as a multiple of the measured consumption.
+HEADROOM = 1.25
+#: The reserve for the next request before any request was seen (a typical answer: 256 + 256 tokens + a chunk),
+#: never more than half the stock target.
+DEFAULT_RESERVE_SLOTS = 528
+#: Time constant of the consumption estimate.
+RATE_TAU_S = 4.0
+#: A request's entitlement counts toward the reserve for this long after it was last seen.
+RESERVE_MEMORY_S = 600.0
+
+
+def decide(*, active: int, waiting: int, stock: int, need: int, rate: float | None, lead_s: float, reserve: int,
+           slow_threads: int, margin: int = MARGIN_SLOTS, full_rate: float = 0.0,
+           headroom: float = HEADROOM) -> tuple[str, int | None]:
+    """``(mode, threads)`` for the factory: ``("idle", None)`` no request; ``("full", None)``; ``("pause", 0)``;
+    ``("slow", n)`` (see the module docstring).
+
+    Args:
+        active: Requests in flight in this process.
+        waiting: Requests waiting for masks.
+        stock: Slots in the store no request holds.
+        need: Slots the running answers (and requests not admitted yet) may still take.
+        rate: Their consumption in slots/s (``None``: not measured yet; the whole ``need`` is then covered).
+        lead_s: How long the factory needs to land a segment once released.
+        reserve: Slots kept for the next request.
+        slow_threads: The thread budget of ``slow`` mode.
+        full_rate: The factory's speed in slots/s (``0``: unknown).
+    """
+    if active <= 0:
+        return "idle", None
+    if waiting > 0:
+        return "full", None
+    if rate is not None and full_rate > 0 and headroom * rate >= full_rate:
+        return "full", None  # the answers take what the factory can make: it has no time to give away
+    soon = need if rate is None else min(need, math.ceil(rate * lead_s) + margin)
+    if stock < soon:
+        return "full", None
+    if stock >= soon + reserve:
+        return "pause", 0
+    return "slow", max(1, int(slow_threads))
+
+
+def slow_threads_for(rate: float | None, full_rate: float, full_threads: int, headroom: float = HEADROOM) -> int:
+    """The first thread budget of ``slow`` mode: the share of the factory's threads that makes ``headroom`` times
+    the consumption (production taken as proportional to threads; the controller then follows the measured
+    production). Half the threads when either rate is unknown."""
+    t = max(1, int(full_threads))
+    if not rate or full_rate <= 0:
+        return max(1, t // 2)
+    return max(1, min(t, math.ceil(t * headroom * rate / full_rate)))
+
+
+def factory_full_rate(state_dir: Path) -> float:
+    """The factory's speed in slots/s from its state files (the last unhindered segment of the single factory, or
+    of every fleet worker under ``fleet/w*``, summed); ``0.0`` when nothing was made yet."""
+    total = 0.0
+    files = [state_dir / "factory-state.json"]
+    with contextlib.suppress(OSError):
+        files += sorted((state_dir / "fleet").glob("w*/factory-state.json"))
+    for f in files:
+        try:
+            tput = json.loads(f.read_text(encoding="utf-8")).get("throughput")
+            total += max((float(v) for v in tput.values() if isinstance(v, int | float)), default=0.0)
+        except (OSError, ValueError, AttributeError, TypeError):
+            continue
+    return total
+
+
+class YieldController:
+    """The request-aware pacing of one model's factory, in the client process (see the module docstring).
+
+    Args:
+        h: The engine's model handle (``active``, ``mask_waiters``, ``runtime``, ``factory``).
+        reserve_slots: The reserve for the next request (default: the largest entitlement of a recent request).
+        tick_s: The period while a request is in flight.
+    """
+
+    def __init__(self, h: Any, *, reserve_slots: int | None = None, tick_s: float = TICK_S,
+                 margin_slots: int = MARGIN_SLOTS, clock: Callable[[], float] = time.monotonic):
+        self.h = h
+        self._clock = clock
+        self.reserve_slots = reserve_slots
+        self.tick_s = float(tick_s)
+        self.margin = int(margin_slots)
+        self.mode = "idle"
+        self.threads: int | None = None
+        #: consumption of the running answers, slots/s (kept between requests as the first guess for the next)
+        self.rate: float | None = None
+        self._reserved: dict[int, int] = {}
+        self._t_prev = 0.0
+        self._caps: deque[tuple[float, int]] = deque(maxlen=16)
+        self._slow: int | None = None
+        self._slow_at = 0.0
+        self._made: tuple[float, float] | None = None  # (monotonic, slot-equivalents made) at the last look
+        self._made_ok = False
+        self._full_rate = (0.0, -1e18)
+        self._wake: asyncio.Event | None = None
+        self._held_at = -1e18
+        #: counters of this process (the factory's own are read from its ``stats-*.json``)
+        self.stock_low: int | None = None
+        self.stock_low_at: float | None = None
+        self.full_overrides = 0
+        self.requests = 0
+        self.last: dict[str, Any] = {}
+
+    # ---- the engine's hooks (on its event loop) ------------------------------------------------------------------
+    @property
+    def directory(self) -> Path | None:
+        """The factory's ``yield_dir`` (``None``: no factory, or pacing is off)."""
+        fac = self.h.factory
+        return getattr(fac.plan, "yield_dir", None) if fac is not None else None
+
+    def enter(self) -> None:
+        """A request entered the model: decide now (the loop wakes at once)."""
+        self.requests += 1
+        if self._wake is not None:
+            self._wake.set()
+
+    def kick(self) -> None:
+        """Something changed (a request waits for masks): decide now."""
+        if self._wake is not None:
+            self._wake.set()
+
+    def leave(self) -> None:
+        """A request left the model; after the last one the factory runs at full rate at once."""
+        if self.h.active <= 0:
+            self._idle()
+
+    def _idle(self) -> None:
+        d = self.directory
+        if d is not None and self.mode != "idle":
+            clear_directive(d)
+        self.mode, self.threads = "idle", None
+        self._reserved = {}
+        self._made, self._made_ok = None, False
+
+    def close(self, directory: Path | None = None) -> None:
+        """The client closes, or the model's factory was replaced: nothing of this process holds a factory back."""
+        d = directory or self.directory
+        if d is not None:
+            clear_directive(d)
+        self.mode, self.threads = "idle", None
+
+    def held_recently(self, window_s: float) -> bool:
+        """Whether the factory was paused or slowed by this controller within ``window_s`` (its production over
+        that time says nothing about what it can make: the run-time scaler leaves it alone)."""
+        return self._clock() - self._held_at <= window_s
+
+    async def run(self) -> None:
+        """The controller's task: asleep while no request is in flight, a :meth:`tick` every ``tick_s`` while one
+        is (and at once when one enters)."""
+        self._wake = asyncio.Event()
+        h = self.h
+        d0 = self.directory
+        try:
+            while h.factory is not None:
+                if h.active <= 0:
+                    self._idle()
+                    self._wake.clear()
+                    await self._wake.wait()
+                    continue
+                self._wake.clear()
+                try:
+                    await self.tick()
+                except asyncio.CancelledError:
+                    raise
+                except Exception:  # pacing must never disturb a request: the factory just runs at full rate
+                    log.debug("mask yield tick failed", exc_info=True)
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(self._wake.wait(), timeout=self.tick_s)
+        finally:
+            self.close(d0)
+
+    # ---- one decision --------------------------------------------------------------------------------------------
+    def _reserve(self, now: float, target: int) -> int:
+        if self.reserve_slots is not None:
+            return max(0, int(self.reserve_slots))
+        while self._caps and now - self._caps[0][0] > RESERVE_MEMORY_S:
+            self._caps.popleft()
+        seen = max((c for _, c in self._caps), default=0)
+        return seen if seen > 0 else max(0, min(DEFAULT_RESERVE_SLOTS, target // 2))
+
+    def _lead(self, now: float, plan: Any) -> tuple[float, float]:
+        """``(lead_s, the factory's full rate)``: the rate is re-read every five seconds."""
+        rate, at = self._full_rate
+        if now - at > 5.0:
+            rate = factory_full_rate(Path(plan.state_dir))
+            self._full_rate = (rate, now)
+        # one segment at full rate, two seconds, and two periods of this controller (what is taken before it looks
+        # again and the factory has reacted)
+        return (float(plan.segment_slots) / rate if rate > 0 else 10.0) + 2.0 + 2.0 * self.tick_s, rate
+
+    async def tick(self) -> None:
+        """Sample, decide (:func:`decide`), tell the factory."""
+        h = self.h
+        fac, rt = h.factory, h.runtime
+        d = self.directory
+        if fac is None or rt is None or d is None or h.active <= 0:
+            return
+        ledger = getattr(rt, "mask_ledger", None)
+        if ledger is None or not getattr(rt, "started", True):
+            return
+        stock = int(await asyncio.to_thread(rt._available_slots))
+        if h.active <= 0 or h.factory is not fac:  # the request ended while the stock was read
+            return
+        now = self._clock()
+        plan = fac.plan
+        sessions = ledger.sessions()
+        # consumption: what the sessions seen at the last tick reserved since (a new session's prompt rows are a
+        # step, not a rate)
+        dt = now - self._t_prev
+        took = sum(s - self._reserved[k] for k, s, _, _ in sessions if k in self._reserved)
+        if self._reserved and 0.05 < dt < 10.0:
+            a = 1.0 - math.exp(-dt / RATE_TAU_S)
+            inst = max(0.0, took / dt)
+            self.rate = inst if self.rate is None else (1.0 - a) * self.rate + a * inst
+        self._reserved = {k: s for k, s, _, _ in sessions}
+        self._t_prev = now
+        for _, _, _, cap in sessions:
+            if not self._caps or self._caps[-1][1] != cap or now - self._caps[-1][0] > 30.0:
+                self._caps.append((now, cap))
+        target = int(plan.target_slots)
+        reserve = min(self._reserve(now, target), target)
+        # requests that hold no reservation yet (the prompt is being encoded, or they wait): their entitlement is
+        # not known; the reserve stands in for it
+        opening = max(0, int(h.active) - len(sessions))
+        need = sum(o for _, _, o, _ in sessions) + opening * reserve
+        lead_s, full_rate = self._lead(now, plan)
+        full_threads = max(1, int(plan.workers) * int(plan.threads))
+        if self._slow is None or self.mode != "slow":
+            self._slow = slow_threads_for(self.rate, full_rate, full_threads)
+            self._slow_at, self._made, self._made_ok = now, None, False
+        mode, threads = decide(active=int(h.active), waiting=len(h.mask_waiters), stock=stock, need=need,
+                               rate=self.rate, lead_s=lead_s, reserve=reserve, slow_threads=self._slow,
+                               margin=self.margin, full_rate=full_rate)
+        if mode == "slow":
+            threads = self._follow(now, d, full_threads)
+        if mode == "full" and self.mode in ("pause", "slow"):
+            self.full_overrides += 1
+        if mode in ("pause", "slow"):
+            self._held_at = now
+        self.mode, self.threads = mode, threads
+        if self.stock_low is None or stock < self.stock_low:
+            self.stock_low, self.stock_low_at = stock, time.time()
+        self.last = {"stock": stock, "need": need, "reserve": reserve, "lead_s": round(lead_s, 1),
+                     "full_slots_per_s": round(full_rate, 2) or None}
+        await asyncio.to_thread(
+            write_directive, d, threads, ttl_s=max(DIRECTIVE_TTL_S, 4 * self.tick_s), mode=mode,
+            active=int(h.active), rate=None if self.rate is None else round(self.rate, 2), stock=stock, need=need)
+        if h.active <= 0:  # the last request left while the file was written: nothing holds the factory back
+            clear_directive(d)
+            self._idle()
+
+    def _follow(self, now: float, d: Path, full_threads: int) -> int:
+        """``slow`` mode's thread budget, following the factory's measured production: one thread more while it makes
+        less than the consumption, one fewer while it makes over 1.5 times it (looked at every two seconds, only
+        while the factory is producing)."""
+        slow = int(self._slow or 1)
+        if now - self._slow_at < 2.0:
+            return slow
+        made = float(read_stats(d).get("slots_total") or 0.0)
+        prev, self._made = self._made, (now, made)
+        self._slow_at = now
+        if prev is None or made <= prev[1] or now - prev[0] <= 0:
+            self._made_ok = False  # not producing (the stock is at its target, or a segment is being committed)
+            return slow
+        ok, self._made_ok = self._made_ok, True
+        if not ok or not self.rate:
+            return slow  # the first window may have begun before production did
+        p = (made - prev[1]) / (now - prev[0])
+        if p < 1.05 * self.rate and slow < full_threads:
+            slow += 1
+        elif p > 1.5 * self.rate and slow > 1:
+            slow -= 1
+        self._slow = slow
+        return slow
+
+    # ---- status --------------------------------------------------------------------------------------------------
+    def snapshot(self) -> dict[str, Any]:
+        """Public counters for ``status()`` (the model's ``mask_yield``): the mode now, what the factory's gates did
+        (seconds paused and slowed, slot-equivalents made while a request ran) and the lowest stock seen while a
+        request ran."""
+        d = self.directory
+        st = read_stats(d) if d is not None else {}
+        return {
+            "enabled": True, "mode": self.mode, "threads": self.threads,
+            "paused_s": round(float(st.get("paused_s") or 0.0), 1),
+            "slowed_s": round(float(st.get("slowed_s") or 0.0), 1), "pauses": int(st.get("pauses") or 0),
+            "slots_during_requests": round(float(st.get("slots_during_requests") or 0.0), 1),
+            "slots_slowed": round(float(st.get("slots_slowed") or 0.0), 1),
+            "slots_made": round(float(st.get("slots_total") or 0.0), 1),
+            "stock_low_slots": self.stock_low, "stock_low_at": self.stock_low_at,
+            "consumption_slots_per_s": None if self.rate is None else round(self.rate, 2),
+            "full_overrides": self.full_overrides, "requests": self.requests, **self.last,
+        }
+
+
+def yield_line(y: dict[str, Any] | None) -> str | None:
+    """One line for the status view, e.g. ``"request-aware production: on (now: pause); the factory was paused
+    41.2 s and slowed 3.0 s for requests and made 12 slots while they ran; lowest stock during a request 388
+    slots"``; ``None`` without the counters."""
+    if not isinstance(y, dict):
+        return None
+    if not y.get("enabled"):
+        return "request-aware production: off (PGW_MASK_YIELD=0): the mask factory produces beside a decode"
+    out = (f"request-aware production: on (now: {y.get('mode', '?')}); the factory was paused "
+           f"{float(y.get('paused_s') or 0):.1f} s and slowed {float(y.get('slowed_s') or 0):.1f} s for requests and "
+           f"made {float(y.get('slots_during_requests') or 0):.0f} slots while they ran")
+    if y.get("stock_low_slots") is not None:
+        out += f"; lowest stock during a request {int(y['stock_low_slots'])} slots"
+    return out

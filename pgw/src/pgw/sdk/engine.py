@@ -292,6 +292,9 @@ class ModelHandle:
     #: the mask supply as last sampled (:meth:`Engine._supply_loop`): stock, production, demand, a warning
     supply: dict[str, Any] | None = None
     supply_task: asyncio.Task[None] | None = None
+    #: request-aware mask production (:class:`pgw.sdk.maskyield.YieldController`) and its task; ``None``: off
+    mask_yield: Any = None
+    yield_task: asyncio.Task[None] | None = None
 
     @property
     def parallel(self) -> bool:
@@ -363,6 +366,13 @@ class ModelHandle:
                 out["factory"] = self.factory.state()
         if self.supply is not None:
             out["mask_supply"] = dict(self.supply)
+        if self.factory is not None:  # request-aware mask production: its counters as they are now
+            out["mask_yield"] = {"enabled": False}
+            if self.mask_yield is not None:
+                with contextlib.suppress(Exception):
+                    out["mask_yield"] = self.mask_yield.snapshot()
+            if "mask_supply" in out:
+                out["mask_supply"]["yield"] = out["mask_yield"]
         if self.mask_box is not None and self.mask_box_lane is not None:
             with contextlib.suppress(Exception):
                 out["mask_box"] = {"lane": self.mask_box_lane, **self.mask_box.lane_state(self.mask_box_lane),
@@ -1403,6 +1413,19 @@ class Engine:
     def _watch_supply(self, h: ModelHandle) -> None:
         if h.supply_task is None or h.supply_task.done():
             h.supply_task = asyncio.get_running_loop().create_task(self._supply_loop(h), name="pgw-sdk-supply")
+        self._watch_yield(h)
+
+    def _watch_yield(self, h: ModelHandle) -> None:
+        """Request-aware mask production (``mask_yield``, :mod:`pgw.sdk.maskyield`): one controller per factory."""
+        fac = h.factory
+        if fac is None or getattr(fac.plan, "yield_dir", None) is None:
+            return
+        if h.yield_task is not None and not h.yield_task.done():
+            h.yield_task.cancel()  # the controller of a factory that was replaced (a reconnect)
+        from pgw.sdk.maskyield import YieldController
+
+        h.mask_yield = YieldController(h, reserve_slots=self.options.mask_yield_reserve_slots)
+        h.yield_task = asyncio.get_running_loop().create_task(h.mask_yield.run(), name="pgw-sdk-mask-yield")
 
     async def _supply_loop(self, h: ModelHandle, poll_s: float | None = None) -> None:
         """Every few seconds, whatever the requests do (its timing does not depend on them): sample the stock and
@@ -1448,6 +1471,15 @@ class Engine:
             "autoscale": bool(self.options.mask_autoscale), "assist": self.options.mask_assist,
             "scale_steps": int(state["steps"]), "updated_at": time.time(), "warning": None,
         }
+        ctl = h.mask_yield
+        if ctl is not None and getattr(plan, "yield_dir", None) is not None:
+            supply["yield"] = await asyncio.to_thread(ctl.snapshot)
+            if short and not h.mask_waiters and ctl.held_recently(sizing.SCALE_WINDOW_S):
+                # the factory was held back for requests during the window: what it made then is not what it can
+                # make, and no request waits for masks (one that does releases the factory at once)
+                short = supply["short"] = False
+        else:
+            supply["yield"] = {"enabled": False}
         if h.supply is not None and h.supply.get("last_scale"):
             supply["last_scale"] = h.supply["last_scale"]
         if short:
@@ -1556,6 +1588,7 @@ class Engine:
             model=h.name, pack_path=prov.pack_path if stream else (prov.factory_pack_path or prov.pack_path),
             ring=h.ring,
             state_dir=state_dir, demand_file=state_dir / "demand.json",
+            yield_dir=state_dir / "yield" if o.mask_yield else None,
             store_root=self.layout.masks_dir(kid), kek_file=sdir / "masks.kek", counter_file=sdir / "masks.counter",
             scheme=scheme, check_field="p31" if prime else "ring", masked_head=h.masked_head and not fused,
             workers=max(1, int(workers)), threads=max(1, int(threads)), nice=o.nice_for(scheme),
@@ -1895,6 +1928,8 @@ class Engine:
                         # the factory refills only below its low-water mark: ask it for what this request waits for
                         want = int(exc.details.get("entitled") or exc.details.get("needed") or 0)
                         write_demand(demand, want + int(exc.details.get("promised") or 0))
+                    if h.mask_yield is not None:
+                        h.mask_yield.kick()  # a request waits for masks: the factory runs at full rate at once
                     broken = fac is not None and fac.owner and fac.failures >= 3 and fac.last_error
                     if not broken:
                         await self._raise_if_stalled(h, rid, exc)
@@ -2209,10 +2244,14 @@ class Engine:
                 raise
         h.active += 1  # no await since the runtime was read: a switch never starts under this request
         h.peak_active = max(h.peak_active, h.active)
+        if h.mask_yield is not None:
+            h.mask_yield.enter()  # the mask factory yields to this request while the stock allows it
         return h, rt
 
     def _leave(self, h: ModelHandle, *, exclusive: bool) -> None:
         h.active -= 1
+        if h.mask_yield is not None:
+            h.mask_yield.leave()  # after the last request the factory runs at full rate at once
         h.gate.release(exclusive)
         if self.router is not None:
             self._report_demand(h)
@@ -2639,6 +2678,9 @@ class Engine:
             return
         deadline = time.monotonic() + timeout_s
         for h in list(self.models.values()):
+            if h.mask_yield is not None:
+                with contextlib.suppress(Exception):
+                    h.mask_yield.close()  # another process may share (and take over) the factory: never held back
             if h.factory is not None:
                 with contextlib.suppress(Exception):
                     h.factory.stop(timeout_s=max(1.0, min(30.0, 0.3 * timeout_s)))

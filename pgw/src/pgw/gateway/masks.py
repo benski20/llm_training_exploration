@@ -254,6 +254,16 @@ class EntitlementLedger:
             total += n if self.per_session_cap is None else min(n, self.per_session_cap)
         return total
 
+    def sessions(self) -> list[tuple[int, int, int, int]]:
+        """Per live session: ``(an id for the life of the session, slots reserved so far, slots it may still
+        reserve, its cap)``, whatever ``per_session_cap`` says (the request-aware mask factory paces itself on what
+        the running answers can still take, :mod:`pgw.sdk.maskyield`)."""
+        out: list[tuple[int, int, int, int]] = []
+        for w in list(self._live):
+            if not w.closed:
+                out.append((id(w), int(w.slots), int(w.outstanding), int(w.cap)))
+        return out
+
     def outstanding_all(self) -> int:
         """Slots live sessions of this process and (``shared``) of the other processes may still reserve."""
         return self.outstanding() + (self.shared.others() if self.shared is not None else 0)
