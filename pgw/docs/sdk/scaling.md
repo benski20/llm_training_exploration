@@ -395,7 +395,11 @@ client = OpenAI(
   `PGW_TRIP_WAIT_PREFETCH_WIDE` (a trip's wait also warms the rescale constants, the next norm's weights and the
   layer's keys and values), `PGW_TRIP_QUANT512` (AVX-512 quantize / mask / pack kernel) and `PGW_ATTN_MIN_WORK`
   (default 1048576: a one-row pass attends on several threads once context x heads x head size reaches it, about
-  205 tokens of context at 32B widths and 293 at 7B; at most 8 threads and half the CPUs). Measurements:
+  205 tokens of context at 32B widths and 293 at 7B; at most 8 threads and half the CPUs) and
+  `PGW_NOISE_DEFER_SAMPLED` (the statistics of a sampled trip that closes no window of the outbound-noise monitor,
+  and so cannot raise an alarm, run right after the driver call instead of before the trip leaves: the same
+  payloads leave, the trip is not held for a call of its own; a trip that closes a window is held as before).
+  Measurements:
   `benchmarks/results/client-32b-20261201/README.md`.
 
 ## When the stock runs short (bursts)

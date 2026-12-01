@@ -528,3 +528,129 @@ def test_native_statistics_equal_the_torch_path(monkeypatch: pytest.MonkeyPatch,
             assert (va is None) == (vb is None)
             if va is not None and vb is not None:
                 assert va == pytest.approx(vb, rel=1e-9, abs=1e-12), key
+
+
+# ---- statistics held back while they cannot alarm (defer_begin / defer_fits / defer_end) --------------
+def _defer_traffic(ring: RingParams, calls: int) -> list[tuple[torch.Tensor, torch.Tensor]]:
+    g = torch.Generator().manual_seed(77)
+    out = []
+    for i in range(calls):
+        n = (640, 3456, 640, 640)[i % 4]
+        xq = _xq((1, n), ring, g)
+        x = (xq + _mask((1, n), ring, g)) % ring.modulus
+        if i >= calls // 2:  # the second half is not masked properly: the statistics must alarm at a window
+            x[:, ::3] &= (1 << (ring.k - 1)) - 1
+        out.append((x, xq))
+    return out
+
+
+def test_held_back_statistics_never_alarm_and_leave_the_same_state() -> None:
+    """Statistics that ``defer_fits`` lets a caller hold back close no window (so they cannot alarm), and a
+    monitor fed that way ends in the state of one fed call by call: same windows, alarm, reasons, sums."""
+    ring = RING_K32_A8
+    kw = {"duplicate_check": False, "fail_closed": False, "window_values": 8192, "feature_window_rows": 64}
+    traffic = _defer_traffic(ring, 400)
+    inline = _monitor(ring, **kw)
+    alarm_at_inline = None
+    for i, (x, xq) in enumerate(traffic):
+        inline.inspect_planned(x, xq)
+        if alarm_at_inline is None and inline.alarmed:
+            alarm_at_inline = i
+    held = _monitor(ring, **kw)
+    alarm_at_held = None
+    i = 0
+    batches = held_back = 0
+    while i < len(traffic):
+        assert held.defer_begin()
+        batch: list[int] = []
+        j = i
+        while j < len(traffic) and len(batch) < 9 and held.defer_fits(*traffic[j][0].shape):
+            batch.append(j)
+            j += 1
+        for b in batch:  # their payloads have left by now; the statistics run in call order
+            before = (held.report().windows, held.alarmed)
+            held.inspect_planned(*traffic[b])
+            assert (held.report().windows, held.alarmed) == before  # no window closed, no alarm
+        held.defer_end()
+        held_back += len(batch)
+        batches += 1
+        if j < len(traffic) and len(batch) < 9:  # the call that did not fit: before its payload leaves
+            held.inspect_planned(*traffic[j])
+            if alarm_at_held is None and held.alarmed:
+                alarm_at_held = j
+            j += 1
+        i = j
+    assert held_back > 100 and batches > 20  # (nothing is held back once the monitor alarms)
+    ra, rb = inline.report(), held.report()
+    assert ra.alarm and alarm_at_inline is not None
+    assert alarm_at_held == alarm_at_inline  # the alarm comes at the same call, before that call's payload
+    assert (ra.sampled_calls, ra.samples, ra.windows, ra.reasons) == (rb.sampled_calls, rb.samples, rb.windows,
+                                                                    rb.reasons)
+    wa, wb = inline._win, held._win
+    assert torch.equal(wa.top_hist, wb.top_hist) and torch.equal(wa.low_hist, wb.low_hist)
+    assert (wa.top_ones, wa.changes, wa.pairs, wa.values) == (wb.top_ones, wb.changes, wb.pairs, wb.values)
+    assert {n: (o.tolist(), c) for n, (o, c) in inline._features.items()} == {
+        n: (o.tolist(), c) for n, (o, c) in held._features.items()}
+
+
+def test_defer_fits_refuses_what_could_alarm() -> None:
+    ring = RING_K32_A8
+    g = torch.Generator().manual_seed(5)
+    mon = _monitor(ring, duplicate_check=False, window_values=8192, feature_window_rows=64, max_values_per_call=4096)
+    assert mon.defer_begin()
+    try:
+        assert not mon.defer_fits(2, 4096)  # more values than one inspection takes: it would draw its rows
+        assert not mon.defer_fits(1, 8192)  # closes the statistical window by itself
+        assert mon.defer_fits(1, 4096)
+        assert not mon.defer_fits(1, 4096)  # with the one held back, this one closes it
+        assert mon.defer_fits(1, 3000)
+        assert all(mon.defer_fits(1, 2) for _ in range(63))
+        assert not mon.defer_fits(1, 2)  # the 64th row of width 2 closes that width's feature window
+    finally:
+        mon.defer_end()
+    mon.inspect_planned(_mask((1, 4096), ring, g), None)
+    assert mon.defer_begin()
+    try:
+        assert not mon.defer_fits(1, 4096)  # what the window already holds counts
+        assert mon.defer_fits(1, 4095)
+    finally:
+        mon.defer_end()
+
+    class Alarming(OutboundNoiseMonitor):
+        def _inspect(self, x: torch.Tensor, xq: torch.Tensor | None, reasons: list[str]) -> None:
+            reasons.append("test")
+
+    assert not Alarming(ring).defer_begin()  # statistics the rule does not know: never held back
+    alarmed = _monitor(ring, fail_closed=False)
+    alarmed.guard(torch.full((1, 64), -1, dtype=torch.int64))
+    assert alarmed.alarmed and alarmed.defer_begin()
+    try:
+        assert not alarmed.defer_fits(1, 64)
+    finally:
+        alarmed.defer_end()
+
+
+def test_other_threads_statistics_wait_for_held_back_ones() -> None:
+    ring = RING_K32_A8
+    g = torch.Generator().manual_seed(6)
+    mon = _monitor(ring, duplicate_check=False)
+    x = _mask((1, 512), ring, g)
+    done = threading.Event()
+
+    def other() -> None:
+        mon.inspect_planned(x, None)
+        done.set()
+
+    assert mon.defer_begin()
+    try:
+        assert mon.defer_fits(1, 512)
+        t = threading.Thread(target=other)
+        t.start()
+        assert not done.wait(0.2)  # another thread's statistics do not run in between
+        mon.inspect_planned(x, None)  # the holder's own do
+        assert mon.report().sampled_calls == 1
+    finally:
+        mon.defer_end()
+    assert done.wait(5)
+    t.join()
+    assert mon.report().sampled_calls == 2

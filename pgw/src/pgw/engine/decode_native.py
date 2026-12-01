@@ -92,6 +92,17 @@ class NativeDecode:
             "PGW_DECODE_NATIVE_TREE", "1").strip().lower() not in ("0", "false", "no", "off")
         self.native_hold = bool(getattr(fast, "DECODE_HOLD", 0)) and os.environ.get(
             "PGW_DECODE_NATIVE_HOLD", "1").strip().lower() not in ("0", "false", "no", "off")
+        #: Inline statistics of a sampled trip that closes no window of the monitor run right after the driver
+        #: call instead of before the trip's payload leaves (``OutboundNoiseMonitor.defer_begin``: they cannot
+        #: alarm, so the same payloads leave; the trip then needs no hold and no call of its own).
+        #: ``PGW_NOISE_DEFER_SAMPLED=0``: every sampled trip is held. ``_deferring``: this call holds the
+        #: monitor's statistics gate.
+        self.defer_stats = (noise is not None and hasattr(noise, "defer_begin") and hasattr(noise, "defer_fits")
+                            and os.environ.get("PGW_NOISE_DEFER_SAMPLED", "1").strip().lower() not in (
+                                "0", "false", "no", "off"))
+        self._deferring = False
+        #: Sampled trips whose statistics ran after their driver call (not held).
+        self.stats_after_call = 0
         #: ``(trip index, lease)`` of the trip held in the driver (prepared, statistics run, not sent).
         self._held: tuple[int, Any] | None = None
         #: One-answer passes prepare each linear's next lease on the lease-ahead thread (with
@@ -261,6 +272,19 @@ class NativeDecode:
               inject: Any) -> Any:
         """One driver call from its position to trip ``end``; returns the output to inject (a trip finished
         here after a hand-back, or run on the ordinary path for want of a lease) or ``None``."""
+        try:
+            return self._call_trips(res, sess, t, end, kc, vc, cos, sin, inject)
+        finally:
+            self._defer_done()
+
+    def _defer_done(self) -> None:
+        """Let the monitor's other statistics run again (after this call's held-back ones were applied)."""
+        if self._deferring:
+            self._deferring = False
+            self.backend.noise_monitor.defer_end()
+
+    def _call_trips(self, res: Any, sess: Any, t: int, end: int, kc: Any, vc: Any, cos: Any, sin: Any,
+                    inject: Any) -> Any:
         be = self.backend
         drv = self.drv
         from pgw.core.factory_yield import note_activity as _note_activity
@@ -319,6 +343,17 @@ class NativeDecode:
                 f = (1 if check else 0) | (2 if sampled else 0)
                 if check and not lease.field and be._defer_ok(lid):
                     f |= 4
+            if f & 2 and inline_stats and self.defer_stats:
+                # inline statistics that close no window of the monitor cannot alarm (OutboundNoiseMonitor.
+                # defer_begin): they run right after this call, in trip order and before any other statistics,
+                # and the trip stays in the call and on the lane instead of being held for a call of its own
+                if not self._deferring:
+                    self._deferring = bool(noise.defer_begin())
+                    self.defer_stats = self._deferring  # (a monitor that does not allow it: never asked again)
+                if self._deferring and noise.defer_fits(t, meta.in_features):
+                    flags.append(f)
+                    self.stats_after_call += 1
+                    continue
             if f & 2 and inline_stats and idx > first:
                 # inline statistics: the sampled trip starts a call of its own (below), drawn once
                 left[idx] = f
@@ -389,7 +424,8 @@ class NativeDecode:
             be.stats.add(deferred_checks=int(deferred))
         if noise is not None and dup_rows and not dups:
             noise.record_native_dups(int(dup_rows), 0)
-        self._sampled(sampled_vals)
+        self._sampled(sampled_vals)  # in trip order: the held-back ones, then a held trip's (before it leaves)
+        self._defer_done()
         if code == 8:
             # held after its prepare: its statistics ran just above, before anything of it left; an alarm
             # stops it here (run() aborts the pass, which zeroes the held payload), as on the per-trip path
