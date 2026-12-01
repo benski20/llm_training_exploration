@@ -1,0 +1,106 @@
+{
+ "what": "decode_cpu_bench.py --preset 0.5b --layers 24 --tokens 64 --repeat 3 --rows 2 --spec-mode tree --native-env --float-ops native --local off --lane-proc --window-ahead --pass-gap-ms G [--no-gap-prepare]; shared 4-vCPU machine (other jobs running), stub provider in another process; decode passes only",
+ "note": "at 8 ms the bench's own work between passes (LM head, sampling) leaves little idle wait; 20 ms stands in for a gap that is mostly idle (the AWS profile: 8 ms idle per pass)",
+ "runs": {
+  "base8": {
+   "pass_gap_ms": 8.0,
+   "gap_prepare": false,
+   "passes": 189,
+   "pass_ms_mean": 38.555,
+   "pass_ms_median": 33.512,
+   "pass_ms_p90": 65.317,
+   "pass_thread_cpu_ms_mean": 26.467,
+   "pass_thread_cpu_ms_median": 21.642,
+   "lease_ms_per_pass_inside_passes": 4.785,
+   "leases": {
+    "inline": 2880,
+    "ahead": 0,
+    "ahead_used": 0,
+    "ahead_dropped": 0
+   },
+   "gap_prepare_calls": 0,
+   "gap_prepare_ms_per_call": 0.0,
+   "gap_prepare_leases_ready": 0,
+   "gap_prepare_leases_ahead": 0,
+   "native_driver_trips": 24864,
+   "outputs_repeat_identical": true,
+   "wall_ms_per_token_median": 49.372,
+   "wall_ms_per_token_best": 46.357
+  },
+  "prep8": {
+   "pass_gap_ms": 8.0,
+   "gap_prepare": true,
+   "passes": 189,
+   "pass_ms_mean": 33.133,
+   "pass_ms_median": 31.914,
+   "pass_ms_p90": 38.996,
+   "pass_thread_cpu_ms_mean": 21.773,
+   "pass_thread_cpu_ms_median": 21.064,
+   "lease_ms_per_pass_inside_passes": 0.227,
+   "leases": {
+    "inline": 2880,
+    "ahead": 0,
+    "ahead_used": 0,
+    "ahead_dropped": 0
+   },
+   "gap_prepare_calls": 189,
+   "gap_prepare_ms_per_call": 4.888,
+   "gap_prepare_leases_ready": 18144,
+   "gap_prepare_leases_ahead": 0,
+   "native_driver_trips": 24864,
+   "outputs_repeat_identical": true,
+   "wall_ms_per_token_median": 46.933,
+   "wall_ms_per_token_best": 46.742
+  },
+  "base20": {
+   "pass_gap_ms": 20.0,
+   "gap_prepare": false,
+   "passes": 189,
+   "pass_ms_mean": 40.53,
+   "pass_ms_median": 34.637,
+   "pass_ms_p90": 66.008,
+   "pass_thread_cpu_ms_mean": 27.9,
+   "pass_thread_cpu_ms_median": 22.093,
+   "lease_ms_per_pass_inside_passes": 5.025,
+   "leases": {
+    "inline": 2880,
+    "ahead": 0,
+    "ahead_used": 0,
+    "ahead_dropped": 0
+   },
+   "gap_prepare_calls": 0,
+   "gap_prepare_ms_per_call": 0.0,
+   "gap_prepare_leases_ready": 0,
+   "gap_prepare_leases_ahead": 0,
+   "native_driver_trips": 24864,
+   "outputs_repeat_identical": true,
+   "wall_ms_per_token_median": 61.666,
+   "wall_ms_per_token_best": 62.203
+  },
+  "prep20": {
+   "pass_gap_ms": 20.0,
+   "gap_prepare": true,
+   "passes": 189,
+   "pass_ms_mean": 33.895,
+   "pass_ms_median": 33.316,
+   "pass_ms_p90": 39.35,
+   "pass_thread_cpu_ms_mean": 22.641,
+   "pass_thread_cpu_ms_median": 21.912,
+   "lease_ms_per_pass_inside_passes": 0.242,
+   "leases": {
+    "inline": 576,
+    "ahead": 2304,
+    "ahead_used": 2304,
+    "ahead_dropped": 0
+   },
+   "gap_prepare_calls": 195,
+   "gap_prepare_ms_per_call": 4.252,
+   "gap_prepare_leases_ready": 18720,
+   "gap_prepare_leases_ahead": 2304,
+   "native_driver_trips": 24864,
+   "outputs_repeat_identical": true,
+   "wall_ms_per_token_median": 57.851,
+   "wall_ms_per_token_best": 55.277
+  }
+ }
+}

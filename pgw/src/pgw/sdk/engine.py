@@ -355,6 +355,42 @@ def _hint_source(hint: str, fused: bool, scheme: str) -> str:
     return "auto" if hint == "auto" else "provider"
 
 
+def pace_passes(model: Any, floor: float, prepare: bool | None = None) -> None:
+    """Make ``model.aforward_batch`` start no earlier than ``floor`` seconds after its previous pass ended (once
+    per model; :meth:`Engine._pace_strict_passes`).
+
+    ``prepare`` (default: on unless ``PGW_SPEC_GAP_PREPARE=0``): the wait is idle, so the pass's client-only
+    set-up runs in it, on the pass's own thread (``TransformerModel.prepare_pass``: the mask leases of its trips).
+    Nothing is sent by it and it takes no row; the first request still leaves no earlier than the floor after the
+    previous pass's last reply (the wait that remains after the preparation is slept), and the requests are the
+    same ones in the same order."""
+    if floor <= 0 or getattr(model, "_pgw_paced", False):
+        return
+    if prepare is None:
+        prepare = os.environ.get("PGW_SPEC_GAP_PREPARE", "1").strip().lower() not in ("0", "false", "no", "off")
+    prep = getattr(model, "prepare_pass", None) if prepare else None
+    inner = model.aforward_batch
+    last = [0.0]
+
+    async def paced(seqs: Any) -> Any:
+        wait = last[0] + floor - time.monotonic()
+        if wait > 0 and prep is not None:
+            try:
+                await model.run_plain(prep, seqs, last[0] + floor)
+            except Exception as exc:  # timing only: the pass does the same work itself and raises its errors
+                log.debug("pass preparation skipped: %s", type(exc).__name__)
+            wait = last[0] + floor - time.monotonic()
+        if wait > 0:
+            await asyncio.sleep(wait)
+        try:
+            return await inner(seqs)
+        finally:
+            last[0] = time.monotonic()
+
+    model.aforward_batch = paced
+    model._pgw_paced = True
+
+
 class Engine:
     """The in-process gateway of one SDK key (thread-safe; see the module docstring).
 
@@ -1046,24 +1082,10 @@ class Engine:
         review 2026-11, S20: ``benchmarks/sdk_dummy_pass_timing.py``). With the floor every gap below it looks the
         same. Rows, trips and outputs are unchanged; only the start of each forward pass waits."""
         floor = float(self.options.spec_pass_gap_ms) / 1e3
-        gen = getattr(rt, "generator", None)
-        model = getattr(gen, "model", None)
-        if self.options.speculation == "off" or floor <= 0 or model is None or getattr(model, "_pgw_paced", False):
+        model = getattr(getattr(rt, "generator", None), "model", None)
+        if self.options.speculation == "off" or model is None:
             return
-        inner = model.aforward_batch
-        last = [0.0]
-
-        async def paced(seqs: Any) -> Any:
-            wait = last[0] + floor - time.monotonic()
-            if wait > 0:
-                await asyncio.sleep(wait)
-            try:
-                return await inner(seqs)
-            finally:
-                last[0] = time.monotonic()
-
-        model.aforward_batch = paced
-        model._pgw_paced = True
+        pace_passes(model, floor)
 
     async def _decide_schedule(self, session: Session, entry: dict[str, Any], prov: Provisioned) -> Any:
         """``schedule`` (pgw.sdk.schedule): standard, fused, or auto (link measured once, now)."""

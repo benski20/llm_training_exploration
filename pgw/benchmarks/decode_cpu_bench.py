@@ -257,6 +257,65 @@ async def run(args: argparse.Namespace) -> dict[str, Any]:
     if rows_per_pass > 1:  # fixed-row speculation with a stand-in draft source (every draft rejected)
         spec_kw = {"spec_rows": rows_per_pass, "spec_strict": True,
                    "drafter": StandInDrafter(args.spec_mode, pack.arch.vocab_size - 1)}
+    pass_times: list[float] = []
+    pass_cpu: list[float] = []
+    lease_in_pass = [0.0]
+    gap_prep = [0, 0.0, 0, 0]  # calls, seconds, leases attached or found ready, leases prepared ahead
+    if args.pass_gap_ms > 0:  # the client library's pass gap (spec_pass_gap_ms), with or without its preparation
+        from pgw.sdk.engine import pace_passes
+
+        raw_pass = model.aforward_batch
+
+        def decode_pass(seqs: Any) -> bool:  # the passes after the prompt's (which makes every first lease)
+            return sum(len(q.input_ids) for q in seqs) <= rows_per_pass
+
+        async def timed_pass(seqs: Any) -> Any:
+            t_ = time.perf_counter()
+            try:
+                return await raw_pass(seqs)
+            finally:
+                if decode_pass(seqs):
+                    pass_times.append(time.perf_counter() - t_)
+
+        model.aforward_batch = timed_pass  # type: ignore[method-assign]
+        raw_sync, raw_lease = model.forward_batch, backend._trip_lease_for
+        in_pass = [False]
+
+        def timed_sync(seqs: Any) -> Any:  # on the plaintext thread: the pass's own CPU and its lease time
+            if not decode_pass(seqs):
+                return raw_sync(seqs)
+            c_ = time.thread_time()
+            in_pass[0] = True
+            try:
+                return raw_sync(seqs)
+            finally:
+                in_pass[0] = False
+                pass_cpu.append(time.thread_time() - c_)
+
+        def timed_lease(*a: Any, **k: Any) -> Any:
+            if not in_pass[0]:
+                return raw_lease(*a, **k)
+            t_ = time.perf_counter()
+            try:
+                return raw_lease(*a, **k)
+            finally:
+                lease_in_pass[0] += time.perf_counter() - t_
+
+        model.forward_batch = timed_sync  # type: ignore[method-assign]
+        backend._trip_lease_for = timed_lease  # type: ignore[method-assign]
+        raw_prep = model.prepare_pass
+
+        def timed_prep(seqs: Any, deadline: float | None = None) -> Any:
+            t_ = time.perf_counter()
+            got = raw_prep(seqs, deadline)
+            gap_prep[0] += 1
+            gap_prep[1] += time.perf_counter() - t_
+            gap_prep[2] += got[0]
+            gap_prep[3] += got[1]
+            return got
+
+        model.prepare_pass = timed_prep  # type: ignore[method-assign]
+        pace_passes(model, args.pass_gap_ms / 1e3, prepare=not args.no_gap_prepare)
     gen = Generator(model, None, max_batch=8, session_factory=factory, **spec_kw)
     params = SamplingParams(max_tokens=args.tokens, temperature=args.temperature, seed=7, ignore_eos=True,
                             logprobs=args.logprobs)
@@ -289,6 +348,14 @@ async def run(args: argparse.Namespace) -> dict[str, Any]:
     ch0 = client.channel_stats() if lane_proc is not None else None
     wall_all = 0.0
     flt0 = resource.getrusage(resource.RUSAGE_SELF).ru_minflt
+    pass_times.clear()
+    pass_cpu.clear()
+    lease_in_pass[0] = 0.0
+    gap_prep[:] = [0, 0.0, 0, 0]
+    from pgw.maskstore import store as _store_mod
+
+    _lease_counts = _store_mod.LEASE_COUNTS
+    lease0 = dict(_lease_counts)
     for _ in range(args.repeat):
         st0 = backend.stats.snapshot()
         if prof:
@@ -391,6 +458,20 @@ async def run(args: argparse.Namespace) -> dict[str, Any]:
         "outputs_repeat_identical": all(o == outs[0] for o in outs),
         "prompt_len": prompt_len,
         "rows": rows_per_pass, "spec_mode": args.spec_mode if rows_per_pass > 1 else "off",
+        **({"pass_gap_ms": args.pass_gap_ms, "gap_prepare": not args.no_gap_prepare,
+            "pass_ms_mean": round(1e3 * sum(pass_times) / len(pass_times), 3),
+            "pass_ms_median": round(1e3 * sorted(pass_times)[len(pass_times) // 2], 3),
+            "pass_ms_p90": round(1e3 * sorted(pass_times)[int(len(pass_times) * 0.9)], 3),
+            "passes": len(pass_times),
+            "pass_thread_cpu_ms_mean": round(1e3 * sum(pass_cpu) / max(1, len(pass_cpu)), 3),
+            "pass_thread_cpu_ms_median": round(1e3 * sorted(pass_cpu)[len(pass_cpu) // 2], 3) if pass_cpu else None,
+            "lease_ms_per_pass_inside_passes": round(1e3 * lease_in_pass[0] / max(1, len(pass_cpu)), 3),
+            "leases": {k: v - lease0.get(k, 0) for k, v in _lease_counts.items()},
+            "gap_prepare_calls": gap_prep[0],
+            "gap_prepare_ms_per_call": round(1e3 * gap_prep[1] / max(1, gap_prep[0]), 3),
+            "gap_prepare_leases_ready": gap_prep[2], "gap_prepare_leases_ahead": gap_prep[3],
+            "native_driver_trips": int(getattr(getattr(model, "_native_decode", None), "totals", [0, 0])[1]),
+            } if pass_times else {}),
         **lane_split, "minor_faults_per_token": round(minflt, 1),
         "thread_cpu_ms_per_token": thread_cpu,
         "prefill_ms": round(sorted(pre_rows)[1], 2),
@@ -686,6 +767,11 @@ def main() -> None:
     ap.add_argument("--spec-mode", default="chain", choices=["chain", "draft_head", "tree", "tree_chain"],
                     help="with --rows: a draft chain, a chain whose pass hands back the last hidden state "
                          "(speculation='draft_head'), or the engine's private token tree")
+    ap.add_argument("--pass-gap-ms", type=float, default=0.0,
+                    help="the client library's pass gap (spec_pass_gap_ms): a pass starts no earlier than this "
+                         "after the previous one ended; reports pass_ms (time inside the passes)")
+    ap.add_argument("--no-gap-prepare", action="store_true",
+                    help="with --pass-gap-ms: do not prepare the next pass's mask leases inside the gap")
     ap.add_argument("--native-env", action="store_true",
                     help="the client library's native stack (pgw.sdk.engine.NATIVE_ENV), as its default")
     ap.add_argument("--profile", action="store_true")

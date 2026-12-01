@@ -32,7 +32,7 @@ import logging
 import os
 import threading
 import time
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import torch
@@ -167,6 +167,28 @@ class NativeDecode:
         if res is None or getattr(res, "trip_leases", None) is None:
             return False
         return be._use_trip([_Call(self.lids[0], h, sess)]) and all(be._trip_self_check(m) for m in self.metas)
+
+    def prepare_next(self, seqs: Any, deadline: float | None = None) -> tuple[int, int]:
+        """Take the leases of the next pass of ``seqs`` before it starts (``MaskedBackend.prepare_pass_leases``):
+        one sequence of decode size on a reservation with native leases, as :meth:`eligible` asks of the mask
+        side. Called on the plaintext thread between passes; sends nothing. ``(0, 0)`` when it does not apply."""
+        be = self.backend
+        if len(seqs) != 1:
+            return 0, 0
+        s = seqs[0]
+        t = len(s.input_ids)
+        if not 0 < t <= min(int(be.max_rows_per_item), MAX_ROWS):
+            return 0, 0
+        is_local = getattr(be, "local_linear", None)
+        if is_local is not None and any(is_local(lid) for lid in self.lids):
+            return 0, 0
+        sess = s.session
+        res = sess if sess is not None else be.mask_source
+        if res is None or getattr(res, "trip_leases", None) is None or not be.trip_engine:
+            return 0, 0
+        if not all(be._trip_self_check(m) for m in self.metas):
+            return 0, 0
+        return cast("tuple[int, int]", be.prepare_pass_leases(res, self.lids, self.metas, t, deadline))
 
     # ---- one pass -----------------------------------------------------------------------------------
     def run(self, st: Any) -> None:

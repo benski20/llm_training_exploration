@@ -1893,7 +1893,8 @@ class MaskedBackend(LinearBackend):
             kw: dict[str, Any] = {}
             if self.prime_check:  # prime-field extents are leased only to a gateway that runs their check
                 kw["prime_ok"] = True
-            if can_ahead:  # the policy a lease prepared ahead was verified under (attached only under the same)
+            if can_ahead or (self._gap_leases and getattr(res, "lease_ahead", None) is not None):
+                # the policy a lease prepared ahead was verified under (attached only under the same)
                 kw["tag"] = (float(self.min_soundness_bits), bool(self.prime_check))
             lease = res.trip_lease(lid, t, verify, float(meta.wnorm or 0.0), **kw)
             if lease is None:
@@ -1904,6 +1905,73 @@ class MaskedBackend(LinearBackend):
             if ahead and can_ahead and lease is not prev:
                 self._lease_ahead_submit(res, lid, meta, t, kw["tag"])
         return lease
+
+    #: Set by the first :meth:`prepare_pass_leases` (the pass gap of speculation): leases prepared in a gap are
+    #: attached by :meth:`_trip_lease_for` (it passes the policy tag). Never set without speculation.
+    _gap_leases = False
+
+    def prepare_pass_leases(self, res: Any, lids: Sequence[LinearId], metas: Sequence[Any], t: int,
+                            deadline: float | None = None) -> tuple[int, int]:
+        """Client-only preparation of the next pass of ``t`` rows on ``res``, run on the pass's own thread while
+        it waits for the pass gap (``spec_pass_gap_ms``; :meth:`TransformerModel.prepare_pass`). Timing only.
+
+        First the lease of every trip of the pass, in trip order: exactly the :meth:`_trip_lease_for` call the
+        pass makes before each trip (the window's ``ensure`` / exhaustion pre-check and the soundness check before
+        any row; no row is taken, nothing is drawn), so the pass finds its leases attached. An error stops the
+        preparation and is left to the pass, which meets it again and raises. Then, while ``deadline``
+        (``time.monotonic()``) allows, the lease after the attached one of the linears closest to running out
+        (``MaskReservation.lease_ahead``: unattached, hands out nothing, attached only at its first row under the
+        same soundness policy, else zeroed), so the renewals of several linears do not fall into one pass.
+        Nothing is sent and no request depends on it: the rows, masks, payloads and trips are those of the
+        pass without it. Returns ``(leases attached or found ready, leases prepared ahead)``."""
+        leases = getattr(res, "trip_leases", None)
+        if leases is None:
+            return 0, 0
+        self._gap_leases = True
+        got = []
+        try:
+            for lid, meta in zip(lids, metas, strict=True):
+                lease = self._trip_lease_for(res, leases, lid, meta, t)
+                if lease is not None:
+                    got.append((int(lease.left), lid, meta))
+            step = getattr(res, "trip_step_key", None)
+            if step is not None:
+                # the step-start linear once more, as the pass's first trip asks: a part the window just added
+                # lets the one before it retire (its close record) here instead of at the start of the pass
+                for lid, meta in zip(lids, metas, strict=True):
+                    if lid.key == step:
+                        self._trip_lease_for(res, leases, lid, meta, t)
+                        break
+        except Exception as exc:  # the pass meets it again and raises it there
+            log.debug("pass lease preparation stopped: %s", type(exc).__name__)
+            return len(got), 0
+        ahead = getattr(res, "lease_ahead", None)
+        if ahead is None or deadline is None:
+            return len(got), 0
+        tag = (float(self.min_soundness_bits), bool(self.prime_check))
+        prime_ok = bool(self.prime_check)
+        made = 0
+        cost = self._gap_lease_cost
+        got.sort(key=lambda g: g[0])
+        for _left, lid, meta in got:
+            t0 = time.monotonic()
+            if t0 + 1.5 * cost > deadline:
+                break
+            verify = self._sound_verifier(lid, meta.in_features, record=False) if self.min_soundness_bits > 0 else None
+            try:
+                n = int(ahead(lid, t, verify, float(meta.wnorm or 0.0), prime_ok=prime_ok, tag=tag, force=True,
+                              step=t))
+            except Exception as exc:  # the lease path meets any error again and raises it there
+                log.debug("pass lease ahead stopped: %s", type(exc).__name__)
+                break
+            if n == 1:
+                made += 1
+                cost = max(cost * 0.9, time.monotonic() - t0)
+        self._gap_lease_cost = cost
+        return len(got), made
+
+    #: Largest recent cost (s) of one lease prepared ahead in a gap: none is started that may not fit the wait.
+    _gap_lease_cost = 0.0005
 
     def _lease_ahead_submit(self, res: Any, lid: LinearId, meta: _MaskedMeta, t: int, tag: Any) -> None:
         """Prepare ``lid``'s next trip lease of ``res`` on the lease-ahead thread (``PGW_TRIP_LEASE_AHEAD``;
