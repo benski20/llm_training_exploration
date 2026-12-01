@@ -39,21 +39,26 @@ decode's: activations are quantized per row and every row is normed alone), and 
 from __future__ import annotations
 
 import hashlib
+import os
 import threading
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, cast
 
 import torch
 
-from pgw.core.errors import ConfigError
-from pgw.core.ring import quantize_weight_rows
+from pgw.core.errors import ConfigError, RingOverflowError, ShapeError
 from pgw.core.types import LinearId, LinearKind, LinearSpec
 
 __all__ = ["MaskedHeadPack", "head_fingerprint", "head_linear_id", "quantize_head"]
 
 _DOMAIN = b"pgw/v1/masked-lm-head\x00"
-#: Rows quantized per block (the float64 copy of a 7B head would be 4.4 GB; rows are independent).
-_BLOCK_ROWS = 4096
+#: Rows quantized per block: about 10 MB of float64 at 32B widths, so a block's temporaries stay in the CPU caches
+#: (4096-row blocks, 168 MB each, spent most of their time in page faults and memory traffic: 29 s for the 32B head
+#: on one core, against about 2 s now). Rows are independent, so the block size never changes a value.
+_BLOCK_ROWS = 256
+#: Most threads quantizing blocks at once (each block runs without the interpreter lock for most of its time).
+_MAX_THREADS = 16
 
 
 def head_linear_id(num_layers: int) -> LinearId:
@@ -68,16 +73,46 @@ def head_fingerprint(base_fingerprint: str) -> str:
     return hashlib.sha256(_DOMAIN + str(base_fingerprint).encode()).hexdigest()
 
 
-def quantize_head(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+def _quantize_threads() -> int:
+    try:
+        cpus = len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):  # pragma: no cover - not Linux
+        cpus = os.cpu_count() or 1
+    return max(1, min(_MAX_THREADS, cpus, int(torch.get_num_threads())))
+
+
+def quantize_head(w: torch.Tensor, *, threads: int | None = None) -> tuple[torch.Tensor, torch.Tensor]:
     """:func:`quantize_weight_rows` of a ``(vocab, hidden)`` head in row blocks (bit-identical: every row's
-    scale and int8 values depend only on that row). ``w`` may be float32 or bfloat16 (each block is widened
-    to float64 exactly either way), so a memory-mapped bfloat16 head is never copied whole."""
+    scale and int8 values depend only on that row, and each block does the same float64 operations in the same
+    order). ``w`` may be float32 or bfloat16 (each block is widened to float64 exactly either way), so a
+    memory-mapped bfloat16 head is never copied whole. Blocks are quantized by up to ``threads`` threads
+    (default: the process's torch threads, at most 16 and the CPUs it may run on)."""
+    w = torch.as_tensor(w)
+    if w.ndim != 2:
+        raise ShapeError(f"weight must be 2-D, got shape {tuple(w.shape)}")
     m = int(w.shape[0])
     w8 = torch.empty(tuple(w.shape), dtype=torch.int8)
     sw = torch.empty(m, dtype=torch.float32)
-    for a in range(0, m, _BLOCK_ROWS):
+
+    def block(a: int) -> None:
         b = min(m, a + _BLOCK_ROWS)
-        w8[a:b], sw[a:b] = quantize_weight_rows(w[a:b])
+        wt = w[a:b].detach().to(torch.float64)
+        amax = wt.abs().amax(dim=1)  # NaN and Inf propagate into the row maximum
+        if not torch.isfinite(amax).all():
+            raise RingOverflowError("weights contain NaN/Inf and cannot be quantized")
+        s = torch.where(amax > 0, amax / 127.0, torch.ones_like(amax))
+        w8[a:b] = wt.div_(s[:, None]).round_().clamp_(-127, 127)
+        sw[a:b] = s
+
+    starts = range(0, m, _BLOCK_ROWS)
+    n = min(len(starts), _quantize_threads() if threads is None else max(1, int(threads)))
+    if n <= 1:
+        for a in starts:
+            block(a)
+    else:
+        with ThreadPoolExecutor(max_workers=n, thread_name_prefix="pgw-head-quantize") as ex:
+            for _ in ex.map(block, starts):
+                pass
     return w8, sw
 
 

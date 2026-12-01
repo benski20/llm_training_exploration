@@ -107,6 +107,70 @@ def test_scaler_gives_the_factory_every_cpu_and_logs_one_line(tmp_path: Path, mo
         eng.close()
 
 
+def test_scaler_never_restarts_for_the_same_plan_waits_for_the_segment_and_stops(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The restart of a factory costs its start (the pack check, the int8 head) and the segment in progress:
+    never for the plan it already runs (31 CPUs lay out as 2 x 15 = 30 threads: once, not every cool-down), not
+    while a segment is being made (it is committed first, bounded), and at most ``MAX_SCALE_STEPS`` times."""
+    from dataclasses import replace
+
+    from pgw.sdk import engine as E
+    from pgw.sdk import sizing
+
+    assert sizing.scale_step("plain", 1, 12, 31)[:3] == ("plain", 2, 15)
+    assert sizing.scale_step("plain", 2, 15, 31) is None  # 30 of 31: the layout has nothing more
+    assert sizing.scale_step("plain", 1, 31, 31) is None and sizing.scale_step("plain", 1, 31, 32)[:3] == (
+        "plain", 2, 16)
+    assert sizing.scale_step("plain", 1, 16, 17) is None  # 2 x 8 would be no more threads: no restart
+
+    monkeypatch.setattr(E, "available_cpus", lambda: 31)
+    eng, h, fst, replans = _engine(tmp_path)
+    h.factory.plan = replace(h.factory.plan, threads=12)  # type: ignore[union-attr]
+    monkeypatch.setattr(eng, "_factory_plan", lambda hh, scheme=None, workers=None, threads=None: replace(
+        h.factory.plan, scheme=scheme, workers=workers, threads=threads))  # type: ignore[union-attr]
+    monkeypatch.setattr(eng, "_write_status", lambda: None)
+    clock = [1000.0]
+    monkeypatch.setattr(E.time, "monotonic", lambda: clock[0])
+    tracker = sizing.SupplyTracker(sustain_s=0.0)
+    state: dict[str, Any] = {"cooldown_until": 0.0, "steps": 0, "exhausted": False}
+    h.mask_waiters.append(object())  # type: ignore[arg-type]  # a request waits for masks: short on every tick
+
+    async def tick(made: int = 0) -> None:
+        clock[0] += 5.0
+        fst["totals"]["fp/K32A12C27"]["slots"] += made
+        await eng._supply_tick(h, tracker, state)
+
+    try:
+        # a segment is being made: the restart waits for its commit (the total of slots made moves)
+        fst["in_progress"] = {"slots": 128, "started_at": 1.0}
+        eng.call(tick())
+        eng.call(tick())
+        assert not replans and h.supply["scale_pending"] is True and state["steps"] == 0
+        eng.call(tick(made=128))
+        assert len(replans) == 1 and (replans[0].workers, replans[0].threads) == (2, 15) and state["steps"] == 1
+        # still short after every cool-down: the same 2 x 15 again would be a restart for nothing
+        for _ in range(6):
+            clock[0] += 130.0
+            eng.call(tick(made=128))
+        assert len(replans) == 1 and state["exhausted"] is True
+        # a factory that commits nothing (a first fill that is too slow) is scaled after the bounded wait
+        state.update(exhausted=False, steps=0, cooldown_until=0.0)
+        h.factory.plan = replace(h.factory.plan, workers=1, threads=12)  # type: ignore[union-attr]
+        n = 0
+        while len(replans) == 1 and n < 100:
+            eng.call(tick())
+            n += 1
+        assert len(replans) == 2 and sizing.SCALE_DEFER_S <= 5.0 * n <= sizing.SCALE_DEFER_S + 10.0
+        # the ceiling: never more than MAX_SCALE_STEPS restarts, whatever the plans
+        state.update(exhausted=False, steps=sizing.MAX_SCALE_STEPS, cooldown_until=0.0)
+        h.factory.plan = replace(h.factory.plan, workers=1, threads=12)  # type: ignore[union-attr]
+        fst.pop("in_progress")
+        eng.call(tick())
+        assert len(replans) == 2 and state["exhausted"] is True
+    finally:
+        eng.close()
+
+
 def test_scaler_off_and_assist_switch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from pgw.sdk import engine as E
     from pgw.sdk import sizing

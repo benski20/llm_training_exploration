@@ -268,6 +268,12 @@ for 20 seconds:
 WARNING: mask demand (15.0 slots/s) exceeds supply (9.0 slots/s): answers slow down to the masks' rate. Fix: run on a machine with about 8 CPUs; or run extra mask workers beside the application: pgw maskbox serve --api-key-file KEYFILE (docs/sdk/mask-box.md); or allow provider-assisted masks on a fast link: PGW_MASK_ASSIST=auto
 ```
 
+A scaling step restarts the mask factory, which costs its start (the check of the model files, the int8 LM
+head: about 1 s at 7B and 2 s at 32B on 4 cores) and would lose the segment it is making. So the scaler
+restarts it only for a plan that gives it more threads than it has (never for the plan it already runs), waits
+for the segment in progress to be committed first (at most 3 minutes), and takes at most 3 steps in the life of
+the client.
+
 Every integrity check stays as it is: scaling only changes how many processes and threads make masks.
 `PGW_MASK_AUTOSCALE=0` turns the scaler off. `mask_workers`, `mask_threads` and `mask_target_slots`
 ([configuration](configuration.md#mask-generation-on-your-machine)) override the saved plan.

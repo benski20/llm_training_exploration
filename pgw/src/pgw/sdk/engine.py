@@ -144,6 +144,23 @@ def _profile_threads(scheme: str) -> int | None:
     return int(rec.get("factory_threads") or 0) or None
 
 
+def _defer_restart(state: dict[str, Any], fst: dict[str, Any], produced: int, now: float) -> bool:
+    """Whether the scaler's restart of the factory waits for this tick: while the child is making a segment
+    (``in_progress`` of its state file), until its total of slots made moves (the segment was committed: the restart
+    then loses seconds of work, not a segment) or :data:`pgw.sdk.sizing.SCALE_DEFER_S` passed since the first wait
+    (a factory that commits nothing, for example a first fill that is too slow, is still scaled)."""
+    from pgw.sdk import sizing
+
+    if not fst.get("in_progress"):
+        return False  # idle, between segments, or a fleet (its workers keep their own state): restart now
+    d = state.get("defer")
+    if d is None:
+        state["defer"] = (now, produced)
+        return True
+    since, made = d
+    return bool(produced == made and now - since < sizing.SCALE_DEFER_S)
+
+
 def _accepts(fn: Any, name: str) -> bool:
     """Whether callable ``fn`` takes keyword argument ``name``."""
     import inspect
@@ -1401,12 +1418,18 @@ class Engine:
                                                       plan.workers * plan.threads, self.options.mask_assist)
         if (short and self.options.mask_autoscale and fac.owner and now >= float(state["cooldown_until"])
                 and not state["exhausted"]):
-            new = self._scaled_plan(h)
+            new = self._scaled_plan(h) if int(state["steps"]) < sizing.MAX_SCALE_STEPS else None
+            if new is not None and (new[0].scheme, new[0].workers, new[0].threads) == (
+                    plan.scheme, plan.workers, plan.threads):
+                new = None  # the plan it already runs: a restart would only cost its start and its segment
             if new is None:
                 state["exhausted"] = True
                 log.warning("model %s: mask demand (%.1f slots/s) exceeds supply (%.1f slots/s) and this machine has "
                             "nothing more to give the mask factory. %s", h.name, demand, made, supply["warning"])
+            elif _defer_restart(state, fst, produced, now):
+                supply["scale_pending"] = True  # the segment being made is committed first (bounded wait)
             else:
+                state.pop("defer", None)
                 plan2, what = new
                 log.warning("model %s: mask demand (%.1f slots/s) exceeds supply (%.1f slots/s): mask factory scaled, "
                             "%s", h.name, demand, made, what)

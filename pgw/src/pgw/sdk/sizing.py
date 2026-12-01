@@ -92,6 +92,10 @@ TAU_ESTIMATE: dict[str, float] = {"off": 1.0, "lookup": 1.05, "draft_head": 1.64
 SCALE_WINDOW_S = 60.0
 SCALE_SUSTAIN_S = 20.0
 SCALE_LOW_STOCK = 0.25
+#: Most restarts of one factory by the scaler in a client's life (each costs the child's start: the pack check, the
+#: int8 head, the segment in progress), and how long a restart waits for the segment being made to be committed.
+MAX_SCALE_STEPS = 3
+SCALE_DEFER_S = 180.0
 
 
 # ---- the model's shape -------------------------------------------------------------------------------------
@@ -532,11 +536,12 @@ def scale_step(scheme: str, workers: int, threads: int, cpus: int, *, assist_ok:
                ) -> tuple[str, int, int, str] | None:
     """The next step of a factory that cannot keep up: ``(scheme, workers, threads, what changed)`` or ``None``
     when the machine has nothing more to give. Plain: every CPU; then, with ``assist_ok``, ``pks-v3`` on every
-    CPU. Encrypted schemes: twice the workers, up to one per CPU."""
+    CPU. Encrypted schemes: twice the workers, up to one per CPU. A step always gives the factory more than it
+    has: never the plan it already runs (a restart for nothing), never fewer threads (31 CPUs lay out as 2 x 15)."""
     total = workers * threads
     if scheme == "plain":
-        if total < cpus:
-            w, t = _plain_layout(cpus)
+        w, t = _plain_layout(cpus)
+        if total < cpus and w * t > total:
             return "plain", w, t, f"{workers} x {threads} -> {w} x {t} worker(s) x thread(s) (every CPU)"
         if assist_ok:
             w = min(MAX_WORKERS, max(1, cpus))
