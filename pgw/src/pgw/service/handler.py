@@ -331,7 +331,7 @@ class ServiceHandler:
         for m in self.registry.models():
             linears = tuple(LinearInfo(sp.id.key, sp.out_features, sp.in_features) for sp in m.specs)
             infos.append(ModelInfo(m.name, m.fingerprint, tuple(m.rings), linears, s.max_rows_per_item,
-                                   s.max_request_bytes))
+                                   s.max_request_bytes, row_shard=tuple(getattr(m, "row_shard", (0, 1)))))
         # model variants (PGW_SERVICE_VARIANTS) on the lane: listed under their own name and fingerprint, bound to
         # the base pack they are served from (no linears of their own: their trips are lane items)
         fn = getattr(self, "variants_fn", None)
@@ -450,6 +450,11 @@ class ServiceHandler:
         """
         from pgw.hemask.wire import MaskgenResponse, MaskgenResult
 
+        if getattr(self.registry, "row_shard", (0, 1))[1] > 1:
+            # a shard holds a slice of the rows of W: W8 b for the whole W cannot be made here (clients of a
+            # row split make their masks locally from the public weights)
+            raise ProtocolError("this service holds one shard of a row split and does not generate masks",
+                              details={"row_shard": "/".join(str(x) for x in self.registry.row_shard)})
         ident: TenantIdentity | None = identity if isinstance(identity, TenantIdentity) else None
         tenant = ident.tenant_id if ident is not None else "anonymous"
         # fused2 lane entries (opt-in, PGW_SERVICE_FUSED2_MASKGEN): the same maskgen items over their public linears

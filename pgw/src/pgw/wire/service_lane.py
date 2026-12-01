@@ -283,6 +283,13 @@ class ServiceLaneOpener:
             secret = bytes.fromhex(str(d["ticket"]))
             if len(secret) != _TICKET_LEN or d.get("fingerprint") != fingerprint:
                 raise ProtocolError("lane ticket is malformed or for another model")
+            # row split: the ticket names the shard its service holds; it must be the one this client expects
+            # (none for a client of one provider), else the replies would be slices of another layout
+            want = str(getattr(self._client, "row_shard", None) or "0/1")
+            got = d.get("row_shard", [0, 1])
+            if (not isinstance(got, list) or len(got) != 2
+                    or "/".join(str(x) for x in got) != want.replace(" ", "")):
+                raise ProtocolError("lane ticket is for another row-split layout than this client expects")
             dims = self._dims()
             linears = tuple(LinearInfo(str(i), *dims[str(i)]) for i in d["linears"])
             rings = tuple(str(r) for r in d["rings"])
@@ -478,7 +485,8 @@ def lane_stripes_from_env() -> int:
 def build_lane_client(client: Any, *, uds_dir: str | None = None, pool_wait_s: float = 0.01,
                       max_channels: int = 4, transports: tuple[str, ...] = ("uds",), spin_us: int | None = None,
                       native: bool | None = False, tcp_ports: Any = None, stripes: int | None = None,
-                      stripe_threshold: int | None = None) -> LaneComputeClient:
+                      stripe_threshold: int | None = None, row_clients: Any = None,
+                      row_tcp_ports: Any = None) -> LaneComputeClient:
     """Wrap ``client`` (a connected-or-connecting :class:`~pgw.wire.client.ComputeClient`, or a wrapper of one
     such as :class:`~pgw.wire.sync_stream.SyncStreamClient`) so eligible calls use the service's trip lane,
     everything else (and every lane failure) the wrapped client with the byte-identical request.
@@ -489,7 +497,11 @@ def build_lane_client(client: Any, *, uds_dir: str | None = None, pool_wait_s: f
     allowlist allows on the service host); ``None`` = any port (tests and tools without an allowlist).
     ``stripes`` / ``stripe_threshold``: striping of the TCP lane (see the module docs); ``None`` = from
     ``PGW_LANE_STRIPES`` (off by default; ``on`` = 4 connections, or a number 2..8; the SDK's ``lane_stripes``) and
-    ``PGW_LANE_STRIPE_THRESHOLD`` (bytes; unset = the default)."""
+    ``PGW_LANE_STRIPE_THRESHOLD`` (bytes; unset = the default).
+    ``row_clients``: the clients of the further providers of a row split (``client`` being one of them; any
+    order: :class:`pgw.wire.rowsplit.RowSplitClient` orders them by the shard each announces);
+    ``row_tcp_ports``: the allowed TCP lane ports per provider, ``client`` first (``None`` = ``tcp_ports`` for
+    all)."""
     if spin_us is None:  # PGW_LANE_SPIN_US (default 50): the native channel's busy-poll before blocking
         raw = os.environ.get("PGW_LANE_SPIN_US", "").strip()
         try:
@@ -520,5 +532,16 @@ def build_lane_client(client: Any, *, uds_dir: str | None = None, pool_wait_s: f
     cfg = LaneConfig(native=native, uds_dir=uds_dir, pool_wait_s=pool_wait_s, max_channels=max_channels,
                      transports=tuple(transports), spin_us=spin_us, spin_auto_us=spin_auto_us, shm=shm, multi=multi,
                      stripes=int(stripes), stripe_threshold=int(stripe_threshold))
+    if row_clients:
+        # a row split (pgw.wire.rowsplit): `client` and `row_clients` are the providers' clients; one lane
+        # connection per provider, each trip on all of them at the same time
+        from pgw.wire.rowsplit import RowSplitClient
+
+        ports = list(row_tcp_ports) if row_tcp_ports is not None else [tcp_ports] * (1 + len(row_clients))
+        sub_cfg = cfg.model_copy(update={"shm": False})  # the group's connections stay on their sockets
+        openers = [ServiceLaneOpener(c, sub_cfg, tcp_ports=p)
+                   for c, p in zip([client, *row_clients], ports, strict=True)]
+        split = RowSplitClient(openers, lane_config=cfg)
+        return LaneComputeClient(split, cfg, channel_factory=split.channel)
     opener = ServiceLaneOpener(client, cfg, tcp_ports=tcp_ports)
     return LaneComputeClient(opener, cfg, channel_factory=opener.channel)

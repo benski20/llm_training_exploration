@@ -106,7 +106,21 @@ def _model_to_dict(m: ModelInfo) -> dict[str, Any]:
     }
     if m.variant_of:
         out["variant_of"] = m.variant_of
+    if m.row_shard[1] > 1:
+        out["row_shard"] = [int(m.row_shard[0]), int(m.row_shard[1])]
     return out
+
+
+def _row_shard(v: Any, ctx: str) -> tuple[int, int]:
+    """``[i, n]`` of a model entry (absent: the whole model)."""
+    if v is None:
+        return 0, 1
+    from pgw.core.rowsplit import MAX_SHARDS
+
+    if (not isinstance(v, list | tuple) or len(v) != 2 or any(isinstance(x, bool) or not isinstance(x, int) for x in v)
+            or not (1 <= v[1] <= MAX_SHARDS and 0 <= v[0] < v[1])):
+        raise ProtocolError(f"{ctx}.row_shard must be [i, n] with 0 <= i < n <= {MAX_SHARDS}")
+    return int(v[0]), int(v[1])
 
 
 def _json_safe(value: Any, depth: int = 0) -> Any:
@@ -679,6 +693,7 @@ def _parse_models(d: dict[str, Any], v: int) -> ModelsResponse:
                 max_rows_per_item=_int(_req(m, "max_rows_per_item", ctx), f"{ctx}.max_rows_per_item", lo=1),
                 max_request_bytes=_int(_req(m, "max_request_bytes", ctx), f"{ctx}.max_request_bytes", lo=1),
                 variant_of=(_fp(m["variant_of"], f"{ctx}.variant_of") if m.get("variant_of") else ""),
+                row_shard=_row_shard(m.get("row_shard"), ctx),
             )
         )
     fps = [m.fingerprint for m in models]

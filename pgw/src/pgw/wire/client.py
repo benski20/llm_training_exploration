@@ -42,6 +42,7 @@ from pgw.core.errors import (
     VersionMismatchError,
 )
 from pgw.core.ring import RingParams
+from pgw.core.rowsplit import ROW_SHARD_HEADER
 from pgw.wire.codec import (
     CONTENT_TYPE,
     JSON_CONTENT_TYPE,
@@ -843,6 +844,9 @@ class ComputeClient:
         self._retry_tokens = float(config.retry_budget_burst)
         self._retry_lock = threading.Lock()
         self._model: ModelInfo | None = None
+        #: Row split (:mod:`pgw.wire.rowsplit`): ``"i/n"``, the shard this client expects its service to hold;
+        #: sent as ``PGW-Row-Shard`` with every request and stream handshake. ``None``: the whole model.
+        self.row_shard: str | None = None
         #: ``(model, {linear: out_features})`` of :attr:`_model` (built once, not per call)
         self._out_features: tuple[ModelInfo, dict[str, int]] | None = None
         self._models: ModelsResponse | None = None
@@ -925,6 +929,8 @@ class ComputeClient:
             headers = {PROTOCOL_HEADER: str(PROTOCOL_VERSION)}
             if cfg.token is not None:
                 headers["Authorization"] = f"Bearer {cfg.token.get_secret_value()}"
+            if self.row_shard:
+                headers[ROW_SHARD_HEADER] = self.row_shard
             try:
                 from websockets.asyncio.client import connect
 
@@ -1165,6 +1171,8 @@ class ComputeClient:
                 # what is left of *this* attempt's budget, so an abandoned attempt stops early.
                 headers = {REQUEST_ID_HEADER: request_id, ATTEMPT_HEADER: str(attempt),
                            DEADLINE_HEADER: str(max(1, int(remaining * 1000)))}
+                if self.row_shard:
+                    headers[ROW_SHARD_HEADER] = self.row_shard
                 if body is not None:
                     headers["Content-Type"] = CONTENT_TYPE
                 timeout = httpx.Timeout(
