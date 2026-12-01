@@ -1,0 +1,11 @@
+{
+ "public": {
+  "host": "157.157.221.29",
+  "port": 30356,
+  "n": 200,
+  "connect_p50_ms": 0.296,
+  "connect_p90_ms": 0.589,
+  "connect_p99_ms": 1.375,
+  "connect_min_ms": 0.177
+ }
+}

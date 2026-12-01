@@ -1,0 +1,40 @@
+{
+ "url": "https://157.157.221.29:30356",
+ "t": 1796098156.5368495,
+ "/healthz": {
+  "status": 200,
+  "bytes": 2,
+  "ms": 3.5,
+  "head": "ok"
+ },
+ "/readyz": {
+  "status": 200,
+  "bytes": 706,
+  "ms": 3.5,
+  "head": "{\"ready\":true,\"loaded\":true,\"draining\":false,\"models\":[{\"name\":\"qwen2.5-7b-instruct\",\"fp\":\"f7c6fb4f5f8f\",\"rings\":[\"K32A1"
+ },
+ "/pgw/v1/models": {
+  "status": 401,
+  "ms": 4.4
+ },
+ "/platform/": {
+  "status": 404,
+  "ms": 3.3
+ },
+ "line_check": {
+  "host": "157.157.221.29",
+  "port": 30356,
+  "interface": "unknown",
+  "idle_rtt_ms": 0.3460356965661049,
+  "loaded_down_rtt_ms": 0.6062581669539213,
+  "loaded_up_rtt_ms": 0.5781133659183979,
+  "down_mbit": 1947.5848270245615,
+  "up_mbit": null,
+  "grade": "A",
+  "probe_endpoint": true,
+  "advice": [
+   "your line is in good shape for this service"
+  ],
+  "model_tok_s": 8.076425429575156
+ }
+}

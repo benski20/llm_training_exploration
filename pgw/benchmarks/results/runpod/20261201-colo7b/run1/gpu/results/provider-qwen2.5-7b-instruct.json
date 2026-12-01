@@ -1,0 +1,16 @@
+{
+ "boot": {
+  "service_url": "https://157.157.221.29:31240",
+  "ca_sha256": "70824d05f9007b5b35110fde8f781a319d4088ec755d86a0b0458070b5f34fd7",
+  "models": [
+   "qwen2.5-7b-instruct"
+  ],
+  "variants": {},
+  "lane_port": 31241,
+  "started_at": 1796094158.4451766,
+  "stop_at": 1796097300.0,
+  "pod_id": "xcjqvai8d4f9yh"
+ },
+ "fingerprint": "f7c6fb4f5f8fbc5e4149972c07afdc749de8e5f9adc604d30edb7eb94b834b67",
+ "key_id": "sk_f8d7c3c0b5ba6224"
+}

@@ -1,0 +1,3 @@
+[04:09:24] stage setup
+[04:10:25] setup 60s: {"state": "connecting", "progress": "model variant tables: surrogate.safetensors", "error": null}
+[04:11:25] setup 120s: {"state": "connecting", "progress": "model variant tables: surrogate.safetensors", "error": null}

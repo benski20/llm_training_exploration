@@ -460,6 +460,35 @@ What it decides: `POD_STREAMS` and the cold-start defaults in `pgw.placement.col
 values; whether RunPod's capacity errors match `placement.CAPACITY_HINTS`; whether the catalog's availability
 fields drive `Controller.plan(availability=...)` as written.
 
+### 10. `colo7b`: the decode rate at 7B with the client in the provider's data centre (2026-12-01)
+
+One GPU pod and one 16-vCPU client pod in the **same** data centre (`--dc`), the standard 7B with plain local
+masks and a prefilled stock; `colo7bfast` is the same on the fused variant (pks-v3 masks). The session's default
+GPU is an A40 (`--gpu "NVIDIA L40S"` or any other card that is in stock next to a 16-vCPU CPU pod: on 2026-12-01
+no data centre had an A40 or L40S together with CPU pods, so the run used an RTX 4090 in EUR-IS-1).
+
+```bash
+python deploy/runpod/jobs.py datacenters --cpu-instance cpu5c-16-32 --secure-gpu "NVIDIA A40"   # pick the DC
+python deploy/runpod/jobs.py launch colo7b --dc EUR-IS-1 --gpu "NVIDIA GeForce RTX 4090" \
+    --max-usd 2 --ttl-min 60 --global-network
+python deploy/runpod/jobs.py wait colo7b --terminate     # polls, fetches, terminates the pods, checks none is left
+```
+
+* **The path.** The client talks to the provider at the GPU pod's public IP and RunPod's mapped TCP ports (service
+  8443, lane 8444; TLS pinned to the provider CA, as for any customer). RunPod's HTTPS proxy
+  (`<pod>-8888.proxy.runpod.net`) carries only this tool's control and peer channel, never a trip. The client
+  measures the path first: `rtt-<model>.log` (TLS keep-alive round trips) and `rtt-tcp-<model>.log` (TCP connect
+  round trips to the public address and, with `--global-network`, to the GPU pod's private
+  `<pod id>.runpod.internal` address; a pod RunPod refuses with global networking is created without it). The
+  private address is measured only: the provider's certificate names its public address.
+* **What it measures** (`cpu/results/sdk-<model>/results.json`): stages `spec_off`, `spec_draft_head`,
+  `spec_draft_r2` / `_r3` / `_r4` (`--spec mode:rows`), 3 measured runs each on two prompts; per run the decode
+  tokens/s, round trips and tokens per pass, a token's wall time split into `device` / `provider_queue` / `lane` /
+  `client` milliseconds, and the mask stock before and after. Reruns on the same cache: `factory2` (2 mask
+  factory threads instead of 15: does the factory take the cores the trips need?) and `spin2ms` (a longer reply
+  spin). `client-box.json`: the client's CPU model, usable CPUs, AMX / AVX-512.
+* `wait` fetches 4 minutes before the TTL at the latest (the pods still serve their results then).
+
 ## 4. Budget
 
 `python deploy/runpod/jobs.py plan` (table prices, Secure Cloud, each session at its full TTL including the
@@ -616,7 +645,7 @@ Exercised here only against a fake API or on loopback (no RunPod call was made w
 
 | file | role |
 |---|---|
-| `jobs.py` | session side (`check-key`, `plan`, `launch`, `upload`, `status`, `log`, `fetch`, `stop`, `teardown-check`) and pod side (`pod`) |
+| `jobs.py` | session side (`check-key`, `plan`, `launch`, `upload`, `status`, `log`, `fetch`, `wait`, `stop`, `teardown-check`) and pod side (`pod`) |
 | `pod_job.py` | in-pod boot: TTL self-stop, token-gated control port, pinned bundle, peer channel |
 | `job_setup.sh` | in-pod install: locked requirements, pgw, pinned Rust, the three native extensions |
 | `provider_perf_session.py` | the H100 measurement plan (sessions 1, 3, 4) |

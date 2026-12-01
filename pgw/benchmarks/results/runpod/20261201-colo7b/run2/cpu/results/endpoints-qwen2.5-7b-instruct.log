@@ -1,0 +1,32 @@
+line check to 157.157.221.29:30356 (unknown)
+  idle RTT      0.4 ms
+  loaded RTT    down 0.6 ms, up 0.5 ms  (bufferbloat grade A)
+  throughput    down 1880.1 Mbit/s, up -
+  model         7B fused2: est. 7.8 tok/s (wan_model, no speculation)
+advice:
+  - your line is in good shape for this service
+(nothing from this check is sent anywhere; only the probe traffic itself)
+{
+ "url": "https://157.157.221.29:30356",
+ "t": 1796097263.8418517,
+ "/healthz": {
+  "status": 200,
+  "bytes": 2,
+  "ms": 3.5,
+  "head": "ok"
+ },
+ "/readyz": {
+  "status": 200,
+  "bytes": 472,
+  "ms": 9.4,
+  "head": "{\"ready\":true,\"loaded\":true,\"draining\":false,\"models\":[{\"name\":\"qwen2.5-7b-instruct\",\"fp\":\"f7c6fb4f5f8f\",\"rings\":[\"K32A1"
+ },
+ "/pgw/v1/models": {
+  "status": 401,
+  "ms": 4.9
+ },
+ "/platform/": {
+  "status": 404,
+  "ms": 3.2
+ }
+}

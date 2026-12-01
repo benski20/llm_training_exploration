@@ -1,0 +1,40 @@
+debconf: delaying package configuration, since apt-utils is not installed
+setup: python dependencies and pgw in 172 s
+/tmp/rustup-init: OK
+
+  1.89.0-x86_64-unknown-linux-gnu installed - rustc 1.89.0 (29483883e 2025-08-04)
+
+
+Rust is installed now. Great!
+
+To get started you need Cargo's bin directory (/opt/cargo/bin) in your PATH
+environment variable. This has not been done automatically.
+
+To configure your current shell, you need to source
+the corresponding env file under /opt/cargo.
+
+This is usually done by running one of the following (note the leading DOT):
+. "/opt/cargo/env"            # For sh/bash/zsh/ash/dash/pdksh
+source "/opt/cargo/env.fish"  # For fish
+source $"/opt/cargo/env.nu"  # For nushell
+native ok; torch 2.15.0+cu132 cuda True
+setup: done in 247 s
+  waiting for the provider (ConnectError, 0.2 min; the first boot packs the models)
+  waiting for the provider (ConnectError, 0.3 min; the first boot packs the models)
+  waiting for the provider (ConnectError, 0.5 min; the first boot packs the models)
+  waiting for the provider (ConnectError, 0.7 min; the first boot packs the models)
+  waiting for the provider (ConnectError, 0.8 min; the first boot packs the models)
+  waiting for the provider (ConnectError, 1.0 min; the first boot packs the models)
+  waiting for the provider (ConnectError, 0.2 min; the first boot packs the models)
+  waiting for the provider (ConnectError, 0.3 min; the first boot packs the models)
+  waiting for the provider (ConnectError, 0.5 min; the first boot packs the models)
+  waiting for the provider (ConnectError, 0.7 min; the first boot packs the models)
+  waiting for the provider (ConnectError, 0.8 min; the first boot packs the models)
+  waiting for the provider (ConnectError, 1.0 min; the first boot packs the models)
+  waiting for the provider (ConnectError, 0.2 min; the first boot packs the models)
+  waiting for the provider (ConnectError, 0.3 min; the first boot packs the models)
+  waiting for the provider (ConnectError, 0.5 min; the first boot packs the models)
+  waiting for the provider (ConnectError, 0.7 min; the first boot packs the models)
+  waiting for the provider (ConnectError, 0.8 min; the first boot packs the models)
+sdk qwen2.5-7b-instruct: client done
+step 0-sdk: rc 0 in 36.1 min

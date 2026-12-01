@@ -4,6 +4,9 @@
     python rtt_probe.py https://203.0.113.7:41234 --ca-sha256 <64 hex> [-n 200]
     PGW_API_KEY=pgw_test_... python rtt_probe.py            # URL and CA pin taken from the SDK key
 
+``--tcp NAME=HOST:PORT`` (repeatable) measures TCP connect round trips only, to compare paths to one provider (its
+public address, a private address).
+
 Measures TCP connect, the TLS handshake and ``GET /healthz`` round trips on one kept-alive TLS connection
 (verified against the pinned provider CA; nothing secret is sent). Every token of a masked chat makes tens of
 sequential round trips, so the p50 here, times the trips per token, is the floor of the per-token latency:
@@ -80,12 +83,47 @@ def probe(url: str, ca_sha256: str | None, n: int) -> dict[str, object]:
             **({"warning": f"no CA pin given; trusted on first use: {unpinned}"} if unpinned else {})}
 
 
+def tcp_probe(host: str, port: int, n: int) -> dict[str, object]:
+    """The time of a TCP connect (one SYN / SYN-ACK round trip: the path's raw RTT, no TLS, nothing sent), ``n``
+    times. An address that does not resolve or answer is reported, not raised."""
+    xs: list[float] = []
+    err = None
+    for _ in range(n):
+        t0 = time.perf_counter()
+        try:
+            with socket.create_connection((host, port), timeout=5):
+                xs.append((time.perf_counter() - t0) * 1000)
+        except OSError as exc:
+            err = f"{type(exc).__name__}: {exc}"[:160]
+            if not xs:
+                break
+    out: dict[str, object] = {"host": host, "port": port, "n": len(xs)}
+    if xs:
+        xs.sort()
+        q = statistics.quantiles(xs, n=100) if len(xs) >= 2 else xs * 99
+        out.update(connect_p50_ms=round(statistics.median(xs), 3), connect_p90_ms=round(q[89], 3),
+                   connect_p99_ms=round(q[98], 3), connect_min_ms=round(xs[0], 3))
+    if err:
+        out["error"] = err
+    return out
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("url", nargs="?", default=os.environ.get("PGW_PROVIDER_URL"))
     ap.add_argument("--ca-sha256", default=os.environ.get("PGW_PROVIDER_CA_SHA256"))
     ap.add_argument("-n", type=int, default=200)
+    ap.add_argument("--tcp", action="append", default=[], metavar="NAME=HOST:PORT",
+                    help="TCP connect round trips only (no TLS, nothing sent) to each address; repeatable")
     a = ap.parse_args(argv)
+    if a.tcp:
+        out = {}
+        for item in a.tcp:
+            name, _, addr = item.partition("=")
+            host, _, port = addr.rpartition(":")
+            out[name] = tcp_probe(host.strip("[]"), int(port), a.n)
+        print(json.dumps(out, indent=1))
+        return 0
     url, pin = a.url, a.ca_sha256
     key = os.environ.get("PGW_API_KEY")
     if (not url or not pin) and key:

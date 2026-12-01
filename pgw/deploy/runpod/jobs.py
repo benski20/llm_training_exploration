@@ -18,6 +18,7 @@ Session side::
     python deploy/runpod/jobs.py status [perf]            # pods, cost so far, each pod's step
     python deploy/runpod/jobs.py log perf gpu              # the pod's log tail
     python deploy/runpod/jobs.py fetch perf                # results -> benchmarks/results/runpod/<date>-perf/
+    python deploy/runpod/jobs.py wait colo7b --terminate   # poll until the jobs are over, fetch, terminate, check
     python deploy/runpod/jobs.py stop perf --terminate     # or: stop --all --terminate
     python deploy/runpod/jobs.py teardown-check            # exit 1 if any pod still runs
 
@@ -70,6 +71,8 @@ BOOT_CMD = ("command -v python3 >/dev/null || (apt-get update -qq && DEBIAN_FRON
             "zlib;exec(compile(zlib.decompress(base64.b64decode(os.environ[\\\"PGW_JOB_BOOT\\\"])),\\\"pod_job\\\","
             "\\\"exec\\\"))\"")
 CONTROL_PORT = 8888
+#: The GPU pod's port of the ``netprobe`` step (net_probe.py: plain TCP, nonce-gated, random bytes only).
+NETPROBE_PORT = 8445
 #: torch 2.15.0+cu132 needs a CUDA 13 driver on the host.
 CUDA_VERSIONS = ["13.0", "13.1", "13.2"]
 H100 = "NVIDIA H100 80GB HBM3"
@@ -217,6 +220,55 @@ SESSIONS["sigmas"] = {
     "what": "spectral-norm tables of qwen2.5-7b-instruct and its fast variant (GPU pod only, no client)",
     "gpu": "NVIDIA A40", "gpu_count": 1, "client_vcpus": 0, "volume_gb": 40, "minutes": 45,
     "steps": [{"kind": "sigmas", "model": "qwen2.5-7b-instruct-fast"}]}
+#: ``colo7b`` (2026-12-01): the decode rate of the cryptographic mode at 7B with the customer's process in the
+#: provider's data centre. One GPU (A40; ``--gpu "NVIDIA L40S"``), one 16-vCPU client pod in the SAME data centre,
+#: the standard schedule (113 round trips per token) with plain local masks and a prefilled stock. The client
+#: reaches the provider at the GPU pod's public IP and RunPod's mapped TCP ports (service 8443, lane 8444: TLS,
+#: pinned to the provider CA), never through the HTTPS proxy, which carries only this tool's control and peer
+#: channel; the client measures that path's round-trip time first (TLS keep-alive and raw TCP connect; with
+#: ``--global-network`` also RunPod's private pod-to-pod address, for comparison). Then: speculation off, the
+#: shipped draft head, and the draft model at 2 / 3 / 4 rows per pass, 3 measured runs each on two prompts, with a
+#: token's wall time split into provider device, provider queue, lane and client, the mask stock before and after
+#: and the tokens per pass. Reruns on the same cache and stock isolate two client-side suspects: the mask factory
+#: competing for the cores (2 factory threads instead of 15) and the reply wait (a longer spin). Wall time under
+#: 60 minutes (``--ttl-min 60``); ``jobs.py wait colo7b --terminate`` fetches the results and removes the pods.
+COLO_SPEC = "off,draft_head,draft:2,draft:3,draft:4"
+SESSIONS["colo7b"] = {
+    "what": "decode tokens/s at 7B, client in the provider's data centre over the direct path: RTT, speculation off "
+            "/ draft_head / draft at 2-4 rows, per-token time split, mask stock, tokens per pass",
+    "gpu": "NVIDIA A40", "gpu_count": 1, "client_vcpus": 16, "volume_gb": 40, "client_disk_gb": 60, "minutes": 35,
+    "steps": [{"kind": "sdk", "model": "qwen2.5-7b-instruct", "spec": COLO_SPEC, "conc": "1", "tokens": 64,
+               "runs": 3, "mask_store_gb": 20, "stages": "setup,spec", "mask_scheme": "plain",
+               "bench_args": ["--max-fill-slots", "2400", "--fill-timeout", "420"],
+               "reruns": [{"name": "factory2", "stages": "spec", "spec": "off,draft:3", "conc": "1",
+                           "args": ["--mask-threads", "2"]},
+                          {"name": "spin2ms", "stages": "spec", "spec": "off", "conc": "1",
+                           "env": {"PGW_LANE_SPIN_AUTO_US": "2000"}}]}]}
+#: ``colo7bfast`` (the second run of 2026-12-01): what the first run could not tell, then the fused schedule.
+#: ``netprobe``: the pod-to-pod path alone (bulk Gbit/s each way, request / reply exchanges of 7B trip sizes on
+#: plain TCP). Then the standard 7B again on one prompt with the provider polling its lane socket for the next
+#: request (``PGW_SERVICE_LANE_READ_SPIN_US``: no scheduler wake-up per trip on the provider), and the variant
+#: qwen2.5-7b-instruct-fast (57 round trips per token; its masks are the encrypted pks-v3 ones, about 1 s of one
+#: core per slot, so a small stock and short answers; ``draft_head`` does not apply to it).
+COLO_SERVICE_ENV = {"PGW_SERVICE_LANE_READ_SPIN_US": "500"}
+SESSIONS["colo7bfast"] = {
+    "what": "same-DC 7B, second pass: the path alone (netprobe), the standard schedule with the provider's read "
+            "spin, then the fused variant (57 trips per token, pks-v3 masks)",
+    "gpu": "NVIDIA A40", "gpu_count": 1, "client_vcpus": 16, "volume_gb": 40, "client_disk_gb": 60, "minutes": 35,
+    "steps": [{"kind": "netprobe"},
+              {"kind": "sdk", "model": "qwen2.5-7b-instruct", "spec": "off,draft:2,draft:3", "conc": "1",
+               "tokens": 64, "runs": 3, "mask_store_gb": 8, "stages": "setup,spec", "mask_scheme": "plain",
+               "service_env": COLO_SERVICE_ENV,
+               "bench_args": ["--max-fill-slots", "1000", "--fill-timeout", "300", "--prompts", "chat"]},
+              {"kind": "sdk", "model": "qwen2.5-7b-instruct-fast", "spec": "off,draft:2", "conc": "1",
+               "tokens": 32, "runs": 3, "mask_store_gb": 8, "stages": "setup,spec",
+               "service_env": COLO_SERVICE_ENV,
+               "bench_args": ["--max-fill-slots", "420", "--fill-timeout", "600", "--prompts", "chat"],
+               # the provider of a variant serves its base model on the same key: the standard schedule on the same
+               # pods afterwards, if the TTL leaves 10 minutes (the only standard numbers of a run with --steps 2)
+               "reruns": [{"name": "standard", "model": "qwen2.5-7b-instruct", "stages": "setup,spec",
+                           "spec": "off", "conc": "1",
+                           "args": ["--mask-scheme", "plain", "--tokens", "64", "--max-fill-slots", "600"]}]}]}
 SETUP_MIN = 15
 MARGIN_MIN = 10
 
@@ -326,10 +378,12 @@ def cmd_plan(args: argparse.Namespace) -> int:
 
 
 def gpu_spec(name: str, cfg: dict[str, Any], *, dc: str, stop_at: float, env: dict[str, str]) -> dict[str, Any]:
-    return {"name": f"pgw-job-{name}-gpu", "imageName": GPU_IMAGE, "computeType": "GPU", "gpuTypeIds": [cfg["gpu"]],
+    return {**({"globalNetworking": True} if cfg.get("global_network") else {}),
+            "name": f"pgw-job-{name}-gpu", "imageName": GPU_IMAGE, "computeType": "GPU", "gpuTypeIds": [cfg["gpu"]],
             "gpuCount": cfg["gpu_count"], "cloudType": "SECURE", "dataCenterIds": [dc],
             "containerDiskInGb": 60, "volumeInGb": cfg["volume_gb"], "volumeMountPath": "/workspace",
-            "ports": [f"{CONTROL_PORT}/http", f"{pod_boot.SERVICE_PORT}/tcp", f"{pod_boot.LANE_PORT}/tcp"],
+            "ports": [f"{CONTROL_PORT}/http", f"{pod_boot.SERVICE_PORT}/tcp", f"{pod_boot.LANE_PORT}/tcp",
+                      *([f"{NETPROBE_PORT}/tcp"] if any(s["kind"] == "netprobe" for s in cfg["steps"]) else [])],
             "supportPublicIp": True, "dockerStartCmd": ["bash", "-c", BOOT_CMD], "interruptible": False,
             "allowedCudaVersions": CUDA_VERSIONS, "env": {**env, "PGW_JOB_STOP_AT": str(int(stop_at))}}
 
@@ -337,12 +391,27 @@ def gpu_spec(name: str, cfg: dict[str, Any], *, dc: str, stop_at: float, env: di
 def cpu_spec(name: str, cfg: dict[str, Any], *, dc: str, stop_at: float, env: dict[str, str],
              flavor: str, client: str = "") -> dict[str, Any]:
     cl = next((c for c in cfg.get("clients") or [] if c["name"] == client), {})  # per-client size, disk, ports
-    return {"name": f"pgw-job-{name}-cpu" + (f"-{client}" if client else ""), "imageName": CPU_IMAGE,
+    return {**({"globalNetworking": True} if cfg.get("global_network") else {}),
+            "name": f"pgw-job-{name}-cpu" + (f"-{client}" if client else ""), "imageName": CPU_IMAGE,
             "computeType": "CPU", "cpuFlavorIds": [flavor],
             "vcpuCount": int(cl.get("vcpus") or cfg["client_vcpus"]), "dataCenterIds": [dc],
             "containerDiskInGb": int(cl.get("disk_gb") or cfg["client_disk_gb"]),
             "ports": [f"{CONTROL_PORT}/http", *[f"{p}/tcp" for p in cl.get("tcp_ports", [])]], "supportPublicIp": True,
             "dockerStartCmd": ["bash", "-c", BOOT_CMD], "env": {**env, "PGW_JOB_STOP_AT": str(int(stop_at))}}
+
+
+def create_pod(api: Any, spec: dict[str, Any], *, terminate_after: float) -> tuple[dict[str, Any], bool]:
+    """``api.create_pod``; a pod asked onto RunPod's global network (``--global-network``: only some data centres
+    have it) and refused is created without it (nothing exists after a refusal): ``(pod, on the global network)``."""
+    if not spec.get("globalNetworking"):
+        return api.create_pod(spec, terminate_after=terminate_after), False
+    try:
+        return api.create_pod(spec, terminate_after=terminate_after), True
+    except RunPodError as exc:
+        print(f"  {spec['name']}: refused with global networking ({str(exc)[:200]}); creating it without",
+              file=sys.stderr)
+        plain = {k: v for k, v in spec.items() if k != "globalNetworking"}
+        return api.create_pod(plain, terminate_after=terminate_after), False
 
 
 def client_env(cfg: dict[str, Any], cl: dict[str, Any]) -> dict[str, str]:
@@ -562,11 +631,19 @@ def cmd_launch(args: argparse.Namespace, api: RunPodAPI | None) -> int:
         cfg["client_vcpus"] = 0
     if args.client_vcpus:
         cfg["client_vcpus"] = args.client_vcpus
+    if getattr(args, "global_network", False):
+        cfg["global_network"] = True
+    if getattr(args, "steps", None):  # a part of the session: its steps by index, in the session's order
+        try:
+            keep = sorted({int(x) for x in args.steps.split(",") if x})
+            cfg["steps"] = [cfg["steps"][i] for i in keep]
+        except (ValueError, IndexError):
+            raise SystemExit(f"--steps {args.steps}: indices 0..{len(cfg['steps']) - 1}, comma separated") from None
     if getattr(args, "clients", None):
         if not cfg.get("clients"):
             raise SystemExit("--clients: only for a multi-DC session (wan)")
         cfg["clients"] = parse_clients(args.clients)
-    if any(s["kind"] in ("lane_nic", "factory_e2e") or (s["kind"] == "sdk" and not s.get("local_client"))
+    if any(s["kind"] in ("lane_nic", "factory_e2e", "netprobe") or (s["kind"] == "sdk" and not s.get("local_client"))
            for s in cfg["steps"]) and not cfg["client_vcpus"]:
         raise SystemExit("this session needs its client pod (lane_nic / sdk / factory_e2e steps)")
     extras = [Path(e).resolve() for e in args.extra]
@@ -669,8 +746,9 @@ def cmd_launch(args: argparse.Namespace, api: RunPodAPI | None) -> int:
                            "large": {n: str(p) for n, p in large.items()}}
     st["sessions"][args.session] = rec
     save_state(st)
-    gp = api.create_pod(g, terminate_after=kill_at)
+    gp, gnet = create_pod(api, g, terminate_after=kill_at)
     gid = str(gp["id"])
+    rec["global_network"] = {"gpu": gnet}
     rec["pods"]["gpu"] = {"id": gid, "watchdog_pid": launch.spawn_watchdog(gid, stop_at, terminate=True)}
     save_state(st)
     print(f"  GPU pod {gid} created (watchdog terminates it at TTL + {launch.WATCHDOG_GRACE_MIN:.0f} min)")
@@ -681,9 +759,14 @@ def cmd_launch(args: argparse.Namespace, api: RunPodAPI | None) -> int:
         dc = cl.get("dc") or args.dc
         c = cpu_spec(args.session, cfg, dc=dc, stop_at=stop_at, flavor=args.cpu_flavor, client=cl["name"],
                      env={**common, **client_env(cfg, cl), "PGW_JOB_ROLE": "cpu", "PGW_JOB_PAIR_TOKEN": pair_token,
-                          "PGW_JOB_PEER_POD": gid})
+                          "PGW_JOB_PEER_POD": gid,
+                          # the GPU pod's private name on RunPod's global network: measured (RTT), not used
+                          **({"PGW_JOB_PEER_INTERNAL": f"{gid}.runpod.internal"} if gnet else {})})
+        if not gnet:  # the GPU pod is not on the global network: nothing for a client to reach there
+            c.pop("globalNetworking", None)
         try:
-            cp = api.create_pod(c, terminate_after=kill_at)
+            cp, cnet = create_pod(api, c, terminate_after=kill_at)
+            rec["global_network"][role] = cnet
         except RunPodError as exc:
             if multi:  # a remote DC without CPU capacity: measure the others (recorded)
                 print(f"client pod {cl['name']} in {dc} refused ({exc}); continuing without it", file=sys.stderr)
@@ -848,6 +931,54 @@ def cmd_stop(args: argparse.Namespace, api: RunPodAPI) -> int:
         rec["active"] = False
         rec["stopped_at"] = time.time()
     save_state(st)
+    return rc
+
+
+def cmd_wait(args: argparse.Namespace, api: RunPodAPI) -> int:
+    """Poll the session's pods until every job is over (done / failed) or ``--timeout-min`` (default: 4 minutes
+    before the session's TTL, while the pods still serve their results); then fetch the results and, with
+    ``--terminate``, terminate the pods and check that the account has none left. One command after ``launch`` for
+    a run that must leave nothing running."""
+    rec = load_state()["sessions"].get(args.session)
+    if not rec:
+        raise SystemExit(f"{args.session}: not recorded")
+    deadline = rec["stop_at"] - 240.0
+    if args.timeout_min:
+        deadline = min(deadline, time.time() + args.timeout_min * 60)
+    last = ""
+    while True:
+        states = {}
+        for role, p in rec["pods"].items():
+            code, body = control(p["id"], rec["job_token"], "/status", timeout=30)
+            try:
+                s = json.loads(body) if code == 200 else {}
+            except ValueError:
+                s = {}
+            states[role] = str(s.get("state") or f"http-{code}")
+            step = (s.get("progress") or {}).get("step")
+            if step:
+                states[role] += f" ({step})"
+        line = ", ".join(f"{r}: {v}" for r, v in states.items())
+        if line != last:
+            print(f"[{time.strftime('%H:%M:%S')}] {line}", flush=True)
+            last = line
+        over = all(v.startswith(("done", "failed", "bad-bundle")) for v in states.values())
+        if over or time.time() > deadline:
+            print("jobs over" if over else "deadline reached", flush=True)
+            break
+        time.sleep(args.poll_s)
+        now = load_state()["sessions"].get(args.session) or {}
+        if now.get("launched_at") != rec["launched_at"] or not now.get("active"):
+            # stopped or launched again from another shell meanwhile: the name now means other pods (or none);
+            # fetching and terminating by name would hit those
+            print(f"{args.session} was stopped or relaunched elsewhere; this wait ends without touching any pod",
+                  flush=True)
+            return 1
+    rc = cmd_fetch(argparse.Namespace(session=args.session, out=args.out))
+    if args.terminate:
+        rc |= cmd_stop(argparse.Namespace(session=args.session, all=False, terminate=True), api)
+        time.sleep(5)
+        rc |= cmd_teardown_check(api)
     return rc
 
 
@@ -1134,6 +1265,59 @@ def cpu_lane_nic(step: dict[str, Any], res: Path, py: str) -> int:
     return rc
 
 
+def step_tag(step: dict[str, Any]) -> str:
+    """``-<tag>`` of a step's file names (two sdk steps of one model in a session), else ``""``."""
+    return f"-{step['tag']}" if step.get("tag") else ""
+
+
+def gpu_netprobe(step: dict[str, Any], res: Path, py: str) -> int:
+    """``net_probe.py serve`` on :data:`NETPROBE_PORT` until the client pod has measured the path (or ``wait_s``):
+    the pod's public address and RunPod's mapped port go to the client with a fresh nonce over the peer channel."""
+    host = os.environ.get("RUNPOD_PUBLIC_IP", "").strip()
+    port = os.environ.get(f"RUNPOD_TCP_PORT_{NETPROBE_PORT}", "").strip()
+    if not host or not port.isdigit():
+        print(f"netprobe: no public address (RUNPOD_PUBLIC_IP / RUNPOD_TCP_PORT_{NETPROBE_PORT} unset)", flush=True)
+        peer_put_local("netprobe.json", b"{}")
+        return 1
+    nonce = secrets.token_hex(16)
+    nf = Path(os.environ.get("PGW_JOB_ROOT", "/workspace/job")) / "netprobe.nonce"
+    fd = os.open(nf, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(nonce)
+    wait_s = float(step.get("wait_s", 300))
+    srv = subprocess.Popen([py, "deploy/runpod/net_probe.py", "serve", "--port", str(NETPROBE_PORT),  # noqa: S603
+                            "--seconds", str(wait_s + 30), "--nonce-file", str(nf)], cwd=PGW)
+    try:
+        peer_put_local("netprobe.json", json.dumps({"host": host, "port": int(port), "nonce": nonce}).encode())
+        ok = peer_wait_local("netprobe.done", timeout_s=min(wait_s, max(30.0, (minutes_left() - 3) * 60)))
+        print(f"netprobe: client {'done' if ok else 'did not finish'}", flush=True)
+        return 0 if ok else 1
+    finally:
+        srv.terminate()
+        nf.unlink(missing_ok=True)
+
+
+def cpu_netprobe(step: dict[str, Any], res: Path, py: str) -> int:
+    raw = peer_get("netprobe.json", timeout_s=max(60.0, (minutes_left() - 10) * 60))
+    info = json.loads(raw) if raw else {}
+    if not info.get("host"):
+        print("netprobe: no address from the GPU pod", flush=True)
+        return 1
+    nf = res.parent / "netprobe.nonce"
+    fd = os.open(nf, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(info["nonce"])
+    try:
+        rc = _run([py, "deploy/runpod/net_probe.py", "client", "--host", info["host"], "--port", str(info["port"]),
+                   "--nonce-file", str(nf), "--bulk-mb", str(step.get("bulk_mb", 300)),
+                   "--json", str(res / "netprobe.json")], res / "netprobe.log", stdout=res / "netprobe.out",
+                  timeout=float(step.get("wait_s", 300)) - 30)
+    finally:
+        nf.unlink(missing_ok=True)
+        peer_put_remote("netprobe.done", b"1")
+    return rc
+
+
 def maskgen_progress_sampler(stem: Path, stop: threading.Event, *, interval_s: float = 2.0,
                              url: str | None = None) -> None:
     """The provider's maskgen progress (metrics port ``/readyz``, ``maskgen_progress``: operator totals, no tenant
@@ -1172,10 +1356,10 @@ def maskgen_progress_sampler(stem: Path, stop: threading.Event, *, interval_s: f
         worst["done"], worst["failed"] = int(prog.get("done") or 0), int(prog.get("failed") or 0)
         key = json.dumps(prog, sort_keys=True)
         if key != last:
-            with stem.with_suffix(".jsonl").open("a") as f:
+            with stem.with_name(stem.name + ".jsonl").open("a") as f:
                 f.write(json.dumps({"t": round(time.time(), 1), "maskgen": details.get("maskgen"), **prog}) + "\n")
             last = key
-        stem.with_suffix(".json").write_text(json.dumps(worst, indent=1))
+        stem.with_name(stem.name + ".json").write_text(json.dumps(worst, indent=1))
 
 
 def operator_tokens(orgs: list[str], data: Path, res: Path, py: str, boot: dict[str, Any]) -> None:
@@ -1230,19 +1414,23 @@ def gpu_sdk(step: dict[str, Any], res: Path, py: str) -> int:
     """The provider (pod_boot) serving one model; a test org + SDK key created here over loopback (attested, pinned);
     the client pod gets URL, CA fingerprint, key and pack fingerprint through the pair-token peer channel."""
     model = step["model"]
+    tag = step_tag(step)
     admin = "pgwa-" + secrets.token_urlsafe(32)
     data = Path("/workspace/pgw")
     env = {k: v for k, v in os.environ.items() if not k.startswith("PGW_JOB_")}
+    if step.get("loopback"):  # a client on this pod over loopback (no NIC): the provider's own ports on 127.0.0.1
+        env.update(PGW_RUNPOD_PUBLIC_HOST="127.0.0.1",
+                   **{f"RUNPOD_TCP_PORT_{p}": str(p) for p in (pod_boot.SERVICE_PORT, pod_boot.LANE_PORT)})
     env.update(PGW_RUNPOD_MODELS=model, PGW_RUNPOD_DATA=str(data), PGW_RUNPOD_KEY_ENV="test",
                PGW_RUNPOD_ADMIN_TOKEN_SHA256=hashlib.sha256(admin.encode()).hexdigest(),
                PGW_RUNPOD_STOP_AT=os.environ.get("PGW_JOB_STOP_AT", ""),
                PGW_RUNPOD_SERVICE_ENV=json.dumps(step.get("service_env", {})),
                PGW_RUNPOD_PACKER=step.get("packer", "shardwise"))  # "whole": pgw pack (whole checkpoint on disk)
-    logf = (res / f"provider-{model}.log").open("ab")
+    logf = (res / f"provider-{model}{tag}.log").open("ab")
     prov = subprocess.Popen([py, "deploy/runpod/pod_boot.py"], cwd=PGW, env=env, stdout=logf,  # noqa: S603
                             stderr=subprocess.STDOUT)
     stop = threading.Event()
-    sampler = threading.Thread(target=maskgen_progress_sampler, args=(res / f"maskgen_progress-{model}", stop),
+    sampler = threading.Thread(target=maskgen_progress_sampler, args=(res / f"maskgen_progress-{model}{tag}", stop),
                                daemon=True)
     sampler.start()
     try:
@@ -1272,10 +1460,11 @@ def gpu_sdk(step: dict[str, Any], res: Path, py: str) -> int:
             from pgw.modelpack.variant import read_variant_manifest
 
             fp = read_variant_manifest(boot["variants"][model]).fingerprint
-        (res / f"provider-{model}.json").write_text(json.dumps({"boot": boot, "fingerprint": fp,
+        (res / f"provider-{model}{tag}.json").write_text(json.dumps({"boot": boot, "fingerprint": fp,
                                                                 "key_id": rec.get("key_id")}, indent=1))
-        peer_put_local(f"sdk-{model}.json", json.dumps({"url": boot["service_url"], "ca_sha256": boot["ca_sha256"],
-                                                        "key": key, "fingerprint": fp}).encode())
+        if not step.get("local_client"):
+            peer_put_local(f"sdk-{model}.json", json.dumps({"url": boot["service_url"], "ca_sha256": boot["ca_sha256"],
+                                                            "key": key, "fingerprint": fp}).encode())
         if step.get("external_key"):  # a second key for a client outside the data center (fetched with the results)
             ext, _, _ = launch.bootstrap_sdk_key(url, admin, org="pgw-bench", key_name=f"external-{model}",
                                                  models=key_models)
@@ -1323,7 +1512,7 @@ def gpu_sdk(step: dict[str, Any], res: Path, py: str) -> int:
         for name in ("service.log",):
             p = data / "logs" / name
             if p.exists():
-                (res / f"{model}-{name}").write_bytes(p.read_bytes()[-20_000_000:])
+                (res / f"{model}{tag}-{name}").write_bytes(p.read_bytes()[-20_000_000:])
 
 
 MASKBOX_PORT = 8470
@@ -1398,6 +1587,8 @@ def box_role(step: dict[str, Any], res: Path, py: str) -> int:
 
 def cpu_sdk(step: dict[str, Any], res: Path, py: str) -> int:
     model = step["model"]
+    if step.get("local_client"):  # this step's client runs on the GPU pod
+        return 0
     if step.get("box_client") and client_name() == step["box_client"]:
         return box_role(step, res, py)
     raw = peer_get(f"sdk-{model}.json", timeout_s=max(60.0, (minutes_left() - 10) * 60))
@@ -1412,6 +1603,7 @@ def sdk_client_bench(step: dict[str, Any], res: Path, py: str, info: dict[str, A
     """The client library against ``info`` (url, ca_sha256, key, fingerprint): from the CPU pod, or with ``local``
     from the GPU pod itself (``local_client`` steps: same machine, through the pod's public address)."""
     model = step["model"]
+    tag = step_tag(step)
     if not local and client_name() and not wait_turn(f"sdk-{model}", timeout_s=max(60.0, (minutes_left() - 5) * 60)):
         print(f"sdk {model}: no turn for {client_name()}", flush=True)
         return 1
@@ -1447,9 +1639,20 @@ def sdk_client_bench(step: dict[str, Any], res: Path, py: str, info: dict[str, A
             else:
                 print(f"sdk {model}: WARNING the mask box sent no pairing code; local masks", flush=True)
     _run([py, "deploy/runpod/rtt_probe.py", info["url"], "--ca-sha256", info["ca_sha256"], "-n", "200"],
-         res / f"rtt-{model}.log", env=env, timeout=300)
+         res / f"rtt-{model}{tag}.log", env=env, timeout=300)
+    # the raw TCP round trip (connect) of the address the client uses, and of the GPU pod's private address on
+    # RunPod's global network when both pods are on it (measured for comparison; the client does not use it)
+    from urllib.parse import urlsplit
+
+    u = urlsplit(info["url"])
+    internal = os.environ.get("PGW_JOB_PEER_INTERNAL", "")
+    _run([py, "deploy/runpod/rtt_probe.py", "--tcp", f"public={u.hostname}:{u.port}",
+          *(["--tcp", f"internal={internal}:{pod_boot.SERVICE_PORT}"] if internal else []), "-n", "200"],
+         res / f"rtt-tcp-{model}{tag}.log", env=env, timeout=300)
+    (res / f"client-box{tag}.json").write_text(json.dumps(client_box(), indent=1))
     _run([py, "deploy/runpod/endpoint_probe.py", info["url"], "--ca-sha256", info["ca_sha256"],
-          "--out", str(res / f"endpoints-{model}.json")], res / f"endpoints-{model}.log", env=env, timeout=300)
+          "--out", str(res / f"endpoints-{model}{tag}.json")], res / f"endpoints-{model}{tag}.log", env=env,
+         timeout=300)
     from pgw.sdk.options import SUPPORTED_MODELS
     from pgw.sdk.provisioning import PINNED_MODELS
 
@@ -1470,19 +1673,20 @@ def sdk_client_bench(step: dict[str, Any], res: Path, py: str, info: dict[str, A
     if model not in SUPPORTED_MODELS:  # pinned, not supported yet: the measurement-only preview (still pin-checked)
         base += ["--preview"]
     cmd = [*base, "--spec", step["spec"], "--conc", step["conc"], "--stages", step.get("stages", "setup,spec,conc"),
-           "--out", str(res / f"sdk-{model}")]
-    rc = _run(cmd, res / f"sdk-{model}.log", env=env, timeout=max(60.0, (minutes_left() - 3) * 60))
+           "--out", str(res / f"sdk-{model}{tag}")]
+    rc = _run(cmd, res / f"sdk-{model}{tag}.log", env=env, timeout=max(60.0, (minutes_left() - 3) * 60))
     for rr in step.get("reruns", []):  # the same cache and stock, another process with other process-wide switches
         if minutes_left() < 10:
             print(f"sdk {model} {rr['name']}: skipped ({minutes_left():.0f} min left)", flush=True)
             break
         rbase = [rr["model"] if a == model and rr.get("model") else a for a in base]  # another model: own cache
         cmd = [*rbase, "--spec", rr.get("spec", "off"), "--conc", rr.get("conc", step["conc"]), "--stages",
-               rr["stages"], *[str(a) for a in rr.get("args", [])], "--out", str(res / f"sdk-{model}-{rr['name']}")]
+               rr["stages"], *[str(a) for a in rr.get("args", [])],
+               "--out", str(res / f"sdk-{model}{tag}-{rr['name']}")]
         renv = {**env, **rr.get("env", {})}
         if rr.get("no_box"):  # the laptop alone: it makes its own masks
             renv.pop("PGW_MASK_BOX", None)
-        rc |= _run(cmd, res / f"sdk-{model}-{rr['name']}.log", env=renv,
+        rc |= _run(cmd, res / f"sdk-{model}{tag}-{rr['name']}.log", env=renv,
                    timeout=max(60.0, (minutes_left() - 3) * 60))
     if step.get("chat_check") and minutes_left() > 8:  # PGW Chat in a headless browser against the same provider
         crc = _run([py, "deploy/runpod/chat_check.py", "--model", model, "--out", str(res / f"chat-{model}"),
@@ -1499,6 +1703,33 @@ def sdk_client_bench(step: dict[str, Any], res: Path, py: str, info: dict[str, A
     else:
         peer_put_remote(f"sdk-{model}.done", str(rc).encode())
     return rc
+
+
+def client_box() -> dict[str, Any]:
+    """The client machine as the mask factory and the trips see it: CPU model, usable CPUs, AMX / AVX-512."""
+    flags: set[str] = set()
+    try:
+        for line in Path("/proc/cpuinfo").read_text().splitlines():
+            if line.startswith("flags"):
+                flags = set(line.split(":", 1)[1].split())
+                break
+    except OSError:
+        pass
+    out: dict[str, Any] = {"cpu_model": _cpu_model(), "os_cpu_count": os.cpu_count(),
+                           "affinity_cpus": len(os.sched_getaffinity(0)),
+                           "flags": sorted(f for f in flags if f.startswith(("amx", "avx512")) or f == "avx2")}
+    try:
+        from pgw.core.cpus import available_cpus
+
+        out["available_cpus"] = available_cpus()
+    except Exception as exc:  # recorded
+        out["available_cpus"] = f"{type(exc).__name__}"
+    for name in ("/sys/fs/cgroup/cpu.max", "/sys/fs/cgroup/memory.max"):
+        try:
+            out[name.rsplit("/", 1)[1]] = Path(name).read_text().strip()
+        except OSError:
+            pass
+    return out
 
 
 def cpu_factory_e2e(step: dict[str, Any], res: Path, py: str) -> int:
@@ -1534,6 +1765,7 @@ def _cpu_model() -> str:
 
 POD_STEPS = {("gpu", "perf"): gpu_perf, ("gpu", "lane_nic"): gpu_lane_nic, ("cpu", "lane_nic"): cpu_lane_nic,
              ("gpu", "sdk"): gpu_sdk, ("gpu", "sigmas"): gpu_sigmas,
+             ("gpu", "netprobe"): gpu_netprobe, ("cpu", "netprobe"): cpu_netprobe,
              ("cpu", "sdk"): cpu_sdk, ("cpu", "factory_e2e"): cpu_factory_e2e}
 
 
@@ -1587,6 +1819,11 @@ def build_parser() -> argparse.ArgumentParser:
                    help="launch although RunPod lists no Secure GPU / CPU stock in the data centre")
     p.add_argument("--clients", default=None,
                    help="multi-DC sessions (wan): name=DC[:tokens],... nearest first (empty DC = the GPU pod's)")
+    p.add_argument("--steps", default=None,
+                   help="run only these steps of the session (indices from 0, comma separated), e.g. --steps 2")
+    p.add_argument("--global-network", action="store_true",
+                   help="ask RunPod for its global (private pod-to-pod) networking on every pod, where the data "
+                        "centre has it (else the pod is created without); the client measures that path's RTT too")
     p.add_argument("--extra", action="append", default=[], help="file shipped as extras/<name> (the draft head)")
     p.add_argument("--start-timeout-min", type=float, default=20.0)
     p.add_argument("--min-balance-usd", type=float, default=None,
@@ -1613,6 +1850,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--cpu-instance", action="append", default=None,
                    help="GraphQL mode: CPU instances whose stock to list per DC (e.g. cpu5c-16-32; repeatable)")
     p.add_argument("--secure-gpu", default=None, help="also list this GPU's Secure Cloud stock per DC")
+    p = sub.add_parser("wait", help="poll until the session's jobs are over, fetch the results; --terminate: then "
+                       "terminate its pods and check that none is left")
+    p.add_argument("session")
+    p.add_argument("--terminate", action="store_true")
+    p.add_argument("--timeout-min", type=float, default=None, help="default: until the session's TTL")
+    p.add_argument("--poll-s", type=float, default=60.0)
+    p.add_argument("--out", default=None)
     sub.add_parser("teardown-check", help="exit 1 while any pod runs")
     sub.add_parser("pod", help=argparse.SUPPRESS)
     return ap
@@ -1648,6 +1892,8 @@ def main(argv: list[str] | None = None, *, api_factory: Any = RunPodAPI) -> int:
         return cmd_launch(args, api)
     if args.cmd == "status":
         return cmd_status(args, api)
+    if args.cmd == "wait":
+        return cmd_wait(args, api)
     if args.cmd == "stop":
         if not (args.all or args.session):
             raise SystemExit("stop: name a session or --all")

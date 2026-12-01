@@ -1,0 +1,24 @@
+{
+ "cpu_model": "AMD EPYC 9575F 64-Core Processor",
+ "os_cpu_count": 128,
+ "affinity_cpus": 16,
+ "flags": [
+  "avx2",
+  "avx512_bf16",
+  "avx512_bitalg",
+  "avx512_vbmi2",
+  "avx512_vnni",
+  "avx512_vp2intersect",
+  "avx512_vpopcntdq",
+  "avx512bw",
+  "avx512cd",
+  "avx512dq",
+  "avx512f",
+  "avx512ifma",
+  "avx512vbmi",
+  "avx512vl"
+ ],
+ "available_cpus": 16,
+ "cpu.max": "max 100000",
+ "memory.max": "32000000000"
+}
