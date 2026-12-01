@@ -23,7 +23,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 __all__ = ["DMA_LATENCY_DEV", "HELPER_PID_FILE", "IDLE_FIX", "IdleStatus", "cpu_cores", "cpu_list",
-           "hold_idle_states", "idle_states", "parse_cpu_list", "release_idle_states"]
+           "hold_idle_states", "idle_held", "idle_states", "parse_cpu_list", "release_idle_states"]
 
 DMA_LATENCY_DEV = Path("/dev/cpu_dma_latency")
 #: Written by ``pgw sdk hold-idle`` (root) while it holds the device for the whole machine.
@@ -124,6 +124,23 @@ def idle_states(dev: Path = DMA_LATENCY_DEV, *, sys_cpu: Path = _CPU_SYS, pid_fi
                 ) -> IdleStatus:
     """What :func:`hold_idle_states` would report, without keeping the hold (``pgw setup``'s check)."""
     return _status(dev, sys_cpu, pid_file, keep=False)
+
+
+def idle_held(*, sys_cpu: Path = _CPU_SYS, pid_file: Path = HELPER_PID_FILE) -> IdleStatus:
+    """Whether the CPUs' idle states are held at 0 for this process right now, without trying to hold them:
+    ``held`` (this process holds the device), ``helper`` (``pgw sdk hold-idle`` runs), ``none`` (Linux, and the
+    kernel offers no deep idle state: nothing to hold), else ``denied`` (cores of an idle machine go to sleep)."""
+    if _fd is not None:
+        return IdleStatus("held", "CPU idle states: held at 0 while this process runs")
+    if _helper_alive(pid_file):
+        return IdleStatus("helper", "CPU idle states: held at 0 by the pgw sdk hold-idle helper")
+    try:
+        cpus = sys.platform.startswith("linux") and any(sys_cpu.glob("cpu[0-9]*"))
+    except OSError:
+        cpus = False
+    if cpus and not _has_deep_idle(sys_cpu):
+        return IdleStatus("none", "CPU idle states: this machine exposes no deep idle state, nothing to hold")
+    return IdleStatus("denied", "CPU idle states are not held on this machine", IDLE_FIX)
 
 
 def release_idle_states() -> None:
