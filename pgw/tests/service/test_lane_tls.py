@@ -400,6 +400,51 @@ def test_required_client_certificate_is_enforced_in_the_handshake(pki: dict[str,
         svc.stop(2.0)
 
 
+@pytest.mark.skipif(not hasattr(fast, "lane_tls_crypto"), reason="pgw_fast without the lane's TLS provider switch")
+@pytest.mark.parametrize(("server", "client"), [("aws-lc", "aws-lc"), ("aws-lc", "ring"), ("ring", "aws-lc"),
+                                                ("ring", "ring")])
+def test_tls_crypto_providers_interoperate(pki: dict[str, Any], monkeypatch: pytest.MonkeyPatch, server: str,
+                                           client: str) -> None:
+    """The lane's TLS records are sealed by AWS-LC by default and by ``ring`` with ``PGW_LANE_TLS_CRYPTO=ring``; a
+    peer on either talks to a peer on the other (an old build is a ``ring`` peer): the same suites and groups.
+    Every check stays: the server certificate is verified (a wrong CA fails), a required client certificate is
+    enforced, multi-record requests and replies arrive intact."""
+    def use(name: str) -> None:
+        if name == "ring":
+            monkeypatch.setenv("PGW_LANE_TLS_CRYPTO", "ring")
+        else:
+            monkeypatch.delenv("PGW_LANE_TLS_CRYPTO", raising=False)
+        assert fast.lane_tls_crypto() == name
+
+    n, m = 5120, 55296  # 32B's gate_up: a 20 KB request, a 221 KB reply
+    use(server)
+    svc = fast.LaneService("", max_rows=8, executor=lambda *a: bytes(a[4][:4]) * (a[3] * m), tls_addr="127.0.0.1:0",
+                           tls_cert_pem=pki["server_pem"], tls_key_pem=pki["server_key"],
+                           tls_client_ca_pem=pki["client_ca_pem"], require_client_cert=True)
+    try:
+        svc.set_model(0, [(n, m, "gate_up")], [("K32A12C27", 4)])
+        tickets = [secrets.token_bytes(32) for _ in range(3)]
+        for t in tickets:
+            svc.add_ticket(t, "t", 0, 60.0)
+        use(client)
+        info = {"port": svc.port, "max_rows": 8, "ticket": tickets[0].hex()}
+        with pytest.raises(OSError):  # no client certificate
+            _connect(info, pki["ca_pem"])
+        with pytest.raises(OSError):  # a CA that did not issue the server's certificate
+            _connect(info, pki["client_ca_pem"], tickets[1], pki["b"])
+        ch = _connect(info, pki["ca_pem"], tickets[2], pki["b"])
+        try:
+            for rows in (1, 3):
+                body = secrets.token_bytes(rows * n * 4)
+                out = bytearray(rows * m * 4)
+                st, _ = ch.trip(0, 0, rows, secrets.token_bytes(16), 0, body, out, 10.0)
+                assert st == 0 and bytes(out) == body[:4] * (rows * m)
+        finally:
+            ch.close()
+    finally:
+        svc.stop(2.0)
+
+
 def test_native_uds_client_speaks_the_service_frames(tmp_path: Path) -> None:
     import tempfile
 

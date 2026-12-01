@@ -165,6 +165,50 @@ pub fn cert_digest(der: &[u8]) -> [u8; 32] {
     out
 }
 
+/// Environment switch of the lane's TLS cryptography: `ring` selects the `ring` provider (the only one before
+/// 2026-12-01); anything else, or unset, AWS-LC where it is built in (Unix).
+pub const CRYPTO_ENV: &str = "PGW_LANE_TLS_CRYPTO";
+
+/// True when [`crypto_provider`] gives the `ring` provider (asked for, or the only one in this build).
+pub fn crypto_is_ring() -> bool {
+    !cfg!(unix) || std::env::var(CRYPTO_ENV).is_ok_and(|v| v.trim().eq_ignore_ascii_case("ring"))
+}
+
+/// Name of the provider [`crypto_provider`] gives now: `"aws-lc"` or `"ring"`.
+pub fn crypto_name() -> &'static str {
+    if crypto_is_ring() {
+        "ring"
+    } else {
+        "aws-lc"
+    }
+}
+
+/// The cryptography of the lane's TLS sessions (both ends; read when a configuration is built).
+///
+/// AWS-LC on Unix: the same three TLS 1.3 suites in the same order as `ring`'s provider
+/// (AES-256-GCM-SHA384, AES-128-GCM-SHA256, ChaCha20-Poly1305) and the same key-exchange groups in the same
+/// order (X25519, P-256, P-384; no post-quantum hybrid, so the handshake offers what it offered before), so a
+/// peer on either provider negotiates exactly what two `ring` peers did. What changes is the code that seals
+/// and opens the records: AWS-LC runs AES-GCM as one stitched VAES + VPCLMULQDQ pass (AVX-512 or AVX2, picked
+/// at run time). `PGW_LANE_TLS_CRYPTO=ring` (or a non-Unix build) keeps `ring`. Certificate verification is
+/// rustls-webpki with the chosen provider's signature algorithms (the same set) either way.
+pub fn crypto_provider() -> rustls::crypto::CryptoProvider {
+    #[cfg(unix)]
+    if !crypto_is_ring() {
+        use rustls::crypto::aws_lc_rs as lc;
+        return rustls::crypto::CryptoProvider {
+            cipher_suites: vec![
+                lc::cipher_suite::TLS13_AES_256_GCM_SHA384,
+                lc::cipher_suite::TLS13_AES_128_GCM_SHA256,
+                lc::cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
+            ],
+            kx_groups: vec![lc::kx_group::X25519, lc::kx_group::SECP256R1, lc::kx_group::SECP384R1],
+            ..lc::default_provider()
+        };
+    }
+    rustls::crypto::ring::default_provider()
+}
+
 fn certs(pem: &[u8], what: &str) -> Result<Vec<CertificateDer<'static>>, String> {
     let mut v = Vec::new();
     for c in CertificateDer::pem_slice_iter(pem) {
@@ -187,7 +231,7 @@ pub fn server_config(
 ) -> Result<Arc<rustls::ServerConfig>, String> {
     let chain = certs(cert_pem, "server certificate")?;
     let key = PrivateKeyDer::from_pem_slice(key_pem).map_err(|e| format!("server key: {e}"))?;
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(crypto_provider());
     let builder = rustls::ServerConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|e| format!("TLS config: {e}"))?;
@@ -492,6 +536,73 @@ mod tests {
             unsafe { libc::getsockopt(tcp.as_raw_fd(), level, name, (&mut v as *mut libc::c_int).cast(), &mut len) };
         assert_eq!(r, 0);
         v
+    }
+
+    #[test]
+    fn crypto_provider_keeps_suites_and_groups() {
+        // one test mutates the process environment: both settings are checked here, in order
+        let names = |p: &rustls::crypto::CryptoProvider| {
+            (
+                p.cipher_suites.iter().map(|s| s.suite()).collect::<Vec<_>>(),
+                p.kx_groups.iter().map(|g| g.name()).collect::<Vec<_>>(),
+            )
+        };
+        std::env::set_var(CRYPTO_ENV, "ring");
+        assert!(crypto_is_ring());
+        assert_eq!(crypto_name(), "ring");
+        let ring = names(&crypto_provider());
+        assert_eq!(ring, names(&rustls::crypto::ring::default_provider()));
+        std::env::remove_var(CRYPTO_ENV);
+        let dflt = names(&crypto_provider());
+        // the same TLS 1.3 suites and key-exchange groups, in the same order, whichever code computes them
+        let ring13: Vec<_> = ring.0.iter().copied().filter(|s| format!("{s:?}").starts_with("TLS13_")).collect();
+        assert_eq!(dflt.0, ring13);
+        assert_eq!(dflt.1, ring.1);
+        assert_eq!(crypto_name(), if cfg!(unix) { "aws-lc" } else { "ring" });
+    }
+
+    /// `cargo test -p pgw-lane --release record_aead -- --ignored --nocapture`: AES-256-GCM over 16 KB records
+    /// (the lane's TLS records), one core, `ring` against AWS-LC.
+    #[cfg(unix)]
+    #[test]
+    #[ignore]
+    fn bench_record_aead() {
+        const REC: usize = 16 << 10;
+        const N: usize = 4000;
+        let key = [7u8; 32];
+        let mut buf = vec![0x5au8; REC + 16];
+        let best = |f: &mut dyn FnMut()| {
+            (0..5)
+                .map(|_| {
+                    let t = Instant::now();
+                    f();
+                    t.elapsed().as_secs_f64()
+                })
+                .fold(f64::MAX, f64::min)
+        };
+        let rk = ring::aead::LessSafeKey::new(ring::aead::UnboundKey::new(&ring::aead::AES_256_GCM, &key).unwrap());
+        let r = best(&mut || {
+            for i in 0..N {
+                let mut n = [0u8; 12];
+                n[..8].copy_from_slice(&(i as u64).to_le_bytes());
+                let nonce = ring::aead::Nonce::assume_unique_for_key(n);
+                let tag = rk.seal_in_place_separate_tag(nonce, ring::aead::Aad::empty(), &mut buf[..REC]).unwrap();
+                let _ = std::hint::black_box(tag);
+            }
+        });
+        use aws_lc_rs::aead as lc;
+        let lk = lc::LessSafeKey::new(lc::UnboundKey::new(&lc::AES_256_GCM, &key).unwrap());
+        let a = best(&mut || {
+            for i in 0..N {
+                let mut n = [0u8; 12];
+                n[..8].copy_from_slice(&(i as u64).to_le_bytes());
+                let nonce = lc::Nonce::assume_unique_for_key(n);
+                let tag = lk.seal_in_place_separate_tag(nonce, lc::Aad::empty(), &mut buf[..REC]).unwrap();
+                let _ = std::hint::black_box(tag);
+            }
+        });
+        let gbs = |s: f64| (N * REC) as f64 / s / 1e9;
+        println!("AES-256-GCM seal, 16 KB records: ring {:.2} GB/s, AWS-LC {:.2} GB/s", gbs(r), gbs(a));
     }
 
     #[test]
