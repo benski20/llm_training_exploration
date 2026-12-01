@@ -42,6 +42,7 @@ Client library (`pip install pgw-sdk`, `from pgw import OpenAI`: the gateway run
 | Developers, operators | [Reliability](sdk/reliability.md) | what happens on each failure: network, provider restart, revocation, certificates, factory crashes, disk full, damaged cache, cancellation, shutdown |
 | Administrators, developers | [Customer mask box](sdk/mask-box.md) | one machine you own makes the masks of every laptop (`pgw maskbox serve`, `pgw sdk join-mask-box`): pairing, what the laptop audits, trust, sizing |
 | Developers, operators | [WAN](sdk/wan.md) | a consumer device to hosted GPUs: per-trip cost vs RTT (emulated WAN harness), bandwidth per token, who can reach a given speed, region routing, the RunPod `wan` session |
+| Operators, security reviewers | [Row split](sdk/row-split.md) | one model on several providers, each holding a slice of the output rows of every weight: what each provider sees, how to start providers and client, what to expect |
 | Security reviewers | [Security model summary](sdk/security.md) | what is and is not protected, review status (pks-v3 pending external review) |
 | Pilot customers | [Pilot hand-off](sdk/pilot-handoff.md) | one page: what you get, five-minute setup on RunPod, what to test, privacy promise |
 | Everyone | [Changelog](sdk/changelog.md) | client library releases |

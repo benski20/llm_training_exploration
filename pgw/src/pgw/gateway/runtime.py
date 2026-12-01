@@ -2026,6 +2026,14 @@ class ModelRuntime:
         if stats is not None:
             out["lane_stats"] = {k: v for k, v in vars(stats).items() if isinstance(v, int | float | bool)}
             out["lane_fallbacks"] = dict(getattr(stats, "fallback_reasons", {}) or {})
+            if self.config.row_providers:  # a row split: the lane's counters for each provider, in shard order
+                try:
+                    per = self.client.channel_stats().get("row_providers")
+                except Exception as exc:  # pragma: no cover - status never fails on a closing channel
+                    log.debug("row split counters unavailable: %r", exc)
+                    per = None
+                if per:
+                    out["row_providers"] = per
         sstats = getattr(self.client, "sync_stream_stats", None)
         if sstats is not None:
             out["stream_lane_stats"] = {k: v for k, v in vars(sstats).items() if isinstance(v, int | float | str)}
