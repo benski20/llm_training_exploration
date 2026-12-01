@@ -168,6 +168,38 @@ class NativeDecode:
             return False
         return be._use_trip([_Call(self.lids[0], h, sess)]) and all(be._trip_self_check(m) for m in self.metas)
 
+    def prepare_next(self, seqs: Any, deadline: float | None = None) -> tuple[int, int]:
+        """Take the leases of the next pass of ``seqs`` before it starts (``MaskedBackend.prepare_pass_leases``):
+        one sequence of decode size on a reservation with native leases, as :meth:`eligible` asks of the mask
+        side. Called on the plaintext thread between passes; sends nothing. ``(0, 0)`` when it does not apply."""
+        be = self.backend
+        if len(seqs) != 1:
+            return 0, 0
+        s = seqs[0]
+        t = len(s.input_ids)
+        if not 0 < t <= min(int(be.max_rows_per_item), MAX_ROWS):
+            return 0, 0
+        is_local = getattr(be, "local_linear", None)
+        if is_local is not None and any(is_local(lid) for lid in self.lids):
+            return 0, 0
+        sess = s.session
+        res = sess if sess is not None else be.mask_source
+        if res is None or getattr(res, "trip_leases", None) is None or not be.trip_engine:
+            return 0, 0
+        if not all(be._trip_self_check(m) for m in self.metas):
+            return 0, 0
+        ready, ahead = be.prepare_pass_leases(res, self.lids, self.metas, t, deadline)
+        # the masked LM head's trip of the pass (made after the driver, by the per-trip path): its lease too. Its
+        # rows are the pass's logit rows (MaskedHead.steps); a lease of the head is a whole ``W r`` chunk
+        head = getattr(getattr(self.model, "head_mode", None), "lid", None)
+        if head is not None and be.trip_native and not (is_local is not None and is_local(head)):
+            hm = be._meta.get(head)
+            rows = int(s.last_logits) if s.last_logits > 0 else (t if s.all_logits else 1)
+            if hm is not None and 0 < rows <= int(be.max_rows_per_item) and be._trip_self_check(hm):
+                r2, a2 = be.prepare_pass_leases(res, [head], [hm], rows, deadline)
+                ready, ahead = ready + r2, ahead + a2
+        return int(ready), int(ahead)
+
     # ---- one pass -----------------------------------------------------------------------------------
     def run(self, st: Any) -> None:
         """All decoder layers of the pass; writes ``st.hs`` (and leaves ``st.normed`` empty)."""

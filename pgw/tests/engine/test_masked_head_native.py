@@ -154,3 +154,96 @@ def test_hint_extension_equals_a_full_build(tiny_pack_dir: Path, tmp_path: Path,
         assert np.array_equal(ext.hint(s.id.key), full.hint(s.id.key)), s.id.key
         assert ext.meta["row_norms"][s.id.key] == full.meta["row_norms"][s.id.key]
     assert hb.HintStore.open(tmp_path / "a", head_pack.fingerprint, 8) is not None
+
+
+@pytest.mark.skipif(not native.native_available("DecodeDriver", "TripLease", "float_rope_attend"),
+                    reason="pgw_fast without the native decode driver")
+def test_head_lease_prepared_in_the_pass_gap(head_pack: MaskedHeadPack, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The pass gap of speculation prepares the masked head's lease with the layers' leases
+    (``TransformerModel.prepare_pass``): the logits and the provider payloads (every byte, in order) are those of
+    the passes without it, the same rows are taken, and no lease (the head's included) is made inside a decode
+    pass."""
+    import time
+
+    from pgw.maskstore import store as store_mod
+
+    monkeypatch.setenv("PGW_TRIP_FAST", "1")
+    monkeypatch.setenv("PGW_TRIP_NATIVE", "1")
+    monkeypatch.setenv("PGW_DECODE_NATIVE", "1")
+    head_key = head_pack.head_id.key
+
+    from pgw.maskstore import FileKeyProvider, MaskStore
+    from pgw.maskstore.counters import FileMonotonicCounter
+
+    made_store, template = _store(head_pack, None)  # the same masks for both runs: a copy of one store each
+    made_store.close()
+
+    def run(prepare: bool) -> tuple[dict[str, torch.Tensor], list[Any], list[str], Any]:
+        d = Path(tempfile.mkdtemp(prefix="pgw-mh-run-"))
+        shutil.copytree(template, d, dirs_exist_ok=True)
+        store = MaskStore.open(d / "store", FileKeyProvider(d / "kek"), fsync=False,
+                               counter=FileMonotonicCounter(d / "ctr", fsync=False))
+        client = LocalComputeClient(head_pack, record=True)
+        be = MaskedBackend(head_pack, None, client, DEFAULT_RING, head_pack.fingerprint, trip_engine=True,
+                           sync_trips=True)
+        be.defer_min_out = 0
+        be.freivalds_rate = 1.0
+        model = TransformerModel(head_pack, be)
+        model.set_float_ops("native")
+        enable_masked_head(model)
+        model.sync_decode = True
+        in_pass = [False]
+        made: list[str] = []
+        real_new = store_mod.MaskReservation._new_lease_locked
+
+        def spy_new(self: Any, key: str, *a: Any, **k: Any) -> Any:
+            got = real_new(self, key, *a, **k)
+            if got is not None and in_pass[0]:
+                made.append(key)
+            return got
+
+        monkeypatch.setattr(store_mod.MaskReservation, "_new_lease_locked", spy_new)
+        real_pass = model.forward_batch
+
+        def forward(seqs: Any) -> Any:
+            decode = len(seqs[0].input_ids) <= 3
+            if prepare and decode:
+                model.prepare_pass(seqs, time.monotonic() + 30.0)
+            in_pass[0] = decode
+            try:
+                return real_pass(seqs)
+            finally:
+                in_pass[0] = False
+
+        model.forward_batch = forward  # type: ignore[method-assign]
+
+        def reserve(n: int) -> Any:
+            return store.reserve(head_pack.fingerprint, DEFAULT_RING, n)
+
+        res = WindowedReservation(reserve(24), reserve, cap=80, window=8, ahead=True)
+        lids = [lid for layer in model._lids for lid in layer] + [head_pack.head_id]
+        try:
+            assert be.decode_native
+            got = _drive(model, res)
+            be.join_checks()
+            assert be.stats.snapshot()["integrity_failures"] == 0
+            taken = [int(res.taken(lid)) for lid in lids]
+        finally:
+            monkeypatch.setattr(store_mod.MaskReservation, "_new_lease_locked", real_new)
+            res.close()
+            model.close()
+            store.close()
+            shutil.rmtree(d, ignore_errors=True)
+        sent = [(lid, tuple(x.shape), x.numpy().tobytes()) for lid, x in client.received]
+        return got, sent, made, taken
+
+    try:
+        base, base_sent, base_made, base_taken = run(False)
+        got, sent, made, taken = run(True)
+    finally:
+        shutil.rmtree(template, ignore_errors=True)
+    assert head_key in base_made  # without it a decode pass makes the head's lease itself
+    for k in base:
+        assert torch.equal(base[k], got[k]), k
+    assert sent == base_sent and taken == base_taken
+    assert not made

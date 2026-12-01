@@ -652,7 +652,7 @@ class WindowedReservation:
         return lease
 
     def lease_ahead(self, lid: LinearId | str, rows: int, verify: Any = None, wnorm: float = 0.0, *,
-                    prime_ok: bool = False, tag: Any = None) -> int:
+                    prime_ok: bool = False, tag: Any = None, force: bool = False, step: int = 0) -> int:
         """``MaskReservation.lease_ahead`` (``PGW_TRIP_LEASE_AHEAD``) of the current part, or of the next part
         already reserved when the attached lease covers the rest of the current one. Never reserves (no
         :meth:`ensure`, no extension): the lease covers rows this session already holds, so the admission
@@ -668,10 +668,14 @@ class WindowedReservation:
             fn = getattr(part, "lease_ahead", None)
             if fn is None:
                 return 0
-            got = int(fn(lid, rows, verify, wnorm, prime_ok=prime_ok, tag=tag))
+            if force or step:  # the pass-gap preparation (the caller's own thread; same rules)
+                got = int(fn(lid, rows, verify, wnorm, prime_ok=prime_ok, tag=tag, force=force, step=step))
+            else:
+                got = int(fn(lid, rows, verify, wnorm, prime_ok=prime_ok, tag=tag))
             if got != -1:
                 return got
-        if len(parts) == 1:
+            step = 0  # the next part has no attached lease: its first lease starts at its first row
+        if len(parts) == 1 and not force:
             # the next part is not reserved yet: its first lease is prepared when the part arrives (the
             # background extension, :meth:`_lease_ahead_part`), never by reserving here
             with self._lock:

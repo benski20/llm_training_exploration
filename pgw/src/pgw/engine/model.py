@@ -1864,6 +1864,19 @@ class TransformerModel:
             return False
         return bool(ok(sum(len(s.input_ids) for s in seqs)))
 
+    def prepare_pass(self, seqs: Sequence[SequenceInput], deadline: float | None = None) -> tuple[int, int]:
+        """Client-only preparation of the pass :meth:`aforward_batch` is about to run for ``seqs``, for a caller
+        that holds the pass back anyway (the pass gap of speculation, ``spec_pass_gap_ms``): the mask leases of
+        its trips (:meth:`NativeDecode.prepare_next`), until ``deadline`` (``time.monotonic()``). Run it on the
+        plaintext thread (:meth:`run_plain`). Sends nothing, takes no row; ``(0, 0)`` where the pass is not one
+        the native decode driver runs."""
+        backend = self.backend
+        if (self.schedule is not None or getattr(self, "kv_cache_mode", "exact") != "exact"
+                or not getattr(backend, "decode_native", False) or not self._sync_pass(seqs, backend)):
+            return 0, 0
+        nd = _decode_native.driver_for(self)
+        return (0, 0) if nd is None else nd.prepare_next(seqs, deadline)
+
     async def aforward_batch(self, seqs: Sequence[SequenceInput]) -> list[torch.Tensor]:
         """Async :meth:`forward_batch` using :meth:`LinearBackend.aforward_many`.
 

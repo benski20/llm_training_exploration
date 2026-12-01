@@ -841,6 +841,12 @@ class MaskReservation:
         # most TRIP_LEASE_BYTES of W r (and TRIP_LEASE_ROWS rows), never past the extent
         row_bytes = lin.out_features * layout.bpe
         want = max(first, min(ext_left, TRIP_LEASE_ROWS, max(1, TRIP_LEASE_BYTES // max(1, row_bytes))))
+        if want < rows <= min(ext_left, TRIP_LEASE_ROWS):
+            # a call of a few rows wider than the byte bound (the masked LM head: one vocabulary-wide row is
+            # most of TRIP_LEASE_BYTES, and its chunks hold one row): the lease holds exactly the call's rows,
+            # the ``W r`` the ordinary path would decrypt for the same take, instead of sending every such call
+            # down the ordinary path
+            want = rows
         if max(want, first) < rows:
             return None
         chk = self._compact_locked(key, ei)
@@ -919,7 +925,8 @@ class MaskReservation:
             nxt[0].close()  # never attached: it handed out nothing; key zeroized, chunks zeroed
 
     def lease_ahead(self, lid: LinearId | str, rows: int, verify: Callable[[Any], None] | None = None,
-                    wnorm: float = 0.0, *, prime_ok: bool = False, tag: Any = None) -> int:
+                    wnorm: float = 0.0, *, prime_ok: bool = False, tag: Any = None, force: bool = False,
+                    step: int = 0) -> int:
         """Prepare, off the caller's critical path, the trip lease :meth:`trip_lease` attaches next for ``lid``
         (:data:`TRIP_LEASE_AHEAD`; run on the lease-ahead thread). Returns 1 if one was prepared, 0 if not
         (closed, staged rows, one already prepared, too few rows, no lease possible, an error), -1 when the
@@ -935,9 +942,15 @@ class MaskReservation:
         after it are decrypted ahead only once it is attached, so a linear holds at most as much ``W r``
         plaintext as without it. Errors (a soundness or authentication failure) are left to
         :meth:`trip_lease`, which meets them again and raises.
+
+        ``force``: prepare without :data:`TRIP_LEASE_AHEAD` (the caller's own thread, in a wait: the pass gap of
+        speculation, ``MaskedBackend.prepare_pass_leases``). ``step`` (rows per trip the caller expects): the
+        lease starts where the cursor will be when the attached lease can no longer serve ``step`` rows (its end
+        less the rows it would leave over), which is where :meth:`trip_lease` then looks; the attach rule is the
+        same (first row = cursor, else zeroed), so a row still leaves at most once.
         """
         key = self._key(lid)
-        if tag is None or not TRIP_LEASE_AHEAD:
+        if tag is None or not (TRIP_LEASE_AHEAD or force):
             return 0
         wait = None
         for attempt in (0, 1):
@@ -948,6 +961,8 @@ class MaskReservation:
                 if lease is not None and lease.closed:
                     return 0
                 start = int(lease.start_row) + int(lease.rows) if lease is not None else self._cursor[key]
+                if lease is not None and step > 0:
+                    start -= int(lease.left) % int(step)
                 if start >= self._slots:
                     return -1
                 if self._slots - start < rows:
