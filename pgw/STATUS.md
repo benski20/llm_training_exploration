@@ -5310,3 +5310,54 @@ cannot beat the standard one (fewer trips save 7 ms at 7B and 17 ms at 32B; 1.75
 GPU step cost more); it breaks even at about 0.1-0.3 ms per round trip and is for slower links. Plain local
 masks now work on the fused schedule with the int8 kernel (`mask_scheme="plain"`, no float copies, no pks-v3
 setup); not yet measured live.
+
+## 2026-12-01 (afternoon and evening) — 7B at 26, 14B at 14.6 to 15.4, 32B at 7.7 tokens/s; simpler onboarding; customer launch prepared
+
+All figures: cryptographic mode, standard schedule, speculation off, chat prompt, 64-token answers, answers
+bit-identical, AWS us-east-2, one L40S (`g6e.xlarge`) provider and a 32-vCPU client in the same zone, no placement
+group. Details, every table and every correction: `benchmarks/results/aws/20261201-32b/README.md`.
+
+| Model | Tokens/s | Per token (GPU + lane + client), ms | Client | Note |
+|---|---|---|---|---|
+| 7B | 25.7 to 26.1 | 8.3 + 19 + 11 to 12 | c7i.8xlarge | was 20.0 last night, 23.5 at midday (c8i) |
+| 14B | 14.6 | 15.5 + 33.2 + 19.9 | c7i.8xlarge | 15.4 on an earlier pair with a better network path (lane 28.4) |
+| 32B | 7.67 | 40.9 + 52.9 + 36.7 | c7i.8xlarge | was 5.17 last night; target 10 not reached |
+
+What changed (all merged on `claude/charming-carson-qxlk5v`):
+
+* **Network settings** on the same-zone profile: interrupt coalescing off and socket busy polling, applied by the
+  client, by the root helper and (through the helper) by the provider; the last holder restores the old values.
+  Either setting alone gives the whole gain (about 5 ms per 7B token).
+* **Mask factory**: native AMX kernel, check vectors computed in the product's pass, reused buffers. 32B live:
+  5.3 to 18.6 slots/s (idle client, network disk; the disk is now the bound). The automatic backend choice no longer
+  flips between starts.
+* **Client per token**: lease lookups without Python, pad derived inside the wait, sampled noise-monitor trips kept
+  in the driver call where they cannot alarm, integrity check accumulated in the unmask pass (outputs zeroed unless
+  it passes), automatic split of the widest loops. 32B client share 49.8 to 36.7 ms on the same client type.
+* **Request-aware mask production** (the factory pauses or slows while a request decodes): worth 2.6 ms per 14B token
+  with the CPU idle states held, nothing at 32B, and harmful without the idle hold; it is therefore automatic (on
+  only while the idle states are held).
+* **Row split** over several providers (each holds a slice of every weight's rows; bit-identical for 1 to 4
+  providers on CPU): built and tested locally, **never run on a GPU** (no second L40S was available all day).
+* **Mask stock guard**: the stock target fits the machine's memory and disk (a 40 GB stock on a 61 GB client with
+  33 GB of model files cut 32B to 4.7 tokens/s before this).
+* **Quickstart onboarding in two steps**: one line (`pip install pgw-sdk && pgw setup`, which asks for the key and
+  stores it in a private file), then the snippet; a server choice ("I have a server" / "I need a server").
+* **Customer launch**: CloudFormation template version 2 (Auto Scaling group of one, internal load balancer, key in
+  Secrets Manager, no vendor access) with one bootstrap script. The script passed 11 checks on fresh Amazon Linux
+  2023 and Ubuntu 24.04 servers after two defects were fixed (missing `gateway` extra, umask). A release wheel is
+  built on Amazon Linux 2023 by `deploy/aws/customer/build_wheel.sh` (glibc 2.34 at most). **The stack itself has
+  not been launched** (the test credentials cannot create stacks).
+
+Not reached or open:
+
+* 32B at 10 tokens/s: 130 ms per token against 100. The GPU share (41 ms) is the L40S's memory floor; the levers
+  left are the row split, a faster GPU (one H100 `p5.4xlarge` needs a P quota of 16 vCPUs) and a client with a
+  faster network card (not tested).
+* 14B varies between 14 and 15.5 tokens/s with the network path AWS assigns between the two machines.
+* Speculation on the edit prompt at 32B: +12 % at 2 rows, nothing at 3; off stays the default.
+* `pgw-sdk` is not on a package index, no release is signed, and the client's licence is proprietary: the one-line
+  install and the "automatic update" promise both depend on decisions about these.
+* A provider restart under a long-running client left the test kit's client at about 7 tokens/s until the client was
+  restarted; cause not yet established (a client one or two versions older than the provider stays on the fast path).
+* GPU capacity in us-east-2 was unavailable for long stretches (no `g6e` or `g7e` for 85 minutes in the afternoon).
