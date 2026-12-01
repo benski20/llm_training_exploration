@@ -177,6 +177,43 @@ async def test_graph_replay_equals_digit_path_all_shapes(models: dict[str, Any],
         await mgr.stop()
 
 
+async def test_prefetch_graphs_leave_replies_unchanged(models: dict[str, Any], sock_dir: Path,
+                                                       monkeypatch: pytest.MonkeyPatch) -> None:
+    """``PGW_SERVICE_LANE_PREFETCH``: one prefetch graph per linear; trips in a repeated order launch them and
+    every reply is still the digit-GEMM path's bytes."""
+    import asyncio
+    import time
+
+    monkeypatch.setenv("PGW_SERVICE_LANE_PREFETCH", "8")
+    mgr, handler = await _manager(models, sock_dir, monkeypatch)
+    try:
+        rep = mgr.graph_report
+        assert rep.disabled is None, rep
+        assert rep.prefetch == 2 * 4 and mgr.svc.prefetch_count == 8
+        ex = device_executor("cuda:0")
+        model, _weights = models["7b"]
+        info = mgr.open_ticket(None, model.fingerprint)
+        calls, want = [], []
+        for it in range(6):  # six passes over the four linears: the order is learned in the first
+            for li, lin in enumerate(info["linears"]):
+                k = model.kernel(lin)
+                x = _x(1 + it % 2, k.in_features, 100 + it * 10 + li)
+                calls.append((li, 1 + it % 2, pack_ring(x, RING)))
+                want.append(pack_ring(ex.run(x, 32, k._pw._w_dev, k._pw._rowsum(), k.out_features, graphs=None),
+                                      RING))
+        got = await asyncio.to_thread(_call, info["socket"], bytes.fromhex(info["ticket"]), calls)
+        for (h, body), w in zip(got, want, strict=True):
+            assert h.status == LaneStatus.OK
+            assert body == w
+        assert handler.calls == 0
+        time.sleep(0.05)
+        st = mgr.status()["prefetch"]
+        assert st["trips"] == 24 and st["predicted"] >= 18
+        assert st["launched"] + st["skipped_busy"] + st["skipped_stale"] >= 19 and st["launched"] >= 1
+    finally:
+        await mgr.stop()
+
+
 async def test_injected_mismatch_disables_graphs(models: dict[str, Any], sock_dir: Path,
                                                  monkeypatch: pytest.MonkeyPatch) -> None:
     import asyncio

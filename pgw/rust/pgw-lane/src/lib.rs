@@ -35,6 +35,7 @@ pub mod coalesce;
 pub mod cuda;
 pub mod exec;
 pub mod persistent;
+pub mod prefetch;
 pub mod proto;
 pub mod server;
 pub mod shm;

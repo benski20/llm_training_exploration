@@ -960,14 +960,17 @@ def graph_time_ms(fn: Callable[[], object], device: torch.device, reps: int = 20
             for _ in range(reps):
                 fn()
         best = float("inf")
-        for _ in range(rounds):
-            a = torch.cuda.Event(enable_timing=True)  # type: ignore[no-untyped-call, unused-ignore]
-            e = torch.cuda.Event(enable_timing=True)  # type: ignore[no-untyped-call, unused-ignore]
-            a.record(stream)
-            g.replay()
-            e.record(stream)
-            e.synchronize()
-            best = min(best, float(a.elapsed_time(e)) / reps)
+        # the capture stream is current for the replays: torch >= 2.x launches a replay on the *current* stream,
+        # so events recorded on the capture stream alone would bracket nothing (0.3-0.5 us "per launch")
+        with torch.cuda.stream(stream):
+            for _ in range(rounds):
+                a = torch.cuda.Event(enable_timing=True)  # type: ignore[no-untyped-call, unused-ignore]
+                e = torch.cuda.Event(enable_timing=True)  # type: ignore[no-untyped-call, unused-ignore]
+                a.record(stream)
+                g.replay()
+                e.record(stream)
+                e.synchronize()
+                best = min(best, float(a.elapsed_time(e)) / reps)
         del g
         return best
 

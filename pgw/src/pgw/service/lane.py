@@ -314,6 +314,39 @@ def _multi_items() -> int:
         raise ConfigError(f"PGW_SERVICE_LANE_MULTI must be on, off or an item count, got {raw!r}") from exc
 
 
+#: Megabytes of a weight a prefetch reads when ``PGW_SERVICE_LANE_PREFETCH`` is just "on" (an L40S keeps about
+#: this much of the last-read weight in its cache: measured 64, 80 and 96 MB equal, the whole 136 MB worse)
+PREFETCH_DEFAULT_MB = 80
+
+
+def _prefetch_mb() -> int:
+    """``PGW_SERVICE_LANE_PREFETCH`` (default off): megabytes of the *next* trip's weight the lane reads into the
+    GPU's cache while the device idles between two trips (``1`` / ``on`` = :data:`PREFETCH_DEFAULT_MB`; a number =
+    that many MB; ``0`` / ``off`` = never). The next linear is learned from the order the model's linears are
+    called in (public header fields); the prefetch is a second CUDA graph per linear on its own stream that reads
+    the public weight and writes a scratch buffer, launched natively after a reply and never waited for
+    (``rust/pgw-lane/src/prefetch.rs``). Replies are unchanged (same graphs, same bytes). Meant for a GPU that
+    serves few sessions: it is skipped while the device is busy, and a wrong guess costs one useless read. Only
+    GPUs whose cache holds tens of MB gain (L40S / Ada: yes)."""
+    raw = os.environ.get("PGW_SERVICE_LANE_PREFETCH", "").strip().lower()
+    if raw in ("", "0", "off", "false", "no"):
+        return 0
+    if raw in ("1", "on", "true", "yes"):
+        return PREFETCH_DEFAULT_MB
+    try:
+        return max(0, min(4096, int(raw)))
+    except ValueError as exc:
+        raise ConfigError(f"PGW_SERVICE_LANE_PREFETCH must be on, off or megabytes, got {raw!r}") from exc
+
+
+def prefetch_rows(m: int, row_bytes: int, cap_mb: int) -> int:
+    """Output rows of an ``m``-row weight (``row_bytes`` bytes per row) a prefetch of ``cap_mb`` MB reads: whole
+    32-row tiles, at least one tile, at most ``m``."""
+    if cap_mb <= 0 or m <= 0:
+        return 0
+    return max(min(32, m), min(m, cap_mb * 1_000_000 // max(1, row_bytes) // 32 * 32))
+
+
 def _graphs_wanted() -> bool:
     """``PGW_SERVICE_LANE_GRAPHS=0`` turns CUDA-graph replay off (the lane then uses the kernel path)."""
     return os.environ.get("PGW_SERVICE_LANE_GRAPHS", "1").strip().lower() not in ("0", "false", "no", "off")
@@ -337,6 +370,8 @@ class GraphReport:
     seconds: float = 0.0
     #: ``PGW_SERVICE_TRITON_GEMV_TUNE_ROWS``: the few-row launch tuning per device (``triton_gemv.tune_rows``)
     tuning: dict[str, Any] = field(default_factory=dict)
+    #: ``PGW_SERVICE_LANE_PREFETCH``: prefetch graphs registered (one per linear)
+    prefetch: int = 0
 
 
 class LaneManager:
@@ -472,8 +507,10 @@ class LaneManager:
             self.persistent_report = start_lane_persistent(self)
         off = self.graph_report.disabled
         where = f"TLS port {self.svc.port}" if self.transport == "tcp" else str(s.lane_socket)
-        log.info("trip lane listening on %s (max rows %d, graphs %d%s)", where, s.lane_max_rows,
-                 self.svc.graph_count, f", graphs off: {off}" if off else "")
+        log.info("trip lane listening on %s (max rows %d, graphs %d%s%s)", where, s.lane_max_rows,
+                 self.svc.graph_count, f", graphs off: {off}" if off else "",
+                 f", prefetch graphs {self.graph_report.prefetch} ({_prefetch_mb()} MB)"
+                 if self.graph_report.prefetch else "")
         return True
 
     def set_draining(self) -> None:
@@ -736,8 +773,13 @@ class LaneManager:
         if self.svc is None:
             return {"running": False, "reason": self.unavailable_reason}
         where = {"port": self.svc.port} if self.transport == "tcp" else {"socket": self.svc.path}
-        return {"running": True, "transport": self.transport, **where, "connections": self.svc.connections(),
-                "graphs": self.svc.graph_count, "graphs_disabled": self.svc.graphs_disabled_reason}
+        out = {"running": True, "transport": self.transport, **where, "connections": self.svc.connections(),
+               "graphs": self.svc.graph_count, "graphs_disabled": self.svc.graphs_disabled_reason}
+        if self.graph_report.prefetch:
+            names = ("launched", "skipped_busy", "skipped_stale", "predicted", "trips")
+            out["prefetch"] = {"graphs": self.graph_report.prefetch,
+                               **dict(zip(names, self.svc.prefetch_stats, strict=True))}
+        return out
 
     # ---- CUDA --------------------------------------------------------------------------------
     def _devices(self) -> set[str]:
@@ -997,6 +1039,64 @@ def _capture_device(mgr: LaneManager, device: torch.device, entries: list[tuple[
                                         f"case {case})")
                         return
                 rep.checked += 1
+        capture_prefetch(mgr, device, [(slot, li, [kern._pw._w_dev]) for slot, li, _ri, kern, _ring in entries],
+                         lambda: _capture_locks(mgr, ex, device), rep, pool=pool)
+
+
+def capture_prefetch(mgr: LaneManager, device: torch.device, items: list[tuple[int, int, list[torch.Tensor]]],
+                     locks: Any, rep: GraphReport, *, pool: Any = None) -> None:  # pragma: no cover - GPU only
+    """``PGW_SERVICE_LANE_PREFETCH``: one prefetch graph per ``(slot, linear)`` of ``items`` on a stream of its
+    own: the fused GEMV of each of the linear's int8 weights (in the order the trip reads them, the megabyte
+    budget spent front to back) on a zero input into a scratch output. It reads public weights and writes
+    nothing a trip reads. ``locks()`` is the context manager a capture holds. Errors leave prefetch off
+    (trips are not affected)."""
+    cap_mb = _prefetch_mb()
+    if not cap_mb or not hasattr(mgr.svc, "register_prefetch") or not items:
+        return
+    from pgw.core.triton_gemv import ring_gemv, self_check
+
+    try:
+        if not self_check(device):
+            return
+        with torch.cuda.device(device):
+            pool = pool if pool is not None else torch.cuda.graph_pool_handle()
+            pstream = torch.cuda.Stream(device)  # type: ignore[no-untyped-call]
+            ws = [w for *_, wl in items for w in wl]
+            z = torch.zeros((1, max(int(w.shape[1]) for w in ws)), dtype=torch.int32, device=device)
+            scratch = torch.zeros((1, max(int(w.shape[0]) for w in ws)), dtype=torch.int32, device=device)
+            mgr._graphs.extend([pstream, z, scratch])
+            done: set[tuple[int, int]] = set()
+            for slot, li, wl in items:
+                if (slot, li) in done:
+                    continue
+                done.add((slot, li))
+                parts: list[tuple[torch.Tensor, int]] = []
+                left = cap_mb * 1_000_000
+                for w in wl:
+                    mp = prefetch_rows(int(w.shape[0]), int(w.shape[1]), left // 1_000_000)
+                    if mp <= 0:
+                        break
+                    parts.append((w, mp))
+                    left -= mp * int(w.shape[1])
+
+                def pre(parts: list[tuple[torch.Tensor, int]] = parts) -> None:
+                    for w, mp in parts:
+                        ring_gemv(z[:, : int(w.shape[1])], w, 32, m=mp, out=scratch[:, :mp])
+
+                with locks():
+                    pstream.wait_stream(torch.cuda.current_stream(device))
+                    with torch.cuda.stream(pstream):
+                        pre()
+                    pstream.synchronize()
+                    g = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(g, pool=pool, stream=pstream, capture_error_mode="thread_local"):
+                        pre()
+                mgr._graphs.extend([g, *wl])
+                mgr.svc.register_prefetch(slot, li, int(device.index or 0), _as_ptr(g.raw_cuda_graph_exec()),
+                                          int(pstream.cuda_stream))
+                rep.prefetch += 1
+    except Exception as exc:
+        log.warning("lane weight prefetch off on %s (%s: %s)", device, type(exc).__name__, str(exc)[:200])
 
 
 def _capture_sharded(mgr: LaneManager, entries: list[tuple[int, int, int, Any, RingParams]], rows_list: list[int],

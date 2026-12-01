@@ -665,6 +665,11 @@ def capture_fused2_graphs(mgr: Any, entry: Fused2LaneEntry, slot: int, rows_list
                                         f"({entry.items[li].name}, rows={rows})")
                         return
                 rep.checked += 1
+    from pgw.service.lane import capture_prefetch
+
+    # PGW_SERVICE_LANE_PREFETCH: a pair item reads w1 (o / down) then the folded w2 (gate_up / qkv)
+    capture_prefetch(mgr, dev, [(slot, li, [w for w in (op.w1, op.w2) if w is not None])
+                                for li, op in enumerate(entry.ops)], lambda: mgr._f2_lock(entry), rep)
 
 
 def serve(argv: list[str] | None = None) -> None:  # pragma: no cover - process entry point (e2e harness)

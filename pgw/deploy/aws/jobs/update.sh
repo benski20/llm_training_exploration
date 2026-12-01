@@ -13,7 +13,9 @@ pip install -q --no-deps --no-build-isolation .
 (cd rust && PYO3_PYTHON=/opt/pgw/bin/python cargo build -q --release --locked -p pgw-fast -p pgw-ntt -p pgw-pks)
 site="$(/opt/pgw/bin/python -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')"
 for m in pgw_fast pgw_ntt pgw_pks; do
-    cp "rust/target/release/lib$m.so" "src/$m.abi3.so"; cp "rust/target/release/lib$m.so" "$site/$m.abi3.so"
+    cp "rust/target/release/lib$m.so" "src/$m.abi3.so"
+    # replace by rename: a running provider has the old file mapped (copying over it in place crashed one)
+    cp "rust/target/release/lib$m.so" "$site/$m.abi3.so.new" && mv -f "$site/$m.abi3.so.new" "$site/$m.abi3.so"
 done
 ln -sfn "/opt/pgw-src/$BUNDLE" /opt/pgw-src/current
 echo "update complete: $BUNDLE"
