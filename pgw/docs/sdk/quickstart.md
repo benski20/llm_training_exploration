@@ -13,7 +13,8 @@ the developer platform names the region):
 pip install pgw-sdk && pgw setup
 ```
 
-`pgw setup` asks `Paste your API key:` (hidden input; *Create API key* on the Quickstart page shows the key once),
+(Copy the line from the Quickstart page: while `pgw-sdk` is not on the public package index, 2026-12-01, the
+page names the address of the release file in place of `pgw-sdk`.) `pgw setup` asks `Paste your API key:` (hidden input; *Create API key* on the Quickstart page shows the key once),
 checks the machine, measures the link, downloads and verifies the model, sizes and starts the mask supply, and
 ends with `Ready.` and the speed to expect. It stores the key for your user, so nothing has to be exported
 ([Onboarding](onboarding.md#what-pgw-setup-does)).
@@ -32,7 +33,7 @@ print(reply.choices[0].message.content)
 ```
 
 Or keep your OpenAI code: run `pgw sdk serve` and set `base_url="http://127.0.0.1:8000/v1"` in your OpenAI
-client. No server yet? See [Onboarding](onboarding.md).
+client. No server yet? See [Managed private endpoint](managed-endpoint.md).
 
 That is all. The rest of this page is the same path in detail, about ten minutes from nothing to a streamed
 answer; most of that time is the one-time model preparation on first use.

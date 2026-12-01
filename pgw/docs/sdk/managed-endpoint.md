@@ -15,7 +15,8 @@ its data.
 
 ## Three steps
 
-1. In your PGW console, press **I need a server**. It opens AWS CloudFormation in your account, in the right
+1. In your PGW console, open *Quickstart*, choose **I need a server** and press **Launch in AWS** (the button
+   is there once we have turned it on for your region). It opens AWS CloudFormation in your account, in the right
    region, with everything filled in except one field.
 2. Paste your **API key** into that field, tick the box that lets the stack create its own roles, and press
    *Create stack*.
@@ -131,7 +132,7 @@ the API key in the PGW console if you no longer need it.
 
 ## If you would rather not use CloudFormation
 
-- **Your own server.** The three commands in [Onboarding](onboarding.md) set up any Linux server in the right
+- **Your own server.** The one line in [Onboarding](onboarding.md) sets up any Linux server in the right
   region; `pgw sdk serve` then gives it the same endpoint.
 - **Kubernetes.** A first container image definition exists (`deploy/aws/customer/endpoint.Dockerfile`); it has
   not been built or run, and there is no Helm chart yet.

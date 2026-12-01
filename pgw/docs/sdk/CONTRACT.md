@@ -376,10 +376,25 @@ The Quickstart page (`/platform/quickstart`): two steps (`pip install pgw-sdk &&
 `POST /platform/quickstart/key` (admins, CSRF token, same origin: creates a live key named `quickstart-<date>` and
 shows it once on that page), and everything else under one closed `<details>`. `GET
 /platform/customer-template.yaml` serves the AWS launch template for a customer's own account (public, no
-secrets; `deploy/aws/customer`). `PGW_PLATFORM_CUSTOMER_TEMPLATE_URL` (the template's `https://` S3 address;
-unset by default) turns the page's download into a *Launch in AWS* button for organisations whose region is an
-AWS region: it opens the AWS console's stack form with the template, the region, the size and the model filled
-in, never the API key (the form has a hidden field for it).
+secrets; a packaged copy of `deploy/aws/customer/pgw-customer.yaml`, kept identical by a test). Provider
+settings of the page, all public and all unset by default:
+
+| setting | effect |
+|---|---|
+| `PGW_PLATFORM_PACKAGE_URL` | `https://` address of the client release's wheel: the one line becomes `pip install <address> && pgw setup`. Needed while `pgw-sdk` is not on the public package index (unset, the line is `pip install pgw-sdk && pgw setup`) |
+| `PGW_PLATFORM_PACKAGE_SHA256` | that wheel's SHA-256, shown under Details and passed to the launch template |
+| `PGW_PLATFORM_PACKAGE_VERSION` | the release (`PackageVersion` of the launch template); alone, it states that this version is on the package index |
+| `PGW_PLATFORM_CUSTOMER_TEMPLATE_URL` | `https://` S3 address of the launch template (CloudFormation reads templates from S3 only) |
+| `PGW_PLATFORM_SERVICE_ZONE_ID` | availability zone ID of the service's GPUs (`use2-az2`) |
+| `PGW_PLATFORM_PROVIDER_CIDR` | optional: the service's public address as `a.b.c.d/32` |
+
+The *I need a server* tab shows its **Launch in AWS** button only when the template address, the zone ID and a
+package source (wheel address with its SHA-256, or a version alone) are set and the organisation's region is an
+AWS region. The button opens the AWS console's stack form (`stackName=pgw-ep-endpoint`) with `ServiceZoneId`,
+`Model`, `ProviderCidr`, `PackageVersion`, `PackageUrl` and `PackageSha256` filled in, never `ApiKey` (the
+customer types it into the form). Otherwise the tab names the server to start, and the template is a download
+under Details. Turn the button on once the template has been launched for real. A malformed setting is a
+configuration error at start.
 
 ### Packaging (packaging agent)
 - Distribution `pgw-sdk` (`pgw` on PyPI is an unrelated project), import name `pgw`, version from

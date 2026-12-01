@@ -537,6 +537,9 @@
   color: var(--fg-muted);
   line-height: 1.55;
 }
+.qs-hash {
+  overflow-wrap: anywhere;
+}
 .qs-pick {
   display: flex;
   align-items: center;

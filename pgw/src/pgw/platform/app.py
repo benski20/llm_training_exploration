@@ -112,11 +112,49 @@ class PlatformSettings(PGWSettings):
     oidc_label: str = "SSO"
     #: Organisation of single-sign-on users with :class:`HttpAccountsClient` (the IdP decides who may sign in).
     oidc_org: str | None = None
+    # ---- the quickstart: where the client package comes from, and the launch of a server in the customer's AWS
+    # account. All of it is public configuration: nothing here is a secret.
+    #: ``https://`` address of the client release's wheel. While ``pgw-sdk`` is not on the public package index
+    #: this is how customers install it: the quickstart's one line becomes ``pip install <this> && pgw setup``.
+    #: Unset: ``pip install pgw-sdk && pgw setup`` (truthful only once the package is published).
+    package_url: str | None = None
+    #: SHA-256 of that wheel (shown to the customer, and passed to the launch template, which requires it).
+    package_sha256: str | None = None
+    #: The client release (the launch template's ``PackageVersion``). Set it without ``package_url`` only when
+    #: that version is on the public package index.
+    package_version: str | None = None
     #: The ``https://`` address of ``deploy/aws/customer/pgw-customer.yaml`` in an S3 bucket (CloudFormation reads
-    #: launch templates from S3 only). When set, and the organisation's region is an AWS region, the quickstart
-    #: shows a button that opens the AWS console's stack form with that template; unset, the page offers the
-    #: template as a download. Set it once the template has been launched for real from that address.
+    #: launch templates from S3 only). The quickstart shows its "Launch in AWS" button only when this, the zone ID
+    #: and the package source (``package_url`` with ``package_sha256``, or ``package_version`` alone) are set and
+    #: the organisation's region is an AWS region. Turn it on once the template has been launched for real.
     customer_template_url: str | None = None
+    #: Availability zone ID of this service's GPUs (``use2-az2``): the launch link places the customer's server there.
+    service_zone_id: str | None = None
+    #: This service's public address as ``a.b.c.d/32`` (optional): narrows the customer server's outbound rule.
+    provider_cidr: str | None = None
+
+    def quickstart_config(self) -> pages.QuickstartConfig:
+        """The quickstart's settings, checked (:class:`pgw.platform.pages.QuickstartConfig`)."""
+
+        def val(name: str, pattern: str, what: str) -> str | None:
+            v = (getattr(self, name) or "").strip() or None
+            if v is not None and not re.fullmatch(pattern, v):
+                raise ConfigError(f"{name} must be {what}")
+            return v
+
+        url = r"https://[A-Za-z0-9._~:/?&=%+@,;-]+"
+        cfg = pages.QuickstartConfig(
+            package_url=val("package_url", url + r"\.whl([?][A-Za-z0-9._~:/?&=%+@,;-]*)?",
+                            "the https:// address of a wheel file (.whl)"),
+            package_sha256=val("package_sha256", r"[0-9a-f]{64}", "64 lowercase hex digits"),
+            package_version=val("package_version", r"[0-9]+(\.[0-9A-Za-z]+){1,4}", "a version such as 0.1.0"),
+            template_url=val("customer_template_url", url, "an https:// address (the template's S3 URL)"),
+            zone_id=val("service_zone_id", r"[a-z]{2,5}[0-9]-az[0-9]", "an availability zone ID such as use2-az2"),
+            provider_cidr=val("provider_cidr", r"(\d{1,3}\.){3}\d{1,3}/\d{1,2}",
+                              "an address range such as 203.0.113.7/32"))
+        if cfg.package_sha256 and not cfg.package_url:
+            raise ConfigError("package_sha256 needs package_url (the wheel it is the hash of)")
+        return cfg
 
     def build_oidc(self) -> Any:
         """The OIDC client, or ``None`` when SSO is not configured."""
@@ -201,9 +239,7 @@ def create_platform_app(accounts: AccountsClient | None, settings: PlatformSetti
 
 
     s = settings or PlatformSettings()
-    template_url = (s.customer_template_url or "").strip() or None
-    if template_url is not None and (not template_url.startswith("https://") or any(c.isspace() for c in template_url)):
-        raise ConfigError("customer_template_url must be an https:// address (the template's S3 URL)")
+    qs = s.quickstart_config()
     if oidc is None:
         oidc = s.build_oidc()
     sessions = ConsoleSessions(None, idle_s=s.session_idle_s, max_age_s=s.session_max_age_s, clock=clock)
@@ -557,7 +593,7 @@ def create_platform_app(accounts: AccountsClient | None, settings: PlatformSetti
         models, keys = await asyncio.gather(call(accounts.models, ctx.principal.org_id),
                                             call(accounts.list_keys, ctx.principal.org_id))
         return pages.quickstart_page(ctx, models=models, has_keys=any(k.active for k in keys),
-                                     model=request.query_params.get("model"), template_url=template_url,
+                                     model=request.query_params.get("model"), config=qs,
                                      path=request.query_params.get("path"))
 
     @page("quickstart", "Quickstart")
@@ -576,7 +612,7 @@ def create_platform_app(accounts: AccountsClient | None, settings: PlatformSetti
         name = f"quickstart-{pages.today(ctx.now).isoformat()}"  # the accounts store takes [A-Za-z0-9._-]
         created = await call(accounts.create_key, org, name=name, env="live", models=None, actor=actor)
         return pages.quickstart_page(ctx, models=await call(accounts.models, org), has_keys=True,
-                                     model=(f.get("model") or [""])[0] or None, template_url=template_url,
+                                     model=(f.get("model") or [""])[0] or None, config=qs,
                                      path=(f.get("path") or [""])[0] or None, created=created)
 
     @page("keys", "API keys")

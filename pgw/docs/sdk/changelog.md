@@ -14,8 +14,10 @@ major version is 0, minor versions may change interfaces, and such changes are l
   of your key (`qwen2.5-7b-instruct` when served, else the first model that is not a variant) instead of asking
   you to choose when several are served. Its default view no longer shows the library's log lines (`--verbose`
   or `--log-level` brings them back). The developer platform's Quickstart page shows the same two steps, creates
-  the key on the page, and for customers without a server offers our AWS launch template, whose form now takes
-  the key in a hidden field. See [Onboarding](onboarding.md) and
+  the key on the page, and has a second tab for customers without a server: where the provider has turned it on,
+  a button that opens the AWS launch template's form with everything filled in except the API key. The page's
+  install line names the release file while `pgw-sdk` is not on the public package index (provider settings
+  `PGW_PLATFORM_PACKAGE_URL` and others, [CONTRACT](CONTRACT.md)). See [Onboarding](onboarding.md) and
   [Security](security.md#where-the-api-key-is-kept).
 
 * **The mask factory yields to a running answer (on by default).** Making masks and decoding use the same

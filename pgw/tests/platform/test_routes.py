@@ -217,41 +217,102 @@ def test_quickstart_creates_a_key_inline_once(client: TestClient) -> None:
     assert viewer.post("/platform/quickstart/key", data={"csrf": csrf(viewer, "/platform/settings")}).status_code == 403
 
 
+URL = "https://pgw-templates.s3.us-east-2.amazonaws.com/pgw-customer.yaml"
+WHEEL = "https://pgw-releases.s3.us-east-2.amazonaws.com/pgw_sdk-0.1.0-cp311-abi3-manylinux_2_28_x86_64.whl"
+SHA = "ab" * 32
+LAUNCH = {"customer_template_url": URL, "service_zone_id": "use2-az2", "package_url": WHEEL, "package_sha256": SHA,
+          "package_version": "0.1.0", "provider_cidr": "203.0.113.7/32"}
+
+
 def test_quickstart_need_a_server_launches_the_aws_template() -> None:
-    url = "https://pgw-templates.s3.us-east-1.amazonaws.com/pgw-customer.yaml"
-    html = _aws(customer_template_url=url).get("/platform/quickstart").text
+    from urllib.parse import parse_qs
+
+    html = _aws("us-east-2", **LAUNCH).get("/platform/quickstart").text
     assert "I have a server" in html and "I need a server" in html
     m = re.search(r'id="qs-launch" href="([^"]+)"', html)
     assert m
     link = m.group(1).replace("&amp;", "&")
-    assert link.startswith("https://console.aws.amazon.com/cloudformation/home?region=us-east-1#/stacks/quickcreate?")
-    from urllib.parse import parse_qs
-
+    assert link.startswith("https://console.aws.amazon.com/cloudformation/home?region=us-east-2#/stacks/quickcreate?")
     q = parse_qs(link.split("quickcreate?", 1)[1])
-    assert q == {"templateURL": [url], "stackName": ["pgw-gateway"], "param_Size": ["Medium"],
-                 "param_Model": ["qwen2.5-7b-instruct"]}
-    assert "pgw_" not in link and "ApiKey" not in link  # the key is typed into the form's hidden field, never here
+    assert q == {"templateURL": [URL], "stackName": ["pgw-ep-endpoint"], "param_ServiceZoneId": ["use2-az2"],
+                 "param_Model": ["default"], "param_ProviderCidr": ["203.0.113.7/32"],
+                 "param_PackageVersion": ["0.1.0"], "param_PackageUrl": [WHEEL], "param_PackageSha256": [SHA]}
+    assert "pgw_live" not in link and "ApiKey" not in link  # the key is typed into the form, never in a link
     assert 'rel="noopener noreferrer"' in html and "Launch in AWS" in html
     need = html.split('id="qs-need">', 1)[1].split("<details", 1)[0]
-    for s in ("Creates one server (c7i.8xlarge, 32 vCPUs) in <strong>us-east-1</strong>, in your own AWS account",
-              "OpenAI-compatible endpoint", "About $1.43 an hour", "check your region", "AWS data transfer",
-              "hidden field", "/platform/customer-template.yaml", "from openai import OpenAI", "base_url="):
-        assert s in need, s
+    for s in ("Creates, in your own AWS account: one 32-CPU server next to our GPUs, an internal address for it, "
+              "and your API key as a secret in your Secrets Manager. We get no access.",
+              "about $1.50 an hour for the server (on-demand c8i.8xlarge in us-east-2 on 2026-12-01; check your "
+              "region)", "data transfer", "one empty field", "from openai import OpenAI",
+              'base_url="ENDPOINT_URL"', "EndpointUrl", "AccessTokenSecret"):
+        assert s in need.replace("&quot;", '"'), s
+    assert "not launched" not in html.lower() and "never been launched" not in html.lower()
+    # every parameter the link fills in exists in the template, none of them is secret, and the name is allowed
+    import yaml
+
+    text = (Path(__file__).resolve().parents[2] / "deploy/aws/customer/pgw-customer.yaml").read_text()
+    params = yaml.load(text.split("\nRules:", 1)[0].split("\nParameters:", 1)[1], Loader=yaml.BaseLoader)  # noqa: S506
+    for k, v in q.items():
+        if k.startswith("param_"):
+            spec = params[k[6:]]
+            assert "NoEcho" not in spec, k
+            assert "AllowedPattern" not in spec or re.fullmatch(spec["AllowedPattern"], v[0]), (k, v)
+            assert "AllowedValues" not in spec or v[0] in spec["AllowedValues"], (k, v)
+    assert params["ApiKey"]["NoEcho"] == "true" and q["stackName"][0].startswith("pgw-ep-")
+    # a model chosen on the page that the template knows is passed on; the default one stays "default"
+    # (the fixture serves no such model besides the default 7B, so the rule is checked directly)
+    from pgw.platform.pages import QuickstartConfig, aws_launch_url
+
+    cfg = QuickstartConfig(template_url=URL, zone_id="use2-az2", package_version="0.1.0")  # on the package index
+    assert cfg.can_launch and cfg.package == "pgw-sdk"
+    u = aws_launch_url(cfg, "us-east-2", "qwen2.5-32b-instruct", "qwen2.5-7b-instruct")
+    assert u and "param_Model=qwen2.5-32b-instruct" in u and "PackageUrl" not in u
+    u = aws_launch_url(cfg, "us-east-2", "qwen2.5-7b-instruct-fast", "qwen2.5-7b-instruct")
+    assert u and "param_Model=default" in u  # not a model the template takes
+    assert aws_launch_url(cfg, "eu-west", "m", "m") is None
     # a key created from the AWS tab comes back on that tab, next to the step that asks for it
-    c = _aws(customer_template_url=url)
+    c = _aws("us-east-2", **LAUNCH)
     r = c.post("/platform/quickstart/key", data={"csrf": csrf(c, "/platform/quickstart"), "path": "need"})
     assert r.status_code == 200 and 'id="qs-key-aws">pgw_live_' in r.text and 'id="qs-tab-need" checked' in r.text
-    assert "Paste it into the hidden field of the AWS form." in r.text
-    # without a template address the button is a download (it always works), never a dead link
-    plain = _aws().get("/platform/quickstart").text
-    assert "qs-launch\" href=\"https://console" not in plain and "Launch in AWS" not in plain
-    assert 'id="qs-template" href="/platform/customer-template.yaml"' in plain and "Create stack" in plain
-    # a region that is not an AWS region: no AWS button at all, the machine to rent and the one line
-    other = login(make(customer_template_url=url)).get("/platform/quickstart").text
+    assert "Paste it into the one empty field of the AWS form." in r.text
+    # the button is the provider's switch: without the template address, the zone or the package source there is
+    # none (never a button that cannot work); the template stays a download under Details
+    for missing in ("customer_template_url", "service_zone_id", "package_sha256"):
+        part = {k: v for k, v in LAUNCH.items() if k != missing}
+        if missing == "package_sha256":
+            part.pop("package_version")
+        plain = _aws("us-east-2", **part).get("/platform/quickstart").text
+        top, details = plain.split('<details class="qs-details"', 1)
+        assert "console.aws.amazon.com" not in plain and "Launch in AWS" not in plain, missing
+        assert "One Linux server in <strong>us-east-2</strong>" in top and 'id="qs-command-need"' in top
+        assert 'href="/platform/customer-template.yaml"' in details and "customer-template" not in top
+        assert "We get no role, login or data access" in details and "$1.50 an hour" in details
+    # a region that is not an AWS region: nothing about AWS at all
+    other = login(make(**LAUNCH)).get("/platform/quickstart").text
     assert "console.aws.amazon.com" not in other and "customer-template.yaml" not in other
     assert "One Linux server in <strong>eu-west</strong>" in other and 'id="qs-command-need"' in other
-    with pytest.raises(Exception, match="https"):
-        make(customer_template_url="http://example.test/t.yaml")
+
+
+def test_quickstart_install_line_comes_from_the_providers_package_settings() -> None:
+    """While the package is not on the public index, the provider names the release file: still one line."""
+    html = _aws("us-east-2", package_url=WHEEL, package_sha256=SHA).get("/platform/quickstart").text
+    top, details = html.split('<details class="qs-details"', 1)
+    cmd = top.split('id="qs-command">', 1)[1].split("</code>", 1)[0]
+    assert cmd == f"pip install {WHEEL} &amp;&amp; pgw setup" and "\n" not in cmd
+    assert "pip install pgw-sdk " not in html
+    assert f"pip install {WHEEL} --extra-index-url https://download.pytorch.org/whl/cpu" in details
+    assert f'id="qs-sha256">{SHA}</code>' in details and "manylinux_2_28_x86_64" in details
+    picked = _aws("us-east-2", package_url=WHEEL).get(
+        "/platform/quickstart", params={"model": "qwen2.5-7b-instruct-fast"}).text
+    assert f'id="qs-command">pip install {WHEEL} &amp;&amp; pgw setup --model qwen2.5-7b-instruct-fast<' in picked
+    # the settings are checked at start: a wrong value is a configuration error, not a broken page
+    for bad in ({"package_url": "http://example.test/a.whl"}, {"package_url": "https://example.test/a.tar.gz"},
+                {"package_sha256": SHA}, {"package_url": WHEEL, "package_sha256": "xyz"},
+                {"service_zone_id": "us-east-2b"}, {"customer_template_url": "http://example.test/t.yaml"},
+                {"provider_cidr": "example.test"}, {"package_version": "latest; rm -rf"},
+                {"package_url": WHEEL + " && curl evil"}):
+        with pytest.raises(Exception, match=r"must be|needs"):
+            make(**bad)
 
 
 def test_customer_template_is_served_and_is_the_deploy_template() -> None:

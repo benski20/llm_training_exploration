@@ -25,9 +25,7 @@ Sign up with the link we send you and open the *Quickstart* page. It has two ste
    Or keep your OpenAI code as it is: run `pgw sdk serve` and set `base_url="http://127.0.0.1:8000/v1"` in your
    OpenAI client (the command prints the address it listens on).
 
-**No server yet?** The page's second tab, *I need a server*, starts one in your own AWS account from our launch
-template ([deploy/aws/customer](../../deploy/aws/customer/README.md)); you paste the key into a hidden field of
-the AWS form.
+**No server yet?** Use the page's second tab, *I need a server* (below).
 
 `pgw setup` checks the key with our service, checks the machine and the connection, downloads the model, makes
 the first masks and tells you the speed to expect:
@@ -53,8 +51,11 @@ Everything is healthy.
 
 **If you have no server, or for production on AWS,** use the launch template instead of installing by hand: one
 stack creates, in your own account, a server behind an OpenAI-compatible endpoint for your applications, and
-keeps it healthy and updated ([Managed private endpoint](managed-endpoint.md); not launched for real yet). The
-path above is the fastest way to a first answer on a server you already have.
+keeps it healthy and updated ([Managed private endpoint](managed-endpoint.md); not launched for real yet). On
+the Quickstart page it is the *I need a server* tab: where we have turned it on for your region, a *Launch in
+AWS* button opens the AWS form with everything filled in except your API key; otherwise the tab names the server
+to start and the template is a download under *Details*. The path above is the fastest way to a first answer on
+a server you already have.
 
 **You choose** the region (the one your key belongs to) and, when you want another one than the default, the
 model (`pgw setup --model NAME`). **Everything else is automatic**: how the masks are made and how many, the
@@ -232,7 +233,10 @@ environment or a file is never written to disk by `pgw setup` ([Security](securi
 shows: `qwen2.5-7b-instruct` when our service serves it to you, else the first served model that is not a
 variant. `pgw setup --model NAME` sets up another.
 
-**The install.** Plain `pip install pgw-sdk` works everywhere. On Linux x86_64 it brings PyTorch's default build,
+**The install.** Copy the line as the Quickstart page shows it. `pgw-sdk` was not on the public Python package
+index when this was written (2026-12-01): until it is, the page's line names the address of the release file
+instead (`pip install https://releases.example.com/pgw_sdk-0.1.0-cp311-abi3-manylinux_2_28_x86_64.whl && pgw setup`, still one line; *Details* shows the file's
+SHA-256), and plain `pip install pgw-sdk` finds nothing. Either way the install works everywhere. On Linux x86_64 it brings PyTorch's default build,
 which includes several GB of CUDA libraries that PGW never uses; the smaller install (about 1.3 GB in all) is
 `pip install pgw-sdk --extra-index-url https://download.pytorch.org/whl/cpu`
 ([Quickstart](quickstart.md#a-smaller-install)). Where `pip` refuses to install into the system Python, create a

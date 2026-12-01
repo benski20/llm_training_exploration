@@ -521,20 +521,44 @@ def models_page(ctx: Ctx, *, models: Sequence[ModelInfo]) -> str:
 DEFAULT_MODELS = (DEFAULT_MODEL,)
 #: Model variants (``pgw.sdk.options.MODEL_VARIANTS``): opt-in, never the default next to another served model.
 VARIANT_MODELS = tuple(MODEL_VARIANTS)
-#: The one line of step 1. Plain ``pip`` on Linux x86_64 installs PyTorch's default build, which works and is
-#: several GB larger than the CPU build; the smaller install is under Details (:data:`INSTALL`).
-ONE_LINE = "pip install pgw-sdk && pgw setup"
-INSTALL = ("python3 -m venv .venv && . .venv/bin/activate\n"
-           "pip install --upgrade pip\n"
-           "pip install pgw-sdk --extra-index-url https://download.pytorch.org/whl/cpu\n"
-           "pgw setup")
+#: The package on the public index. Plain ``pip`` on Linux x86_64 installs PyTorch's default build, which works and
+#: is several GB larger than the CPU build; the smaller install is under Details.
+PACKAGE = "pgw-sdk"
+TORCH_CPU = "--extra-index-url https://download.pytorch.org/whl/cpu"
 #: ``pgw sdk serve`` listens here by default and prints ``ready: http://127.0.0.1:8000/v1``.
 SERVE_URL = "http://127.0.0.1:8000/v1"
-#: The launch template's default size (``deploy/aws/customer``: ``Size=Medium``) and the on-demand list price its
-#: README states for us-east-1 (to be checked against the current AWS price list for the region).
-AWS_SIZE = ("Medium", "c7i.8xlarge", 32, "$1.43")
-AWS_STACK = "pgw-gateway"
+#: The launch template (``deploy/aws/customer``, version 2): the stack's name must start with ``pgw-ep-``; the
+#: models its ``Model`` parameter takes besides ``default``; its first-choice server (32 vCPUs) and the on-demand
+#: price ``docs/sdk/managed-endpoint.md`` records for it (us-east-2, 2026-12-01).
+AWS_STACK = "pgw-ep-endpoint"
+AWS_MODELS = ("qwen2.5-7b-instruct", "qwen2.5-14b-instruct", "qwen2.5-32b-instruct")
+AWS_SERVER = ("c8i.8xlarge", 32, "$1.50", "us-east-2", "2026-12-01")
 _AWS_REGION = re.compile(r"^(us|eu|ap|sa|ca|me|af|il|mx)(-gov)?-[a-z]+-\d$")
+
+
+@dataclass(frozen=True)
+class QuickstartConfig:
+    """What the provider configured for the quickstart (``PGW_PLATFORM_*``; all public, checked by
+    ``PlatformSettings.quickstart_config``): where the client package is installed from, and the launch of a
+    server in the customer's own AWS account."""
+
+    package_url: str | None = None
+    package_sha256: str | None = None
+    package_version: str | None = None
+    template_url: str | None = None
+    zone_id: str | None = None
+    provider_cidr: str | None = None
+
+    @property
+    def package(self) -> str:
+        """What ``pip install`` takes: the release's wheel address when configured, else the package's name."""
+        return self.package_url or PACKAGE
+
+    @property
+    def can_launch(self) -> bool:
+        """The launch button's conditions: the template's address, the zone, and a stated package source."""
+        source = bool(self.package_url and self.package_sha256) or bool(self.package_version and not self.package_url)
+        return bool(self.template_url and self.zone_id and source)
 
 
 def quickstart_model(models: Sequence[ModelInfo]) -> str:
@@ -567,10 +591,10 @@ def _setup_expectation(model: str) -> str:
             "then makes the masks itself from the public weights. A few minutes at most: the 7B takes 2 to 3.")
 
 
-def setup_command(model: str, default: str) -> str:
+def setup_command(model: str, default: str, package: str = PACKAGE) -> str:
     """The one line from an empty machine to one that is ready for the first call (``--model`` only when the
     chosen model is not the one ``pgw setup`` picks by itself)."""
-    return ONE_LINE + ("" if model == default else f" --model {model}")
+    return f"pip install {package} && pgw setup" + ("" if model == default else f" --model {model}")
 
 
 def first_call(model: str) -> str:
@@ -584,15 +608,18 @@ def first_call(model: str) -> str:
             "print(reply.choices[0].message.content)\n")
 
 
-def aws_launch_url(template_url: str | None, region: str | None, model: str) -> str | None:
-    """The AWS console's stack form for the customer's own account, with the template, the region and the
-    non-secret parameters filled in (``None``: no template address is configured, or the region is not an AWS
-    region). The API key is never part of it: the form has a hidden field for it."""
-    if not template_url or not region or not _AWS_REGION.match(region):
+def aws_launch_url(config: QuickstartConfig, region: str | None, model: str, default: str) -> str | None:
+    """The AWS console's stack form for the customer's own account, with the template, the region and every
+    parameter that is not secret filled in (``None``: the provider has not configured the launch, or the region is
+    not an AWS region). The API key is never part of it: the form has a hidden field for it."""
+    if not config.can_launch or not region or not _AWS_REGION.match(region):
         return None
-    q = urlencode({"templateURL": template_url, "stackName": AWS_STACK, "param_Size": AWS_SIZE[0],
-                   "param_Model": model})
-    return f"https://console.aws.amazon.com/cloudformation/home?region={region}#/stacks/quickcreate?{q}"
+    q = {"templateURL": config.template_url, "stackName": AWS_STACK, "param_ServiceZoneId": config.zone_id,
+         "param_Model": model if model != default and model in AWS_MODELS else "default",
+         "param_ProviderCidr": config.provider_cidr, "param_PackageVersion": config.package_version,
+         "param_PackageUrl": config.package_url, "param_PackageSha256": config.package_sha256}
+    query = urlencode({k: v for k, v in q.items() if v})
+    return f"https://console.aws.amazon.com/cloudformation/home?region={region}#/stacks/quickcreate?{query}"
 
 
 def _command(code: str, block_id: str, label: str) -> str:
@@ -625,7 +652,7 @@ def _step(n: int, title: str, body: str) -> str:
 
 
 def _details(ctx: Ctx, *, model: str, default: str, models: Sequence[ModelInfo], region: str, aws: bool,
-             opened: bool) -> str:
+             opened: bool, config: QuickstartConfig) -> str:
     """Everything that is not needed for the two steps, in one closed disclosure."""
     ids = [m.id for m in models if m.status != "unavailable"] or [model]
     options = "".join(f'<option value="{e(i)}"{" selected" if i == model else ""}>{e(i)}</option>' for i in ids)
@@ -665,8 +692,21 @@ def _details(ctx: Ctx, *, model: str, default: str, models: Sequence[ModelInfo],
         f'<li>{icon("check", 14)}<span><strong>Nothing stored.</strong> The platform logs metadata only: time, key, '
         'model, token counts and timing.</span></li></ul>'
     )
-    _size, itype, vcpus, price = AWS_SIZE
+    itype, vcpus, price, price_region, price_date = AWS_SERVER
     template = e(ctx.url("/customer-template.yaml"))
+    install = ("python3 -m venv .venv && . .venv/bin/activate\n"
+               "pip install --upgrade pip\n"
+               f"pip install {config.package} {TORCH_CPU}\n"
+               "pgw setup")
+    source = ""
+    if config.package_url:
+        wheel = config.package_url.split("?", 1)[0].rsplit("/", 1)[-1]
+        tag = wheel[:-4].split("-")[-1] if wheel.count("-") >= 4 else ""
+        source = ("<p>The package is installed from the release file this service names"
+                  + (f" (the build for <code>{e(tag)}</code>)" if tag else "")
+                  + (f". Its SHA-256 is <code class=\"qs-hash\" id=\"qs-sha256\">{e(config.package_sha256)}</code>: "
+                     "<code>pip download --no-deps</code> the same address and compare with <code>sha256sum</code> "
+                     "when you want to check it before installing" if config.package_sha256 else "") + ".</p>")
     sections: list[tuple[str, str]] = [
         ("The server",
          "<p>Linux x86_64 or aarch64 (glibc 2.28 or newer) or macOS on Apple silicon, Python 3.11 to 3.13, outbound "
@@ -695,10 +735,10 @@ def _details(ctx: Ctx, *, model: str, default: str, models: Sequence[ModelInfo],
          "<code>base_url</code> to set.</p>"),
         ("A smaller install, step by step",
          "<p>In a virtual environment, with the CPU build of PyTorch: about 1.3 GB instead of the several GB that "
-         "plain <code>pip</code> installs on Linux (PGW uses no GPU on your side). On macOS <code>pip install "
-         "pgw-sdk</code> is already the small one. The package is <code>pgw-sdk</code> (the <code>pgw</code> project "
-         "on PyPI is unrelated).</p>"
-         + code_block(INSTALL, lang="shell", block_id="qs-install", title="Terminal")
+         "plain <code>pip</code> installs on Linux (PGW uses no GPU on your side). On macOS the plain install is "
+         "already the small one. The package is <code>pgw-sdk</code> (the <code>pgw</code> project "
+         "on PyPI is unrelated).</p>" + source
+         + code_block(install, lang="shell", block_id="qs-install", title="Terminal")
          + "<p>The same path one command at a time, when you want to see each step:</p>"
          + code_block("pgw doctor                          # the installation: must report no FAIL\n"
                       "export PGW_API_KEY='pgw_live_…'     # or let pgw setup ask for it\n"
@@ -719,17 +759,25 @@ def _details(ctx: Ctx, *, model: str, default: str, models: Sequence[ModelInfo],
     ]
     if aws:
         sections.append((
-            "A server in your AWS account",
-            f"<p>The <a href=\"{template}\">launch template</a> creates, in your VPC: one {itype} instance "
-            f"({vcpus} vCPUs; sizes Small, Medium and Large) with an encrypted disk, a security group that admits "
-            "private addresses only, and an IAM role that may read your API key and nothing else of yours. The "
-            "instance installs <code>pgw-sdk</code>, runs <code>pgw setup</code> and serves the OpenAI-compatible "
-            "port. Choose a subnet in the availability zone we name for your region, with a route to the internet. "
-            "The key you type is hidden in the form and kept in a Secrets Manager secret of the stack; you can name "
-            f"a secret of your own instead. AWS's on-demand list price for {itype} in us-east-1 is about {price} an "
-            "hour (check the current price for your region); the disk and data transfer between your account and "
-            "ours are billed by AWS on top. The stack is ready after about 20 to 40 minutes; its Outputs tab shows "
-            "the endpoint and the expected speed.</p>"))
+            "A server in your own AWS account",
+            f"<p>Our <a href=\"{template}\">launch template</a> (AWS CloudFormation) creates, in your account: your "
+            "API key and an access token for the endpoint as secrets in your Secrets Manager; one server "
+            f"({vcpus} CPUs; {itype} first, with four fallback types when AWS has none free) that runs the "
+            "OpenAI-compatible service, in the availability zone of our GPUs; a group that replaces the server when "
+            "it stops answering; an internal load balancer whose address stays the same; firewall rules that admit "
+            "your private network only, with no SSH; a role for the server that may read those two secrets and "
+            "write its own logs, nothing else; a log group in your CloudWatch; and a small network when you name "
+            "none.</p>"
+            "<p>We get no role, login or data access in your account: your prompts and answers are in plain text "
+            "only on that server. You pay AWS for what the stack runs: the server (on-demand "
+            f"{itype} in {price_region} on {price_date}: {price} an hour; check the current price for your "
+            "region), its disk, the load balancer, the two secrets, the logs and the network traffic between the "
+            "server and our service, which can be a real item at volume. Updates wait for your approval by "
+            "default. Deleting the stack removes all of it.</p>"
+            "<p>When the stack is complete, its Outputs tab shows <code>EndpointUrl</code> (your OpenAI client's "
+            "<code>base_url</code>), <code>AccessTokenSecret</code> (the secret that holds the endpoint's access "
+            "token, your client's <code>api_key</code>) and <code>TryIt</code>, a ready <code>curl</code> line."
+            "</p>"))
     sections += [
         ("How it works", how),
         ("If something is off",
@@ -743,9 +791,10 @@ def _details(ctx: Ctx, *, model: str, default: str, models: Sequence[ModelInfo],
 
 
 def quickstart_page(ctx: Ctx, *, models: Sequence[ModelInfo], has_keys: bool, model: str | None = None,
-                    template_url: str | None = None, path: str | None = None,
+                    config: QuickstartConfig | None = None, path: str | None = None,
                     created: CreatedKey | None = None) -> str:
     """Two steps on one screen, for a customer with a server and for one without; everything else under Details."""
+    config = config or QuickstartConfig()
     ids = {m.id for m in models}
     default = quickstart_model(models)
     chosen = model in ids
@@ -756,10 +805,11 @@ def quickstart_page(ctx: Ctx, *, models: Sequence[ModelInfo], has_keys: bool, mo
     aws = bool(_AWS_REGION.match(region_name))
     head = page_head("Quickstart", "Two steps to a first private answer.")
     picked = model if chosen else None
+    one_line = setup_command(model, default, config.package)
 
     # ---- I have a server ---------------------------------------------------------------------------
     have1 = (
-        _command(setup_command(model, default), "qs-command", "Command")
+        _command(one_line, "qs-command", "Command")
         + f'<p class="qs-note" id="qs-region">Run it on a server in {region}, the same cloud region as this '
         'service.</p>'
         + _key_box(ctx, created=created, model=picked, path="have", suffix="",
@@ -775,43 +825,39 @@ def quickstart_page(ctx: Ctx, *, models: Sequence[ModelInfo], has_keys: bool, mo
     have = _step(1, "Run this on your server", have1) + _step(2, "Use it", have2)
 
     # ---- I need a server ---------------------------------------------------------------------------
-    _size, itype, vcpus, price = AWS_SIZE
-    launch = aws_launch_url(template_url, region_name, model)
-    template = e(ctx.url("/customer-template.yaml"))
-    if aws:
-        creates = (f'Creates one server ({itype}, {vcpus} vCPUs) in {region}, in your own AWS account, running the '
-                   f'OpenAI-compatible endpoint inside your network. About {price} an hour at AWS\'s on-demand list '
-                   'price for us-east-1 (check your region), plus AWS data transfer; ready in 20 to 40 minutes.')
-        if launch is not None:
-            action = (f'<div class="qs-actions"><a class="btn btn-primary qs-launch" id="qs-launch" href="{e(launch)}" '
-                      f'target="_blank" rel="noopener noreferrer">Launch in AWS{icon("arrow-right", 14)}</a>'
-                      f'<a class="card-link" href="{template}">Download the template</a></div>')
-        else:
-            action = (f'<div class="qs-actions"><a class="btn btn-primary qs-launch" id="qs-template" href="{template}">'
-                      'Download the template</a><span class="qs-note">Then in the AWS console: CloudFormation, '
-                      f'Create stack, upload it, in {region}.</span></div>')
-        need1 = (action + f'<p class="qs-note" id="qs-creates">{creates}</p>'
-                 + _key_box(ctx, created=created, model=picked, path="need", suffix="-aws",
-                            ask="The AWS form asks for your API key in a hidden field.",
-                            paste="Paste it into the hidden field of the AWS form."))
+    itype, vcpus, price, price_region, price_date = AWS_SERVER
+    launch = aws_launch_url(config, region_name, model, default)
+    if launch is not None:  # only when the provider turned it on: template address, zone and package source
+        need1 = (
+            f'<div class="qs-actions"><a class="btn btn-primary qs-launch" id="qs-launch" href="{e(launch)}" '
+            f'target="_blank" rel="noopener noreferrer">Launch in AWS{icon("arrow-right", 14)}</a></div>'
+            f'<p class="qs-note" id="qs-creates">Creates, in your own AWS account: one {vcpus}-CPU server next to '
+            'our GPUs, an internal address for it, and your API key as a secret in your Secrets Manager. We get no '
+            f'access. AWS bills you for it: about {price} an hour for the server (on-demand {itype} in '
+            f'{price_region} on {price_date}; check your region), plus disk, load balancer and data transfer.</p>'
+            + _key_box(ctx, created=created, model=picked, path="need", suffix="-aws",
+                       ask="The AWS form has one empty field: your API key.",
+                       paste="Paste it into the one empty field of the AWS form."))
         need2 = (
             code_block("from openai import OpenAI\n\n"
-                       'client = OpenAI(base_url="ENDPOINT", api_key="unused")  # ENDPOINT: the stack\'s Outputs tab\n'
+                       'client = OpenAI(base_url="ENDPOINT_URL", api_key="ACCESS_TOKEN")\n'
                        "reply = client.chat.completions.create(\n"
                        f'    model="{model}",\n'
                        '    messages=[{"role": "user", "content": "Say hello."}],\n'
                        ")\n"
                        "print(reply.choices[0].message.content)\n",
                        lang="python", block_id="qs-aws-call", title="Python")
-            + '<p class="qs-note">Your existing OpenAI code, with one changed line: the base URL.</p>')
+            + '<p class="qs-note">Your existing OpenAI code with two values from the finished stack\'s Outputs tab: '
+            '<code>EndpointUrl</code>, and the access token in the secret that <code>AccessTokenSecret</code> names.'
+            '</p>')
         need = _step(1, "Launch one in your AWS account", need1) + _step(2, "Use it", need2)
     else:
         need = _step(1, "Start a server next to this service",
                      f'<p class="qs-lead">One Linux server in {region}, the same cloud region as this service: '
                      '16 vCPUs, 32 GB of memory, 30 GB of free disk, Python 3.11 or newer. No GPU.</p>'
                      '<p class="qs-note">It has to be in the same data center as this service: ask us which provider '
-                     'that is when you are not sure.</p>') \
-            + _step(2, "Then run the one line", _command(setup_command(model, default), "qs-command-need", "Command"))
+                     'and zone that is when you are not sure.</p>') \
+            + _step(2, "Then run the one line", _command(one_line, "qs-command-need", "Command"))
 
     def tab(key: str, label: str) -> str:
         return (f'<input class="qs-tab-input sr-only" type="radio" name="qs-path" id="qs-tab-{key}"'
@@ -824,7 +870,7 @@ def quickstart_page(ctx: Ctx, *, models: Sequence[ModelInfo], has_keys: bool, mo
             f'<div class="qs-panel" id="qs-need">{need}</div></div>')
     return (head + '<div class="qs-page">' + main
             + _details(ctx, model=model, default=default, models=models, region=region, aws=aws,
-                       opened=chosen and created is None)
+                       opened=chosen and created is None, config=config)
             + "</div>")
 
 

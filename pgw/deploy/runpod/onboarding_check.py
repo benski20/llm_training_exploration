@@ -107,18 +107,18 @@ def _browser(link: str, org: str, model: str, out: Path, res: Results) -> tuple[
         page.goto(f"{base}/quickstart")
         default = str(page.eval_on_selector("#qs-model", "e => e.value")) if page.locator("#qs-model").count() else ""
         served = page.locator(f'#qs-model option[value="{model}"]').count() == 1
-        want = "pip install pgw-sdk && pgw setup"
+        want = r"pip install \S+ && pgw setup"  # the package's name, or the release file the provider names
         if served and model != default:  # the model is a choice under Details
             page.click("#qs-details > summary")
             page.select_option("#qs-model", model)
             page.wait_for_url(re.compile(r".*/quickstart\?model=.*"), timeout=60_000)
-            want += f" --model {model}"
+            want += re.escape(f" --model {model}")
         command = page.inner_text("#qs-command") if page.locator("#qs-command").count() else ""
         region = page.inner_text("#qs-region") if page.locator("#qs-region").count() else ""
         first = page.inner_text("#qs-first") if page.locator("#qs-first").count() else ""
         res.timing("3_quickstart_s", time.perf_counter() - t2)
         res.check("3_quickstart_shows_one_command_and_region",
-                  served and command.strip() == want and region.startswith("Run it on a server in ")
+                  served and bool(re.fullmatch(want, command.strip())) and region.startswith("Run it on a server in ")
                   and f'model="{model}"' in first
                   and page.locator("#qs-details[open]").count() == int(model != default),
                   f"{command.strip()!r}; {region.split(',', 1)[0]}")
