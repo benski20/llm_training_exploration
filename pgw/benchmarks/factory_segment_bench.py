@@ -233,6 +233,9 @@ def main() -> int:
                   f"(rng and write overlap the products)")
             print(f"  kernel alone {m['kernel']:.2f}s; inside the gemm timer besides the kernel "
                   f"{m['gemm'] - m['kernel']:.2f}s; segment besides the kernel {m['seconds'] - m['kernel']:.2f}s")
+            x = gen.last_stats.extra
+            row["checks"], row["out_pool_bytes"] = x.get("checks", "separate"), x.get("out_pool_bytes", 0)
+            print(f"  check vectors: {row['checks']}; W r buffers kept for reuse: {row['out_pool_bytes'] / 1e6:.0f} MB")
             print(f"  RESULT threads={t} slots_per_s={row['model_slots_s']:.2f} "
                   f"kernel_only_slots_per_s={row['kernel_only_slots_s']:.2f} "
                   f"non_kernel_s={m['seconds'] - m['kernel']:.2f}", flush=True)

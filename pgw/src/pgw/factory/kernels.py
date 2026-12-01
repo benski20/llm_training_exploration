@@ -85,6 +85,8 @@ __all__ = [
     "combine_digit_planes",
     "cpu_int8_available",
     "describe_backend",
+    "exact_vecmat",
+    "exact_vecmat_ok",
     "native_ringmm_ok",
     "prime_vecmat",
     "resolve_backend",
@@ -438,22 +440,45 @@ class RingKernel:
         """``n``."""
         return int(self.w8.shape[1])
 
-    def matmul(self, r: torch.Tensor, params: RingParams) -> torch.Tensor:
+    def supports_out(self, params: RingParams) -> bool:
+        """True if :meth:`matmul` (and :meth:`matmul_checks`) can write the product into a caller's buffer: the
+        native kernel with ``K <= 32`` and a build that has ``ringmm_wrap32_into``."""
+        if self.backend != "cpu_native" or params.k > 32:
+            return False
+        nat = _native_ringmm()
+        return nat is not None and hasattr(nat, "ringmm_wrap32_into")
+
+    def _check_out(self, out: torch.Tensor, rows: int) -> None:
+        if out.dtype != torch.int64 or tuple(out.shape) != (rows, self.out_features) or out.device.type != "cpu" \
+                or not out.is_contiguous():
+            raise ShapeError(f"out must be a contiguous int64 CPU tensor ({rows}, {self.out_features}), got "
+                             f"{out.dtype} {tuple(out.shape)} on {out.device}")
+
+    def matmul(self, r: torch.Tensor, params: RingParams, out: torch.Tensor | None = None) -> torch.Tensor:
         """Return ``r @ W8^T mod 2^K`` (int64 ``(B, m)``) on the weight's device.
 
         Args:
             r: int64 ``(B, n)`` ring elements on any device (moved to the weight's device).
             params: Ring parameters.
+            out: Optional contiguous int64 CPU ``(B, m)`` tensor the product is written into and that is returned
+                (every element is overwritten; needs :meth:`supports_out`): a caller that reuses its buffers pays
+                no allocation and no page faults for the result. On an error its contents are undefined (the
+                caller zeroes it).
         """
         if r.ndim != 2 or r.shape[1] != self.in_features:
             raise ShapeError(f"r must be (B, {self.in_features}), got {tuple(r.shape)}")
         if r.dtype != torch.int64:
             raise ShapeError(f"r must be int64, got {r.dtype}")
         b = int(r.shape[0])
+        if out is not None:
+            if not self.supports_out(params):
+                raise BackendUnavailableError("an output buffer needs the native kernel (K <= 32) with "
+                                              "ringmm_wrap32_into")
+            self._check_out(out, b)
         if b == 0:
             return torch.zeros((0, self.out_features), dtype=torch.int64, device=self.w8.device)
         if self.backend == "cpu_native":
-            return self._mm_native(r, params)
+            return self._mm_native(r, params, out)
         if self._fallback is not None:
             return self._fallback.matmul(r.to("cpu"), params)
         assert self._w is not None
@@ -476,7 +501,7 @@ class RingKernel:
             if x is not r:
                 x.zero_()  # device copy of r (stream-ordered after the GEMM)
 
-    def _mm_native(self, r: torch.Tensor, params: RingParams) -> torch.Tensor:
+    def _mm_native(self, r: torch.Tensor, params: RingParams, out: torch.Tensor | None = None) -> torch.Tensor:
         """``cpu_native``: ``pgw_pks.ringmm_wrap32`` for ``K <= 32`` (threads: torch's intra-op threads), else the
         float64 path (built on first use). Same canonical integers as every other backend."""
         k = params.k
@@ -490,11 +515,14 @@ class RingKernel:
         assert self._w is not None
         x = r if r.device.type == "cpu" and r.is_contiguous() else r.to("cpu").contiguous()
         try:
-            out = nat.ringmm_wrap32(x.numpy(), self._w.numpy(), k, _vecmat_threads())
+            if out is not None:
+                nat.ringmm_wrap32_into(x.numpy(), self._w.numpy(), k, out.numpy(), _vecmat_threads())
+                return out
+            res = nat.ringmm_wrap32(x.numpy(), self._w.numpy(), k, _vecmat_threads())
         finally:
             if x is not r:
                 x.zero_()  # our contiguous copy of r
-        return torch.from_numpy(out)
+        return torch.from_numpy(res)
 
     __call__ = matmul
 
@@ -515,7 +543,8 @@ class RingKernel:
         nat = _native_ringmm()
         return nat is not None and hasattr(nat, "ringmm_wrap32_checks") and str(nat.ringmm_isa("auto")) == "amx"
 
-    def matmul_checks(self, r: torch.Tensor, params: RingParams, limbs: np.ndarray) -> tuple[torch.Tensor, np.ndarray]:
+    def matmul_checks(self, r: torch.Tensor, params: RingParams, limbs: np.ndarray,
+                      out: torch.Tensor | None = None) -> tuple[torch.Tensor, np.ndarray]:
         """:meth:`matmul` and, in the same pass over the weight, ``sums = limbs @ W8`` for the int32 ``(cl, m)``
         check rows ``limbs`` (``cl <=`` :attr:`MAX_CHECK_ROWS`): int64 ``(cl, n)``, right modulo ``2^32`` for any
         row and the exact integer for rows with ``|limb| <= 2^16``.
@@ -524,7 +553,8 @@ class RingKernel:
         of the whole weight each when computed alone, and that read is bound by memory bandwidth (measured: 10
         GB/s on one thread, 14-20 on four); here they are computed from the weight block the product is about to
         use, while it is in cache. The check rows are read from the weight with their own addressing and
-        arithmetic, not from the product's packed tiles. Needs :meth:`supports_checks`.
+        arithmetic, not from the product's packed tiles. Needs :meth:`supports_checks`. ``out``: as for
+        :meth:`matmul`.
         """
         if not self.supports_checks(params):
             raise BackendUnavailableError("matmul_checks needs the native kernel's AMX path and K <= 32")
@@ -536,14 +566,22 @@ class RingKernel:
                              f"{limbs.dtype} {limbs.shape}")
         nat = _native_ringmm()
         assert nat is not None and self._w is not None
+        if out is not None:
+            if not hasattr(nat, "ringmm_wrap32_checks_into"):
+                raise BackendUnavailableError("an output buffer needs a build with ringmm_wrap32_checks_into")
+            self._check_out(out, int(r.shape[0]))
         x = r if r.device.type == "cpu" and r.is_contiguous() else r.to("cpu").contiguous()
         try:
-            out, sums = nat.ringmm_wrap32_checks(x.numpy(), self._w.numpy(), params.k, np.ascontiguousarray(limbs),
+            if out is not None:
+                sums = nat.ringmm_wrap32_checks_into(x.numpy(), self._w.numpy(), params.k,
+                                                     np.ascontiguousarray(limbs), out.numpy(), _vecmat_threads())
+                return out, sums
+            res, sums = nat.ringmm_wrap32_checks(x.numpy(), self._w.numpy(), params.k, np.ascontiguousarray(limbs),
                                                  _vecmat_threads())
         finally:
             if x is not r:
                 x.zero_()
-        return torch.from_numpy(out), sums
+        return torch.from_numpy(res), sums
 
     @property
     def supports_planes(self) -> bool:
@@ -711,6 +749,89 @@ def _native_vecmat() -> Any:
     if not (hasattr(pgw_pks, "vecmat_wrap32") and hasattr(pgw_pks, "vecmat_p31")):
         return None
     return pgw_pks
+
+
+def _native_exact_vecmat() -> Any:
+    """``pgw_pks`` with the one-pass check-vector kernel ``vecmat_exact32`` where it can run (AMX-INT8 on Linux), or
+    ``None`` (not built, an older build, no AMX, or ``PGW_NATIVE=0`` / ``PGW_VECMAT_NATIVE=0`` /
+    ``PGW_VECMAT_AMX=0``)."""
+    import os
+
+    if os.environ.get("PGW_VECMAT_AMX", "1").strip().lower() in ("0", "false", "no", "off"):
+        return None
+    nat = _native_vecmat()
+    if nat is None or not hasattr(nat, "vecmat_exact32"):
+        return None
+    try:
+        return nat if nat.vecmat_exact32_available() else None
+    except Exception:  # pragma: no cover - defensive
+        return None
+
+
+@functools.cache
+def _exact_vecmat_probe() -> bool:
+    """``pgw_pks.vecmat_exact32`` is bit-exact on this CPU (cached per process): extreme operands (every byte of
+    the vectors ``0xFF``, the weight all ``-128`` or all ``127``) over more weight rows than one flush of the int32
+    sums, and random operands with odd shapes (rows and columns that are not multiples of 64, more than four
+    vectors) against exact int64 sums, at several thread counts."""
+    nat = _native_vecmat()
+    if nat is None or not hasattr(nat, "vecmat_exact32"):
+        return False
+    try:
+        if not nat.vecmat_exact32_available():
+            return False
+        m_x, n_x = 64 * 512 + 131, 77
+        for wv in (-128, 127):
+            x = np.full((2, m_x), 0xFFFFFFFF, dtype=np.uint32)
+            w = np.full((m_x, n_x), wv, dtype=np.int8)
+            got = nat.vecmat_exact32(x, w, 2)
+            if got.dtype != np.int64 or got.shape != (2, n_x) or not bool((got == 0xFFFFFFFF * wv * m_x).all()):
+                log.warning("native check-vector kernel (amx) is inexact on extreme inputs; not used")
+                return False
+        gen = np.random.default_rng(20261201)
+        for c, m, n in ((1, 1, 1), (3, 203, 1029), (5, 515, 131), (9, 64, 64), (2, 4097, 67)):
+            x = gen.integers(0, 1 << 32, (c, m), dtype=np.uint64).astype(np.uint32)
+            w = gen.integers(-128, 128, (m, n), dtype=np.int64).astype(np.int8)
+            w.flat[::5] = -128
+            x.flat[::3] = 0xFFFFFFFF
+            want = x.astype(np.int64) @ w.astype(np.int64)  # < 2^32 * 2^7 * m: exact in int64
+            for threads in (1, 3):
+                if not np.array_equal(nat.vecmat_exact32(x, w, threads), want):
+                    log.warning("native check-vector kernel (amx) mismatch on random inputs; not used")
+                    return False
+        log.info("native check-vector kernel ok (amx, one pass)")
+        return True
+    except Exception as exc:
+        log.warning("native check-vector kernel failed its probe (%s: %s); not used", type(exc).__name__, exc)
+        return False
+
+
+def exact_vecmat_ok() -> bool:
+    """True if :func:`exact_vecmat` is available: the native one-pass kernel exists, is switched on, runs on this
+    CPU (AMX) and passed its exactness probe."""
+    return _native_exact_vecmat() is not None and _exact_vecmat_probe()
+
+
+def exact_vecmat(x: np.ndarray, w8: torch.Tensor) -> np.ndarray:
+    """``x @ W8`` as exact integers: int64 ``(c, n)`` for ``x`` uint32 ``(c, m)`` and the int8 CPU weight ``(m, n)``
+    (``m < 2^23``, so that every sum is below ``2^62``).
+
+    All of a linear's check vectors in one pass over the weight (``pgw_pks.vecmat_exact32``, AMX tiles: the vectors
+    are read as their bytes, the weight is transposed 64 rows x 64 columns at a time; threads split the weight
+    rows). The factory takes ``u W8 mod p`` (prime-field vectors), ``u W8 mod 2^K`` (ring vectors) and the private
+    self-check's ``v W8 mod 2^K`` from these integers: the same values as :func:`prime_vecmat` and
+    :func:`ring_vecmat` give, which read the weight once each. Needs :func:`exact_vecmat_ok`.
+    """
+    nat = _native_exact_vecmat()
+    if nat is None or not _exact_vecmat_probe():
+        raise BackendUnavailableError("exact_vecmat needs pgw_pks.vecmat_exact32 (AMX)")
+    if x.dtype != np.uint32 or x.ndim != 2 or w8.ndim != 2 or x.shape[1] != w8.shape[0]:
+        raise ShapeError(f"check vectors must be uint32 (c, {w8.shape[0]}), got {x.dtype} {x.shape}")
+    if w8.dtype != torch.int8 or w8.device.type != "cpu":
+        raise ShapeError("exact_vecmat needs an int8 CPU weight")
+    out: np.ndarray = nat.vecmat_exact32(np.ascontiguousarray(x), np.ascontiguousarray(w8.numpy()),
+                                         _vecmat_threads())
+    return out
 
 
 def _vecmat_threads() -> int:
