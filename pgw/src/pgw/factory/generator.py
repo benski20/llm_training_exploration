@@ -52,7 +52,15 @@ from pgw.core.settings import ring_from_setting
 from pgw.core.types import LinearId, LinearSpec
 from pgw.factory import gpu_prng as _gp
 from pgw.factory.governor import Throttle
-from pgw.factory.kernels import RingKernel, prime_vecmat, resolve_backend, resolve_device, ring_vecmat
+from pgw.factory.kernels import (
+    RingKernel,
+    exact_vecmat,
+    exact_vecmat_ok,
+    prime_vecmat,
+    resolve_backend,
+    resolve_device,
+    ring_vecmat,
+)
 from pgw.factory.streaming import WeightStreamer, auto_resident_bytes
 from pgw.maskstore.format import DEFAULT_CHUNK_BYTES, auto_chunk_slots
 
@@ -152,6 +160,25 @@ def slot_bytes(specs: list[LinearSpec], ring: RingParams) -> int:
     return sum(s.out_features for s in specs) * ring.bytes_per_element
 
 
+def _wipe(t: torch.Tensor) -> None:
+    """Zero ``t`` in place. CPU tensors are zeroed on the calling thread (numpy), not through torch's intra-op
+    thread pool: after a parallel torch operation that pool's workers keep spinning for a while, and the native
+    kernels' own threads, which start right after, then find their cores busy (measured on 4 vCPUs at 32B shapes:
+    a ``zero_`` or ``index_select`` just before a product made that product 15-40% slower)."""
+    if t.device.type == "cpu" and t.layout == torch.strided and not t.requires_grad:
+        t.numpy().fill(0)
+    else:
+        t.zero_()
+
+
+def _take_rows(t: torch.Tensor, idx: torch.Tensor) -> torch.Tensor:
+    """``t.index_select(0, idx)`` (a copy of the rows ``idx``); on the calling thread for CPU tensors (see
+    :func:`_wipe`)."""
+    if t.device.type == "cpu" and t.layout == torch.strided and not t.requires_grad:
+        return torch.from_numpy(t.numpy()[idx.numpy()])
+    return t.index_select(0, idx)
+
+
 def _u64(t: torch.Tensor) -> np.ndarray:
     """Canonical int64 ring elements as a uint64 array (values in ``[0, 2^K)`` are unchanged)."""
     return t.detach().cpu().numpy().astype(np.uint64)
@@ -198,8 +225,11 @@ def check_flags(r: np.ndarray, wr: np.ndarray, cu: np.ndarray, cw: np.ndarray, m
 
 
 class _FusedChecks:
-    """The check vectors of one linear as rows of :meth:`pgw.factory.kernels.RingKernel.matmul_checks`, and what
-    turns the sums back into the segment's ``u W8`` and the self-check's ``(cu, cw)``.
+    """The check vectors of one linear as rows of one product with the weight, and what turns the sums back into
+    the segment's ``u W8`` and the self-check's ``(cu, cw)``. The product is either
+    :func:`pgw.factory.kernels.exact_vecmat` (one pass over the weight for all of them: the default where the
+    native AMX check kernel runs) or :meth:`pgw.factory.kernels.RingKernel.matmul_checks` (in the ``W8 r`` pass;
+    ``PGW_FACTORY_FUSED_CHECKS=1``).
 
     Exactly the vectors and values of the separate path (:func:`pgw.factory.kernels.ring_vecmat`,
     :func:`pgw.factory.kernels.prime_vecmat`, :meth:`MaskGenerator._private_check`), in this order:
@@ -406,6 +436,77 @@ class _RBuffers:
 _R_REUSE = os.environ.get("PGW_FACTORY_R_REUSE", "1").strip().lower() not in ("0", "false", "no", "off")
 
 
+class _OutBuffers:
+    """Zeroed ``W r`` buffers of a generator, reused by later chunks and later segments.
+
+    The native kernel's result used to be a fresh allocation per linear and chunk: 4.8 GB of page faults (and of
+    kernel page zeroing, and as much unmapping) per 128-slot segment at 32B shapes, all inside the product's
+    threads. A chunk's ``W r`` is zeroed once the writer has it (the erasure policy, unchanged); with this pool the
+    zeroed buffer then takes a later product of the same shape (:meth:`pgw.factory.kernels.RingKernel.matmul` with
+    ``out``: every element is overwritten) instead of being freed, so in the steady state no large allocation
+    happens. At most :attr:`PER_SHAPE` buffers per shape (the chunks that can be between the kernel and the writer
+    at once) and ``max_bytes`` in all are kept; a buffer beyond that is dropped as before. Same values in ``W r``
+    either way. Thread-safe (the writer thread gives, the generating thread takes)."""
+
+    PER_SHAPE = 4
+
+    def __init__(self, max_bytes: int):
+        self.max_bytes = int(max_bytes)
+        self._free: dict[tuple[int, int], list[torch.Tensor]] = {}
+        self._bytes = 0
+        self._lock = threading.Lock()
+        self.reused = 0
+        self.fresh = 0
+
+    def take(self, rows: int, cols: int) -> torch.Tensor | None:
+        """A zeroed int64 ``(rows, cols)`` buffer, or ``None`` (the kernel then allocates its result)."""
+        with self._lock:
+            held = self._free.get((rows, cols))
+            if not held:
+                self.fresh += 1
+                return None
+            t = held.pop()
+            self._bytes -= t.numel() * 8
+            self.reused += 1
+            return t
+
+    def give(self, t: torch.Tensor) -> bool:
+        """Keep a zeroed buffer for reuse; ``False`` if it is not kept (wrong kind, or the pool is full)."""
+        if t.device.type != "cpu" or t.dtype != torch.int64 or t.dim() != 2 or not t.is_contiguous() \
+                or t.numel() == 0:
+            return False
+        key = (int(t.shape[0]), int(t.shape[1]))
+        nbytes = t.numel() * 8
+        with self._lock:
+            held = self._free.setdefault(key, [])
+            if len(held) >= self.PER_SHAPE or self._bytes + nbytes > self.max_bytes:
+                return False
+            held.append(t)
+            self._bytes += nbytes
+            return True
+
+    @property
+    def held_bytes(self) -> int:
+        with self._lock:
+            return self._bytes
+
+    def clear(self) -> None:
+        with self._lock:
+            self._free.clear()
+            self._bytes = 0
+
+
+def _out_pool_bytes() -> int:
+    """Bytes of zeroed ``W r`` buffers a generator keeps for reuse: ``PGW_FACTORY_OUT_POOL_MB`` (default 1024;
+    ``0``: no reuse, a fresh result per product as before)."""
+    raw = os.environ.get("PGW_FACTORY_OUT_POOL_MB", "").strip()
+    try:
+        mb = int(raw) if raw else 1024
+    except ValueError as exc:
+        raise ConfigError(f"PGW_FACTORY_OUT_POOL_MB must be an integer, got {raw!r}") from exc
+    return max(0, mb) << 20
+
+
 class _HostCopy:
     """Device ``W r`` -> pinned host memory on a side stream (CUDA), overlapping the next chunk's GEMMs.
 
@@ -609,6 +710,10 @@ class MaskGenerator:
         self._dev_prng_lock = threading.Lock()
         self.last_stats = GenerationStats(backend=self.backend, device=str(self.device))
         self._lock = threading.Lock()  # one segment at a time per generator
+        #: Zeroed ``W r`` buffers reused across chunks and segments (the native CPU kernel; :class:`_OutBuffers`).
+        pool_bytes = _out_pool_bytes()
+        self._out_pool: _OutBuffers | None = (_OutBuffers(pool_bytes) if pool_bytes and remote is None
+                                              and self.backend == "cpu_native" else None)
         #: After every segment, zero the device memory the caching allocator holds but no tensor uses
         #: (:func:`pgw.factory.mask_service.scrub_device_memory`; set by the GPU mask service, off by default).
         self.scrub_device = False
@@ -885,6 +990,13 @@ class MaskGenerator:
         ti = 0
 
         fused_sums: list[np.ndarray] = []
+        out_pool = self._out_pool
+
+        def out_buffer(kern: Any, rows: int) -> torch.Tensor | None:
+            """A zeroed buffer for this chunk's ``W r`` from the pool (``None``: the kernel allocates)."""
+            if out_pool is None or not isinstance(kern, RingKernel) or not kern.supports_out(self.ring):
+                return None
+            return out_pool.take(rows, kern.out_features)
 
         def launch(kern: Any, lid: LinearId, w: torch.Tensor, task: tuple[int, int, int],
                    limbs: np.ndarray | None = None) -> _Chunk:
@@ -926,14 +1038,18 @@ class MaskGenerator:
                         raise
                     return _Chunk(lid, start, rows, r, None, None, time.perf_counter() - t0, None, job=job,
                                   nbytes=self.remote.job_bytes(lid.key, rows))
+                buf = out_buffer(kern, rows)
                 try:
                     if limbs is not None:
-                        wr, sums = kern.matmul_checks(r, self.ring, limbs)
+                        wr, sums = (kern.matmul_checks(r, self.ring, limbs) if buf is None
+                                    else kern.matmul_checks(r, self.ring, limbs, out=buf))
                         fused_sums.append(sums)
                     else:
-                        wr = kern.matmul(r, self.ring)
+                        wr = kern.matmul(r, self.ring) if buf is None else kern.matmul(r, self.ring, out=buf)
                 except BaseException:
                     r.zero_()
+                    if buf is not None:
+                        buf.zero_()  # partial products
                     raise
             ev = None
             if copier is not None:  # pragma: no cover - GPU only
@@ -971,7 +1087,7 @@ class MaskGenerator:
                     stats.check_seconds += time.perf_counter() - t1
             finally:
                 if c.r is not None:
-                    c.r.zero_()
+                    _wipe(c.r)
                     if rbuf is not None:
                         rbuf.give(c.r)  # zeroed: filled again by a later chunk of this shape
                     c.r = None
@@ -1000,11 +1116,22 @@ class MaskGenerator:
                 t0 = time.perf_counter()
                 cu: np.ndarray | None = None
                 cw: np.ndarray | None = None
-                # check vectors in the product's own pass over the weight (CPU, AMX): see _FusedChecks
-                plan = (_FusedChecks.make(self, spec, bytes(seed), checks, exp)
-                        if check_item is None and self.remote is None and dev_prng is None and slots > 0
-                        and isinstance(kern, RingKernel) and kern.supports_checks(self.ring) else None)
-                if plan is not None:
+                # All check vectors of the linear (the segment's and the private self-check's) as rows of one
+                # product with the weight (_FusedChecks): in the W8 r pass (opt-in), else in one pass of their own
+                # (the native AMX check kernel); without either, one pass per kind as below. Same values.
+                local = check_item is None and self.remote is None and slots > 0 and isinstance(kern, RingKernel)
+                fused = local and dev_prng is None and kern.supports_checks(self.ring)
+                one_pass = local and not fused and w.device.type == "cpu" and exact_vecmat_ok()
+                plan = _FusedChecks.make(self, spec, bytes(seed), checks, exp) if fused or one_pass else None
+                stats.extra["checks"] = "fused" if plan is not None and fused else (
+                    "one-pass" if plan is not None else "separate")
+                if plan is not None and not fused:
+                    try:
+                        uw, cu, cw = plan.finish(exact_vecmat(plan.limbs.view(np.uint32), w))
+                    finally:
+                        plan.wipe()
+                    plan = None
+                elif plan is not None:
                     uw = None  # set by the first chunk
                 elif check_item is not None:
                     # pre-drawn at a fingerprint-checked W8 pass (pgw.factory.checkstock): the same u (SPEC 7.3)
@@ -1095,6 +1222,8 @@ class MaskGenerator:
             if rbuf is not None:
                 stats.extra["r_reused"] = rbuf.reused
                 rbuf.clear()
+            if out_pool is not None:
+                stats.extra["out_pool_bytes"] = out_pool.held_bytes
             stats.rng_seconds = rng_time[0]
             stats.seconds = time.perf_counter() - t_start
             if he0 is not None and isinstance(he_stats, dict):
@@ -1195,13 +1324,13 @@ class MaskGenerator:
         if n_check <= 0:
             return 0
         idx = torch.randperm(rows)[:n_check] if n_check < rows else torch.arange(rows)
-        ws = wr.index_select(0, idx) if n_check < rows else wr
+        ws = _take_rows(wr, idx) if n_check < rows else wr
         if r is None:
             if stream is None:
                 raise PGWError("self-check needs r or its stream")
             rs = stream.cpu_rows(row0, idx)
         else:
-            rs = r.index_select(0, idx) if n_check < rows else r
+            rs = _take_rows(r, idx) if n_check < rows else r
         try:
             if ws.device.type == "cpu" and rs.device.type == "cpu" and n_check >= 64:
                 # native, threaded, GIL released (check_flags): the same flags as below
@@ -1217,7 +1346,7 @@ class MaskGenerator:
                     cw64.fill(0)
         finally:
             if rs is not r:
-                rs.zero_()
+                _wipe(rs)
         if bad:
             log.error("factory self-check failed for %s on %s/%s: %d of %d sampled rows wrong",
                       lid, self.device, self.backend, bad, n_check)
@@ -1352,10 +1481,14 @@ class MaskGenerator:
         # the encrypted backend reuses its zeroed outputs (PKSMaskBackend.release_output): no fresh pages per chunk
         release = getattr(self.remote, "release_output", None)
 
+        pool = self._out_pool
+
         def done(item: GeneratedLinear) -> None:
-            item.wr.zero_()
+            _wipe(item.wr)
             if release is not None:
                 release(item.wr)
+            elif pool is not None:
+                pool.give(item.wr)  # zeroed: takes a later product of this shape (no fresh pages)
 
         def write(item: GeneratedLinear) -> None:
             if item.uw is not None:
