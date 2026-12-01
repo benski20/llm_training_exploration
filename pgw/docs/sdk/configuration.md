@@ -46,6 +46,7 @@ behaviour of the OpenAI client it replaces.
 | `draft_head_path` | the shipped head | your own draft-head file for `speculation="draft_head"` (`benchmarks/feature_head_distill.py` trains one) |
 | `draft_engine` | `"auto"` | how `"draft"` / `"tree"` run the draft model: `"auto"` = the pinned Qwen2.5-0.5B-Instruct q8_0 GGUF on llama.cpp when `llama-cpp-python` is installed (`pip install "pgw-sdk[llamacpp]"`) and the file is under `PGW_GGUF_DIR`, cached, or fetched from `Qwen/Qwen2.5-0.5B-Instruct-GGUF` (checked against its pinned SHA-256), else the pgw draft pack with a warning in the log naming why; `"llamacpp"` = the GGUF only (start-up fails when it is unavailable); `"torch"` = the pgw pack only. Same answers either way |
 | `draft_pack_path` | the pinned 0.5B pack | your own draft-model pack (a pgw pack of the target's tokenizer) for `speculation="draft"` / `"tree"` |
+| `lane_stripes` | `PGW_LANE_STRIPES`, else 0 | carry each round trip's larger messages over this many TLS connections at once (2 to 8; `PGW_LANE_STRIPES=on` = 4), for networks that limit every single connection. Used only when the provider offers it; every connection is verified like the first, and the messages, their checks and the answers are unchanged. See [WAN](wan.md#the-other-extreme-a-link-inside-one-data-centre) |
 | `spec_pass_gap_ms` | 8 | with `speculation`: the least time between the end of one round and the start of the next (0 = off). It hides from the service the small timing differences between the answer's rounds and the random rounds after it; it costs a few ms per round |
 | `schedule` | `PGW_SCHEDULE`, else `"standard"` | how the per-token round trips are grouped: `"standard"` (`4 x layers + 1` round trips per token), `"fused"` (opt-in: `2 x layers` round trips per token, values 1.75x larger; for high-latency links such as consumer devices on the internet) or `"auto"` (measures the link when the model starts and picks one). `"fused"` gives slightly different answers (a different fixed reference, not bit-identical to `"standard"`), so the choice is fixed per model for the life of the client: [below](#schedule-standard-or-fused) |
 | `schedule_auto_rtt_ms` | 3 | `"auto"`: the least measured round-trip time (ms) at which `"fused"` may be picked |
@@ -192,6 +193,8 @@ together with conversation prefix reuse (the choices share the prompt among them
 | `PGW_FACTORY_MIN_FREE_BYTES` | `2147483648` (2 GiB) | free space the mask factory leaves on the cache volume; it stops producing below it ([Reliability](reliability.md#disk)) |
 | `PGW_MASKSTORE_MIN_FREE_BYTES` | `1073741824` (1 GiB) | free space the mask store keeps when it writes a segment |
 | `PGW_SDK_FACTORY_HANG_S` | `300` | a mask factory process without a heartbeat for this long is killed and restarted |
+| `PGW_LANE_STRIPES` | unset (off) | `lane_stripes`: `on` = 4 connections, or a number from 2 to 8 |
+| `PGW_LANE_STRIPE_THRESHOLD` | `24576` | with `PGW_LANE_STRIPES`: messages smaller than this many bytes stay on one connection |
 | `PGW_NATIVE` | `1` | `0` disables all native extensions (pure-Python path: same results, much slower). For diagnosis only |
 | `PGW_NTT` | `1` | `0` disables only the native NTT products of mask generation |
 | `PGW_PKS_NATIVE` | `1` | `0` disables only the native `pks-v3` kernels |

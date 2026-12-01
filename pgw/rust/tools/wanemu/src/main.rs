@@ -5,6 +5,10 @@
 //!
 //! * `rate_mbit` (0 = unlimited): a bottleneck that serialises packets at that rate (drop-tail when the backlog
 //!   exceeds `queue_kb`), like a consumer access link;
+//! * `flow_mbit` (0 = none): a rate limit per TCP or UDP flow (IPv4 addresses and ports) under the shared
+//!   bottleneck, each flow serialised on its own clock: a path that carries more over several connections than
+//!   over one (a cloud network's per-flow limit). A packet leaves at the later of the two clocks; packets of one
+//!   flow never reorder, packets of different flows leave in the order of their due times;
 //! * `delay_ms`: one-way propagation delay added after serialisation;
 //! * `jitter_ms`: a normal deviate (sd) added to the delay, clamped at 0; packets never reorder (FIFO, as netem
 //!   with a rate);
@@ -17,7 +21,7 @@
 //! Control on stdin, one command per line (answers on stdout, one line each):
 //!
 //! ```text
-//! set <up|down|both> delay_ms=10 jitter_ms=0.5 loss=0.001 burst=1 rate_mbit=100 queue_kb=256
+//! set <up|down|both> delay_ms=10 jitter_ms=0.5 loss=0.001 burst=1 rate_mbit=100 queue_kb=256 flow_mbit=0
 //! stats            -> {"up": {...}, "down": {...}}   (packets, bytes, drops, max backlog)
 //! reset            -> zero the counters
 //! quit
@@ -28,7 +32,8 @@
 //! few microseconds of its due time on an idle core. A bench tool, never shipped; Linux only, needs
 //! CAP_NET_ADMIN for the TUN devices.
 
-use std::collections::VecDeque;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
 use std::io::{BufRead, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -43,11 +48,12 @@ struct Params {
     burst: f64,
     rate_bps: f64, // bits per second, 0 = unlimited
     queue_bytes: f64,
+    flow_bps: f64, // per flow, 0 = no per-flow limit
 }
 
 impl Default for Params {
     fn default() -> Self {
-        Params { delay: 0.0, jitter: 0.0, loss: 0.0, burst: 1.0, rate_bps: 0.0, queue_bytes: 4.0 * 1024.0 * 1024.0 }
+        Params { delay: 0.0, jitter: 0.0, loss: 0.0, burst: 1.0, rate_bps: 0.0, queue_bytes: 4.0 * 1024.0 * 1024.0, flow_bps: 0.0 }
     }
 }
 
@@ -65,7 +71,8 @@ struct Stats {
 
 struct Link {
     params: Mutex<Params>,
-    q: Mutex<VecDeque<(Instant, Vec<u8>)>>,
+    /// Packets by due time (ties in arrival order).
+    q: Mutex<BinaryHeap<Reverse<(Instant, u64, Vec<u8>)>>>,
     cv: Condvar,
     stats: Stats,
 }
@@ -108,7 +115,33 @@ impl Rng {
     }
 }
 
+/// The flow of an IPv4 TCP or UDP packet: addresses, protocol and ports (anything else: one flow, key 0).
+fn flow_key(pkt: &[u8]) -> u128 {
+    if pkt.len() < 24 || pkt[0] >> 4 != 4 {
+        return 0;
+    }
+    let ihl = ((pkt[0] & 0x0f) as usize) * 4;
+    let proto = pkt[9];
+    if (proto != 6 && proto != 17) || pkt.len() < ihl + 4 {
+        return 0;
+    }
+    let mut k = [0u8; 16];
+    k[..8].copy_from_slice(&pkt[12..20]);
+    k[8..12].copy_from_slice(&pkt[ihl..ihl + 4]);
+    k[12] = proto;
+    u128::from_le_bytes(k)
+}
+
+/// Serialisation clock and last due time of one flow.
+#[derive(Clone, Copy)]
+struct Flow {
+    free: Instant,
+    last_due: Instant,
+}
+
 fn reader(fd_in: i32, link: Arc<Link>, seed: u64) {
+    let mut flows: HashMap<u128, Flow> = HashMap::new();
+    let mut seq: u64 = 0;
     let mut buf = vec![0u8; 65536];
     let mut rng = Rng(seed | 1);
     let mut link_free = Instant::now();
@@ -162,13 +195,35 @@ fn reader(fd_in: i32, link: Arc<Link>, seed: u64) {
         if p.jitter > 0.0 {
             d = (d + p.jitter * rng.normal()).max(0.0);
         }
-        let mut due = depart + Duration::from_secs_f64(d);
-        if due < last_due {
-            due = last_due; // FIFO: never reorder
+        let mut due;
+        if p.flow_bps > 0.0 {
+            // this flow's own limit under the shared one: the later of the two clocks; FIFO within the flow
+            if flows.len() > 4096 {
+                flows.retain(|_, f| f.last_due + Duration::from_secs(1) > now);
+            }
+            let f = flows.entry(flow_key(&buf[..n])).or_insert(Flow { free: now, last_due: now });
+            let start = if f.free > now { f.free } else { now };
+            f.free = start + Duration::from_secs_f64(n as f64 * 8.0 / p.flow_bps);
+            if f.free > depart {
+                depart = f.free;
+            }
+            due = depart + Duration::from_secs_f64(d);
+            if due < f.last_due {
+                due = f.last_due;
+            }
+            f.last_due = due;
+        } else {
+            due = depart + Duration::from_secs_f64(d);
+            if due < last_due {
+                due = last_due; // FIFO: never reorder
+            }
         }
-        last_due = due;
+        if due > last_due {
+            last_due = due;
+        }
+        seq += 1;
         let mut q = link.q.lock().unwrap();
-        q.push_back((due, buf[..n].to_vec()));
+        q.push(Reverse((due, seq, buf[..n].to_vec())));
         drop(q);
         link.cv.notify_one();
     }
@@ -179,9 +234,9 @@ fn writer(fd_out: i32, link: Arc<Link>) {
         let (due, pkt) = {
             let mut q = link.q.lock().unwrap();
             loop {
-                match q.front() {
+                match q.peek() {
                     None => q = link.cv.wait(q).unwrap(),
-                    Some((due, _)) => {
+                    Some(Reverse((due, _, _))) => {
                         let now = Instant::now();
                         if *due > now + Duration::from_micros(200) {
                             let wait = *due - now - Duration::from_micros(150);
@@ -192,7 +247,8 @@ fn writer(fd_out: i32, link: Arc<Link>) {
                     }
                 }
             }
-            q.pop_front().unwrap()
+            let Reverse((due, _, pkt)) = q.pop().unwrap();
+            (due, pkt)
         };
         while Instant::now() < due {
             std::hint::spin_loop();
@@ -219,6 +275,7 @@ fn apply(p: &mut Params, kv: &str) -> Result<(), String> {
         "burst" => p.burst = x.max(1.0),
         "rate_mbit" => p.rate_bps = x * 1e6,
         "queue_kb" => p.queue_bytes = x * 1024.0,
+        "flow_mbit" => p.flow_bps = x * 1e6,
         _ => return Err(format!("unknown key {k}")),
     }
     Ok(())
@@ -261,7 +318,7 @@ fn main() {
     let mk = || {
         Arc::new(Link {
             params: Mutex::new(Params::default()),
-            q: Mutex::new(VecDeque::new()),
+            q: Mutex::new(BinaryHeap::new()),
             cv: Condvar::new(),
             stats: Stats::default(),
         })

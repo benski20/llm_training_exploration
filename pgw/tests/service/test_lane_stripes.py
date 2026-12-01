@@ -26,7 +26,6 @@ from typing import Any
 
 import pytest
 
-from pgw.core.errors import ConfigError
 from pgw.service.lane import lane_native_available
 
 from .conftest import running_app
@@ -327,6 +326,82 @@ def test_joining_connections_must_authenticate(pki: dict[str, Any]) -> None:
         svc.stop(2.0)
 
 
+PART = struct.Struct("<4sBBHII16s")
+
+
+def _part(rid: bytes, total: int, count: int, index: int, size: int) -> bytes:
+    return PART.pack(b"PGWP", index, count, 0, total, size, rid)
+
+
+def _two_connections(svc: Any, pki: dict[str, Any]) -> tuple[ssl.SSLSocket, ssl.SSLSocket]:
+    prim, secret, granted = _session(svc, pki, 2)
+    assert granted == 2
+    j = _raw(svc.port, pki)
+    j.sendall(_frame(6, linear=1, body=secret))
+    assert _status(j) == (0, 0)
+    return prim, j
+
+
+def test_wire_format_of_striped_frames(pki: dict[str, Any]) -> None:
+    """The frames of a striped session written and read by hand (``rust/pgw-lane/src/stripe.rs``): the request
+    header and part 0 on the first connection, part 1 on the second, each part behind its 32-byte header; the
+    reply likewise, a body below the threshold as one part on the first connection. A part header that does not
+    belong to the frame (another request id, a wrong part length, a count beyond the session's connections)
+    closes the whole session without a reply."""
+    svc = _service(pki, stripes=2)
+    try:
+        prim, j = _two_connections(svc, pki)
+        # linear 1: a 75776-byte request (two parts of 37888), a 14336-byte reply (below the threshold: one part)
+        body, rid = secrets.token_bytes(75776), secrets.token_bytes(16)
+        prim.sendall(REQ.pack(b"PGWL", 1, 2, rid, 1, 1, 0, 0, len(body), 0) + _part(rid, len(body), 2, 0, 37888)
+                     + body[:37888])
+        j.sendall(_part(rid, len(body), 2, 1, 37888) + body[37888:])
+        assert _status(prim) == (0, 14336)
+        assert _read(prim, 32) == _part(rid, 14336, 1, 0, 14336)
+        assert _read(prim, 14336) == _reply(1, 1, body)
+        # linear 0: a 14336-byte request (one part), a 151552-byte reply (two parts of 75776)
+        body, rid = secrets.token_bytes(14336), secrets.token_bytes(16)
+        prim.sendall(REQ.pack(b"PGWL", 1, 2, rid, 0, 1, 0, 0, len(body), 0) + _part(rid, len(body), 1, 0, 14336) + body)
+        assert _status(prim) == (0, 151552)
+        assert _read(prim, 32) == _part(rid, 151552, 2, 0, 75776)
+        first = _read(prim, 75776)
+        assert _read(j, 32) == _part(rid, 151552, 2, 1, 75776)
+        assert first + _read(j, 75776) == _reply(0, 1, body)
+        # an odd length: linear 4 (n = 333: 1332 bytes, m = 1001: 4004 bytes), sent in two parts although it is
+        # below the threshold (the receiver takes any count up to its connections with the right sizes)
+        body, rid = secrets.token_bytes(1332 * 3), secrets.token_bytes(16)  # 3 rows: 3996 bytes -> parts of 1998
+        prim.sendall(REQ.pack(b"PGWL", 1, 2, rid, 4, 3, 0, 0, len(body), 0) + _part(rid, len(body), 2, 0, 1998)
+                     + body[:1998])
+        j.sendall(_part(rid, len(body), 2, 1, 1998) + body[1998:])
+        assert _status(prim) == (0, 3 * 4004)
+        assert _read(prim, 32) == _part(rid, 3 * 4004, 1, 0, 3 * 4004)
+        assert _read(prim, 3 * 4004) == _reply(4, 3, body)
+        for s_ in (prim, j):
+            s_.close()
+        assert _wait(lambda: svc.connections() == 0)
+        # parts that do not belong to the frame
+        body, rid, other = secrets.token_bytes(75776), secrets.token_bytes(16), secrets.token_bytes(16)
+        hdr = REQ.pack(b"PGWL", 1, 2, rid, 1, 1, 0, 0, len(body), 0)
+        for why, p0, p1 in [
+                ("another request id on the second connection", _part(rid, len(body), 2, 0, 37888),
+                 _part(other, len(body), 2, 1, 37888)),
+                ("another total length", _part(rid, len(body), 2, 0, 37888), _part(rid, len(body) - 2, 2, 1, 37887)),
+                ("a wrong part length", _part(rid, len(body), 2, 0, 37000), _part(rid, len(body), 2, 1, 38776)),
+                ("more parts than connections", _part(rid, len(body), 3, 0, 25259), _part(rid, len(body), 3, 1, 25259)),
+                ("the second connection claims part 0", _part(rid, len(body), 2, 0, 37888),
+                 _part(rid, len(body), 2, 0, 37888))]:
+            prim, j = _two_connections(svc, pki)
+            prim.sendall(hdr + p0 + body[:37888])
+            j.sendall(p1 + body[37888:])
+            assert _read(prim, 1) == b"" and _read(j, 1) == b"", why  # no reply: both connections closed
+            for s_ in (prim, j):
+                s_.close()
+            assert _wait(lambda: svc.connections() == 0), why
+        assert not any(status == "ok" and c > 3 for _t, status, _b, _s, c in svc.drain_stats()["requests"])
+    finally:
+        svc.stop(2.0)
+
+
 # ---- a dropped connection ------------------------------------------------------------------------------
 class _Relay:
     """A TCP relay in front of the listener that can cut one of the connections it carries."""
@@ -430,33 +505,97 @@ async def test_ticket_offers_stripes_only_when_enabled(tiny_pack_dir: Path, pack
     (d / "server.key").write_bytes(server_key)
     files = {"server_pem_file": d / "server.pem", "server_key_file": d / "server.key"}
     monkeypatch.delenv("PGW_SERVICE_LANE_STRIPES", raising=False)
-    async with running_app(_settings(tiny_pack_dir, files)) as app:
-        info = await _open(app, pack_fp)
-        assert "stripes" not in info and app.state.pgw.lane.svc.stripes == 0
-    for raw, want in [("on", 4), ("3", 3), ("8", 8)]:
-        monkeypatch.setenv("PGW_SERVICE_LANE_STRIPES", raw)
-        async with running_app(_settings(tiny_pack_dir, files)) as app:
+    for value in (None, 0, 1):  # the default, and the two ways to say "one connection"
+        kw = {} if value is None else {"lane_stripes": value}
+        async with running_app(_settings(tiny_pack_dir, files, **kw)) as app:
+            info = await _open(app, pack_fp)
+            assert "stripes" not in info and app.state.pgw.lane.svc.stripes == 0
+    for value, want in [("on", 4), (3, 3), ("8", 8)]:
+        async with running_app(_settings(tiny_pack_dir, files, lane_stripes=value)) as app:
             info = await _open(app, pack_fp)
             assert info["stripes"] == want == app.state.pgw.lane.svc.stripes
             assert json.dumps(info)  # plain JSON
+    # the environment variable of the setting
+    from pgw.service import ServiceSettings
+
+    for raw, want in [("on", 4), ("off", 0), ("0", 0), ("1", 1), ("6", 6)]:
+        monkeypatch.setenv("PGW_SERVICE_LANE_STRIPES", raw)
+        assert ServiceSettings(packs=[tiny_pack_dir], allow_unauthenticated=True).lane_stripes == want
+    for raw in ("9", "-1", "many"):
+        monkeypatch.setenv("PGW_SERVICE_LANE_STRIPES", raw)
+        with pytest.raises(ValueError):
+            ServiceSettings(packs=[tiny_pack_dir], allow_unauthenticated=True)
 
 
-def test_stripe_settings_from_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
-    from pgw.service.lane import _stripes
+def test_client_stripe_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+    from pgw.sdk.options import SDKOptions
     from pgw.wire.service_lane import lane_stripes_from_env
 
-    for name, read, err in [("PGW_SERVICE_LANE_STRIPES", _stripes, ConfigError),
-                            ("PGW_LANE_STRIPES", lane_stripes_from_env, ValueError)]:
-        monkeypatch.delenv(name, raising=False)
-        assert read() == 0
-        for raw, want in [("0", 0), ("off", 0), ("on", 4), ("1", 4), ("2", 2), ("8", 8), (" 4 ", 4)]:
-            monkeypatch.setenv(name, raw)
-            assert read() == want, (name, raw)
-        for raw in ("9", "-1", "many"):
-            monkeypatch.setenv(name, raw)
-            with pytest.raises(err):
-                read()
-        monkeypatch.delenv(name)
+    name = "PGW_LANE_STRIPES"
+    monkeypatch.delenv(name, raising=False)
+    assert lane_stripes_from_env() == 0 and SDKOptions.from_env().lane_stripes == 0
+    for raw, want in [("0", 0), ("off", 0), ("1", 0), ("on", 4), ("2", 2), ("8", 8), (" 4 ", 4)]:
+        monkeypatch.setenv(name, raw)
+        assert lane_stripes_from_env() == want, raw
+        assert SDKOptions.from_env().lane_stripes == want, raw
+        assert SDKOptions.from_env(lane_stripes=3).lane_stripes == 3  # an explicit option wins
+    for raw in ("9", "-1", "many"):
+        monkeypatch.setenv(name, raw)
+        with pytest.raises(ValueError):
+            lane_stripes_from_env()
+    monkeypatch.delenv(name)
+    with pytest.raises(ValueError, match="lane_stripes"):
+        SDKOptions.from_env(lane_stripes=9)
+
+
+def test_lane_client_falls_back_to_one_connection_when_striping_cannot_be_set_up(pki: dict[str, Any]) -> None:
+    """A provider that offers striping but has no room for a session's further connections (its connection
+    limit): the striped set-up fails as a whole, and the lane client opens this and every later session on one
+    connection, on a fresh ticket."""
+    from types import SimpleNamespace
+
+    from pgw.wire.lane import LaneConfig
+    from pgw.wire.messages import LaneTicket, LinearInfo
+    from pgw.wire.service_lane import ServiceLaneOpener
+
+    svc = _service(pki, stripes=4, max_connections=2)
+    try:
+        cfg = SimpleNamespace(base_url=f"https://127.0.0.1:{svc.port}", verify_tls=True, ca_file=pki["ca_pem_file"],
+                              client_cert_file=None, client_key_file=None, client_key_password=None)
+
+        def ticket() -> LaneTicket:
+            secret = secrets.token_bytes(32)
+            svc.add_ticket(secret, "t", 0, 60.0, None)
+            return LaneTicket("r", 1, "tcp", secret, 30_000, 4, 8, "fp", ("K32A12C27",),
+                              (LinearInfo("k0", WIDTHS[0][1], WIDTHS[0][0]),), port=int(svc.port), stripes=4)
+
+        opener = ServiceLaneOpener(SimpleNamespace(config=cfg), LaneConfig(stripes=4, transports=("tcp",)))
+        fresh: list[LaneTicket] = []
+
+        def lane_open_sync(_fp: str, _ring: str, **_kw: Any) -> LaneTicket:
+            fresh.append(ticket())
+            return fresh[-1]
+
+        opener.lane_open_sync = lane_open_sync  # type: ignore[method-assign]
+        first = ticket()
+        ch = opener.channel(first, bytearray(first.ticket))
+        try:
+            assert ch.stripes == 1 and len(fresh) == 1 and opener._stripes_off
+            body = secrets.token_bytes(WIDTHS[0][0] * 4)
+            out = bytearray(WIDTHS[0][1] * 4)
+            assert ch.trip(0, 0, 1, secrets.token_bytes(16), 0, body, out, 10.0)[0] == 0
+            assert bytes(out) == _reply(0, 1, body)
+        finally:
+            ch.close()
+        assert _wait(lambda: svc.connections() == 0)
+        second = ticket()
+        ch = opener.channel(second, bytearray(second.ticket))  # no striping attempt any more
+        try:
+            assert ch.stripes == 1 and len(fresh) == 1
+        finally:
+            ch.close()
+    finally:
+        svc.stop(2.0)
 
 
 def test_lane_client_asks_for_stripes_only_when_offered(pki: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> None:
