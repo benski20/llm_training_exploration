@@ -64,9 +64,10 @@ Everything below is detail: read it when you want to know why, or when `pgw setu
 | the provider's matching settings | set by our service at start | nothing to do |
 
 What still needs you: choosing the model, the region and the size; running the machine in our availability zone
-(`pgw setup` tells you when it is not); and, when the process does not run as root, one command so the CPUs can be
-kept awake (`sudo pgw sdk hold-idle --install`, which `pgw setup` names when it matters; the launch template runs
-it for you).
+(`pgw setup` tells you when it is not); and, when the process does not run as root, one command for the settings
+only root may change: the CPUs kept awake, the network card's interrupt coalescing and socket busy polling
+(`sudo pgw sdk hold-idle --install`, which `pgw setup` names when it matters; the launch template runs it for
+you).
 
 ## The same-zone server profile
 
@@ -80,19 +81,45 @@ the client applies them at every start with nothing for you to set:
 | where they run | the factory's process is pinned to its own cores; under `pgw sdk serve` the serving process keeps to the others | the decode thread gets a core whose second hyperthread is idle |
 | reply polling | `PGW_LANE_SPIN_AUTO_US=4000` (400 otherwise) | the client polls for each reply instead of sleeping; costs one busy core while an answer is generated |
 | CPU idle states | held at 0 through `/dev/cpu_dma_latency` while the client runs | the round trip fell from about 0.45 ms to 0.10 ms |
+| network card interrupt coalescing | off on the card that routes to our service (`ethtool -C <card> adaptive-rx off rx-usecs 0 tx-usecs 0`; AWS ENA cards default to adaptive, 20 and 64 us) | the card tells the CPU about a reply at once instead of waiting to batch packets (measurement below) |
+| socket busy polling | `net.core.busy_read` and `net.core.busy_poll` set to 50 us (default 0) | a waiting socket polls the card for 50 us before it sleeps (measurement below) |
 
 The profile applies when the round trip is at most 0.5 ms, the measured throughput (when our service offers the
 test) is at least 1000 Mbit/s each way, and the machine has at least 8 CPUs. On a laptop or a slower connection
 nothing changes: polling and awake CPUs would only cost power there. The thresholds and the split are pure
 functions (`pgw.sdk.profile.choose_profile`, `thread_split`; `tests/sdk/test_profile.py`).
 
-Holding the idle states needs root. A client that is not root reports it once, with the fix:
-`sudo pgw sdk hold-idle --install` installs one small root service that holds them for every process of the
-machine. In a container, run it privileged or run the helper on the host. Machines that expose no deep idle state
-need nothing.
+The last two rows were measured together, on both machines, at Qwen2.5-32B only (a c8i.8xlarge client and the
+GPU instance in one AWS zone, ENA cards, on top of the idle-state hold): the connection's share of a token fell
+from 63.8 to 51.5 ms, 6.61 to 7.04 tokens/s. How much each of the two carries, and the best busy-poll value, are
+not separated yet, and they have not been measured at 7B. What they cost:
+
+* Busy polling spends CPU time in the kernel while a socket waits for data, at most the configured microseconds
+  (50) per wait. It is a machine-wide setting: other programs' blocking reads on this machine poll too.
+* With interrupt coalescing off the card interrupts once per packet instead of once per batch, so the interrupt
+  rate and the CPU time spent on it rise under bulk traffic (large downloads or uploads through that card).
+
+Both are therefore set on the same-zone profile only, never on a laptop or a slower connection. The card is the
+one the kernel routes to the service's address through; for a bond, a VLAN or a bridge it is each card underneath.
+A card or driver that offers no such setting, or refuses one option, is skipped and the others are still set;
+without the `ethtool` program the card is left alone and `pgw setup --verbose` says so. No request ever fails
+because of these settings.
+
+Holding the idle states needs root; the two network settings need root or the `CAP_NET_ADMIN` capability. A
+client that has the rights sets them itself at start. One that has not reports it once, with the fix:
+`sudo pgw sdk hold-idle --install` installs one small root service that does all three for every process of the
+machine (it names the card with `--device` when the service is not reached through the default route; `pgw setup
+--verbose` prints the exact command). In a container, run it privileged or run the helper on the host. Machines
+that expose no deep idle state need nothing for that part.
+
+The values found before the first change are recorded in `/run/pgw/net-tune.json` and put back when the helper
+stops or is removed (`sudo pgw sdk hold-idle --uninstall`), and by a client with the rights that starts with
+`PGW_PROFILE=off`. A client that set them itself leaves them set when it exits (the next start needs them again);
+a reboot returns to the defaults.
 
 Every setting stays yours to override: `PGW_PROFILE=off` (never apply) or `same-zone` (always), `PGW_MASK_THREADS`,
-`PGW_LANE_SPIN_AUTO_US`, `PGW_IDLE_HOLD=0`, `PGW_PIN=0` (no pinning) or `PGW_PIN=1` (also keep your own process
+`PGW_LANE_SPIN_AUTO_US`, `PGW_IDLE_HOLD=0`, `PGW_NIC_COALESCE=0` (leave the network card alone),
+`PGW_BUSY_POLL=0` (leave busy polling alone), `PGW_BUSY_POLL_US` (its microseconds), `PGW_PIN=0` (no pinning) or `PGW_PIN=1` (also keep your own process
 on the decode cores). `pgw status --verbose` shows what was applied. None of this changes what is sent or
 computed.
 
@@ -168,19 +195,37 @@ of a real model are in the table above):
 [4/6] masks: plain (made on this machine), 1 worker(s) x 3 thread(s), stock target 16384 slots; local masks cover the demand (1830788 of 772 slots/s needed)
       cpu: AMX, 4 CPU(s): local masks 1830788 slots/s; needed 772 now, 2991 with speculation: ok
       idle states: CPU idle states: can be held at 0 (/dev/cpu_dma_latency is writable)
+      interrupt coalescing: not changed (set on the same-zone server profile only)
+      busy polling: not changed (set on the same-zone server profile only)
       profile: standard (4 CPU(s) is fewer than the 8 the same-zone settings need; the same-zone settings would only cost CPU here)
 [5/6] initial stock: 992 mask slots ready (2 s)
 [6/6] expected: about 617 tokens/s sustained per answer, limited by the link (modelled, not measured: link 617 tokens/s; masks 1830788 slots/s for 772 needed)
 ```
 
-The four checks, each one line with the exact fix when something is off:
+The six checks, each one line with the exact fix when something is off:
 
 | check | what it says |
 |---|---|
 | `placement` | the measured round trip, and plainly when the machine is not in our availability zone (above 1 ms). On AWS it adds the machine's zone ID; compare zone IDs such as `use1-az4`, not zone names, which differ per account |
 | `cpu` | the int8 instructions, the cores, what the masks need now and with speculation (about 50 slots/s at 7B), and the machine to use when it is short: one with AMX (AWS c7i or newer) and the CPU count it names |
 | `idle states` | whether the CPUs can be kept out of their deep idle states, and the command when not |
+| `interrupt coalescing` | on a same-zone link: whether the network card that routes to the service has it off or the client can turn it off, else its current values and the command |
+| `busy polling` | on a same-zone link: whether sockets busy-poll or the client can set it, else the current values and the command |
 | `profile` | the performance profile chosen for this connection and what it sets |
+
+On a same-zone link the two network lines read, with the rights (root or `CAP_NET_ADMIN`):
+
+```text
+      interrupt coalescing: can be turned off on ens5 (the client does it at start)
+      busy polling: can be set to 50 us (the client does it at start)
+```
+
+and without them (once the helper runs they read `off on ens5` and `sockets poll up to 50 us before they sleep`):
+
+```text
+      interrupt coalescing: on, each message waits for the card's timer (ens5: adaptive-rx on, rx-usecs 20, tx-usecs 64; changing it needs root or CAP_NET_ADMIN). Fix: run 'sudo pgw sdk hold-idle --install' once
+      busy polling: off (net.core.busy_read 0, busy_poll 0; changing it needs root or CAP_NET_ADMIN). Fix: run 'sudo pgw sdk hold-idle --install' once
+```
 
 On a same-zone link with the measured 32-vCPU client the profile line reads:
 

@@ -182,7 +182,7 @@ def status_summary(rep: dict[str, Any], *, fresh_s: float = 120.0) -> list[str]:
         elif live and sup.get("warning"):
             out.append("Fix: answers wait for masks. Use a machine with more CPUs, or add mask workers "
                        "('pgw status --verbose' shows the numbers).")
-        elif prof.get("idle_states") == "denied":
+        elif prof.get("idle_states") == "denied" or prof.get("net_fix"):
             out.append("Fix: run 'sudo pgw sdk hold-idle --install' once to make answers faster.")
         else:
             out.append("Everything is healthy.")
@@ -272,9 +272,14 @@ def profile_lines(m: dict[str, Any], rec: dict[str, Any] | None = None) -> list[
     line = (f"profile: same-zone server ({src}): {pin}; reply polling up to {prof.get('lane_spin_auto_us')} us")
     if prof.get("idle_states"):
         line += f"; CPU idle states {prof['idle_states']}"
+    if prof.get("nic_coalesce"):
+        line += f"; interrupt coalescing {prof['nic_coalesce']}; busy polling {prof.get('busy_poll', '?')}"
     out = [line]
     if prof.get("idle_fix"):
         out.append(f"WARNING: CPU idle states are not held. Fix: {prof['idle_fix']}")
+    if prof.get("net_fix"):
+        out.append("WARNING: the network card's interrupt coalescing or socket busy polling is not set. Fix: "
+                   f"{prof['net_fix']}")
     return out
 
 
@@ -861,15 +866,23 @@ def serve_cmd(model: str | None, host: str, port: int, api_key_file: Path | None
 
 
 IDLE_UNIT = "pgw-idle-hold.service"
+#: Switches of the helper's network settings that ``--install`` copies from its environment into the unit.
+_HELPER_ENV = ("PGW_NIC_COALESCE", "PGW_BUSY_POLL", "PGW_BUSY_POLL_US")
 
 
-def idle_unit_text(python: str) -> str:
-    """The systemd unit ``pgw sdk hold-idle --install`` writes."""
+def idle_unit_text(python: str, devices: tuple[str, ...] = (), env: dict[str, str] | None = None) -> str:
+    """The systemd unit ``pgw sdk hold-idle --install`` writes (``devices``: the network cards named with
+    ``--device``; ``env``: the helper's switches that were set when it was installed)."""
+    args = "".join(f" --device {d}" for d in devices)
+    envs = "".join(f"Environment={k}={v}\n" for k, v in sorted((env or {}).items()))
     return ("[Unit]\n"
-            "Description=PGW: keep the CPUs out of deep idle states (faster answers on a same-data-centre link)\n"
+            "Description=PGW: CPUs out of deep idle states, network card interrupt coalescing off, socket busy "
+            "polling (faster answers on a same-data-centre link)\n"
+            "After=network-online.target\n"
             "[Service]\n"
             "Type=exec\n"
-            f"ExecStart={python} -m pgw.cli sdk hold-idle\n"
+            f"{envs}"
+            f"ExecStart={python} -m pgw.cli sdk hold-idle{args}\n"
             "Restart=on-failure\n"
             "RestartSec=10\n"
             "[Install]\n"
@@ -878,39 +891,74 @@ def idle_unit_text(python: str) -> str:
 
 @sdk_group.command("hold-idle")
 @click.option("--install", is_flag=True, help="Install and start this as a systemd service (needs root)")
-def hold_idle_cmd(install: bool) -> None:
-    """Keep this machine's CPUs out of their deep idle states while this command runs (needs root). On a link in
-    the same data centre as the service every message otherwise waits for a CPU to wake. One helper serves every
-    process of the machine."""
+@click.option("--uninstall", is_flag=True, help="Stop and remove that service and put the network settings back "
+              "as they were (needs root)")
+@click.option("--device", "devices", multiple=True, metavar="DEV",
+              help="Network card whose interrupt coalescing is turned off (repeatable; default: the cards of the "
+              "default route)")
+def hold_idle_cmd(install: bool, uninstall: bool, devices: tuple[str, ...]) -> None:
+    """The root part of the same-zone server profile, for the whole machine, while this command runs (needs root):
+    the CPUs are kept out of their deep idle states, the network card's interrupt coalescing is turned off and
+    sockets busy-poll for 50 us (PGW_NIC_COALESCE=0 / PGW_BUSY_POLL=0 leave either alone; PGW_BUSY_POLL_US sets
+    the microseconds). On a link in the same data centre as the service every message otherwise waits for a CPU to
+    wake and for the card's timer. The network settings are put back as they were when the command ends. One
+    helper serves every process of the machine."""
+    import re
     import signal
     import subprocess
 
-    from pgw.core import latency
+    from pgw.core import latency, nettune
 
-    if install:
-        unit = Path("/etc/systemd/system") / IDLE_UNIT
+    bad = [d for d in devices if not re.fullmatch(r"[A-Za-z0-9_.:@-]{1,15}", d)]
+    if bad:
+        raise click.BadParameter(f"not a network device name: {bad[0]!r}", param_hint="--device")
+    if install and uninstall:
+        raise click.UsageError("--install and --uninstall exclude each other")
+    unit = Path("/etc/systemd/system") / IDLE_UNIT
+    if uninstall:
         try:
-            unit.write_text(idle_unit_text(sys.executable), encoding="utf-8")
-            for cmd in (["systemctl", "daemon-reload"], ["systemctl", "enable", "--now", IDLE_UNIT]):
+            subprocess.run(["systemctl", "disable", "--now", IDLE_UNIT], check=False, timeout=60)  # noqa: S603, S607
+            unit.unlink(missing_ok=True)
+            subprocess.run(["systemctl", "daemon-reload"], check=False, timeout=60)  # noqa: S607
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise click.ClickException(f"could not remove {IDLE_UNIT} ({exc}); run this command as root") from None
+        for line in nettune.restore():  # the stopped helper did this already; this covers one that was killed
+            click.echo(f"restored {line}")
+        click.echo(f"stopped and removed {IDLE_UNIT}")
+        return
+    if install:
+        env = {k: os.environ[k].strip() for k in _HELPER_ENV
+               if re.fullmatch(r"[A-Za-z0-9]{1,8}", os.environ.get(k, "").strip())}
+        try:
+            unit.write_text(idle_unit_text(sys.executable, devices, env), encoding="utf-8")
+            for cmd in (["systemctl", "daemon-reload"], ["systemctl", "enable", IDLE_UNIT],
+                        ["systemctl", "restart", IDLE_UNIT]):
                 subprocess.run(cmd, check=True, timeout=60)  # noqa: S603
         except (OSError, subprocess.SubprocessError) as exc:
             raise click.ClickException(f"could not install {IDLE_UNIT} ({exc}); run this command as root on a "
                                        "machine with systemd, or keep 'sudo pgw sdk hold-idle' running") from None
         click.echo(f"installed and started {IDLE_UNIT}")
         return
+    # block the signals first: only then does sigwait return (and the settings get put back) on systemctl stop
+    signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM, signal.SIGINT})
+    net = nettune.apply(list(devices) or nettune.route_devices(None))
     st = latency.hold_idle_states()
-    if st.state != "held":
-        raise click.ClickException(st.line())
+    if st.state != "held" and not any(n.ok for n in net):
+        raise click.ClickException("; ".join([st.line(), *(n.line() for n in net)]))
     pid_file = latency.HELPER_PID_FILE
-    try:
-        pid_file.parent.mkdir(parents=True, exist_ok=True)
-        pid_file.write_text(f"{os.getpid()}\n", encoding="utf-8")
-    except OSError as exc:
-        click.echo(f"note: {pid_file} not written ({exc}); the hold itself is active", err=True)
-    click.echo(st.detail, err=True)
+    if st.state == "held":
+        try:
+            pid_file.parent.mkdir(parents=True, exist_ok=True)
+            pid_file.write_text(f"{os.getpid()}\n", encoding="utf-8")
+        except OSError as exc:
+            click.echo(f"note: {pid_file} not written ({exc}); the hold itself is active", err=True)
+    for line in (st.line(), *(n.line() for n in net)):
+        click.echo(line, err=True)
     try:
         signal.sigwait({signal.SIGTERM, signal.SIGINT})
     finally:
         with contextlib.suppress(OSError):
             pid_file.unlink()
         latency.release_idle_states()
+        for line in nettune.restore():
+            click.echo(f"restored {line}", err=True)

@@ -372,17 +372,32 @@ def test_setup_lines_for_a_fast_and_a_slow_link(provider: Provider, tmp_path: Pa
     mach = sizing.MachineInfo(cpus=32, kernel="amx", mem_bytes=64 << 30, disk_free_bytes=200 << 30)
     split = profile.thread_split([(i, i + 16) for i in range(16)])
     out: dict[str, Any] = {}
+    from pgw.core import nettune
+
+    def ena(argv: Any) -> tuple[int, str]:  # an ENA card at its defaults, read with ethtool -c
+        return 0, "Adaptive RX: on  TX: n/a\nrx-usecs:\t20\ntx-usecs:\t64\n"
+
+    core = tmp_path / "core"
+    core.mkdir()
+    for k in ("busy_read", "busy_poll"):
+        (core / k).write_text("0\n")
+    fix = "run 'sudo pgw sdk hold-idle --install' once"
     for case, link, idle in (
             ("fast", sizing.LinkInfo(0.12, 9400.0, 9100.0), IdleStatus("held", "CPU idle states: can be held at 0")),
+            ("fast-no-rights", sizing.LinkInfo(0.12, 9400.0, 9100.0), IdleStatus(
+                "denied", "CPU idle states: not held (/dev/cpu_dma_latency: Permission denied)", IDLE_FIX)),
             ("slow", sizing.LinkInfo(18.3, 310.0, 42.0),
              IdleStatus("denied", "CPU idle states: not held (/dev/cpu_dma_latency: Permission denied)", IDLE_FIX))):
+        net = (profile.net_settings(None, False, change=False) if case == "slow" else
+               nettune.check(["ens5"], runner=ena, env={}, admin=case == "fast", proc_core=core,
+                             which=lambda n: "/usr/sbin/ethtool", fix=fix))
         state = tmp_path / case / "state"
         opts = SDKOptions(cache_dir=tmp_path / case / "cache", state_dir=state, model_fingerprints={MODEL: fp},
                           usage_reports=False)
         short: list[str] = []
         full: list[str] = []
         rec = run_setup(MODEL, api_key=key, options=opts, say=short.append, detail=full.append, link=link,
-                        machine=mach, split=split, idle=idle, zone_id="use1-az4")
+                        machine=mach, split=split, idle=idle, net=net, zone_id="use1-az4")
         print(f"\n--- {case} link: pgw setup ---\n" + "\n".join(short))
         print(f"--- {case} link: pgw setup --verbose ---\n" + "\n".join(full))
         out[case] = (short, full, rec, saved_plan(state, MODEL))
@@ -397,7 +412,20 @@ def test_setup_lines_for_a_fast_and_a_slow_link(provider: Provider, tmp_path: Pa
     assert "1 worker(s) x 12 thread(s)" in text  # the factory's plan is the split's, not every CPU
     assert saved["profile"]["name"] == "same-zone" and saved["profile"]["factory_threads"] == 12
     assert saved["plan"]["threads"] == 12 and saved["checks"] == {
-        "placement": "same", "zone_id": "use1-az4", "idle_states": "held", "cpu_ok": True}
+        "placement": "same", "zone_id": "use1-az4", "idle_states": "held", "cpu_ok": True, "nic_coalesce": "on",
+        "busy_poll": "on"}
+    assert "      interrupt coalescing: can be turned off on ens5 (the client does it at start)" in full
+    assert "      busy polling: can be set to 50 us (the client does it at start)" in full
+    # the same machine without the rights: two check lines with the exact fix; the default output is no longer
+    short_nr, full_nr, _, saved_nr = out["fast-no-rights"]
+    assert len(short_nr) == len(short) + 1 and sum(x.startswith("Warning: ") for x in short_nr) == 1  # idle states
+    assert not any("coalescing" in x or "busy poll" in x for x in short + short_nr)
+    assert ("      interrupt coalescing: on, each message waits for the card's timer (ens5: adaptive-rx on, rx-usecs "
+            "20, tx-usecs 64; changing it needs root or CAP_NET_ADMIN). Fix: run 'sudo pgw sdk hold-idle --install' "
+            "once") in full_nr
+    assert ("      busy polling: off (net.core.busy_read 0, busy_poll 0; changing it needs root or CAP_NET_ADMIN). "
+            "Fix: run 'sudo pgw sdk hold-idle --install' once") in full_nr
+    assert (saved_nr["checks"]["nic_coalesce"], saved_nr["checks"]["busy_poll"]) == ("denied", "denied")
     short, full, rec, saved = out["slow"]
     assert short[1] == "Connection: 18.30 ms to the service."
     assert sum(x.startswith("Warning: this machine is far from the service") for x in short) == 1
@@ -406,6 +434,8 @@ def test_setup_lines_for_a_fast_and_a_slow_link(provider: Provider, tmp_path: Pa
     assert "placement: round trip 18.30 ms: this machine is not in the service's availability zone" in text
     assert "Fix: run this machine in the same region and availability zone" in text
     assert "profile: standard (round trip 18.30 ms is above 0.5 ms" in text
+    assert "interrupt coalescing: not changed (set on the same-zone server profile only)" in text
+    assert "busy polling: not changed (set on the same-zone server profile only)" in text
     assert "Fix: run 'sudo pgw sdk hold-idle --install' once" in text
     assert saved["profile"] == {"name": "standard", "reason": "round trip 18.30 ms is above 0.5 ms"}
     assert saved["plan"]["threads"] == 15  # the standard rule

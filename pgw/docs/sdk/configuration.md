@@ -170,6 +170,9 @@ together with conversation prefix reuse (the choices share the prompt among them
 | `PGW_MASK_ASSIST` | `off` | `mask_assist`: `auto` lets a factory that cannot keep up switch to provider-assisted `pks-v3` masks when the link measured by `pgw setup` is fast enough |
 | `PGW_PROFILE` | `auto` | the machine settings of a same-data-centre connection ([Onboarding](onboarding.md#the-same-zone-server-profile)): `auto` applies what `pgw setup` chose from its connection test, `off` never, `same-zone` always |
 | `PGW_IDLE_HOLD` | `1` | `0`: under that profile, do not hold the CPUs' idle states |
+| `PGW_NIC_COALESCE` | `1` | `0`: under that profile, leave the network card's interrupt coalescing as it is. Otherwise it is turned off on the card that routes to the service (more interrupts under bulk traffic). Needs root or `CAP_NET_ADMIN`, else the `pgw sdk hold-idle` helper, which reads the same variable when it is installed |
+| `PGW_BUSY_POLL` | `1` | `0`: under that profile, leave socket busy polling as it is. Otherwise `net.core.busy_read` and `net.core.busy_poll` are set (kernel CPU time while a socket waits, machine-wide). Same rights and helper |
+| `PGW_BUSY_POLL_US` | `50` | the busy-poll microseconds, 1 to 1000. Unset, a non-zero value an operator already set is kept |
 | `PGW_PIN` | unset | under that profile: `0` pins nothing; `1` also keeps the calling process on the decode cores (`pgw sdk serve` does that by itself) |
 | `PGW_SPECULATION` | `off` (`draft` with a mask box) | `speculation` |
 | `PGW_ENGINE_DRAFT_MODEL` | off | `engine_draft_model` |

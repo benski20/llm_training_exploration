@@ -13,14 +13,21 @@ Measured on AWS at Qwen2.5-7B (GPU host and a 16-core / 32-vCPU client in one av
 3. **CPU idle states** held at 0 (:func:`pgw.core.latency.hold_idle_states`): the round trip fell from about
    0.45 ms to 0.10 ms. Needs root or the ``pgw sdk hold-idle`` helper; reported once when not permitted.
 
+4. **The network card and socket polling** (:mod:`pgw.core.nettune`): interrupt coalescing off on the card that
+   routes to the provider, and socket busy polling (50 us). Measured as one unit, on both machines, at Qwen2.5-32B:
+   the lane's share fell from 63.8 to 51.5 ms per token; not measured at 7B. Needs root or CAP_NET_ADMIN, else the
+   same helper; the previous values are recorded and put back by the helper when it stops and under
+   ``PGW_PROFILE=off``.
+
 The choice (:func:`choose_profile`, a pure function): the profile applies when the handshake round trip is at most
 :data:`SAME_ZONE_RTT_MS`, the measured throughput (when the provider serves the probe) is at least
 :data:`FAST_LINK_MBIT` each way, and the machine has at least :data:`MIN_CPUS` CPUs. A laptop or a slow link keeps
 the standard settings.
 
 Overrides (every setting stays overridable): ``PGW_PROFILE=off`` (never), ``PGW_PROFILE=same-zone`` (always, without
-a setup), ``PGW_MASK_THREADS`` / ``mask_threads``, ``PGW_LANE_SPIN_AUTO_US``, ``PGW_IDLE_HOLD=0``, ``PGW_PIN=0`` (no
-pinning) or ``PGW_PIN=1`` (also pin the calling process to the decode CPUs, which ``pgw serve`` does by itself).
+a setup), ``PGW_MASK_THREADS`` / ``mask_threads``, ``PGW_LANE_SPIN_AUTO_US``, ``PGW_IDLE_HOLD=0``,
+``PGW_NIC_COALESCE=0``, ``PGW_BUSY_POLL=0``, ``PGW_BUSY_POLL_US``, ``PGW_PIN=0`` (no pinning) or
+``PGW_PIN=1`` (also pin the calling process to the decode CPUs, which ``pgw serve`` does by itself).
 Nothing here changes what is sent or computed.
 """
 
@@ -34,7 +41,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from pgw.core import latency
+from pgw.core import latency, nettune
 
 __all__ = ["FAST_LINK_MBIT", "LANE_SPIN_AUTO_US", "MIN_CPUS", "OTHER_ZONE_RTT_MS", "SAME_ZONE", "SAME_ZONE_RTT_MS",
            "STANDARD", "ProfileChoice", "ThreadSplit", "active", "apply", "aws_size_for", "choose_profile",
@@ -204,6 +211,25 @@ def saved_choice(state_dir: Path | None, model: str | None, service_url: str | N
     return ProfileChoice(STANDARD, "pgw setup has not measured this link")
 
 
+_STANDARD_NET = "not changed (set on the same-zone server profile only)"
+
+
+def net_settings(service_url: str | None, same_zone: bool, *, change: bool
+                 ) -> tuple[nettune.NetStatus, nettune.NetStatus]:
+    """The network card's interrupt coalescing and socket busy polling for the link to ``service_url``: set
+    (``change``) or only checked, on the same-zone profile; left alone otherwise. Never raises."""
+    if not same_zone:
+        return (nettune.NetStatus("interrupt coalescing", "off", _STANDARD_NET),
+                nettune.NetStatus("busy polling", "off", _STANDARD_NET))
+    try:
+        devs = nettune.route_devices(nettune.service_address(service_url))
+        return nettune.apply(devs) if change else nettune.check(devs)
+    except Exception as exc:
+        why = f"not changed ({exc})"
+        return (nettune.NetStatus("interrupt coalescing", "unsupported", why),
+                nettune.NetStatus("busy polling", "unsupported", why))
+
+
 def pin_process(split: ThreadSplit | None = None) -> bool:
     """Keep this process on the decode CPUs (threads started later inherit it). Call it before the client
     starts; the factory child pins itself to its own CPUs. False when there is nothing to pin or the OS refuses."""
@@ -232,6 +258,9 @@ def apply(state_dir: Path | None, model: str | None, service_url: str | None) ->
         rec: dict[str, Any] = {"name": choice.name, "reason": choice.reason}
         if not choice.same_zone:
             log.info("performance profile: standard (%s)", choice.reason)
+            if _override() != "auto":  # turned off: put back what the profile changed on this machine
+                for line in nettune.restore():
+                    log.info("performance profile: %s (restored)", line)
             _applied = rec
             return rec
         split = machine_split()
@@ -253,6 +282,12 @@ def apply(state_dir: Path | None, model: str | None, service_url: str | None) ->
         if idle.fix:
             rec["idle_fix"] = idle.fix
         (log.info if idle.ok or idle.state == "off" else log.warning)("performance profile: %s", idle.line())
+        co, bp = net_settings(service_url, True, change=True)
+        rec["nic_coalesce"], rec["busy_poll"] = co.state, bp.state
+        for st in (co, bp):
+            (log.warning if st.state == "denied" else log.info)("performance profile: %s", st.line())
+        if co.fix or bp.fix:
+            rec["net_fix"] = co.fix or bp.fix
         if os.environ.get(ENV_PIN, "").strip() == "1":
             rec["process_pinned"] = pin_process(split)
         _applied = rec

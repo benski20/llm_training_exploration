@@ -16,7 +16,7 @@ from typing import Any
 
 import pytest
 
-from pgw.core import latency
+from pgw.core import latency, nettune
 from pgw.sdk import profile
 
 SMT16 = [(i, i + 16) for i in range(16)]  # 16 cores, 32 vCPUs (the measured AWS client)
@@ -146,6 +146,9 @@ def test_idle_states_denied_as_root_is_simulated(tmp_path: Path, monkeypatch: py
 URL = "https://gpu.example.com"
 
 
+RESTORED: list[int] = []
+
+
 def _setup_file(state: Path, name: str, model: str = "m", url: str = URL) -> None:
     state.mkdir(parents=True, exist_ok=True)
     rec = {"service_url": url, "profile": {"name": name, "reason": "round trip 0.12 ms, 32 CPUs"}}
@@ -155,6 +158,11 @@ def _setup_file(state: Path, name: str, model: str = "m", url: str = URL) -> Non
 def _fake_machine(monkeypatch: pytest.MonkeyPatch, state: str = "held", fix: str = "") -> None:
     monkeypatch.setattr(profile, "machine_split", lambda refresh=False: profile.thread_split(SMT16))
     monkeypatch.setattr(latency, "hold_idle_states", lambda: latency.IdleStatus(state, f"CPU idle states: {state}", fix))
+    net = "denied" if state == "denied" else "set"
+    nfix = "run 'sudo pgw sdk hold-idle --install' once" if net == "denied" else ""
+    monkeypatch.setattr(profile, "net_settings", lambda url, same_zone, change: (
+        nettune.NetStatus("interrupt coalescing", net, "x", nfix), nettune.NetStatus("busy polling", net, "y", nfix)))
+    monkeypatch.setattr(nettune, "restore", lambda: RESTORED.append(1) or [])
 
 
 def test_apply_same_zone_sets_everything_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
@@ -169,9 +177,12 @@ def test_apply_same_zone_sets_everything_once(tmp_path: Path, monkeypatch: pytes
     assert rec["factory_threads"] == 12 and rec["factory_cpus"] == "0-11,16-27" and rec["decode_cpus"] == "12-15,28-31"
     assert "PGW_TRIP_SPLIT" not in os.environ
     msgs = [r.getMessage() for r in caplog.records]
-    assert len(msgs) == 4  # one line each: the profile, the thread split, the polling, the idle states
+    # one line each: the profile, the thread split, the polling, the idle states, the network card, busy polling
+    assert len(msgs) == 6
     assert "same-zone server" in msgs[0] and "12 mask factory thread(s) on CPUs 0-11,16-27" in msgs[1]
     assert "4000 us" in msgs[2] and "CPU idle states" in msgs[3]
+    assert "interrupt coalescing: " in msgs[4] and "busy polling: " in msgs[5]
+    assert (rec["nic_coalesce"], rec["busy_poll"]) == ("set", "set") and "net_fix" not in rec
     # the factory is pinned while its threads fit on its own CPUs (24 here); never onto the decode CPUs
     assert profile.factory_cpus(12) == profile.thread_split(SMT16).factory_cpus
     assert len(profile.factory_cpus(24)) == 24 and profile.factory_cpus(25) == ()
@@ -189,7 +200,8 @@ def test_apply_keeps_what_the_environment_sets_and_reports_a_refused_hold(
     assert os.environ["PGW_LANE_SPIN_AUTO_US"] == "700" and rec["lane_spin_auto_us"] == "700"
     assert rec["idle_states"] == "denied" and "sudo pgw sdk hold-idle" in rec["idle_fix"]
     warn = [r for r in caplog.records if r.levelno == logging.WARNING]
-    assert len(warn) == 1 and "Fix: " in warn[0].getMessage()  # said once, with the fix
+    assert len(warn) == 3 and all("Fix: " in w.getMessage() for w in warn)  # each said once, with the fix
+    assert rec["nic_coalesce"] == "denied" and rec["net_fix"] == "run 'sudo pgw sdk hold-idle --install' once"
 
 
 @pytest.mark.parametrize("case", ["standard", "no-setup", "other-provider", "off"])
@@ -204,8 +216,10 @@ def test_apply_leaves_a_slow_link_or_laptop_alone(case: str, tmp_path: Path, mon
     elif case == "off":
         _setup_file(tmp_path, "same-zone")
         monkeypatch.setenv("PGW_PROFILE", "off")
+    del RESTORED[:]
     rec = profile.apply(tmp_path, "m", URL)
-    assert rec["name"] == "standard" and "factory_threads" not in rec
+    assert rec["name"] == "standard" and "factory_threads" not in rec and "nic_coalesce" not in rec
+    assert RESTORED == ([1] if case == "off" else [])  # turned off: the recorded network settings are put back
     assert "PGW_LANE_SPIN_AUTO_US" not in os.environ and not hold and profile.factory_cpus(1) == ()
 
 
@@ -275,18 +289,34 @@ def test_provider_latency_profile(monkeypatch: pytest.MonkeyPatch, caplog: pytes
 
     monkeypatch.setattr(latency, "hold_idle_states", hold)
     monkeypatch.setattr(cpus, "available_cpus", lambda: 48)
+    net: list[Any] = []
+    restored: list[int] = []
+
+    def net_apply(devs: Any, fix: str = "") -> Any:
+        net.append(fix)
+        return (nettune.NetStatus("interrupt coalescing", "set", "off on ens5"),
+                nettune.NetStatus("busy polling", "denied", "off", fix))
+
+    monkeypatch.setattr(nettune, "route_devices", lambda addr: ["ens5"])
+    monkeypatch.setattr(nettune, "apply", net_apply)
+    monkeypatch.setattr(nettune, "restore", lambda: restored.append(1) or [])
 
     def s(profile_: str, lane: str = "tcp") -> Any:
         return SimpleNamespace(latency_profile=profile_, lane=lane)
 
     assert server.apply_latency_profile(s("auto", "off")) == {"applied": False, "reason": "no lane is configured"}
     assert server.apply_latency_profile(s("off"))["applied"] is False
-    assert "PGW_SERVICE_LANE_READ_SPIN_US" not in os.environ and not held
+    assert "PGW_SERVICE_LANE_READ_SPIN_US" not in os.environ and not held and not net
+    assert restored == [1]  # 'off' puts back what an earlier start changed; 'auto' on a host without a lane does not
     with caplog.at_level(logging.INFO, logger="pgw.service.server"):
         out = server.apply_latency_profile(s("auto"))
-    assert out == {"applied": True, "read_spin_us": "1000", "idle_states": "denied"} and held == [1]
+    assert out == {"applied": True, "read_spin_us": "1000", "idle_states": "denied", "nic_coalesce": "set",
+                   "busy_poll": "denied"} and held == [1]
     assert os.environ["PGW_SERVICE_LANE_READ_SPIN_US"] == "1000"
-    assert sum("Fix: " in r.getMessage() for r in caplog.records) == 1
+    msgs = [r.getMessage() for r in caplog.records]
+    assert sum("Fix: " in m for m in msgs) == 2  # the idle states and busy polling, each once with its fix
+    assert sum("interrupt coalescing: off on ens5" in m for m in msgs) == 1
+    assert sum("busy polling: off. Fix: start the service as root or with CAP_NET_ADMIN" in m for m in msgs) == 1
     os.environ["PGW_SERVICE_LANE_READ_SPIN_US"] = "250"  # an operator's value wins
     assert server.apply_latency_profile(s("on", "off"))["read_spin_us"] == "250"
     os.environ.pop("PGW_SERVICE_LANE_READ_SPIN_US")
@@ -323,6 +353,8 @@ def test_status_default_view_is_three_lines() -> None:
     assert len(short) == 3 and short[1].startswith("Masks: not enough") and short[2].startswith("Fix: answers wait")
     idle = status_summary(_rep({**m, "profile": {"name": "same-zone", "idle_states": "denied"}}, rec))
     assert idle[2] == "Fix: run 'sudo pgw sdk hold-idle --install' once to make answers faster."
+    netfix = status_summary(_rep({**m, "profile": {"name": "same-zone", "idle_states": "none", "net_fix": "x"}}, rec))
+    assert netfix == idle  # the same one line when only the network settings are missing
     halted = status_summary(_rep(m, rec, integrity_halts={"m": {"halted": True, "reason": "x"}}))
     assert "pgw sdk clear-halt --model m" in halted[2]
     assert status_summary(_rep({**m, "error": "the provider refused the key"}, rec))[2].startswith("Problem: ")
@@ -337,8 +369,11 @@ def test_status_verbose_profile_line() -> None:
     from pgw.sdk.cli import profile_lines
 
     prof = {"name": "same-zone", **profile.thread_split(SMT16).public(), "lane_spin_auto_us": "4000",
-            "idle_states": "denied", "idle_fix": latency.IDLE_FIX}
+            "idle_states": "denied", "idle_fix": latency.IDLE_FIX, "nic_coalesce": "denied", "busy_poll": "set",
+            "net_fix": "run 'sudo pgw sdk hold-idle --install' once"}
     lines = profile_lines({"profile": prof})
+    assert "interrupt coalescing denied; busy polling set" in lines[0] and len(lines) == 3
+    assert lines[2].endswith("Fix: run 'sudo pgw sdk hold-idle --install' once")
     assert lines[0].startswith("profile: same-zone server (applied): mask factory 12 thread(s) on CPUs 0-11,16-27")
     assert "4000 us" in lines[0] and "idle states denied" in lines[0] and lines[1].startswith("WARNING: ")
     assert profile_lines({}, {"profile": {"name": "standard", "reason": "round trip 18.30 ms is above 0.5 ms"}}) == [

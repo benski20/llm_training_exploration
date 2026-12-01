@@ -34,6 +34,9 @@ import torch
 # Dev/staging escape hatch for the whole test suite: most fixtures open throw-away stores without an
 # external monotonic counter. Tests of the production default (refusal) pass the setting explicitly.
 os.environ.setdefault("PGW_MASKSTORE_ALLOW_NO_EXTERNAL_COUNTER", "true")
+# No test changes this machine's network settings (pgw.core.nettune; its own tests inject the commands and files).
+os.environ.setdefault("PGW_NIC_COALESCE", "0")
+os.environ.setdefault("PGW_BUSY_POLL", "0")
 # Without CUDA, Triton kernels (pgw.core.triton_gemv) run in the Triton interpreter on CPU tensors. The mode
 # must be chosen before triton is first imported (its own library functions are jitted at import time).
 if not torch.cuda.is_available():

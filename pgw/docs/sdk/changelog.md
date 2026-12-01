@@ -18,6 +18,16 @@ major version is 0, minor versions may change interfaces, and such changes are l
   cores), the connection polls for replies (`PGW_LANE_SPIN_AUTO_US=4000`), and the CPUs' idle states are held
   while it runs. Nothing to set; `PGW_PROFILE=off` turns it off. A laptop or a slower connection is unchanged.
   See [Onboarding](onboarding.md#the-same-zone-server-profile).
+* **The same-zone server profile also sets two network settings**: interrupt coalescing off on the network card
+  that routes to our service, and socket busy polling (50 us). Measured together, on both machines, at
+  Qwen2.5-32B: the connection's share of a token fell from 63.8 to 51.5 ms (6.61 to 7.04 tokens/s); not measured
+  at 7B yet. A client with root or `CAP_NET_ADMIN` sets them at start; otherwise the `pgw sdk hold-idle` helper
+  does, and `pgw setup --verbose` has a check line for each with the exact command. They cost kernel CPU time
+  while a socket waits and more interrupts under bulk traffic, so they are set on that profile only. The
+  previous values are recorded and put back by `sudo pgw sdk hold-idle --uninstall` and under `PGW_PROFILE=off`.
+  Switches: `PGW_NIC_COALESCE=0`, `PGW_BUSY_POLL=0`, `PGW_BUSY_POLL_US`. **Changed:** `pgw sdk hold-idle` now
+  also applies these two (and gains `--uninstall` and `--device`); run `sudo pgw sdk hold-idle --install` again
+  on machines where an earlier version installed it.
 * **`pgw setup` expects the right speed next to our GPUs**: on a same-data-centre link it measures the round
   trip again with the CPUs kept awake (as the running client keeps them) and takes the speed from the split
   measured on AWS; a 32-CPU server that printed 10.6 tokens/s and then did 18 now prints about 18 to 20.

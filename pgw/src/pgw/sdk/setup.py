@@ -218,7 +218,8 @@ def run_setup(model: str, *, api_key: str | None = None, options: Any = None, sa
               stock_slots: int | None = None, stock_timeout_s: float | None = None, link_seconds: float = 2.0,
               link: Any = None, machine: Any = None, provisioner: Any = None, enroll_transport: Any = None,
               detail: Callable[[str], None] | None = None, split: Any = None, idle: Any = None,
-              zone_id: str | None = None, awake_rtt: Callable[[], float | None] | None = None) -> dict[str, Any]:
+              net: Any = None, zone_id: str | None = None,
+              awake_rtt: Callable[[], float | None] | None = None) -> dict[str, Any]:
     """Run the setup of ``model`` (see the module docstring); returns the record that was saved, plus ``"lines"``.
 
     Args:
@@ -226,8 +227,8 @@ def run_setup(model: str, *, api_key: str | None = None, options: Any = None, sa
         options: :class:`pgw.sdk.options.SDKOptions` (default: from the environment).
         say: Receives the short plain lines and the verdict. detail: Receives the numbered line per step and the
             checks (``--verbose``). progress: Receives the progress of the long steps.
-        split / idle / zone_id: the machine's thread split, idle-state status and zone ID, measured elsewhere
-            (tests).
+        split / idle / net / zone_id: the machine's thread split, idle-state status, network-setting statuses
+            (:func:`pgw.sdk.profile.net_settings`) and zone ID, measured elsewhere (tests).
         awake_rtt: Measures the round trip again with the CPUs kept awake (default: :func:`awake_rtt_ms` when
             this function measured the link itself; with ``link`` given, only when passed).
         allow_assist: Allow provider-assisted ``pks-v3`` masks (default: ``options.mask_assist == "auto"``).
@@ -378,6 +379,11 @@ def run_setup(model: str, *, api_key: str | None = None, options: Any = None, sa
     # the idle-state check (a probe: the client holds them itself while it runs)
     st = idle if idle is not None else latency.idle_states()
     check(f"idle states: {st.line()}")
+    # the network card and socket polling of the same-zone profile (read only: the client or the helper sets them)
+    net_co, net_bp = net if net is not None else profile.net_settings(key.service_url, choice.same_zone,
+                                                                      change=False)
+    check(net_co.line())
+    check(net_bp.line())
     if choice.same_zone and sp is not None:
         pin = (f"mask factory {sp.factory_threads} thread(s) on CPUs {latency.cpu_list(sp.factory_cpus)}, decoding "
                f"on CPUs {latency.cpu_list(sp.decode_cpus)}" if sp.pinned else
@@ -436,7 +442,8 @@ def run_setup(model: str, *, api_key: str | None = None, options: Any = None, sa
         "stock_slots": made, "first_use": note,
         "answer_slots": 256 + 256 * rows + 16,
         "profile": prof,
-        "checks": {"placement": near, "zone_id": zone_id, "idle_states": st.state, "cpu_ok": cpu_ok},
+        "checks": {"placement": near, "zone_id": zone_id, "idle_states": st.state, "cpu_ok": cpu_ok,
+                   "nic_coalesce": net_co.state, "busy_poll": net_bp.state},
     }
     path = None
     with contextlib.suppress(OSError):

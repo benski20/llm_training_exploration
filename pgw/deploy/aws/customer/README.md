@@ -46,8 +46,8 @@ The stack creates an IAM role, so the console asks you to acknowledge that (`CAP
 - An IAM role that may read that one secret and nothing else of yours (plus AWS Systems Manager access, so you can
   open a shell on the instance without SSH keys or an inbound port).
 - On the instance: the `pgw-sdk` package in `/opt/pgw`, `pgw setup` (machine and connection check, the model's
-  public data, the first masks), the root helper that keeps the CPUs awake between messages
-  (`pgw sdk hold-idle --install`), and the gateway as a systemd service (`pgw-gateway`, user `pgw`). The service
+  public data, the first masks), the root helper that keeps the CPUs awake between messages, turns the
+  network card's interrupt coalescing off and sets socket busy polling (`pgw sdk hold-idle --install`), and the gateway as a systemd service (`pgw-gateway`, user `pgw`). The service
   reads the API key from your secret at each start and keeps it in memory (`/run`) only.
 - The stack finishes when the gateway answers on its port, and fails with the reason if it does not.
 
@@ -136,6 +136,9 @@ None of these paths has been set up with this template yet.
 `pgw setup` measures the connection and, when it is a same-data-centre link, the gateway applies the matching
 machine settings by itself at every start: the mask factory keeps to its own CPU cores so that decoding has free
 ones, the connection polls for replies instead of sleeping, and the CPUs are kept out of their deep idle states.
+The root helper also turns the network card's interrupt coalescing off and sets socket busy polling to 50 us
+(measured together at Qwen2.5-32B only; they cost kernel CPU time while a socket waits and more interrupts under
+bulk traffic; `sudo /opt/pgw/bin/pgw sdk hold-idle --uninstall` puts the previous values back).
 `pgw status` on the instance shows the speed, the masks ready and anything to fix; `pgw status --verbose` shows
 every detail. See `docs/sdk/onboarding.md`.
 
