@@ -71,7 +71,8 @@ TAGS = [TAG, OWNER_TAG]
 #: On-demand Linux prices in us-east-2, $/h (2026-12-01; README.md names the sources).
 PRICES = {"g7e.4xlarge": 3.9982, "g7e.2xlarge": 3.3631, "g6e.4xlarge": 3.0042, "g6e.2xlarge": 2.2421,
           "g6e.xlarge": 1.861, "g5.2xlarge": 1.212, "g6.2xlarge": 0.9776, "c7i.8xlarge": 1.428, "c7i.4xlarge": 0.714,
-          "c7i.2xlarge": 0.357, "c8i.8xlarge": 1.4994, "c8i.4xlarge": 0.7497, "c8a.8xlarge": 1.7243}
+          "c7i.2xlarge": 0.357, "c8i.8xlarge": 1.4994, "c8i.4xlarge": 0.7497, "c8a.8xlarge": 1.7243,
+          "c7in.8xlarge": 1.8144, "c6in.8xlarge": 1.8144}
 AMI_PARAMS = {
     "gpu": "/aws/service/deeplearning/ami/x86_64/base-oss-nvidia-driver-gpu-ubuntu-24.04/latest/ami-id",
     "gpu22": "/aws/service/deeplearning/ami/x86_64/base-oss-nvidia-driver-gpu-ubuntu-22.04/latest/ami-id",
