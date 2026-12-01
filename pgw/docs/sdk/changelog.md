@@ -5,6 +5,14 @@ major version is 0, minor versions may change interfaces, and such changes are l
 
 ## Unreleased: automatic machine settings, a short setup, an AWS launch template
 
+* **Long round-trip messages leave while they are encrypted.** A request or reply of more than 64 KB used to be
+  encrypted whole and then written to the network. Now its first 32 KB are written as soon as they are encrypted,
+  then 64 KB, 128 KB and so on, so the other side receives and decrypts while the rest is encrypted. The same TLS
+  1.3 records and bytes in the same order. Measured between two processes on one 4-CPU machine (no GPU, no
+  network): 4 us per round trip less at Qwen2.5-32B message sizes with one answer row (216 -> 212 us), 21 us less
+  with two rows (276 -> 255 us), and the 608 KB reply of the last round trip of a token 230 us sooner. Not measured
+  between two machines. `PGW_LANE_TLS_STREAM=0` turns it off (on your machine for requests; our service reads the
+  same variable for replies). Needs the native extensions of this version on the side that sends.
 * **Row split: one model on several providers (opt-in).** `row_provider_keys` (`PGW_ROW_PROVIDER_KEYS`) names
   the keys of further providers that each hold a slice of the output rows of every weight; every round trip goes
   to all of them at the same time and the replies are put together in row order, byte for byte the reply of one

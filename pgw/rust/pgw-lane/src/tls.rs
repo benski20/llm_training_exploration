@@ -254,6 +254,95 @@ pub fn server_config(
     Ok(Arc::new(cfg))
 }
 
+/// Environment switch of streamed sends: the plaintext bytes of a long message's first socket write
+/// (`PGW_LANE_TLS_STREAM`, bytes; rounded down to whole 16 KiB records; `0` or `off` = seal the whole message
+/// first, as before 2026-12-01). Default [`STREAM_DEFAULT`].
+pub const STREAM_ENV: &str = "PGW_LANE_TLS_STREAM";
+
+/// Default of [`STREAM_ENV`]: two full records.
+pub const STREAM_DEFAULT: usize = 32 << 10;
+
+/// Plaintext bytes of one full TLS record.
+pub const RECORD_BYTES: usize = 16 << 10;
+
+/// The first chunk of a streamed send in bytes (0 = off). A message of more than twice this is sealed and
+/// written chunk by chunk, each chunk twice the one before ([`stream_next`]: 32, 64, 128 KiB, ...), so its
+/// first records are on the wire (and being opened by the peer) while the rest is sealed, at a handful of
+/// socket writes per message. The records, their order and their contents are those of sealing the whole
+/// message first; only the moment of the socket writes changes. Read when a connection is made.
+pub fn stream_bytes() -> usize {
+    parse_stream(std::env::var(STREAM_ENV).ok().as_deref())
+}
+
+/// [`stream_bytes`] of a value of [`STREAM_ENV`] (`None` = unset).
+pub fn parse_stream(v: Option<&str>) -> usize {
+    let Some(v) = v else { return STREAM_DEFAULT };
+    let v = v.trim().to_ascii_lowercase();
+    if matches!(v.as_str(), "0" | "off" | "false" | "no") {
+        return 0;
+    }
+    match v.parse::<usize>() {
+        Ok(n) if n >= RECORD_BYTES => (n / RECORD_BYTES * RECORD_BYTES).min(1 << 26),
+        Ok(_) => RECORD_BYTES,
+        Err(_) => STREAM_DEFAULT,
+    }
+}
+
+/// True when a message of `total` plaintext bytes is streamed with first chunk `chunk`.
+pub fn stream_wanted(chunk: usize, total: usize) -> bool {
+    chunk != 0 && total > 2 * chunk
+}
+
+/// The chunk after `chunk` in a streamed send (doubling: the wire is slower than the sealing, so later
+/// chunks may be larger without the socket running dry).
+pub fn stream_next(chunk: usize) -> usize {
+    (chunk * 2).min(1 << 27)
+}
+
+/// Seal at most `max` bytes (`0` = everything) of `parts`, in order, from the cursor `at` = (part, offset)
+/// into `conn`'s outgoing records (no socket write) and advance the cursor. True once every part is sealed.
+/// Consecutive calls with `max` a multiple of [`RECORD_BYTES`] make exactly the records of one call with
+/// `max = 0` (rustls cuts each call's bytes into full records).
+pub fn seal_some<D>(
+    conn: &mut rustls::ConnectionCommon<D>,
+    parts: &[&[u8]],
+    at: &mut (usize, usize),
+    max: usize,
+) -> io::Result<bool> {
+    let mut left = if max == 0 { usize::MAX } else { max };
+    let mut bufs: Vec<IoSlice<'_>> = Vec::with_capacity(parts.len());
+    let (mut i, mut off) = *at;
+    while i < parts.len() && left > 0 {
+        let p = &parts[i][off..];
+        let n = p.len().min(left);
+        if n > 0 {
+            bufs.push(IoSlice::new(&p[..n]));
+        }
+        left -= n;
+        if n == p.len() {
+            i += 1;
+            off = 0;
+        } else {
+            off += n;
+        }
+    }
+    let mut slices: &mut [IoSlice<'_>] = &mut bufs;
+    while !slices.is_empty() {
+        let n = conn.writer().write_vectored(slices)?;
+        if n == 0 {
+            return Err(ErrorKind::WriteZero.into());
+        }
+        IoSlice::advance_slices(&mut slices, n);
+    }
+    // skip empty parts at the cursor so that "done" does not depend on a trailing empty slice
+    while i < parts.len() && off == parts[i].len() {
+        i += 1;
+        off = 0;
+    }
+    *at = (i, off);
+    Ok(i >= parts.len())
+}
+
 /// Bytes of one batched `recv` of TLS records (a 1-row request of the widest 72B linear is ~120 KB).
 const TLS_RAW_BYTES: usize = 256 << 10;
 
@@ -268,6 +357,8 @@ pub struct TlsIo {
     /// `raw[lo..hi]`: received, not yet given to rustls.
     lo: usize,
     hi: usize,
+    /// First chunk of a streamed send ([`stream_bytes`] when the connection was accepted; 0 = off).
+    stream: usize,
 }
 
 fn tls_err(e: rustls::Error) -> io::Error {
@@ -307,7 +398,7 @@ impl TlsIo {
         while conn.wants_write() {
             conn.write_tls(&mut sock)?;
         }
-        Ok(TlsIo { conn, sock, raw: vec![0u8; TLS_RAW_BYTES], lo: 0, hi: 0 })
+        Ok(TlsIo { conn, sock, raw: vec![0u8; TLS_RAW_BYTES], lo: 0, hi: 0, stream: stream_bytes() })
     }
 
     /// SHA-256 of the verified client certificate (leaf), if the client presented one.
@@ -315,10 +406,48 @@ impl TlsIo {
         self.conn.peer_certificates().and_then(|c| c.first()).map(|d| cert_digest(d.as_ref()))
     }
 
-    /// Header and body as one batch of TLS records, written with vectored socket writes.
+    /// Header and body as TLS records, written with vectored socket writes: one batch, or (a message of more
+    /// than twice the connection's stream chunk) chunk by chunk as the records are sealed.
     pub fn send(&mut self, hdr: &[u8], body: &[u8]) -> io::Result<()> {
-        self.queue(hdr, body)?;
-        self.flush_tls()
+        let mut chunk = self.stream;
+        if !stream_wanted(chunk, hdr.len() + body.len()) {
+            self.queue(hdr, body)?;
+            return self.flush_tls();
+        }
+        let parts = [hdr, body];
+        let mut at = (0, 0);
+        loop {
+            let done = seal_some(&mut self.conn, &parts, &mut at, chunk)?;
+            self.flush_tls()?;
+            if done {
+                return Ok(());
+            }
+            chunk = stream_next(chunk);
+        }
+    }
+
+    /// [`TlsIo::queue`] that also hands the records to the socket as they are made, without ever blocking
+    /// (a message of more than twice the connection's stream chunk): each chunk is sealed, then written with
+    /// `MSG_DONTWAIT`. Once the socket takes no more, the rest is only sealed. [`TlsIo::flush_tls`] sends
+    /// what is left.
+    pub fn queue_streaming(&mut self, hdr: &[u8], body: &[u8]) -> io::Result<()> {
+        let mut chunk = self.stream;
+        if !stream_wanted(chunk, hdr.len() + body.len()) {
+            return self.queue(hdr, body);
+        }
+        let parts = [hdr, body];
+        let mut at = (0, 0);
+        let mut writable = true;
+        loop {
+            let done = seal_some(&mut self.conn, &parts, &mut at, if writable { chunk } else { 0 })?;
+            if done {
+                return Ok(()); // the caller's flush sends the last chunk
+            }
+            if writable {
+                writable = self.flush_dontwait()?;
+            }
+            chunk = stream_next(chunk);
+        }
     }
 
     /// Encrypt header and body into the connection's outgoing records without touching the socket
@@ -561,6 +690,31 @@ mod tests {
         assert_eq!(crypto_name(), if cfg!(unix) { "aws-lc" } else { "ring" });
     }
 
+    #[test]
+    fn stream_setting_and_schedule() {
+        assert_eq!(parse_stream(None), STREAM_DEFAULT);
+        for off in ["0", "off", " OFF ", "false", "no"] {
+            assert_eq!(parse_stream(Some(off)), 0, "{off}");
+        }
+        assert_eq!(parse_stream(Some("16384")), 16384);
+        assert_eq!(parse_stream(Some("1")), RECORD_BYTES); // never less than a record
+        assert_eq!(parse_stream(Some("50000")), 49152); // whole records: the same records as one write
+        assert_eq!(parse_stream(Some("nonsense")), STREAM_DEFAULT);
+        assert_eq!(STREAM_DEFAULT % RECORD_BYTES, 0);
+        // off, and messages of at most two chunks, are sealed whole
+        assert!(!stream_wanted(0, 1 << 30));
+        assert!(!stream_wanted(32768, 65536));
+        assert!(stream_wanted(32768, 65537));
+        // chunks stay whole records and grow: 32, 64, 128 KiB, ...
+        let mut c = STREAM_DEFAULT;
+        for _ in 0..40 {
+            let n = stream_next(c);
+            assert!(n >= c && n % RECORD_BYTES == 0);
+            c = n;
+        }
+        assert_eq!(c, 1 << 27);
+    }
+
     /// `cargo test -p pgw-lane --release record_aead -- --ignored --nocapture`: AES-256-GCM over 16 KB records
     /// (the lane's TLS records), one core, `ring` against AWS-LC.
     #[cfg(unix)]
@@ -603,6 +757,173 @@ mod tests {
         });
         let gbs = |s: f64| (N * REC) as f64 / s / 1e9;
         println!("AES-256-GCM seal, 16 KB records: ring {:.2} GB/s, AWS-LC {:.2} GB/s", gbs(r), gbs(a));
+    }
+
+    /// `PGW_BENCH_TLS_DIR=<dir with ca.pem, server.pem, server.key> cargo test -p pgw-lane --release
+    /// record_path -- --ignored --nocapture`: what one message costs through rustls' buffered record path as the
+    /// lane drives it (seal + `write_tls`; `read_tls` + `process_new_packets` + `reader().read`), in memory, one
+    /// core, next to the AEAD alone with one copy (seal) and none (open into the destination).
+    #[cfg(unix)]
+    #[test]
+    #[ignore]
+    fn bench_record_path() {
+        use rustls::pki_types::ServerName;
+        let Ok(dir) = std::env::var("PGW_BENCH_TLS_DIR") else {
+            println!("PGW_BENCH_TLS_DIR not set");
+            return;
+        };
+        let rd = |n: &str| std::fs::read(format!("{dir}/{n}")).unwrap();
+        let scfg = server_config(&rd("server.pem"), &rd("server.key"), None, false).unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        for c in certs(&rd("ca.pem"), "ca").unwrap() {
+            roots.add(c).unwrap();
+        }
+        let ccfg = rustls::ClientConfig::builder_with_provider(Arc::new(crypto_provider()))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let mut c =
+            rustls::ClientConnection::new(Arc::new(ccfg), ServerName::try_from("127.0.0.1").unwrap()).unwrap();
+        let mut s = rustls::ServerConnection::new(scfg).unwrap();
+        c.set_buffer_limit(None);
+        s.set_buffer_limit(None);
+        let mut wire: Vec<u8> = Vec::with_capacity(1 << 20);
+        for _ in 0..10 {
+            wire.clear();
+            while c.wants_write() {
+                c.write_tls(&mut wire).unwrap();
+            }
+            let mut r = &wire[..];
+            while !r.is_empty() {
+                s.read_tls(&mut r).unwrap();
+                s.process_new_packets().unwrap();
+            }
+            wire.clear();
+            while s.wants_write() {
+                s.write_tls(&mut wire).unwrap();
+            }
+            let mut r = &wire[..];
+            while !r.is_empty() {
+                c.read_tls(&mut r).unwrap();
+                c.process_new_packets().unwrap();
+            }
+        }
+        assert!(!c.is_handshaking() && !s.is_handshaking());
+        let best = |f: &mut dyn FnMut()| {
+            (0..7)
+                .map(|_| {
+                    let t = Instant::now();
+                    f();
+                    t.elapsed().as_secs_f64()
+                })
+                .fold(f64::MAX, f64::min)
+        };
+        const N: usize = 300;
+        for (name, len) in
+            [("32B o 20 KB", 20480usize), ("32B down request 110 KB", 110_592), ("32B gate_up reply 221 KB", 221_184)]
+        {
+            let body: Vec<u8> = (0..len).map(|i| (i * 31) as u8).collect();
+            let hdr = [7u8; 48];
+            let mut out = vec![0u8; len + 48];
+            let mut seal_s = 0.0;
+            let mut open_s = 0.0;
+            let total = best(&mut || {
+                seal_s = 0.0;
+                open_s = 0.0;
+                for _ in 0..N {
+                    let t = Instant::now();
+                    wire.clear();
+                    {
+                        let mut bufs = [IoSlice::new(&hdr), IoSlice::new(&body)];
+                        let mut sl: &mut [IoSlice<'_>] = &mut bufs;
+                        while !sl.is_empty() {
+                            let n = c.writer().write_vectored(sl).unwrap();
+                            IoSlice::advance_slices(&mut sl, n);
+                        }
+                    }
+                    while c.wants_write() {
+                        c.write_tls(&mut wire).unwrap();
+                    }
+                    seal_s += t.elapsed().as_secs_f64();
+                    let t = Instant::now();
+                    let mut r = &wire[..];
+                    let mut got = 0;
+                    while got < out.len() {
+                        match s.reader().read(&mut out[got..]) {
+                            Ok(n) => {
+                                got += n;
+                                continue;
+                            }
+                            Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                            Err(e) => panic!("{e}"),
+                        }
+                        s.read_tls(&mut r).unwrap();
+                        s.process_new_packets().unwrap();
+                    }
+                    open_s += t.elapsed().as_secs_f64();
+                }
+            });
+            assert_eq!(&out[48..], &body[..]);
+            // the AEAD with the fewest copies a record layer needs: seal = copy into the wire buffer + in place;
+            // open = straight into the destination
+            use aws_lc_rs::aead as lc;
+            let key = lc::LessSafeKey::new(lc::UnboundKey::new(&lc::AES_256_GCM, &[7u8; 32]).unwrap());
+            const REC: usize = 16384;
+            let mut w2 = vec![0u8; len + (len / REC + 2) * 32];
+            let mut tags: Vec<[u8; 16]> = Vec::new();
+            let mut seal2 = 0.0;
+            let mut open2 = 0.0;
+            let _ = best(&mut || {
+                seal2 = 0.0;
+                open2 = 0.0;
+                for _ in 0..N {
+                    let t = Instant::now();
+                    tags.clear();
+                    let mut at = 0;
+                    for (i, ch) in body.chunks(REC).enumerate() {
+                        let mut n = [0u8; 12];
+                        n[..8].copy_from_slice(&(i as u64).to_le_bytes());
+                        let dst = &mut w2[at..at + ch.len()];
+                        dst.copy_from_slice(ch);
+                        let tag = key
+                            .seal_in_place_separate_tag(lc::Nonce::assume_unique_for_key(n), lc::Aad::from([0u8; 5]), dst)
+                            .unwrap();
+                        let mut tg = [0u8; 16];
+                        tg.copy_from_slice(tag.as_ref());
+                        tags.push(tg);
+                        at += ch.len();
+                    }
+                    seal2 += t.elapsed().as_secs_f64();
+                    let t = Instant::now();
+                    let mut at = 0;
+                    for (i, tg) in tags.iter().enumerate() {
+                        let mut n = [0u8; 12];
+                        n[..8].copy_from_slice(&(i as u64).to_le_bytes());
+                        let l = REC.min(len - at);
+                        key.open_separate_gather(
+                            lc::Nonce::assume_unique_for_key(n),
+                            lc::Aad::from([0u8; 5]),
+                            &w2[at..at + l],
+                            tg,
+                            &mut out[at..at + l],
+                        )
+                        .unwrap();
+                        at += l;
+                    }
+                    open2 += t.elapsed().as_secs_f64();
+                }
+            });
+            let us = |x: f64| x / N as f64 * 1e6;
+            println!(
+                "{name}: rustls buffered seal {:.1} us, open {:.1} us (total {:.1}); AEAD with one copy / none: seal {:.1} us, open {:.1} us",
+                us(seal_s),
+                us(open_s),
+                us(total),
+                us(seal2),
+                us(open2)
+            );
+        }
     }
 
     #[test]

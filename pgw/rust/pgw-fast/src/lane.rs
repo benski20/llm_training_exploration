@@ -337,12 +337,15 @@ mod chan {
         /// `raw[lo..hi]`: received, not yet given to rustls.
         lo: usize,
         hi: usize,
+        /// First chunk of a streamed send (`pgw_lane::tls::stream_bytes` when the connection was made; 0 = off).
+        stream: usize,
     }
 
     impl TlsConn {
         fn new(s: rustls::StreamOwned<rustls::ClientConnection, TcpStream>) -> Self {
             let (conn, sock) = s.into_parts();
-            TlsConn { conn, sock, raw: vec![0u8; TLS_RAW_BYTES], lo: 0, hi: 0 }
+            let stream = pgw_lane::tls::stream_bytes();
+            TlsConn { conn, sock, raw: vec![0u8; TLS_RAW_BYTES], lo: 0, hi: 0, stream }
         }
 
         /// Seal `parts`, in order, into this connection's outgoing records (no socket write).
@@ -498,8 +501,22 @@ mod chan {
             match self {
                 Conn::Uds(s) => write_all_parts(s, parts),
                 Conn::Tls(s) => {
-                    s.seal(parts)?;
-                    s.flush()
+                    let mut chunk = s.stream;
+                    if !pgw_lane::tls::stream_wanted(chunk, parts.iter().map(|p| p.len()).sum()) {
+                        s.seal(parts)?;
+                        return s.flush();
+                    }
+                    // a long request leaves as it is sealed: its first records are on the wire while the
+                    // rest is sealed (the same records as sealing it whole)
+                    let mut at = (0, 0);
+                    loop {
+                        let done = pgw_lane::tls::seal_some(&mut s.conn, parts, &mut at, chunk)?;
+                        s.flush()?;
+                        if done {
+                            return Ok(());
+                        }
+                        chunk = pgw_lane::tls::stream_next(chunk);
+                    }
                 }
             }
         }

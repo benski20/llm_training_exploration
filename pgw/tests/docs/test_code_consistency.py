@@ -208,6 +208,7 @@ _NON_FIELD_ENV = {
     "PGW_ROW_SPLIT_THREADS",  # a thread per further provider connection (rust/pgw-fast/src/rowgroup.rs)
     "PGW_ROW_SPLIT_SPIN_US",  # how long those threads poll before they sleep (rowgroup.rs: idle_spin_env)
     "PGW_LANE_TLS_CRYPTO",  # ring instead of AWS-LC for the lane's TLS records (pgw_lane::tls::crypto_provider)
+    "PGW_LANE_TLS_STREAM",  # long lane messages written while they are sealed (pgw_lane::tls::stream_bytes)
     "PGW_SYNC_MULTI",  # several-answer decode passes on the plaintext thread (MaskedBackend; NATIVE_ENV sets it)
     "PGW_TRIP_NATIVE_MULTI",  # one native lease per answer in a shared trip (MaskedBackend; NATIVE_ENV sets it)
     "PGW_SAMPLE_THREADS",  # sampling threads per step (pgw.engine.generate.Generator; NATIVE_ENV sets it)

@@ -805,7 +805,8 @@ impl Frames for SockFrames<'_> {
             Io::Uds(s) => s,
             Io::Tls(t) => {
                 self.tls_queued = true;
-                return t.queue(&hb, body);
+                // records leave as they are sealed, with non-blocking writes (as the Unix socket's reply below)
+                return t.queue_streaming(&hb, body);
             }
         };
         let total = hb.len() + body.len();

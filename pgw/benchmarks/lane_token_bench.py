@@ -236,6 +236,8 @@ def _serve(args: argparse.Namespace) -> None:
                           "tls_key_pem": (td / "server.key").read_bytes()}
     if args.read_spin_us:
         kw["read_spin_us"] = int(args.read_spin_us)
+    if args.zero_copy:  # as the live provider: replies sealed straight from the device's buffer
+        kw["zero_copy"] = True
     if hasattr(fast.LaneService, "stripes"):
         kw["stripes"] = 8  # offered; a client that does not ask (--lane-stripes) keeps one connection
     svc = fast.LaneService("", **kw)
@@ -266,7 +268,8 @@ def _serve(args: argparse.Namespace) -> None:
     if args.serve_remote:  # the other machine needs the CA and the tickets: the bundle file
         bundle = {**info, "ca_pem": (td / "ca.pem").read_text(), "stub_us": int(args.stub_us),
                   "layers": int(args.layers), "read_spin_us": int(args.read_spin_us),
-                  "model": os.environ.get(MODEL_ENV, "7b")}
+                  "model": os.environ.get(MODEL_ENV, "7b"), "zero_copy": bool(args.zero_copy),
+                  "env": {k: v for k, v in os.environ.items() if k.startswith("PGW_LANE")}}
         fd = os.open(args.bundle, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w") as f:
             json.dump(bundle, f)
@@ -433,6 +436,8 @@ def _remote_run(args: argparse.Namespace) -> dict[str, Any]:
     set_model(str(bundle.get("model", "7b")))  # the provider's message sizes
     args.stub_us, args.layers = int(bundle["stub_us"]), int(bundle["layers"])
     args.read_spin_us = int(bundle.get("read_spin_us", 0))
+    args.zero_copy = bool(bundle.get("zero_copy", False))
+    args.provider_env = dict(bundle.get("env", {}))
     used = Path(args.remote + ".used")
     n_used = int(used.read_text()) if used.exists() else 0
     res: dict[str, Any] = {}
@@ -486,6 +491,8 @@ def _one_run(args: argparse.Namespace, link: str) -> dict[str, Any]:
             cmd = [sys.executable, __file__, "--serve", "--serve-dir", tds, "--stub-us", str(args.stub_us),
                    "--read-spin-us", str(args.read_spin_us), "--layers", str(args.layers), "--bind", bind,
                "--sockbuf", str(args.sockbuf)]
+            if args.zero_copy:
+                cmd.append("--zero-copy")
             if wan is not None:
                 cmd = wan.server_cmd(cmd)
             proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)  # noqa: S603
@@ -548,6 +555,8 @@ def main() -> None:
     ap.add_argument("--stub-us", type=int, default=100, help="device time per call (the benchmark executor)")
     ap.add_argument("--gap-us", type=float, default=0.0, help="client busy-waits this long before each trip")
     ap.add_argument("--read-spin-us", type=int, default=0, help="provider: poll for the next request this long")
+    ap.add_argument("--zero-copy", action="store_true",
+                    help="provider: replies sealed from the device's buffer (LaneService(zero_copy=True), as live)")
     ap.add_argument("--spin-us", type=int, default=50)
     ap.add_argument("--spin-auto-us", type=int, default=400, help="client adaptive reply spin cap (0 = fixed)")
     ap.add_argument("--delay-ms", type=float, default=0.09, help="shaped link: one way")
@@ -622,6 +631,8 @@ def main() -> None:
     summary: dict[str, Any] = {"label": args.label, "rows": args.rows, "trips": trips, "stub_us": args.stub_us,
                                "stripes": args.stripes, "sockbuf": args.sockbuf,
                                "lane_stripes": args.lane_stripes, "stripe_threshold": args.stripe_threshold,
+                               "zero_copy": bool(args.zero_copy),
+                               "provider_env": getattr(args, "provider_env", None),
                                "gap_us": args.gap_us, "read_spin_us": args.read_spin_us, "spin_us": args.spin_us,
                                "spin_auto_us": args.spin_auto_us, "repeat": args.repeat, "tokens": args.tokens,
                                "mean_up_bytes": up // trips, "mean_down_bytes": down // trips,
