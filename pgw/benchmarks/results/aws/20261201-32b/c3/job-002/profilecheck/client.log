@@ -1,0 +1,4 @@
+[  18.0 s] stock 608 -> 736
+[  26.0 s] stock 736 -> 864
+[  34.0 s] stock 864 -> 992
+{"model": "qwen2.5-32b-instruct", "seconds": 40.0, "stock_start": 608, "stock_end": 992, "steps": [[18.0, 736], [26.0, 864], [34.0, 992]], "cpus": 32, "mask_threads": "default", "mask_box": false, "slots_per_s": 16.0, "mb_per_slot_on_disk": 25.75}

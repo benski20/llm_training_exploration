@@ -1,0 +1,24 @@
+== before setup (17:03:35) device enp39s0
+Adaptive RX: on  TX: n/a
+rx-usecs:	20
+tx-usecs:	64
+net.core.busy_read = 0
+net.core.busy_poll = 0
+== after setup (17:10:58) device enp39s0
+Adaptive RX: on  TX: n/a
+rx-usecs:	20
+tx-usecs:	64
+net.core.busy_read = 0
+net.core.busy_poll = 0
+== while a client runs (17:11:28) device enp39s0
+Adaptive RX: off  TX: n/a
+rx-usecs:	0
+tx-usecs:	0
+net.core.busy_read = 50
+net.core.busy_poll = 50
+== after the client stopped (17:11:54) device enp39s0
+Adaptive RX: off  TX: n/a
+rx-usecs:	0
+tx-usecs:	0
+net.core.busy_read = 50
+net.core.busy_poll = 50
