@@ -1,0 +1,2 @@
+name, memory.used [MiB], memory.total [MiB], utilization.gpu [%]
+NVIDIA L40S, 24197 MiB, 46068 MiB, 0 %

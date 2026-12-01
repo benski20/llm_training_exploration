@@ -11,27 +11,31 @@ instances, as a customer's own account would have). Targets during the night: 15
 | first run, defaults | c7i.8xlarge | 13.35 | 13.03 |
 | + CPU idle states held off on both machines | c7i.8xlarge | 13.90 | 13.59 |
 | + lane speed-ups (bundle 2), provider read spin, client spin 4 ms | c7i.8xlarge | 15.19 | 14.72 |
-| the same on a newer client CPU | c8i.8xlarge | 17.43 | 16.87 |
+| the same on a newer client CPU (`c3`) | c8i.8xlarge | 17.43 | 16.87 |
 | + 1 mask-factory thread during decode (prefilled stock) | c8i.8xlarge | 18.24 | 17.97 |
 | + provider prefetch `PGW_SERVICE_LANE_PREFETCH=1` (bundle 4) | c8i.8xlarge | 18.97 | 18.74 |
 | + native noise monitor, AVX-512 client kernels (bundle 6), 12 factory threads | c8i.8xlarge | **20.02** | **19.11** |
 | the same, repeated (3 processes; one with `OMP_NUM_THREADS=1`) | c8i.8xlarge | 19.70-20.77 | 18.39-19.11 |
-| bundle 7 + provider zero copy, on a second c8i.8xlarge (round trip 0.112 instead of 0.080 ms) | c8i.8xlarge | 18.40-18.99 | 17.51-17.56 |
+| bundle 7-10 + provider zero copy, on a second c8i.8xlarge (round trip 0.112 instead of 0.080 ms) | c8i.8xlarge | 18.05-18.99 | 16.56-18.70 |
 
 RunPod the same night (RTX 4090, 1.5-3 Gbit/s path): 7.7-8.9.
 
-* **20 tokens/s was reached on open chat with speculation off** (20.0-20.8 on the first c8i instance; 18.4-19.0 on
-  a second instance of the same type whose path to the GPU happened to be 0.03 ms longer per round trip).
-* **25 tokens/s was not reached on chat.** On the copy-heavy edit prompt `speculation="engine"` at 4 rows gave
-  **23.56** tokens/s (3 rows: 21.6-22.4). No speculation setting beat speculation off on the chat prompt.
+* **20 tokens/s was reached on open chat with speculation off**: 20.02 (19.06-20.10 over its three runs), repeats
+  19.70 and 20.77, on the first c8i instance; 18.1-19.0 on a second instance of the same type whose path to the GPU
+  happened to be 0.03 ms longer per round trip. 50 ms per token = GPU 8.7 + lane 23.4 + client 18.5.
+* **25 tokens/s was not reached.** On the copy-heavy edit prompt `speculation="engine"` gave **23.56** tokens/s at
+  4 rows (bundle 6) and 22.4-23.0 at 3-4 rows on the last bundle; on open chat every speculation setting was slower
+  than off (best: engine + draft model + draft-ahead at 2 rows, 16.4; engine at 2 rows on the last bundle, 15.4).
 * The fused variant (`-fast`) decoded at 13.6 tokens/s after a 14-minute first-use setup and is bound by its
-  mask supply. Lane striping over 4 connections gave nothing on this path.
+  mask supply. Lane striping over 4 connections gave nothing on this path. Qwen2.5-32B ran at 5.17 tokens/s.
+* When the client's model files and mask store no longer fit its page cache, the client's time between trips
+  rises from 18-20 to 33-37 ms per token (the page-cache finding below).
 
 ## What ran
 
 | | |
 |---|---|
-| when (UTC) | 05:29-FILL_END |
+| when (UTC) | 05:29-10:44 |
 | region / zone | us-east-2 / us-east-2b (use2-az2), default VPC, one subnet, one security group that admits only its own members |
 | GPU instance | **g6e.xlarge**: 1 x NVIDIA L40S 48 GB, 4 vCPU AMD EPYC 7R13, 32 GB, "up to 20 Gigabit"; Deep Learning Base OSS Nvidia Driver GPU AMI (Ubuntu 24.04) 20261120, kernel 7.0.0-1018-aws. g6e.2xlarge (8 vCPU) had **no capacity in any of the three zones** all night (tried five times) |
 | client 1 (`c1`) | c7i.8xlarge: 32 vCPU Intel Xeon Platinum 8488C (Sapphire Rapids, AMX), 64 GB, 12.5 Gigabit; Ubuntu 24.04 |
@@ -58,7 +62,7 @@ list; the c7i figure is 4x the listed c7i.2xlarge):
 | c8i.8xlarge / c8i.4xlarge | 1.4994 / 0.7497 |
 | c8a.8xlarge (AMD, no AMX; not run) | 1.7243 |
 
-Spent: FILL_SPEND (instances; EBS and S3 add cents). Cap for the night: $55 for this engineer.
+Spent: **about $18** of instance time by the tool's own record (g6e.xlarge 5 h 10 min, c8i.8xlarge 2 h 18 min + 2 h 35 min, c7i.8xlarge 34 min + 7 min; EBS gp3 with provisioned throughput and S3 add well under $1). Cap for the night: $55 for this engineer.
 
 ## The link (no placement group)
 
@@ -221,13 +225,83 @@ c7i.8xlarge, `c3` = c8i.8xlarge. Idle states were held off on both machines in e
 | c3/job-039 | b6-wide | engine, rows 8 | edit | **15.69** (15.11-16.12) | 4.50 | 286.8 | 22.2 | 93.1 | 172.0 | 197 | 6.2 | 3176 -> 3014 |
 | c3/job-040 | b6-wide-ahead | engine + draft model, rows 6 | chat | **11.10** (11.00-12.22) | 2.25 | 202.7 | 18.6 | 72.2 | 111.6 | 165 | 7.4 | 3014 -> 1172 |
 | c3/job-040 | b6-wide-ahead | engine + draft model, rows 6 | edit | **21.03** (19.84-21.05) | 4.85 | 230.4 | 18.1 | 70.6 | 141.9 | 160 | 12.8 | 3014 -> 1172 |
+| c5/job-003 | b7-sweep | off | chat | **18.99** (18.78-19.15) | 1.00 | 52.7 | 8.5 | 26.6 | 17.7 | 75 | 0.0 | 968 -> 358 |
+| c5/job-003 | b7-sweep | off | edit | **17.51** (17.50-17.64) | 1.00 | 57.1 | 8.4 | 28.4 | 20.2 | 74 | 0.0 | 968 -> 358 |
+| c5/job-003 | b7-sweep | draft_head, rows 2 | chat | **14.41** (13.79-14.91) | 1.24 | 85.8 | 10.8 | 35.7 | 39.4 | 96 | 1.6 | 1766 -> 1028 |
+| c5/job-003 | b7-sweep | draft_head, rows 2 | edit | **19.44** (19.38-19.91) | 1.75 | 90.0 | 10.9 | 35.9 | 43.4 | 96 | 1.8 | 1766 -> 1028 |
+| c5/job-003 | b7-sweep | engine, rows 2 | chat | **14.61** (14.09-14.70) | 1.24 | 84.5 | 11.0 | 34.5 | 39.0 | 97 | 1.4 | 1796 -> 1058 |
+| c5/job-003 | b7-sweep | engine, rows 2 | edit | **19.58** (19.27-20.11) | 1.75 | 89.4 | 11.1 | 34.6 | 43.8 | 98 | 1.5 | 1796 -> 1058 |
+| c5/job-003 | b7-sweep | engine, rows 3 | chat | **12.13** (11.82-12.55) | 1.34 | 110.5 | 12.3 | 44.4 | 53.7 | 109 | 2.5 | 2722 -> 1740 |
+| c5/job-003 | b7-sweep | engine, rows 3 | edit | **22.41** (20.89-22.57) | 2.42 | 108.1 | 12.3 | 43.0 | 54.0 | 109 | 2.4 | 2722 -> 1740 |
+| c5/job-003 | b7-sweep | engine, rows 4 | chat | **11.22** (10.40-11.73) | 1.47 | 130.6 | 14.1 | 51.4 | 66.7 | 125 | 2.5 | 3020 -> 3242 |
+| c5/job-003 | b7-sweep | engine, rows 4 | edit | **20.87** (20.22-21.88) | 3.15 | 150.9 | 14.0 | 52.7 | 83.8 | 124 | 3.7 | 3020 -> 3242 |
+| c5/job-012 
+| c5/job-012 
+| c5/job-012 | b7-ahead-pinned | off | chat | **18.40** (17.70-18.59) | 1.00 | 54.3 | 8.4 | 25.8 | 20.4 | 75 | 0.0 | 3178 -> 3208 |
+| c5/job-012 | b7-ahead-pinned | off | edit | **17.56** (17.03-17.79) | 1.00 | 56.9 | 8.4 | 26.0 | 22.4 | 74 | 0.0 | 3178 -> 3208 |
+| c5/job-012 | b7-ahead-pinned | engine + draft model, rows 2 | chat | **16.07** (15.47-16.83) | 1.47 | 91.2 | 11.0 | 34.3 | 43.9 | 98 | 4.6 | 3208 -> 2214 |
+| c5/job-012 | b7-ahead-pinned | engine + draft model, rows 2 | edit | **18.68** (17.80-19.60) | 1.91 | 102.2 | 11.1 | 34.0 | 57.2 | 98 | 10.8 | 3208 -> 2214 |
+| c5/job-012 | b7-ahead-pinned | engine + draft model, rows 3 | chat | **14.90** (14.52-14.97) | 1.75 | 117.5 | 12.3 | 42.5 | 62.1 | 109 | 11.2 | 2726 -> 1744 |
+| c5/job-012 | b7-ahead-pinned | engine + draft model, rows 3 | edit | **19.20** (18.62-20.16) | 2.74 | 142.7 | 12.4 | 43.7 | 86.3 | 110 | 15.3 | 2726 -> 1744 |
+| c5/job-021 | b7-ahead-pinned | engine + draft model, rows 4 | chat | **12.20** (11.88-12.59) | 1.85 | 151.9 | 14.2 | 53.3 | 84.2 | 125 | 15.6 | 3024 -> 1966 |
+| c5/job-021 | b7-ahead-pinned | engine + draft model, rows 4 | edit | **20.54** (20.34-21.53) | 3.71 | 180.4 | 14.2 | 53.4 | 112.5 | 126 | 16.7 | 3024 -> 1966 |
+| c5/job-021 | b8-stripes-off | off | chat | **18.87** (18.09-19.01) | 1.00 | 53.0 | 8.1 | 27.2 | 17.8 | 71 | 0.0 | 992 -> 382 |
+| c5/job-021 | b8-stripes-off | off | edit | **18.25** (17.87-19.01) | 1.00 | 54.8 | 8.3 | 26.1 | 20.5 | 74 | 0.0 | 992 -> 382 |
+| c5/job-021 | b8-stripes-off | engine, rows 3 | chat | **12.22** (11.99-12.26) | 1.34 | 109.7 | 12.7 | 43.5 | 53.8 | 112 | 2.5 | 2686 -> 1704 |
+| c5/job-021 | b8-stripes-off | engine, rows 3 | edit | **21.16** (21.04-21.72) | 2.42 | 114.5 | 12.8 | 44.0 | 57.8 | 113 | 2.4 | 2686 -> 1704 |
+| c5/job-033 | b8-stripes-off | engine, rows 4 | chat | **10.75** (10.35-11.05) | 1.47 | 136.3 | 14.2 | 51.6 | 70.2 | 126 | 3.1 | 3112 -> 1926 |
+| c5/job-035 | b8-stripes-off | engine, rows 4 | edit | **21.94** (21.74-23.05) | 3.15 | 143.6 | 14.4 | 51.6 | 77.5 | 127 | 3.1 | 3112 -> 1926 |
+| c5/job-035 | 32b-off | off | chat | **5.17** (4.76-5.29) | 1.00 | 193.6 | 40.6 | 70.4 | 79.1 | 158 | 0.0 | 456 -> 360 |
+| c5/job-035 | b9-final | off | chat | **18.71** (17.99-19.19) | 1.00 | 53.5 | 8.3 | 27.1 | 18.7 | 74 | 0.0 | 992 -> 382 |
+| c5/job-035 | b9-final | off | edit | **18.70** (18.45-18.87) | 1.00 | 53.5 | 8.4 | 25.2 | 20.2 | 74 | 0.0 | 992 -> 382 |
+| c5/job-035 | b9-final | engine, rows 2 | chat | **13.29** (12.63-13.54) | 1.24 | 92.9 | 10.8 | 33.8 | 49.6 | 96 | 1.5 | 1790 -> 1564 |
+| c5/job-035 | b9-final | engine, rows 2 | edit | **19.18** (18.70-20.18) | 1.75 | 91.3 | 11.1 | 35.9 | 46.1 | 98 | 1.4 | 1790 -> 1564 |
+| c5/job-035 | b9-final | engine, rows 3 | chat | **11.09** (10.61-11.70) | 1.34 | 120.9 | 12.4 | 42.5 | 65.5 | 110 | 2.5 | 2716 -> 2374 |
+| c5/job-035 | b9-final | engine, rows 3 | edit | **19.50** (19.43-20.94) | 2.42 | 124.3 | 12.4 | 42.5 | 69.0 | 110 | 2.7 | 2716 -> 2374 |
+| c5/job-036 | b9-final | engine, rows 4 | chat | **8.45** (8.40-8.47) | 1.47 | 173.5 | 14.2 | 52.0 | 108.1 | 125 | 3.4 | 3014 -> 2852 |
+| c5/job-036 | b9-final | engine, rows 4 | edit | **17.60** (17.02-18.44) | 3.15 | 178.9 | 14.1 | 52.1 | 113.8 | 125 | 3.5 | 3014 -> 2852 |
+| c5/job-036 | b9-final-gap0 | off | chat | **14.89** (14.78-14.90) | 1.00 | 67.2 | 8.5 | 26.0 | 32.7 | 75 | 0.0 | 2852 -> 2754 |
+| c5/job-036 | b9-final-gap0 | off | edit | **13.83** (13.57-14.27) | 1.00 | 72.3 | 8.5 | 26.4 | 36.8 | 75 | 0.0 | 2852 -> 2754 |
+| c5/job-038 | b9-final-gap0 | engine, rows 3 | chat | **11.22** (11.11-11.31) | 1.34 | 119.5 | 12.6 | 43.3 | 63.5 | 112 | 2.7 | 2754 -> 2284 |
+| c5/job-038 | b9-final-gap0 | engine, rows 3 | edit | **20.27** (19.67-21.47) | 2.42 | 119.5 | 12.5 | 42.2 | 64.9 | 111 | 2.4 | 2754 -> 2284 |
+| c5/job-038 | b10-final | off | chat | **13.59** (13.06-14.67) | 1.00 | 73.6 | 8.2 | 27.9 | 37.5 | 72 | 0.0 | 2284 -> 3082 |
+| c5/job-038 | b10-final | off | edit | **15.27** (13.73-15.42) | 1.00 | 65.5 | 8.3 | 25.0 | 32.4 | 74 | 0.0 | 2284 -> 3082 |
+| c5/job-038 | b10-final | engine, rows 2 | chat | **12.79** (12.26-14.58) | 1.24 | 96.6 | 10.9 | 34.4 | 51.4 | 96 | 1.3 | 3082 -> 3240 |
+| c5/job-038 | b10-final | engine, rows 2 | edit | **17.34** (16.77-18.90) | 1.75 | 101.0 | 10.8 | 31.2 | 59.0 | 96 | 0.9 | 3082 -> 3240 |
+| c5/job-038 | b10-final | engine, rows 3 | chat | **11.35** (11.29-11.80) | 1.34 | 118.1 | 12.6 | 42.6 | 62.3 | 111 | 2.5 | 3240 -> 2642 |
+| c5/job-038 | b10-final | engine, rows 3 | edit | **19.04** (18.45-21.03) | 2.42 | 127.2 | 12.6 | 43.3 | 71.3 | 112 | 2.6 | 3240 -> 2642 |
+| c5/job-042 | b10-final | engine, rows 4 | chat | **8.51** (8.19-8.66) | 1.47 | 172.1 | 14.3 | 51.6 | 104.5 | 126 | 3.3 | 3026 -> 2992 |
+| c5/job-042 | b10-final | engine, rows 4 | edit | **17.54** (16.52-17.59) | 3.15 | 179.6 | 14.2 | 52.5 | 114.7 | 126 | 3.2 | 3026 -> 2992 |
+| c5/job-042 | b8-recheck | off | chat | **14.54** (13.86-14.84) | 1.00 | 68.8 | 8.3 | 27.3 | 32.9 | 74 | 0.0 | 2992 -> 2894 |
+| c5/job-042 | b8-recheck | off | edit | **13.54** (13.42-13.72) | 1.00 | 73.9 | 8.3 | 32.3 | 33.2 | 73 | 0.0 | 2992 -> 2894 |
+| c5/job-042 | b8-recheck | engine, rows 3 | chat | **11.67** (10.92-11.71) | 1.34 | 114.9 | 12.6 | 43.2 | 59.0 | 112 | 2.5 | 2894 -> 2296 |
+| c5/job-042 | b8-recheck | engine, rows 3 | edit | **19.37** (18.97-20.68) | 2.42 | 125.1 | 12.5 | 44.7 | 67.2 | 111 | 2.5 | 2894 -> 2296 |
+| c5/job-047 | b8-recheck | engine, rows 4 | chat | **9.29** (9.14-9.37) | 1.47 | 157.8 | 14.2 | 51.4 | 92.1 | 126 | 3.1 | 3064 -> 3158 |
+| c5/job-047 | b8-recheck | engine, rows 4 | edit | **22.74** (22.60-22.97) | 3.15 | 138.5 | 14.2 | 51.5 | 73.0 | 126 | 2.7 | 3064 -> 3158 |
+| c5/job-047 | b10-clean | off | chat | **18.65** (17.46-18.66) | 1.00 | 53.6 | 8.4 | 26.1 | 19.4 | 74 | 0.0 | 968 -> 1510 |
+| c5/job-047 | b10-clean | off | edit | **16.83** (16.49-17.98) | 1.00 | 59.4 | 8.3 | 28.8 | 22.3 | 74 | 0.0 | 968 -> 1510 |
+| c5/job-047 | b10-clean | engine, rows 2 | chat | **15.38** (14.45-15.54) | 1.24 | 80.3 | 10.9 | 35.3 | 35.4 | 96 | 1.5 | 1766 -> 900 |
+| c5/job-047 | b10-clean | engine, rows 2 | edit | **21.00** (19.27-21.16) | 1.75 | 83.3 | 10.9 | 32.3 | 40.2 | 96 | 1.4 | 1766 -> 900 |
+| c5/job-047 | b10-clean | engine, rows 3 | chat | **13.10** (12.11-13.21) | 1.34 | 102.4 | 12.6 | 43.1 | 48.2 | 112 | 2.4 | 2692 -> 1710 |
+| c5/job-047 | b10-clean | engine, rows 3 | edit | **22.99** (21.46-23.23) | 2.42 | 105.4 | 12.6 | 43.6 | 49.8 | 112 | 2.6 | 2692 -> 1710 |
+| c5/job-048 | b10-clean | engine, rows 4 | chat | **11.03** (10.98-11.18) | 1.47 | 132.8 | 14.0 | 50.4 | 68.2 | 124 | 3.0 | 3118 -> 1932 |
+| c5/job-048 | b10-clean | engine, rows 4 | edit | **22.42** (21.33-22.93) | 3.15 | 140.5 | 14.2 | 52.3 | 74.5 | 126 | 3.1 | 3118 -> 1932 |
+| c5/job-048 | b10-clean-gap0 | off | chat | **18.05** (18.01-18.48) | 1.00 | 55.4 | 8.2 | 25.8 | 20.9 | 72 | 0.0 | 1932 -> 2218 |
+| c5/job-048 | b10-clean-gap0 | off | edit | **16.56** (16.47-17.28) | 1.00 | 60.4 | 8.4 | 28.0 | 22.6 | 75 | 0.0 | 1932 -> 2218 |
 
 Run names: `new-*` = bundle 2 (first lane speed-ups) with the provider's read spin 1000 us; `spin400/4000` = the
 client's `PGW_LANE_SPIN_AUTO_US`; `split4` = `PGW_TRIP_SPLIT=4` (the lane agent later measured it as harmful: not
 used again); `maskN` = N mask-factory threads; `tmpfs` = the client cache and mask store on `/dev/shm`; `c8i-sweep*`
 = bundle 2 with 12 factory threads; `*-ahead` = `PGW_ENGINE_DRAFT_AHEAD=1`; `prefetch-*` = bundle 4 with
 `PGW_SERVICE_LANE_PREFETCH=1` on the provider; `b5-*` = bundle 5 (engine / tree passes on the native driver, the
-multi-row unmask fix) against the same provider.
+multi-row unmask fix) against the same provider; `b6-*` = bundle 6 (native noise monitor, AVX-512 kernels); `omp1` =
+`OMP_NUM_THREADS=1` in the client; `b7-*` (client `c5`) = bundle 7 with the provider's zero copy; `pinned` =
+`PGW_DRAFT_CPUS=28-31`; `fused-*` = the `-fast` variant (its channel counters are zero: GPU / lane / client columns are
+not a split there); `b8-stripes-off` = bundle 8 (striping available, not used); `32b-off` = Qwen2.5-32B; `b9-final*` and
+`b10-final`, `b8-recheck` = the runs on a client whose cache no longer fitted its memory (see the page-cache finding);
+`b10-clean*` = the last bundle on a wiped client cache; `gap0` = `PGW_SPEC_GAP_PREPARE=0`. Rows named `off` inside a
+sweep are that process's own reference. The `sdk` rows of `c3/job-009`, `c3/job-018`, `c3/job-027` and `c5/job-010` are the
+800-token profile streams (py-spy attached).
 
 ## Where a token's time goes (speculation off, c8i client)
 
@@ -241,7 +315,9 @@ multi-row unmask fix) against the same provider.
 | **total** | **0.466 ms** | **52.7 ms** | 54.8 ms | 18.97 tokens/s |
 
 The prefetch took 4.6 ms per token off the GPU, but the channel's time beyond the GPU rose by about 2.5 ms (24.6
-against 22.1 ms), so the token gained 2.1 ms.
+against 22.1 ms), so the token gained 2.1 ms. (The provider engineer measured the provider's own share of the
+lane as unchanged; the client-side lane figure moves by 2-3 ms between provider starts with nothing changed.)
+Bundle 6 then cut the client's share: **20.02 tokens/s = 49.9 ms = GPU 8.7 + lane 23.4 + client 18.5**.
 
 **What 20 and 25 tokens/s need on this pair** (113 trips, one row):
 
@@ -250,9 +326,10 @@ against 22.1 ms), so the token gained 2.1 ms.
 | 20 tokens/s | 50 ms | 0.44 ms | 8.8 + 23-24.6 = 32-33 ms | 17-18 ms | 19.4-20.7 ms |
 | 25 tokens/s | 40 ms | 0.35 ms | 32-33 ms | 7-8 ms | 19.4-20.7 ms |
 
-So 20 tokens/s is 2-3 ms away (the per-token Python below would cover it); 25 tokens/s at one row needs the
-client's time cut by 12 ms **and** nothing else to grow, or fewer trips per token (the fused schedule), or
-speculation whose extra rows cost the client far less than they do now.
+20 tokens/s was reached once bundle 6 took the per-token Python down (client 18.5 ms). 25 tokens/s at one row
+needs the client's time cut by another 11 ms **and** nothing else to grow, or fewer trips per token (the fused
+schedule, which is not on the native path yet), or speculation whose extra rows cost far less than they do now
+(a 2-row pass costs 80 ms on the last bundle; at 1.24 tokens per pass it would have to cost 50).
 
 ### Inside the client's 19-22 ms (py-spy `--native`, live decode, bundle 2)
 
@@ -273,7 +350,19 @@ caught part of start-up, so shares are of `NativeDecode.run` only; `c3/job-009/p
 About 13 ms of native per-trip work (0.115 ms per trip) and 6-9 ms of per-token Python. Two later attempts at a
 clean decode-only sample failed (the trigger fired on an idle process; Python 3.12 does not name threads for the
 kernel), and `benchmarks/decode_cpu_bench.py --lane-proc` did not run on the instance (first `pytest` missing, then
-`/dev/shm` full from the tmpfs test); FILL_CPUBENCH
+`/dev/shm` full from the tmpfs test); it ran later on the second c8i, quiet (no factory, no provider; `c5/job-024`). Its configuration is not
+the client library's (attention linears computed locally: 57 trips per token, torch float layers), so its absolute
+numbers are not the live client's; what it shows is the growth with rows:
+
+| per token, c8i.8xlarge, quiet | 1 row | 2 rows | 3 rows |
+|---|---|---|---|
+| wall | 81.4 ms | 107.3 ms | 136.6 ms |
+| `trip_prepare.down` | 18.0 | 28.5 | 39.8 |
+| `trip_prepare.gate_up` | 8.2 | 12.2 | 15.2 |
+| local linears | 30.8 | 35.3 | 43.5 |
+| mask leases (`driver_leases`) | 3.5 | 5.4 | 7.7 |
+
+A clean decode-only py-spy sample at one row was **not obtained** (the 2-row one below was).
 
 ### Inside a 2-row pass (py-spy `--native`, 30 s inside one 800-token `engine` stream, bundle 7, client `c5`)
 
@@ -365,8 +454,9 @@ draft-ahead at 2 rows (16.4: 1.47 tokens per 89 ms pass).
 On bundle 6 the second row costs +40 ms (GPU +4.1, lane +9.7, client +25.3), the third +19 ms (GPU +1.4, lane +8.1,
 client +10.7), the fourth +28 ms (GPU +1.3, lane +6.7, client +18.6). The fast link did what was hoped for the
 wire (+7 to +10 ms per row against +100 ms on RunPod); the client's second row still costs more than its first
-(25 against 18.5 ms), and the GPU's second row costs 4 ms (the one-row prefetch path does not cover it: 78 us per
-trip at one row, 113 us at two).
+(25 against 18.5 ms), and the GPU's second row costs 4 ms on bundle 6 (the older multi-row kernel: 78 us per trip
+at one row, 113 us at two; with the kernel presets and zero copy of bundle 7 the GPU costs 8.5 / 10.9 / 12.3 ms
+per pass at 1 / 2 / 3 rows).
 
 For 25 tokens/s on chat with these acceptance rates a pass would have to cost at most 50 ms at 2 rows with
 `engine` (1.24 tokens per pass) or 59 ms with the draft model (1.47); it costs 89-90 ms.
@@ -383,6 +473,42 @@ its 12 threads (stock level).
 **Masks under speculation.** Stock stayed level through 4 rows; at 6 rows with the draft model it fell from 3,014
 to 1,172 slots over the stage (two prompts, about 500 tokens): one client's factory (23-28 slots/s) does not sustain
 6 rows.
+
+### The last bundles (7 to 10) on the second c8i (`c5`), per provider start
+
+`c5` has the longer path (lane 25-27 ms per token at one row), so compare within this table. Chat | edit
+tokens/s; chat pass = GPU + lane + client:
+
+| bundle | off | engine, 2 rows | engine, 3 rows | engine, 4 rows |
+|---|---|---|---|---|
+| 7 (zero copy) | 18.99 \| 17.51 (52.7 = 8.5 + 26.6 + 17.7) | 14.61 \| 19.58 (84.5 = 11.0 + 34.5 + 39.0) | 12.13 \| 22.41 (110.5 = 12.3 + 44.4 + 53.7) | - |
+| 8 | 18.87 \| 18.25 (53.0 = 8.1 + 27.2 + 17.8) | - | 12.22 \| 21.16 (109.7 = 12.7 + 43.5 + 53.8) | 10.75 \| 21.94 (136.3 = 14.2 + 51.6 + 70.2) |
+| 10 (leases in the pass gap, native lease for multi-row head calls), clean cache | 18.65 \| 16.83 (53.6 = 8.4 + 26.1 + 19.4) | **15.38 \| 21.00** (80.3 = 10.9 + 35.3 + 35.4) | **13.10 \| 22.99** (102.4 = 12.6 + 43.1 + 48.2) | 11.03 \| 22.42 (132.8 = 14.0 + 50.4 + 68.2) |
+| 10 with `PGW_SPEC_GAP_PREPARE=0` | 18.05 \| 16.56 | - | 12.26 \| 21.40 (109.3 = 12.4 + 41.6 + 53.0) | - |
+
+Preparing the next pass's mask leases inside the pass gap is worth about 7 ms per 3-row pass here (109.3 -> 102.4;
+client 53.0 -> 48.2); bundle 10 against bundle 7 at 2 rows: 84.5 -> 80.3 ms. With zero copy the GPU costs 8.4 /
+10.9 / 12.6 / 14.1 ms per pass at 1 / 2 / 3 / 4 rows.
+
+### The page-cache finding (client disk)
+
+After the 32B stage the client's cache directory held 106 GB (54 GB of model files, 52 GB of masks) on a machine
+with 61 GB of memory. The 7B runs that followed, on three different bundles including one that had measured 18.87
+tokens/s an hour before, were all slow:
+
+| run, client state | off | engine, 3 rows | engine, 4 rows | I/O pressure |
+|---|---|---|---|---|
+| bundle 8, before the 32B stage | 18.87 \| 18.25 (client 17.8 ms) | 12.22 \| 21.16 (109.7 ms pass) | 10.75 \| 21.94 (136.3) | 0.02-1.3 % |
+| bundle 9, first process after 32B (fresh stock) | 18.71 \| 18.70 | 11.09 \| 19.50 (120.9) | 8.45 \| 17.60 (173.5) | |
+| bundle 9, `PGW_SPEC_GAP_PREPARE=0`, next process | 14.89 \| 13.83 (client 32.7 ms) | 11.22 \| 20.27 (119.5) | - | |
+| bundle 10 | 13.59 \| 15.27 (client 37.5 ms) | 11.35 \| 19.04 (118.1) | 8.51 \| 17.54 (172.1) | |
+| bundle 8 again, same state | 14.54 \| 13.54 (client 32.9 ms) | 11.67 \| 19.37 (114.9) | 9.29 \| 22.74 (157.8) | 11.4 % (`full avg10`) |
+| bundle 10 after wiping the cache and the page cache | 18.65 \| 16.83 (client 19.4 ms) | 13.10 \| 22.99 (102.4) | 11.03 \| 22.42 (132.8) | 0.3 % |
+
+So this was the machine, not the code: **when the masks a stream consumes are not in the page cache the client
+waits on the volume** (gp3, 750 MB/s, 6,000 IOPS) and its time between trips goes from 18-20 to 33-37 ms per
+token. A client needs memory for its mask store plus its model files, or a faster volume; the 2-row profile above
+shows the same pressure starting at 2 rows even with a 20 GB store.
 
 ## The fused variant (qwen2.5-7b-instruct-fast)
 
@@ -421,6 +547,25 @@ threshold; `c5/job-015..020`):
 skipped. The same test gives the wire cost of a row here: +58 us of bytes and +50 us of lane per trip for the
 second row (about +12 ms per pass), +39 and +46 us per row after that.
 
+## Qwen2.5-32B on the same pair (a short stage)
+
+qwen2.5-32b-instruct through the measurement-only preview (`PGW_SDK_PREVIEW_MODELS`), standard schedule (257 round
+trips per token), speculation off, chat prompt, 48 tokens, 3 measured runs; provider with prefetch, zero copy and
+read spin; client `c5` with the default 16 factory threads (`c5/job-033`):
+
+| | |
+|---|---|
+| tokens/s | **5.17** (4.76 / 5.17 / 5.29), runs bit-identical |
+| per token | 193.6 ms = GPU 40.6 + lane 70.4 + client 79.1 |
+| per trip | 0.753 ms = GPU 0.158 + lane 0.274 + client 0.308 (7B: 0.47 = 0.078 + 0.23 + 0.17) |
+| time to first token | 5.9-8.2 s |
+| provider pack | built on the instance in 951 s on 2 low-priority cores (65.5 GB fetched in 281 s; 32 GB pack) |
+| GPU memory | memory plan: "fits on cuda:0 (L40S, 44.44 GiB: planned peak 34.45 GiB = weights 29.79 + other resident 0.79 + serving 3.87)"; 32.2 of 46.1 GB in use; service start-up 191 s on an instance with 30 GB of RAM |
+| client first use | 378 s to the first answer (31.2 GB of weights from the provider at about 115 MB/s; first TTFT 27 s) |
+| masks | plain, 5.8 slots/s while producing on 16 threads (128-slot segments in about 22 s) against 5.2 slots/s of demand: it just keeps up with one stream. Slot size not measured (by the shapes about 3.3x the 7B slot, about 20 MB) |
+
+Not measured at 32B: speculation, the edit prompt, more than 48 tokens.
+
 ## Settings used, and which need root on the client
 
 | setting | where | needs root | effect here |
@@ -438,8 +583,9 @@ off) was switched off in these runs so that settings stayed explicit. It was not
 
 ## What bounds the rate
 
-1. **The client's work per trip and per token**: 19-21 ms of a 52.7 ms token at one row (0.115 ms of native work
-   per trip plus 6-9 ms of Python per token), and far more per extra speculation row (below).
+1. **The client's work per trip and per pass**: 18.5-20 ms of a 50-53 ms token at one row, and 35 / 48 / 68 ms
+   per pass at 2 / 3 / 4 rows on the last bundle (of which 8 ms is the pass-gap privacy floor), which is why
+   speculation only pays on copy-heavy text here. It also needs the masks in memory (the page-cache finding).
 2. **The 113 sequential round trips over an ordinary same-zone path**: 0.08 ms round trip + 0.06-0.10 ms of bytes
    + 0.03-0.06 ms of lane per trip = 23-25 ms per token. A cluster placement group would lift the 5 Gbit/s
    per-flow limit and shorten the path; not used (owner's decision), **not measured**.
@@ -449,10 +595,13 @@ off) was switched off in these runs so that settings stayed explicit. It was not
 
 * g6e.2xlarge (no capacity); an A10G (g5) or an H100; a c8a (AMD, 4.5 GHz, no AMX) client.
 * A cluster placement group comparison.
-* Qwen2.5-32B.
-* A mask box; sustained decode longer than 64 tokens per run (800 tokens in the profile runs: 16.2-16.4 tokens/s
-  with py-spy attached).
-* `benchmarks/decode_cpu_bench.py --lane-proc` on the c8i; a clean decode-only py-spy sample.
+* 32B beyond the short stage above (no speculation, one prompt).
+* A mask box; sustained decode longer than 64 tokens per run (800 tokens in the profile runs: 14.5-16.4 tokens/s
+  with py-spy attached); several concurrent streams.
+* The automatic same-zone profile against the explicit settings; the last two bundles on the first (faster-path)
+  c8i instance, which had been replaced by then.
+* A clean decode-only py-spy sample at one row (the 2-row one exists); `decode_cpu_bench.py` beside a running
+  factory.
 
 ## Commands
 
@@ -490,7 +639,7 @@ $A demo-status      # prints: ssh -L 8765:127.0.0.1:8765 -L 8000:127.0.0.1:8000 
 $A demo-down        # terminate both, delete the bucket and the security group (they also self-terminate after 150 min)
 ```
 
-`demo-up` was written this night and FILL_DEMO.
+`demo-up` was written this night and **not run end to end**: its instance-side job (`jobs/demo.sh`: PGW Chat on 127.0.0.1:8765 and `examples/fastapi_app.py` on 127.0.0.1:8000, links and bearer token written to `/home/ubuntu/pgw-demo.txt` on the client only) was run on the measurement client and its endpoint answered HTTP 200; the launch path with an SSH key, the port-22 rule and the tunnel could not be tested from the sandbox (no SSH).
 
 ## Files
 
@@ -498,7 +647,11 @@ $A demo-down        # terminate both, delete the bucket and the security group (
 * `c1/job-013`, `c1/job-015`, `c3/job-004`: first runs with the client <-> GPU link probes (`link/`, `rtt.log`).
 * `c1/job-017..020/lanebench-*`: the lane path test. `c1/job-021..027`: bundle 2 on the c7i.
 * `c3/job-006..015`: bundle 2 on the c8i (sweeps in `job-007`, `job-008`); `c3/job-009`: the profile.
-* `c3/job-023`, `c3/job-028`: the prefetch runs; `c3/job-031..`: bundle 5.
+* `c3/job-023`, `c3/job-028`: the prefetch runs; `c3/job-031`: bundle 5; `c3/job-035..040`: bundle 6.
+* `c5/job-003`: bundle 7 reference with link probes; `c5/job-008`, `job-009`: the fused variant; `c5/job-010`: the
+  2-row profile; `c5/job-012`: pinned draft cores; `c5/job-015..020`: the striping path test; `c5/job-021`: bundle 8;
+  `c5/job-024`: `decode_cpu_bench`; `c5/job-033`: 32B; `c5/job-035..042`: the runs on the over-full cache;
+  `c5/job-047`, `job-048`: the last bundle on a clean cache.
 * `g1/`: GPU instance facts (`nvidia-smi.txt`, `box.txt`), each provider start's `provider-*.json` and `gpu.csv`.
 * Every `job-NNN/job.log` is the job's own output; `sdk-*/results.json` the measurements; `status.jsonl` the
   client's status every 30 s (mask supply).
