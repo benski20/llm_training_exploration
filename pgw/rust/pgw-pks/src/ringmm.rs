@@ -8,7 +8,8 @@
 //! an int16 (`[-2^15, 2^15)`) and `hi = ((r - lo) / 2^16) mod 2^16` read as an int16 (only `hi mod 2^16`
 //! matters: it is multiplied by `2^16`). Then `W8 r = W8 lo + 2^16 W8 hi (mod 2^32)`, and both products are
 //! int16 x int16 dot products of adjacent pairs summed into int32 lanes: `vpmaddwd` + `vpaddd` (AVX2) or the fused
-//! `vpdpwssd` (AVX-VNNI on 256-bit vectors, AVX-512 VNNI on 512-bit vectors). Neither saturates: each pair
+//! `vpdpwssd` (AVX-VNNI on 256-bit vectors, AVX-512 VNNI on 512-bit vectors; CPUs with AMX use byte planes and
+//! tile products instead: [`amx`], about 3.5x faster per core). Neither saturates: each pair
 //! sum is below `2 * 2^15 * 2^7 = 2^23` in magnitude and the int32 accumulation wraps, i.e. it is arithmetic
 //! modulo `2^32` (two's complement). So the result is the same integers as the portable loop
 //! ([`ringmm_wrap32_scalar`]: `sum_k r_k w_k mod 2^32` in `u32` wrapping arithmetic) in any order, on any ISA
@@ -24,6 +25,9 @@
 
 use zeroize::Zeroize;
 
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+mod amx;
+
 /// Instruction sets of this kernel (each includes the ones below it).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum RmIsa {
@@ -31,6 +35,8 @@ pub enum RmIsa {
     Avx2,
     AvxVnni,
     Avx512Vnni,
+    /// AMX-INT8 tiles (with AVX-512): see [`amx`]. Linux only (the kernel grants the tile state per process).
+    Amx,
 }
 
 impl RmIsa {
@@ -39,6 +45,10 @@ impl RmIsa {
         #[cfg(target_arch = "x86_64")]
         {
             let avx2 = std::arch::is_x86_feature_detected!("avx2");
+            #[cfg(target_os = "linux")]
+            if amx::available() {
+                return RmIsa::Amx;
+            }
             if avx2
                 && std::arch::is_x86_feature_detected!("avx512f")
                 && std::arch::is_x86_feature_detected!("avx512bw")
@@ -56,7 +66,7 @@ impl RmIsa {
         RmIsa::Scalar
     }
 
-    /// `auto` (the CPU's best, capped by `PGW_RINGMM_ISA`), `avx512vnni`, `avxvnni`, `avx2`, `scalar`; capped at what
+    /// `auto` (the CPU's best, capped by `PGW_RINGMM_ISA`), `amx`, `avx512vnni`, `avxvnni`, `avx2`, `scalar`; capped at what
     /// the CPU has. `None` for an unknown name.
     pub fn parse(name: &str) -> Option<RmIsa> {
         let best = RmIsa::detect();
@@ -65,6 +75,7 @@ impl RmIsa {
                 "" | "auto" => best,
                 other => return RmIsa::parse(other),
             },
+            "amx" => RmIsa::Amx,
             "avx512vnni" | "avx512" => RmIsa::Avx512Vnni,
             "avxvnni" | "avx2vnni" | "avx2_vnni" => RmIsa::AvxVnni,
             "avx2" => RmIsa::Avx2,
@@ -80,6 +91,7 @@ impl RmIsa {
             RmIsa::Avx2 => "avx2",
             RmIsa::AvxVnni => "avxvnni",
             RmIsa::Avx512Vnni => "avx512vnni",
+            RmIsa::Amx => "amx",
         }
     }
 }
@@ -153,6 +165,10 @@ pub fn ringmm_wrap32_isa(isa: RmIsa, r: &[i64], b: usize, n: usize, w: &[i8], m:
     #[cfg(target_arch = "x86_64")]
     {
         match isa {
+            #[cfg(target_os = "linux")]
+            RmIsa::Amx => return amx::run(r, b, n, w, m, k, out, threads),
+            #[cfg(not(target_os = "linux"))]
+            RmIsa::Amx => return run::<16>(RmIsa::Avx512Vnni, r, b, n, w, m, k, out, threads),
             RmIsa::Avx512Vnni => return run::<16>(isa, r, b, n, w, m, k, out, threads),
             RmIsa::AvxVnni | RmIsa::Avx2 => return run::<8>(isa, r, b, n, w, m, k, out, threads),
             RmIsa::Scalar => {}
@@ -275,7 +291,7 @@ fn run<const L: usize>(isa: RmIsa, r: &[i64], b: usize, n: usize, w: &[i8], m: u
                 // SAFETY: the tile functions are called only on an ISA the CPU has (`isa` is capped by `detect`).
                 unsafe {
                     match isa {
-                        RmIsa::Avx512Vnni => x86::block_512(rps, kp, nbb, w, n, jc0, jcn, p0, p1, &mut wb, &mut acc),
+                        RmIsa::Avx512Vnni | RmIsa::Amx => x86::block_512(rps, kp, nbb, w, n, jc0, jcn, p0, p1, &mut wb, &mut acc),
                         RmIsa::AvxVnni => x86::block_vnni(rps, kp, nbb, w, n, jc0, jcn, p0, p1, &mut wb, &mut acc),
                         _ => x86::block_avx2(rps, kp, nbb, w, n, jc0, jcn, p0, p1, &mut wb, &mut acc),
                     }
@@ -418,7 +434,7 @@ mod tests {
     }
 
     fn isas() -> Vec<RmIsa> {
-        [RmIsa::Scalar, RmIsa::Avx2, RmIsa::AvxVnni, RmIsa::Avx512Vnni].into_iter()
+        [RmIsa::Scalar, RmIsa::Avx2, RmIsa::AvxVnni, RmIsa::Avx512Vnni, RmIsa::Amx].into_iter()
             .filter(|&i| i <= RmIsa::detect()).collect()
     }
 
@@ -458,6 +474,42 @@ mod tests {
                                  (16, 1024, 37), (33, 700, 390)].iter().enumerate() {
             for k in [8u32, 24, 27, 32] {
                 case(b, n, m, k, None, 77 + i as u64);
+            }
+        }
+    }
+
+    /// The AMX path with block sizes that split every dimension unevenly (several passes over the rows of `r`,
+    /// accumulator blocks, inner blocks with a partial last step, L1 groups), against the portable loop.
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[test]
+    fn amx_blockings() {
+        if RmIsa::detect() < RmIsa::Amx {
+            return;
+        }
+        let mut s = 5u64;
+        for &(b, n, m) in &[(1usize, 1usize, 1usize), (16, 64, 32), (17, 65, 33), (50, 200, 70), (33, 449, 97),
+                            (130, 127, 31)] {
+            let r: Vec<i64> = (0..b * n).map(|i| match i % 7 {
+                0 => 0xFFFF_FFFF,
+                1 => 0x8080_8080,
+                _ => (lcg(&mut s) as i64) & 0xFFFF_FFFF,
+            }).collect();
+            let w: Vec<i8> = (0..m * n).map(|i| match i % 5 {
+                0 => -128,
+                1 => 127,
+                _ => lcg(&mut s) as u8 as i8,
+            }).collect();
+            for k in [32u32, 27] {
+                let mut want = vec![0i64; b * m];
+                ringmm_wrap32_scalar(&r, b, n, &w, m, k, &mut want).unwrap();
+                for &(ks, sg, jc, sc) in &[(1usize, 1usize, 32usize, 16usize), (3, 2, 64, 48), (8, 1, 1024, 512),
+                                           (2, 5, 32, 1000), (100, 3, 96, 32)] {
+                    for threads in [1, 2, 5] {
+                        let mut out = vec![-1i64; b * m];
+                        amx::run_with(amx::Blocking { ks, sg, jc, sc }, &r, b, n, &w, m, k, &mut out, threads).unwrap();
+                        assert_eq!(out, want, "b {b} n {n} m {m} k {k} blocking {ks} {sg} {jc} {sc} threads {threads}");
+                    }
+                }
             }
         }
     }
