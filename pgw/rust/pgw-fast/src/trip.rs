@@ -669,6 +669,26 @@ unsafe fn prepare_block_avx2<W: Word, const NB: usize>(
     prepare_block::<W, NB>(x, r, n, prm, plan, half, field, out, row0, sc)
 }
 
+/// [`prepare_block`] compiled for AVX-512 (512-bit lanes; the same operations per element as the AVX2 and
+/// baseline builds: integer arithmetic, and float operations Rust never contracts).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl,avx512bw")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn prepare_block_avx512<W: Word, const NB: usize>(
+    x: &[f32],
+    r: &[i64],
+    n: usize,
+    prm: PrepareParams,
+    plan: &WidthPlan,
+    half: Option<InputHalf<'_>>,
+    field: u64,
+    out: PrepOut<'_>,
+    row0: usize,
+    sc: &mut Scratch,
+) -> Option<(usize, RowErr)> {
+    prepare_block::<W, NB>(x, r, n, prm, plan, half, field, out, row0, sc)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn prepare_block_dispatch<W: Word, const NB: usize>(
     x: &[f32],
@@ -684,6 +704,11 @@ fn prepare_block_dispatch<W: Word, const NB: usize>(
     SCRATCH.with(|cell| {
         let mut guard = cell.borrow_mut();
         let sc = &mut *guard;
+        #[cfg(target_arch = "x86_64")]
+        if crate::layer::wide512() {
+            // SAFETY: the CPU supports AVX-512 F/DQ/VL/BW (checked in wide512).
+            return unsafe { prepare_block_avx512::<W, NB>(x, r, n, prm, plan, half, field, out, row0, sc) };
+        }
         #[cfg(target_arch = "x86_64")]
         if std::is_x86_feature_detected!("avx2") {
             // SAFETY: the CPU supports AVX2 (checked above).

@@ -283,6 +283,8 @@ class OutboundNoiseMonitor:
         self._dup_cols_cache: dict[int, np.ndarray] = {}
         #: :meth:`guard_packed`'s fingerprints in one native call (``PGW_NOISE_NATIVE=0``: numpy).
         self._native_keys = _native_dup_keys()
+        #: A sampled call's statistics in one native pass (:meth:`_inspect_native`; ``PGW_NOISE_NATIVE=0``: torch).
+        self._native_stats = _native_inspect()
         self._clear_state()
         self._calls = 0
         self._sampled_calls = 0
@@ -494,8 +496,8 @@ class OutboundNoiseMonitor:
         with self._lock:
             in_ring = True
             if x.numel():
-                lo, hi = torch.aminmax(x)
-                in_ring = not (int(lo) < 0 or int(hi) > self.ring.mask)
+                xn = x.numpy()  # (numpy: on this thread whatever the size; the same integers as torch.aminmax)
+                in_ring = not (int(xn.min()) < 0 or int(xn.max()) > self.ring.mask)
             if x.numel() and in_ring:
                 self._sampled_calls += 1
                 xq2 = self._as_2d(xq, "xq") if xq is not None else None
@@ -743,6 +745,8 @@ class OutboundNoiseMonitor:
             xq = xq[start : start + rows] if xq is not None else None
         k = self.ring.k  # values are known to be in the ring (checked by guard on every call)
         w = self._win
+        if self._inspect_native(x, xq, n, reasons):
+            return
         top = x >> (k - 8)
         w.top_hist += torch.bincount(top.reshape(-1), minlength=256)
         w.low_hist += torch.bincount((x & 0xFF).reshape(-1), minlength=256)
@@ -767,11 +771,54 @@ class OutboundNoiseMonitor:
             w.corr_sxx += float((q * q).sum())
             w.corr_su += float(u.sum())
             w.corr_suu += float((u * u).sum())
-        self._update_features(bit, n, reasons)
+        self._update_features(bit.sum(dim=0), int(bit.shape[0]), n, reasons)
         if w.values >= self.config.window_values:
             self._evaluate_window(reasons)
 
-    def _update_features(self, bit: torch.Tensor, n: int, reasons: list[str]) -> None:
+    def _inspect_native(self, x: torch.Tensor, xq: torch.Tensor | None, n: int, reasons: list[str]) -> bool:
+        """:meth:`_inspect`'s statistics of the (already chosen) rows in one native pass on this thread
+        (``pgw_fast.noise_inspect``; ``PGW_NOISE_NATIVE=0``: the torch path). The torch path's operations on
+        more than 32768 values run on torch's thread pool, whose wake-ups cost milliseconds when the cores are
+        busy (two rows of a 7B MLP input: 0.9 ms on one thread, 4-70 ms on a busy 4-core machine). Counts,
+        histograms and the per-column top bits are the same integers; the correlation sums are exact integer
+        sums divided once (the torch path adds rounded float products: equal to about 1e-15 relative).
+        ``False``: not available for these inputs (the torch path runs)."""
+        fn = self._native_stats
+        if fn is None or x.dtype != torch.int64 or not x.is_contiguous() or not 8 <= self.ring.k <= 56:
+            return False
+        if xq is not None and (xq.dtype != torch.int64 or not xq.is_contiguous() or xq.shape != x.shape):
+            return False
+        got = fn(x.numpy(), None if xq is None else xq.numpy(), int(self.ring.k))
+        if got is None:  # a value outside the ring: never on this path (the every-call check saw it)
+            return False
+        top_hist, low_hist, top_ones, changes, col_ones, corr = got
+        w = self._win
+        rows = int(x.shape[0])
+        w.top_hist += torch.from_numpy(top_hist)
+        w.low_hist += torch.from_numpy(low_hist)
+        w.top_ones += int(top_ones)
+        if n > 1:
+            w.changes += int(changes)
+            w.pairs += rows * (n - 1)
+        w.values += rows * n
+        self._samples += rows * n
+        if corr is not None:
+            s_u, s_c, sx, sxx, su, suu = corr
+            two_m = 2 * int(self.ring.modulus)
+            w.corr_n += rows * n
+            w.corr_s_u += s_u / two_m
+            w.corr_s_c += s_c / two_m
+            w.corr_sx += float(sx)
+            w.corr_sxx += float(sxx)
+            w.corr_su += su / two_m
+            w.corr_suu += suu / (two_m * two_m)
+        self._update_features(torch.from_numpy(col_ones), rows, n, reasons)
+        if w.values >= self.config.window_values:
+            self._evaluate_window(reasons)
+        return True
+
+    def _update_features(self, col_ones: torch.Tensor, rows: int, n: int, reasons: list[str]) -> None:
+        """``col_ones``: set top bits per column of the inspected rows ``(n,)``; ``rows``: how many rows."""
         if n < 2:
             return
         ent = self._features.get(n)
@@ -781,8 +828,8 @@ class OutboundNoiseMonitor:
             ent = (torch.zeros(n, dtype=torch.int64), [0])
             self._features[n] = ent
         ones, cnt = ent
-        ones += bit.sum(dim=0)
-        cnt[0] += bit.shape[0]
+        ones += col_ones
+        cnt[0] += rows
         r = cnt[0]
         if r < self.config.feature_window_rows:
             return
@@ -874,6 +921,15 @@ def _native_dup_keys() -> Any:
     from pgw.core import native
 
     return getattr(native.fast, "noise_dup_keys", None) if native.fast is not None else None
+
+
+def _native_inspect() -> Any:
+    """``pgw_fast.noise_inspect`` (a sampled call's statistics in one pass), or ``None``."""
+    if os.environ.get("PGW_NOISE_NATIVE", "1").strip().lower() in ("0", "false", "no", "off"):
+        return None
+    from pgw.core import native
+
+    return getattr(native.fast, "noise_inspect", None) if native.fast is not None else None
 
 
 def _packed_columns(

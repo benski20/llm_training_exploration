@@ -113,3 +113,49 @@ def test_set_float_ops_validation(qwen_pack: InMemoryPack, monkeypatch: pytest.M
         TransformerModel(qwen_pack, PlainBackend(qwen_pack, RING_K40_A12), dtype=torch.float64).set_float_ops("native")
     monkeypatch.setenv("PGW_FLOAT_OPS", "native")
     assert isinstance(TransformerModel(qwen_pack, PlainBackend(qwen_pack, RING_K40_A12)).float_ops, NativeFloatOps)
+
+
+_KERNEL_DIGEST = r"""
+import hashlib, sys
+import numpy as np
+import pgw_fast as f
+
+rng = np.random.default_rng(5)
+h = hashlib.sha256()
+edge = np.array([0.0, -0.0, 1e-30, -1e-30, 1e-45, 3.4e38, -3.4e38, 88.7, -88.7, 709.9, -745.2, 800.0, -800.0,
+                 np.inf, -np.inf, np.nan, 1.0, -1.0, 0.5, 20.0, -20.0, 37.0, -37.5], dtype=np.float32)
+for rows, inter in ((1, 5), (3, 67), (2, 1024), (4, 4097)):
+    gu = (rng.standard_normal((rows, 2 * inter)) * 6).astype(np.float32)
+    gu[0, : min(inter, edge.size)] = edge[: min(inter, edge.size)]
+    out = np.empty((rows, inter), dtype=np.float32)
+    f.float_silu_mul(gu, out)
+    h.update(out.tobytes())
+    x = (rng.standard_normal((rows, inter)) * 3).astype(np.float32)
+    y = rng.standard_normal((rows, inter)).astype(np.float32)
+    w = rng.standard_normal(inter).astype(np.float32)
+    o1, o2, o3 = (np.empty_like(x) for _ in range(3))
+    f.float_rms_norm(x, w, 1e-6, o1)
+    f.float_add_rms_norm(x, y, w, 1e-6, o2, o3)
+    h.update(o1.tobytes() + o2.tobytes() + o3.tobytes())
+    f.float_add(x, y, o1)
+    h.update(o1.tobytes())
+sys.stdout.write(h.hexdigest())
+"""
+
+
+def test_float_kernels_same_bits_with_and_without_512_bit_lanes() -> None:
+    """The float kernels are compiled for the baseline, AVX2 and AVX-512 (the same IEEE operations per element, in
+    wider lanes): ``PGW_FLOAT_AVX512=0`` (256-bit lanes) and the default give the same bytes for the SiLU gate,
+    RMSNorm, add + RMSNorm and the residual add, on random rows, tails that do not fill a vector, and edge
+    values (zeros, denormals, overflow, infinities, NaN)."""
+    import os
+    import subprocess
+    import sys
+
+    def digest(flag: str) -> str:
+        env = {**os.environ, "PGW_FLOAT_AVX512": flag}
+        return subprocess.run([sys.executable, "-c", _KERNEL_DIGEST], env=env, check=True, capture_output=True,  # noqa: S603
+                              text=True, timeout=120).stdout.strip()
+
+    wide, narrow = digest("1"), digest("0")
+    assert len(wide) == 64 and wide == narrow

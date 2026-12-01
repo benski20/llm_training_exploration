@@ -471,3 +471,60 @@ def test_reasons_and_logs_carry_no_payload_values(caplog: pytest.LogCaptureFixtu
     text = " ".join(caplog.messages) + " ".join(str(r.__dict__) for r in caplog.records)
     text += json.dumps(mon.report().to_dict())
     assert str(marker) not in text
+
+
+@pytest.mark.parametrize("ring_name", ["K32A12C27", "K40A12"])
+def test_native_statistics_equal_the_torch_path(monkeypatch: pytest.MonkeyPatch, ring_name: str) -> None:
+    """A sampled call's statistics in one native pass (``pgw_fast.noise_inspect``) against the torch path
+    (``PGW_NOISE_NATIVE=0``): the same counts, histograms, per-column top bits, windows, alarms and reasons; the
+    correlation sums (exact integer sums natively, rounded float products in torch) agree to 1e-12 relative.
+    Masked traffic, a correlated leak, an unmasked send and plaintext larger than the 64-bit fast lanes."""
+    from pgw.core import native
+
+    if not native.native_available("noise_inspect"):
+        pytest.skip("pgw_fast without noise_inspect")
+    ring = RingParams.from_name(ring_name)
+
+    def run(native_on: bool) -> tuple[OutboundNoiseMonitor, list[dict[str, float | None]]]:
+        monkeypatch.setenv("PGW_NOISE_NATIVE", "1" if native_on else "0")
+        mon = OutboundNoiseMonitor(ring, sample_rate=1.0, fail_closed=False, window_values=1 << 13,
+                                   feature_window_rows=64)
+        assert (mon._native_stats is not None) == native_on
+        gen = torch.Generator().manual_seed(11)
+        lasts: list[dict[str, float | None]] = []
+        for i in range(140):
+            t, n = (1 + i % 4, (96, 257, 1024)[i % 3])
+            xq = torch.randint(-(1 << 11), 1 << 11, (t, n), generator=gen, dtype=torch.int64)
+            x = torch.randint(0, ring.modulus, (t, n), generator=gen, dtype=torch.int64)
+            if 60 <= i < 80:  # a correlated leak: the mask is only 8 bits wide
+                x = (xq + torch.randint(0, 256, (t, n), generator=gen, dtype=torch.int64)) % ring.modulus
+            elif 100 <= i < 110:  # an unmasked send
+                x = xq % ring.modulus
+            elif i >= 130:  # plaintext wider than the fast lanes take
+                xq = xq << 30
+            mon.inspect_planned(x, xq if i % 7 else None)
+            lasts.append(dict(mon._last) if mon._last else {})
+        return mon, lasts
+
+    a, la = run(True)
+    b, lb = run(False)
+    ra, rb = a.report(), b.report()
+    assert (ra.sampled_calls, ra.samples, ra.windows, ra.alarm) == (rb.sampled_calls, rb.samples, rb.windows, rb.alarm)
+    assert ra.alarm and ra.windows > 10
+    assert [r.split("(")[0] for r in ra.reasons] == [r.split("(")[0] for r in rb.reasons]
+    wa, wb = a._win, b._win
+    assert torch.equal(wa.top_hist, wb.top_hist) and torch.equal(wa.low_hist, wb.low_hist)
+    assert (wa.top_ones, wa.changes, wa.pairs, wa.values, wa.corr_n) == (wb.top_ones, wb.changes, wb.pairs,
+                                                                           wb.values, wb.corr_n)
+    for name in ("corr_s_u", "corr_s_c", "corr_sx", "corr_sxx", "corr_su", "corr_suu"):
+        assert getattr(wa, name) == pytest.approx(getattr(wb, name), rel=1e-12, abs=1e-9), name
+    assert set(a._features) == set(b._features)
+    for n, (ones, cnt) in a._features.items():
+        assert torch.equal(ones, b._features[n][0]) and cnt == b._features[n][1]
+    for da, db in zip(la, lb, strict=True):  # every evaluated window: the same statistics
+        assert da.keys() == db.keys()
+        for key, va in da.items():
+            vb = db[key]
+            assert (va is None) == (vb is None)
+            if va is not None and vb is not None:
+                assert va == pytest.approx(vb, rel=1e-9, abs=1e-12), key

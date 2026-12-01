@@ -44,7 +44,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
 }
 
 /// Cumulative ns of the driver's local phases per linear slot of a layer (qkv, o, gate_up, down):
-/// `[prepare x4, finish x4, float ops x4, trips x4]`, then of every finish `[prime check, unmask + rescale]`
+/// `[prepare x4, finish x4, float ops x4, trips x4]`, then `tripnative::FIN_NS` (5) and `tripnative::PREP_NS` (6)
 /// (process-wide counters for benchmarks; timing only).
 static PHASE_NS: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::AtomicU64::new(0) }; 16];
 
@@ -59,6 +59,7 @@ fn decode_phase_ns(reset: bool) -> Vec<u64> {
     PHASE_NS
         .iter()
         .chain(crate::tripnative::FIN_NS.iter())
+        .chain(crate::tripnative::PREP_NS.iter())
         .map(|a| if reset { a.swap(0, std::sync::atomic::Ordering::Relaxed) } else { a.load(std::sync::atomic::Ordering::Relaxed) })
         .collect()
 }
