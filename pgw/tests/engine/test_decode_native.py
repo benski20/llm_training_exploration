@@ -170,15 +170,18 @@ def test_next_trips_pad_asked_for_as_a_trip_leaves(qwen_pack: InMemoryPack, stor
     """Over a native lane the driver asks the ``r`` helper for the next trip's one-time pad as each trip's request
     leaves (``PGW_TRIP_R_NEXT``, default on) instead of every lease scheduling its own next row a token ahead: the
     same keystream of the same rows, so the logits equal the plain reference and the provider receives the same
-    bytes in the same order with the same noise statistics either way; pads derived ahead are used."""
+    bytes in the same order with the same noise statistics either way; pads derived ahead are used. By default
+    (``PGW_TRIP_R_WAIT``) the decode thread derives that pad itself inside the trip's wait, after the request has
+    left; ``PGW_TRIP_R_WAIT=0`` hands it to the helper thread: the same bytes again."""
     from pgw.core.native import fast
     from pgw.wire.lane import native_channel_class
 
     if native_channel_class() is None:
         pytest.skip("pgw_fast without the native lane channel")
     runs = []
-    for mode in ("0", "1"):
+    for mode, wait in (("0", "1"), ("1", "0"), ("1", "1")):
         monkeypatch.setenv("PGW_TRIP_R_NEXT", mode)
+        monkeypatch.setenv("PGW_TRIP_R_WAIT", wait)
         with tempfile.TemporaryDirectory(prefix="pgwd") as d:
             lane = _Lane(qwen_pack, d)
             try:
@@ -191,9 +194,10 @@ def test_next_trips_pad_asked_for_as_a_trip_leaves(qwen_pack: InMemoryPack, stor
                 lane.client.close()
             _same(ref_native, out)
             assert passes and snap["integrity_failures"] == 0
-    assert runs[1][:4] == runs[0][:4]
-    assert runs[1][5] == runs[0][5] > 0  # the same prepares
+    assert runs[1][:4] == runs[0][:4] == runs[2][:4]
+    assert runs[1][5] == runs[0][5] == runs[2][5] > 0  # the same prepares
     assert runs[1][4] > 0  # pads asked for by the driver were ready and used
+    assert runs[2][4] > 0  # ... and the ones the decode thread derived inside the wait
 
 
 @pytest.mark.parametrize("min_work", ["1", "0"])

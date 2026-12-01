@@ -387,9 +387,11 @@ client = OpenAI(
   thread, the total stays about the same).
 * Client time between round trips of one stream (on by default; timing only, the same rows, bytes, checks and
   outputs; `0` turns each off): `PGW_DECODE_LEASE_AHEAD` (one-answer passes also renew their mask leases on the
-  lease-ahead thread), `PGW_TRIP_R_NEXT` (the next trip's one-time pad is derived on the pad helper thread while a
-  trip is away; `PGW_TRIP_R_SPIN_US`, default 2000 with 8 or more CPUs, keeps that thread polling between trips of
-  a running decode, and `PGW_TRIP_R_CPUS` pins it: give it an idle core that is not the decode thread's sibling),
+  lease-ahead thread), `PGW_TRIP_R_NEXT` (the next trip's one-time pad is derived while a trip is away) with
+  `PGW_TRIP_R_WAIT` (the decode thread derives it itself inside the trip's wait, after the request has left, so
+  the pad is in that core's cache and no thread is woken per trip; `0`: on the pad helper thread, where
+  `PGW_TRIP_R_SPIN_US`, default 2000 with 8 or more CPUs, keeps that thread polling between trips of a running
+  decode, and `PGW_TRIP_R_CPUS` pins it: give it an idle core that is not the decode thread's sibling),
   `PGW_TRIP_WAIT_PREFETCH_WIDE` (a trip's wait also warms the rescale constants, the next norm's weights and the
   layer's keys and values), `PGW_TRIP_QUANT512` (AVX-512 quantize / mask / pack kernel) and `PGW_ATTN_MIN_WORK`
   (default 1048576: a one-row pass attends on several threads once context x heads x head size reaches it, about
