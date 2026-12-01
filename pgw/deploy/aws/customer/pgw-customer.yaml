@@ -1,199 +1,432 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Description: >-
-  PGW customer side: one gateway instance that serves an OpenAI-compatible port inside your VPC and keeps your
-  prompts and answers on your machines. NOT YET LAUNCHED FOR REAL: validated offline only (see README.md).
+  PGW managed private endpoint (template version 2): an OpenAI-compatible endpoint inside your own AWS account and
+  network, on servers this stack sizes, places, replaces and updates. Your prompts and answers stay on those
+  servers; PGW gets no role, login or data access. NOT YET LAUNCHED FOR REAL: validated offline only (README.md).
 
 Metadata:
+  cfn-lint:
+    config:
+      # W2506: ImageId is a plain string on purpose ("resolve:ssm:..." in the launch template is resolved at every
+      # server start, so a replaced server gets the newest image; an SSM-typed parameter is resolved only when
+      # the stack is updated).
+      ignore_checks: [W2506]
   AWS::CloudFormation::Interface:
     ParameterGroups:
-      - Label: {default: "Your choices"}
-        Parameters: [VpcId, SubnetId, Size, ApiKeySecretName]
-      - Label: {default: "Advanced (the defaults are right for most installations)"}
-        Parameters:
-          - Model
-          - AllowedCidr
-          - GatewayPort
-          - ApiKeyStore
-          - ProviderCidr
-          - ProviderPortFrom
-          - ProviderPortTo
-          - MaskWorkers
-          - MaskWorkerInstanceType
-          - DiskGiB
-          - PackageSpec
-          - ImageId
+      - Label: {default: "The one thing you enter"}
+        Parameters: [ApiKey]
+      - Label: {default: "Filled in by the link from your PGW console (change only if we tell you to)"}
+        Parameters: [ServiceZoneId, Model, ProviderCidr, ProviderPortFrom, ProviderPortTo, PackageVersion,
+                     PackageUrl, PackageSha256, ProviderServiceName, ProviderPrivateDns]
+      - Label: {default: "Your network (leave empty and the stack creates a small one)"}
+        Parameters: [VpcId, SubnetId, NewSubnetCidr, NewVpcCidr, AllowedCidr, PublicIp, CertificateArn]
+      - Label: {default: "Servers and updates (the defaults are right for most installations)"}
+        Parameters: [Servers, MaxServers, UpdatePolicy, UpdateSchedule, DrainSeconds, RequireToken,
+                     EnableSessionManager, EndpointPort, LogRetentionDays, ImageId]
     ParameterLabels:
-      VpcId: {default: "Network (VPC)"}
-      SubnetId: {default: "Subnet (in the availability zone we name for your region)"}
-      Size: {default: "Size"}
-      ApiKeySecretName: {default: "Name of the secret that holds your PGW API key"}
+      ApiKey: {default: "Your PGW API key"}
+      ServiceZoneId: {default: "Availability zone ID of the PGW service"}
+      VpcId: {default: "Your VPC (empty: create one)"}
+      SubnetId: {default: "Your subnet in that zone (empty: create one)"}
+      UpdatePolicy: {default: "Updates: automatic or after your approval"}
 
 Parameters:
-  VpcId:
-    Type: AWS::EC2::VPC::Id
-    Description: The VPC your applications run in.
-  SubnetId:
-    Type: AWS::EC2::Subnet::Id
-    Description: >-
-      A subnet of that VPC in the availability zone we name for your region (by zone ID, for example use1-az4),
-      with a route to the internet.
-  Size:
+  ApiKey:
     Type: String
-    Default: Medium
-    AllowedValues: [Small, Medium, Large]
+    NoEcho: true
+    MinLength: 8
+    MaxLength: 512
+    AllowedPattern: "[A-Za-z0-9._~+/=-]+"
+    ConstraintDescription: an API key as shown once by the PGW console (letters, digits and . _ ~ + / = -)
     Description: >-
-      Small: 16 vCPUs, for trying it out. Medium: 32 vCPUs, the measured configuration. Large: 48 vCPUs, for
-      several answers at once.
-  ApiKeySecretName:
+      Your PGW API key (pgw_live_...). The stack stores it in AWS Secrets Manager in this account; the servers
+      read it from there through their role. It is never put in a server's start-up script, a tag, a log or an
+      output. Never put it in a link.
+  ServiceZoneId:
     Type: String
-    MinLength: 1
-    MaxLength: 256
-    AllowedPattern: "[A-Za-z0-9/_+=.@-]+"
+    AllowedPattern: "[a-z]{2,5}[0-9]-az[0-9]"
+    ConstraintDescription: an availability zone ID such as use2-az2 (not a zone name such as us-east-2b)
     Description: >-
-      Name of the AWS Secrets Manager secret whose value is your PGW API key (pgw_live_...). Only the name goes
-      here, never the key.
+      The availability zone ID of the PGW service your key belongs to, for example use2-az2. Zone names differ
+      between accounts; zone IDs do not. The servers are placed in this zone.
   Model:
     Type: String
-    Default: qwen2.5-7b-instruct
-    AllowedPattern: "[a-z0-9][a-z0-9._-]{0,63}"
-    Description: The model the gateway serves.
-  AllowedCidr:
-    Type: String
-    Default: ""
-    AllowedPattern: "(|(\\d{1,3}\\.){3}\\d{1,3}/\\d{1,2})"
+    Default: default
+    AllowedValues: [default, qwen2.5-7b-instruct, qwen2.5-14b-instruct, qwen2.5-32b-instruct]
     Description: >-
-      Who may call the gateway's port. Empty (default): private addresses only (10.0.0.0/8, 172.16.0.0/12,
-      192.168.0.0/16). Set your VPC's CIDR to admit nothing but your VPC.
-  GatewayPort:
-    Type: Number
-    Default: 8000
-    MinValue: 1024
-    MaxValue: 65535
-    Description: The gateway's OpenAI-compatible port (plain HTTP inside your network).
-  ApiKeyStore:
-    Type: String
-    Default: SecretsManager
-    AllowedValues: [SecretsManager, SsmParameter]
-    Description: >-
-      Where the API key is kept: a Secrets Manager secret (default) or an SSM Parameter Store SecureString
-      parameter of that name.
+      The model the endpoint serves. default: the model your key serves (Qwen2.5-7B today; sized as 7B). The 14B
+      and 32B are previews, not yet supported; the server size and disk follow the model.
   ProviderCidr:
     Type: String
     Default: 0.0.0.0/0
     AllowedPattern: "(\\d{1,3}\\.){3}\\d{1,3}/\\d{1,2}"
-    Description: The address range of the PGW service your key names; narrows the outbound rule below.
+    Description: The address range of the PGW service; narrows the outbound rule for its ports.
   ProviderPortFrom:
     Type: Number
     Default: 8443
     MinValue: 1
     MaxValue: 65535
-    Description: First TCP port of the PGW service (its API port; see the address in your key's Quickstart page).
+    Description: First TCP port of the PGW service (its API port).
   ProviderPortTo:
     Type: Number
     Default: 8444
     MinValue: 1
     MaxValue: 65535
     Description: Last TCP port of the PGW service (its connection port).
-  MaskWorkers:
-    Type: Number
-    Default: 0
-    AllowedValues: [0, 1]
+  PackageVersion:
+    Type: String
+    Default: 0.1.0
+    AllowedPattern: "[0-9]+(\\.[0-9A-Za-z]+){1,4}"
     Description: >-
-      1 adds a mask box: an auto-scaling group of one extra instance that makes masks for the gateway. 0
-      (default): the gateway makes its own masks.
-  MaskWorkerInstanceType:
+      The PGW client release the servers install (pgw-sdk). With UpdatePolicy approve, changing this value is
+      how you approve an update: the servers are then replaced one at a time.
+  PackageUrl:
     Type: String
-    Default: c7i.8xlarge
-    AllowedPattern: "[a-z0-9-]+\\.[a-z0-9]+"
-    Description: Instance type of the mask box (an Intel type with AMX, c7i or newer).
-  DiskGiB:
+    Default: ""
+    AllowedPattern: "(|https://[A-Za-z0-9._~:/?&=%+@,;-]+\\.whl([?][A-Za-z0-9._~:/?&=%+@,;-]*)?)"
+    Description: >-
+      Optional https address of that release's wheel file. Empty: the servers take pgw-sdk of that version from
+      the Python package index. With an address, PackageSha256 is required.
+  PackageSha256:
+    Type: String
+    Default: ""
+    AllowedPattern: "(|[0-9a-f]{64})"
+    Description: >-
+      The SHA-256 of the release's wheel file. A server installs the release only when the file matches. Empty
+      (only without PackageUrl): pinned by version alone.
+  ProviderServiceName:
+    Type: String
+    Default: ""
+    AllowedPattern: "(|com\\.amazonaws\\.vpce\\.[a-z0-9-]+\\.vpce-svc-[0-9a-f]+)"
+    Description: >-
+      DESIGN ONLY, not offered yet: the name of a PGW PrivateLink endpoint service. When set, the stack creates
+      an interface endpoint to it in the servers' subnet. Leave empty.
+  ProviderPrivateDns:
+    Type: String
+    Default: "false"
+    AllowedValues: ["false", "true"]
+    Description: With ProviderServiceName, whether the endpoint service's private DNS name is used in your VPC.
+  VpcId:
+    Type: String
+    Default: ""
+    AllowedPattern: "(|vpc-[0-9a-f]{8,17})"
+    Description: >-
+      The VPC your applications run in. Empty: the stack creates a small VPC of its own (for a trial; your
+      applications then need a route into it).
+  SubnetId:
+    Type: String
+    Default: ""
+    AllowedPattern: "(|subnet-[0-9a-f]{8,17})"
+    Description: >-
+      With your own VPC: a subnet of it in the service's zone, with a route to the PGW service and to HTTPS.
+      Empty: the stack creates one from NewSubnetCidr.
+  NewSubnetCidr:
+    Type: String
+    Default: ""
+    AllowedPattern: "(|(\\d{1,3}\\.){3}\\d{1,3}/\\d{1,2})"
+    Description: >-
+      With your own VPC and no subnet in the service's zone: a free address range of your VPC (a /28 is enough)
+      for a subnet the stack creates in that zone. It uses your VPC's main route table.
+  NewVpcCidr:
+    Type: String
+    Default: 10.77.0.0/24
+    AllowedPattern: "(\\d{1,3}\\.){3}\\d{1,3}/\\d{1,2}"
+    Description: The address range of the VPC the stack creates when VpcId is empty.
+  AllowedCidr:
+    Type: String
+    Default: ""
+    AllowedPattern: "(|(\\d{1,3}\\.){3}\\d{1,3}/\\d{1,2})"
+    Description: >-
+      Who may call the endpoint. Empty (default): private addresses only (10.0.0.0/8, 172.16.0.0/12,
+      192.168.0.0/16). Set your VPC's range to admit nothing but your VPC.
+  PublicIp:
+    Type: String
+    Default: auto
+    AllowedValues: [auto, "no", "yes"]
+    Description: >-
+      Whether the servers get a public address, for outbound connections only (nothing is ever admitted from
+      the internet). auto: none in your own subnet (its routes decide how the servers get out); one in the VPC
+      this stack creates, which has no other way out.
+  CertificateArn:
+    Type: String
+    Default: ""
+    AllowedPattern: "(|arn:[a-z-]+:acm:[a-z0-9-]+:[0-9]{12}:certificate/[0-9a-f-]+)"
+    Description: >-
+      Optional AWS Certificate Manager certificate. With it the endpoint speaks TLS on port 443 at the load
+      balancer; without it, plain HTTP inside your network.
+  Servers:
     Type: Number
-    Default: 200
-    MinValue: 60
-    MaxValue: 2000
-    Description: Disk of each instance in GiB (the model's public data and the mask stock).
-  PackageSpec:
+    Default: 1
+    MinValue: 1
+    MaxValue: 8
+    Description: How many servers run (each serves answers on its own; one is the measured configuration).
+  MaxServers:
+    Type: Number
+    Default: 2
+    MinValue: 1
+    MaxValue: 9
+    Description: >-
+      The most servers that may exist at once. Keep it above Servers so that an update starts the new server
+      before the old one stops. With 1, an update or a replacement interrupts the endpoint.
+  UpdatePolicy:
     Type: String
-    Default: pgw-sdk
-    AllowedPattern: "[A-Za-z0-9._=<>!~\\[\\],-]+"
-    Description: The pip requirement that is installed (pin a version for repeatable launches).
+    Default: approve
+    AllowedValues: [approve, automatic]
+    Description: >-
+      approve: servers change only when you change this stack (for example PackageVersion). automatic: in
+      addition every server is replaced on UpdateSchedule by a fresh one (newest machine image, the pinned
+      release installed again).
+  UpdateSchedule:
+    Type: String
+    Default: "cron(0 3 ? * SUN *)"
+    AllowedPattern: "(cron|rate)\\([A-Za-z0-9 ,*?/#-]+\\)"
+    Description: With UpdatePolicy automatic, when the servers are replaced (EventBridge Scheduler syntax, UTC).
+  DrainSeconds:
+    Type: Number
+    Default: 300
+    MinValue: 0
+    MaxValue: 3600
+    Description: How long a server that is being replaced may finish the answers it is streaming.
+  RequireToken:
+    Type: String
+    Default: "yes"
+    AllowedValues: ["yes", "no"]
+    Description: >-
+      yes: the stack makes a random access token (in Secrets Manager) that every request must carry as its
+      OpenAI api_key. no: anyone the network admits may call the endpoint.
+  EnableSessionManager:
+    Type: String
+    Default: "no"
+    AllowedValues: ["no", "yes"]
+    Description: >-
+      yes: your own administrators can open a shell on the servers with AWS Systems Manager Session Manager.
+      no (default): nobody can log in; there is no SSH either way.
+  EndpointPort:
+    Type: Number
+    Default: 8000
+    MinValue: 1024
+    MaxValue: 65535
+    Description: The port the servers listen on (and the load balancer too, without a certificate).
+  LogRetentionDays:
+    Type: Number
+    Default: 30
+    AllowedValues: [1, 3, 5, 7, 14, 30, 60, 90, 120, 150, 180, 365, 400, 545, 731, 1096, 1827, 2192, 2557, 2922, 3288, 3653]
+    Description: How long the servers' logs are kept in your CloudWatch Logs.
   ImageId:
-    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
-    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
-    Description: The machine image (Amazon Linux 2023, x86-64).
+    Type: String
+    Default: resolve:ssm:/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+    AllowedPattern: "(ami-[0-9a-f]{8,17}|resolve:ssm:[A-Za-z0-9/_.-]+)"
+    Description: The machine image (Amazon Linux 2023, x86-64; the newest one at each server start by default).
+
+Rules:
+  OwnVpcNeedsOneSubnetChoice:
+    RuleCondition: !Not [!Equals [!Ref VpcId, ""]]
+    Assertions:
+      - Assert: !Not [!And [!Equals [!Ref SubnetId, ""], !Equals [!Ref NewSubnetCidr, ""]]]
+        AssertDescription: With your own VPC give SubnetId (a subnet in the service's zone) or NewSubnetCidr (the stack creates one).
+      - Assert: !Or [!Equals [!Ref SubnetId, ""], !Equals [!Ref NewSubnetCidr, ""]]
+        AssertDescription: Give SubnetId or NewSubnetCidr, not both.
+  NewVpcTakesNoSubnet:
+    RuleCondition: !Equals [!Ref VpcId, ""]
+    Assertions:
+      - Assert: !Equals [!Ref SubnetId, ""]
+        AssertDescription: SubnetId needs VpcId.
+  PackageUrlNeedsItsHash:
+    RuleCondition: !Not [!Equals [!Ref PackageUrl, ""]]
+    Assertions:
+      - Assert: !Not [!Equals [!Ref PackageSha256, ""]]
+        AssertDescription: PackageUrl needs PackageSha256.
 
 Mappings:
-  Sizes:
-    Small: {GatewayType: c7i.4xlarge}
-    Medium: {GatewayType: c7i.8xlarge}
-    Large: {GatewayType: c7i.12xlarge}
+  # Server and disk per model. T1..T5: instance types in order of preference, all 32 vCPUs with AMX (64 GB, the
+  # last 128 / 256 GB). The 7B and 32B rows are the configuration measured on 2026-12-01 (c8i.8xlarge, 150 GB gp3
+  # at 750 MB/s and 6000 IOPS: deploy/aws/awsrun.py, TEST-IN-THE-MORNING.md); the 14B row is an estimate.
+  # Grace: seconds a new server may take before the load balancer's health check counts (estimates).
+  Models:
+    default:
+      {T1: c8i.8xlarge, T2: c7i.8xlarge, T3: m8i.8xlarge, T4: m7i.8xlarge, T5: r7i.8xlarge, DiskGiB: 150, DiskMbps: 750, Grace: 1800, Preview: ""}
+    qwen2.5-7b-instruct:
+      {T1: c8i.8xlarge, T2: c7i.8xlarge, T3: m8i.8xlarge, T4: m7i.8xlarge, T5: r7i.8xlarge, DiskGiB: 150, DiskMbps: 750, Grace: 1800, Preview: ""}
+    qwen2.5-14b-instruct:
+      {T1: c8i.8xlarge, T2: c7i.8xlarge, T3: m8i.8xlarge, T4: m7i.8xlarge, T5: r7i.8xlarge, DiskGiB: 150, DiskMbps: 750, Grace: 2700, Preview: qwen2.5-14b-instruct}
+    qwen2.5-32b-instruct:
+      {T1: c8i.8xlarge, T2: c7i.8xlarge, T3: m8i.8xlarge, T4: m7i.8xlarge, T5: r7i.8xlarge, DiskGiB: 150, DiskMbps: 750, Grace: 3600, Preview: qwen2.5-32b-instruct}
 
 Conditions:
+  CreateVpc: !Equals [!Ref VpcId, ""]
+  CreateSubnet: !Or [!Condition CreateVpc, !Not [!Equals [!Ref NewSubnetCidr, ""]]]
+  WithPublicIp: !Or [!Equals [!Ref PublicIp, "yes"], !And [!Equals [!Ref PublicIp, auto], !Condition CreateVpc]]
   PrivateRangesOnly: !Equals [!Ref AllowedCidr, ""]
-  KeyInSecretsManager: !Equals [!Ref ApiKeyStore, SecretsManager]
-  WithMaskBox: !Equals [!Ref MaskWorkers, 1]
+  WithToken: !Equals [!Ref RequireToken, "yes"]
+  WithSessionManager: !Equals [!Ref EnableSessionManager, "yes"]
+  AutomaticUpdates: !Equals [!Ref UpdatePolicy, automatic]
+  SingleMax: !Equals [!Ref MaxServers, 1]
+  WithTls: !Not [!Equals [!Ref CertificateArn, ""]]
+  WithPrivateLink: !Not [!Equals [!Ref ProviderServiceName, ""]]
+  ModelDefault: !Equals [!Ref Model, default]
 
 Resources:
-  # ---- who may talk to whom --------------------------------------------------------------------------------
-  GatewaySecurityGroup:
+  # ---- the API key and the access token: in this account's Secrets Manager, read by the servers' role ---------
+  ApiKeySecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Join ["-", [!Ref "AWS::StackName", api-key, !Select [0, !Split ["-", !Select [2, !Split ["/", !Ref "AWS::StackId"]]]]]]
+      Description: PGW API key of the managed endpoint (read by its servers only)
+      SecretString: !Ref ApiKey
+
+  EndpointToken:
+    Type: AWS::SecretsManager::Secret
+    Condition: WithToken
+    Properties:
+      Name: !Join ["-", [!Ref "AWS::StackName", access-token, !Select [0, !Split ["-", !Select [2, !Split ["/", !Ref "AWS::StackId"]]]]]]
+      Description: Access token of the PGW endpoint - give it to your applications as their OpenAI api_key
+      GenerateSecretString: {PasswordLength: 43, ExcludePunctuation: true}
+
+  # ---- network: a small VPC, or a subnet in yours, only when you have none in the service's zone --------------
+  Vpc:
+    Type: AWS::EC2::VPC
+    Condition: CreateVpc
+    Properties:
+      CidrBlock: !Ref NewVpcCidr
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - {Key: Name, Value: !Sub "${AWS::StackName}"}
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Condition: CreateVpc
+    Properties:
+      Tags:
+        - {Key: Name, Value: !Sub "${AWS::StackName}"}
+
+  InternetGatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Condition: CreateVpc
+    Properties: {VpcId: !Ref Vpc, InternetGatewayId: !Ref InternetGateway}
+
+  RouteTable:
+    Type: AWS::EC2::RouteTable
+    Condition: CreateVpc
+    Properties:
+      VpcId: !Ref Vpc
+      Tags:
+        - {Key: Name, Value: !Sub "${AWS::StackName}"}
+
+  DefaultRoute:
+    Type: AWS::EC2::Route
+    Condition: CreateVpc
+    DependsOn: InternetGatewayAttachment
+    Properties: {RouteTableId: !Ref RouteTable, DestinationCidrBlock: 0.0.0.0/0, GatewayId: !Ref InternetGateway}
+
+  Subnet:
+    Type: AWS::EC2::Subnet
+    Condition: CreateSubnet
+    Metadata:
+      cfn-lint: {config: {ignore_checks: [W1030]}}  # the empty default of NewSubnetCidr is never used here (the condition)
+    Properties:
+      VpcId: !If [CreateVpc, !Ref Vpc, !Ref VpcId]
+      AvailabilityZoneId: !Ref ServiceZoneId
+      CidrBlock: !If [CreateVpc, !Ref NewVpcCidr, !Ref NewSubnetCidr]
+      MapPublicIpOnLaunch: false
+      Tags:
+        - {Key: Name, Value: !Sub "${AWS::StackName}-${ServiceZoneId}"}
+
+  SubnetRoutes:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Condition: CreateVpc
+    Properties: {SubnetId: !Ref Subnet, RouteTableId: !Ref RouteTable}
+
+  # ---- who may talk to whom ---------------------------------------------------------------------------------
+  ServerSecurityGroup:
     Type: AWS::EC2::SecurityGroup
     Properties:
-      GroupDescription: PGW gateway - its port from your own network only, outbound to the PGW service and HTTPS
-      VpcId: !Ref VpcId
-      SecurityGroupIngress: !If
-        - PrivateRangesOnly
-        - - {IpProtocol: tcp, FromPort: !Ref GatewayPort, ToPort: !Ref GatewayPort, CidrIp: 10.0.0.0/8,
-             Description: gateway port from private addresses}
-          - {IpProtocol: tcp, FromPort: !Ref GatewayPort, ToPort: !Ref GatewayPort, CidrIp: 172.16.0.0/12,
-             Description: gateway port from private addresses}
-          - {IpProtocol: tcp, FromPort: !Ref GatewayPort, ToPort: !Ref GatewayPort, CidrIp: 192.168.0.0/16,
-             Description: gateway port from private addresses}
-        - - {IpProtocol: tcp, FromPort: !Ref GatewayPort, ToPort: !Ref GatewayPort, CidrIp: !Ref AllowedCidr,
-             Description: gateway port from your network}
+      GroupDescription: PGW endpoint servers - in from the load balancer only, out to the PGW service and HTTPS
+      VpcId: !If [CreateVpc, !Ref Vpc, !Ref VpcId]
       SecurityGroupEgress:
         - {IpProtocol: tcp, FromPort: !Ref ProviderPortFrom, ToPort: !Ref ProviderPortTo, CidrIp: !Ref ProviderCidr,
            Description: the PGW service}
         - {IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0,
-           Description: HTTPS - packages and the model's public data and AWS APIs}
+           Description: HTTPS - the package index and the machine image's packages and this account's AWS APIs}
       Tags:
-        - {Key: Name, Value: !Sub "${AWS::StackName}-gateway"}
+        - {Key: Name, Value: !Sub "${AWS::StackName}-servers"}
 
-  MaskBoxSecurityGroup:
-    Type: AWS::EC2::SecurityGroup
-    Condition: WithMaskBox
-    Properties:
-      GroupDescription: PGW mask box - reachable from the gateway only
-      VpcId: !Ref VpcId
-      SecurityGroupEgress:
-        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0,
-           Description: HTTPS - packages and the model's public data and AWS APIs}
-      Tags:
-        - {Key: Name, Value: !Sub "${AWS::StackName}-mask-box"}
-
-  MaskBoxFromGateway:
+  ServerFromLoadBalancer:
     Type: AWS::EC2::SecurityGroupIngress
-    Condition: WithMaskBox
     Properties:
-      GroupId: !Ref MaskBoxSecurityGroup
+      GroupId: !Ref ServerSecurityGroup
       IpProtocol: tcp
-      FromPort: 8470
-      ToPort: 8470
-      SourceSecurityGroupId: !Ref GatewaySecurityGroup
-      Description: masks for the gateway
+      FromPort: !Ref EndpointPort
+      ToPort: !Ref EndpointPort
+      SourceSecurityGroupId: !Ref LoadBalancerSecurityGroup
+      Description: requests and health checks from the load balancer
 
-  GatewayToMaskBox:
+  LoadBalancerSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: PGW endpoint load balancer - in from your own network only, out to the servers only
+      VpcId: !If [CreateVpc, !Ref Vpc, !Ref VpcId]
+      SecurityGroupIngress: !If
+        - PrivateRangesOnly
+        - - {IpProtocol: tcp, FromPort: !If [WithTls, 443, !Ref EndpointPort], ToPort: !If [WithTls, 443, !Ref EndpointPort],
+             CidrIp: 10.0.0.0/8, Description: the endpoint from private addresses}
+          - {IpProtocol: tcp, FromPort: !If [WithTls, 443, !Ref EndpointPort], ToPort: !If [WithTls, 443, !Ref EndpointPort],
+             CidrIp: 172.16.0.0/12, Description: the endpoint from private addresses}
+          - {IpProtocol: tcp, FromPort: !If [WithTls, 443, !Ref EndpointPort], ToPort: !If [WithTls, 443, !Ref EndpointPort],
+             CidrIp: 192.168.0.0/16, Description: the endpoint from private addresses}
+        - - {IpProtocol: tcp, FromPort: !If [WithTls, 443, !Ref EndpointPort], ToPort: !If [WithTls, 443, !Ref EndpointPort],
+             CidrIp: !Ref AllowedCidr, Description: the endpoint from your network}
+      SecurityGroupEgress:
+        - {IpProtocol: tcp, FromPort: !Ref EndpointPort, ToPort: !Ref EndpointPort,
+           DestinationSecurityGroupId: !Ref ServerSecurityGroup, Description: the servers}
+      Tags:
+        - {Key: Name, Value: !Sub "${AWS::StackName}-load-balancer"}
+
+  # ---- DESIGN ONLY (PrivateLink to the PGW service; created only when ProviderServiceName is given) -----------
+  ProviderEndpointSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Condition: WithPrivateLink
+    Properties:
+      GroupDescription: PGW service interface endpoint - reachable from the endpoint servers only
+      VpcId: !If [CreateVpc, !Ref Vpc, !Ref VpcId]
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: !Ref ProviderPortFrom, ToPort: !Ref ProviderPortTo,
+           SourceSecurityGroupId: !Ref ServerSecurityGroup, Description: the endpoint servers}
+      SecurityGroupEgress:
+        - {IpProtocol: tcp, FromPort: 1, ToPort: 1, CidrIp: 127.0.0.1/32, Description: nothing}
+
+  ServerToProviderEndpoint:
     Type: AWS::EC2::SecurityGroupEgress
-    Condition: WithMaskBox
+    Condition: WithPrivateLink
     Properties:
-      GroupId: !Ref GatewaySecurityGroup
+      GroupId: !Ref ServerSecurityGroup
       IpProtocol: tcp
-      FromPort: 8470
-      ToPort: 8470
-      DestinationSecurityGroupId: !Ref MaskBoxSecurityGroup
-      Description: masks from the mask box
+      FromPort: !Ref ProviderPortFrom
+      ToPort: !Ref ProviderPortTo
+      DestinationSecurityGroupId: !Ref ProviderEndpointSecurityGroup
+      Description: the PGW service through its interface endpoint
 
-  # ---- what the instances may read -------------------------------------------------------------------------
-  GatewayRole:
+  ProviderEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: WithPrivateLink
+    Properties:
+      VpcEndpointType: Interface
+      ServiceName: !Ref ProviderServiceName
+      VpcId: !If [CreateVpc, !Ref Vpc, !Ref VpcId]
+      SubnetIds: [!If [CreateSubnet, !Ref Subnet, !Ref SubnetId]]
+      SecurityGroupIds: [!Ref ProviderEndpointSecurityGroup]
+      PrivateDnsEnabled: !Ref ProviderPrivateDns
+
+  # ---- what a server may do: read its own secrets, write its own logs and metrics; nothing else -------------
+  LogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      LogGroupName: !Sub "/pgw/${AWS::StackName}"
+      RetentionInDays: !Ref LogRetentionDays
+
+  ServerRole:
     Type: AWS::IAM::Role
     Properties:
       AssumeRolePolicyDocument:
@@ -202,267 +435,412 @@ Resources:
           - Effect: Allow
             Principal: {Service: ec2.amazonaws.com}
             Action: sts:AssumeRole
-      ManagedPolicyArns:
-        - !Sub "arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore"
+      ManagedPolicyArns: !If
+        - WithSessionManager
+        - [!Sub "arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore"]
+        - !Ref "AWS::NoValue"
       Policies:
-        - PolicyName: read-the-api-key
+        - PolicyName: own-secrets-logs-metrics
           PolicyDocument:
             Version: "2012-10-17"
             Statement:
-              - !If
-                - KeyInSecretsManager
-                - Effect: Allow
-                  Action: secretsmanager:GetSecretValue
-                  Resource: !Sub "arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${ApiKeySecretName}-??????"
-                - Effect: Allow
-                  Action: ssm:GetParameter
-                  Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${ApiKeySecretName}"
-              - Effect: Allow
-                Action: ssm:GetParameter
-                Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/pgw/${AWS::StackName}/*"
+              - Sid: ReadOwnSecrets
+                Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource:
+                  - !Ref ApiKeySecret
+                  - !If [WithToken, !Ref EndpointToken, !Ref "AWS::NoValue"]
+              - Sid: WriteOwnLogs
+                Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents, logs:DescribeLogStreams]
+                Resource: !GetAtt LogGroup.Arn
+              - Sid: WriteOwnMetrics
+                Effect: Allow
+                Action: cloudwatch:PutMetricData
+                Resource: "*"
+                Condition:
+                  StringEquals: {"cloudwatch:namespace": !Sub "PGW/${AWS::StackName}"}
 
-  GatewayProfile:
+  ServerProfile:
     Type: AWS::IAM::InstanceProfile
     Properties:
-      Roles: [!Ref GatewayRole]
+      Roles: [!Ref ServerRole]
 
-  MaskBoxRole:
-    Type: AWS::IAM::Role
-    Condition: WithMaskBox
-    Properties:
-      AssumeRolePolicyDocument:
-        Version: "2012-10-17"
-        Statement:
-          - Effect: Allow
-            Principal: {Service: ec2.amazonaws.com}
-            Action: sts:AssumeRole
-      ManagedPolicyArns:
-        - !Sub "arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore"
-      Policies:
-        - PolicyName: publish-the-pairing-string
-          PolicyDocument:
-            Version: "2012-10-17"
-            Statement:
-              - Effect: Allow
-                Action: ssm:PutParameter
-                Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/pgw/${AWS::StackName}/*"
-
-  MaskBoxProfile:
-    Type: AWS::IAM::InstanceProfile
-    Condition: WithMaskBox
-    Properties:
-      Roles: [!Ref MaskBoxRole]
-
-  # ---- the gateway -----------------------------------------------------------------------------------------
-  ReadyHandle:
-    Type: AWS::CloudFormation::WaitConditionHandle
-
-  Ready:
-    Type: AWS::CloudFormation::WaitCondition
-    DependsOn: Gateway
-    Properties:
-      Handle: !Ref ReadyHandle
-      Timeout: "7200"
-      Count: 1
-
-  GatewayTemplate:
+  # ---- the servers ------------------------------------------------------------------------------------------
+  ServerTemplate:
     Type: AWS::EC2::LaunchTemplate
     Properties:
       LaunchTemplateData:
         ImageId: !Ref ImageId
-        InstanceType: !FindInMap [Sizes, !Ref Size, GatewayType]
-        IamInstanceProfile: {Arn: !GetAtt GatewayProfile.Arn}
-        SecurityGroupIds: [!Ref GatewaySecurityGroup]
+        IamInstanceProfile: {Arn: !GetAtt ServerProfile.Arn}
+        NetworkInterfaces:
+          - DeviceIndex: 0
+            AssociatePublicIpAddress: !If [WithPublicIp, true, false]
+            Groups: [!Ref ServerSecurityGroup]
         MetadataOptions: {HttpTokens: required, HttpEndpoint: enabled, HttpPutResponseHopLimit: 1}
         BlockDeviceMappings:
           - DeviceName: /dev/xvda
-            Ebs: {VolumeSize: !Ref DiskGiB, VolumeType: gp3, Encrypted: true, DeleteOnTermination: true}
+            Ebs:
+              VolumeSize: !FindInMap [Models, !Ref Model, DiskGiB]
+              VolumeType: gp3
+              Iops: 6000
+              Throughput: !FindInMap [Models, !Ref Model, DiskMbps]
+              Encrypted: true
+              DeleteOnTermination: true
         UserData:
-          Fn::Base64: !Sub
-            - |
-              #!/bin/bash
-              # PGW gateway bootstrap. The API key is read from your secret at each start and kept in memory
-              # (/run) only; it is never written to this script, the template or a log.
-              set -Euo pipefail
-              exec > >(tee -a /var/log/pgw-bootstrap.log) 2>&1
-              fail() { /opt/aws/bin/cfn-signal -e 1 -r "$1" '${ReadyHandle}' || true; exit 1; }
-              trap 'fail "PGW bootstrap failed at line $LINENO; see /var/log/pgw-bootstrap.log on the instance"' ERR
+          Fn::Base64:
+            Fn::Join:
+              - ""
+              - - "#!/bin/bash\n"
+                - "# Settings only (no secret: the API key is named by its secret's ARN), then bootstrap.sh as it is.\n"
+                - "install -d -m 0755 /etc/pgw\n"
+                - "cat > /etc/pgw/endpoint.conf <<'CONF'\n"
+                - !Sub
+                  - |
+                    PGW_KEY_SOURCE='secretsmanager:${ApiKeySecret}'
+                    PGW_TOKEN_SOURCE='${TokenSource}'
+                    PGW_MODEL='${Model}'
+                    PGW_PREVIEW_MODELS='${Preview}'
+                    PGW_PORT='${EndpointPort}'
+                    PGW_PACKAGE_VERSION='${PackageVersion}'
+                    PGW_PACKAGE_URL='${PackageUrl}'
+                    PGW_PACKAGE_SHA256='${PackageSha256}'
+                    PGW_SERVICE_ZONE_ID='${ServiceZoneId}'
+                    PGW_REGION='${AWS::Region}'
+                    PGW_LOG_GROUP='${LogGroup}'
+                    PGW_METRIC_NAMESPACE='PGW/${AWS::StackName}'
+                    PGW_CFN_STACK='${AWS::StackName}'
+                    PGW_CFN_RESOURCE='EndpointGroup'
+                    CONF
+                  - TokenSource: !If [WithToken, !Sub "secretsmanager:${EndpointToken}", ""]
+                    Preview: !FindInMap [Models, !Ref Model, Preview]
+                # BEGIN bootstrap.sh (a verbatim copy; refresh it with embed_bootstrap.py)
+                - |
+                  #!/bin/bash
+                  # PGW managed endpoint: the instance bootstrap. ONE script for both ways of starting a server:
+                  #   - the CloudFormation template (pgw-customer.yaml) puts it in the launch template's user data, after a few
+                  #     lines that write /etc/pgw/endpoint.conf (test_aws_customer_template.py keeps the two copies identical);
+                  #   - a plain launch (RunInstances, the test kit's job runner) runs it with the same names in the environment.
+                  # It never receives the API key: PGW_KEY_SOURCE says where the instance reads it at each service start.
+                  # Amazon Linux 2023 (the template) and Ubuntu 24.04 (the test kit). Idempotent: safe to run again.
+                  #
+                  #   PGW_KEY_SOURCE      secretsmanager:<secret ARN or name> | ssm:<SecureString name> | file:<path>   (required)
+                  #   PGW_TOKEN_SOURCE    the same forms: a bearer token every request must carry (empty: none)
+                  #   PGW_MODEL           model name, or "default" (the model the key serves)
+                  #   PGW_PREVIEW_MODELS  comma list for PGW_SDK_PREVIEW_MODELS (models not yet supported, measurements only)
+                  #   PGW_PORT            the OpenAI-compatible port (8000)
+                  #   PGW_PACKAGE_VERSION / PGW_PACKAGE_URL / PGW_PACKAGE_SHA256   the release: pgw-sdk==VERSION from the package
+                  #                       index, or the wheel at an https URL; the wheel's sha256 is checked when given and is
+                  #                       required with a URL. PGW_PREINSTALLED=1: /opt/pgw exists already (the test kit).
+                  #   PGW_SERVICE_ZONE_ID the zone ID of the PGW service (use2-az2 style); a mismatch is logged, not fatal
+                  #   PGW_HOME            data directory (/var/lib/pgw)       PGW_REGION  AWS region (from the instance metadata)
+                  #   PGW_LOG_GROUP / PGW_METRIC_NAMESPACE   CloudWatch log group and metric namespace (empty: local logs only)
+                  #   PGW_CFN_STACK / PGW_CFN_RESOURCE       signal this stack resource when the endpoint answers (or fails)
+                  set -Euo pipefail
+                  [ -r /etc/pgw/endpoint.conf ] && . /etc/pgw/endpoint.conf
+                  : "${PGW_KEY_SOURCE:?PGW_KEY_SOURCE is required}" "${PGW_MODEL:=default}" "${PGW_PORT:=8000}" "${PGW_HOME:=/var/lib/pgw}"
+                  : "${PGW_TOKEN_SOURCE:=}" "${PGW_PREVIEW_MODELS:=}" "${PGW_PACKAGE_VERSION:=0.1.0}" "${PGW_PACKAGE_URL:=}"
+                  : "${PGW_PACKAGE_SHA256:=}" "${PGW_PREINSTALLED:=0}" "${PGW_SERVICE_ZONE_ID:=}" "${PGW_LOG_GROUP:=}"
+                  : "${PGW_METRIC_NAMESPACE:=}" "${PGW_CFN_STACK:=}" "${PGW_CFN_RESOURCE:=}" "${PGW_REGION:=}"
+                  install -d -m 0755 /etc/pgw /var/log/pgw
+                  exec > >(tee -a /var/log/pgw/bootstrap.log) 2>&1
+                  echo "== PGW endpoint bootstrap $(date -u +%FT%TZ)"
 
-              dnf install -y python3.12 python3.12-pip ethtool
-              id pgw >/dev/null 2>&1 || useradd --system --home-dir /var/lib/pgw --create-home --shell /sbin/nologin pgw
-              python3.12 -m venv /opt/pgw
-              /opt/pgw/bin/pip install --quiet '${PackageSpec}' --extra-index-url https://download.pytorch.org/whl/cpu
-              install -d -m 0755 /etc/pgw
-              printf 'PGW_CACHE_DIR=/var/lib/pgw/cache\nPGW_STATE_DIR=/var/lib/pgw/state\nHOME=/var/lib/pgw\n' > /etc/pgw/gateway.env
+                  imds() {
+                    local t; t=$(curl -fsS -m 3 -X PUT http://169.254.169.254/latest/api/token -H 'X-aws-ec2-metadata-token-ttl-seconds: 60') || return 1
+                    curl -fsS -m 3 -H "X-aws-ec2-metadata-token: $t" "http://169.254.169.254/latest/meta-data/$1"
+                  }
+                  [ -n "$PGW_REGION" ] || PGW_REGION=$(imds placement/region || true)
+                  signal() {  # $1: exit code for CloudFormation, $2: reason
+                    [ -n "$PGW_CFN_STACK" ] && [ -x /opt/aws/bin/cfn-signal ] || return 0
+                    /opt/aws/bin/cfn-signal -e "$1" -r "$2" --stack "$PGW_CFN_STACK" --resource "$PGW_CFN_RESOURCE" --region "$PGW_REGION" || true
+                  }
+                  fail() { echo "FAILED: $1"; signal 1 "$1"; exit 1; }
+                  trap 'fail "PGW bootstrap failed at line $LINENO; see /var/log/pgw/bootstrap.log (CloudWatch stream <instance>/bootstrap)"' ERR
 
-              # Reads the API key (and, with a mask box, its pairing string) into /run, owned by the service user.
-              cat > /usr/local/sbin/pgw-fetch-secrets <<'SCRIPT'
-              #!/bin/bash
-              set -euo pipefail
-              umask 077
-              install -d -m 0700 -o pgw -g pgw /run/pgw-gateway
-              ${FetchKey} > /run/pgw-gateway/api-key.new
-              test -s /run/pgw-gateway/api-key.new
-              chown pgw:pgw /run/pgw-gateway/api-key.new
-              mv -f /run/pgw-gateway/api-key.new /run/pgw-gateway/api-key
-              : > /run/pgw-gateway/env
-              if [ "${MaskWorkers}" = "1" ]; then
-                for _ in $(seq 1 120); do
-                  if PAIR=$(aws ssm get-parameter --region ${AWS::Region} --with-decryption \
-                      --name /pgw/${AWS::StackName}/mask-box-pairing --query Parameter.Value --output text 2>/dev/null); then
-                    printf 'PGW_MASK_BOX=%s\nPGW_MASK_BOX_FALLBACK=local\n' "$PAIR" > /run/pgw-gateway/env
-                    break
+                  # ---- packages -----------------------------------------------------------------------------------------------
+                  if command -v dnf >/dev/null; then
+                    dnf install -y -q python3.12 python3.12-pip ethtool ${PGW_LOG_GROUP:+amazon-cloudwatch-agent} ${PGW_CFN_STACK:+aws-cfn-bootstrap}
+                  else
+                    export DEBIAN_FRONTEND=noninteractive
+                    apt-get -o DPkg::Lock::Timeout=600 update -qq
+                    apt-get -o DPkg::Lock::Timeout=600 install -y -qq --no-install-recommends python3.12 python3.12-venv ethtool curl >/dev/null
                   fi
-                  sleep 10
-                done
-              fi
-              chown pgw:pgw /run/pgw-gateway/env
-              SCRIPT
-              chmod 0755 /usr/local/sbin/pgw-fetch-secrets
 
-              # Root part of the performance profile (one helper for the machine): the CPUs kept awake between
-              # messages, the network card's interrupt coalescing off, socket busy polling.
-              /opt/pgw/bin/pgw sdk hold-idle --install
+                  # ---- logs and metrics to the customer's own CloudWatch, started first so that a failed start can be read there
+                  AGENT=/opt/aws/amazon-cloudwatch-agent/bin/amazon-cloudwatch-agent-ctl
+                  if [ -n "$PGW_LOG_GROUP" ] && [ -x "$AGENT" ]; then
+                    cat > /etc/pgw/cloudwatch.json <<JSON
+                  {"logs": {"logs_collected": {"files": {"collect_list": [
+                    {"file_path": "/var/log/pgw/bootstrap.log", "log_group_name": "$PGW_LOG_GROUP", "log_stream_name": "{instance_id}/bootstrap"},
+                    {"file_path": "/var/log/pgw/endpoint.log", "log_group_name": "$PGW_LOG_GROUP", "log_stream_name": "{instance_id}/endpoint"}]}}},
+                   "metrics": {"namespace": "${PGW_METRIC_NAMESPACE:-PGW}", "append_dimensions": {"InstanceId": "\${aws:InstanceId}"},
+                    "metrics_collected": {"mem": {"measurement": ["mem_used_percent"]}, "disk": {"measurement": ["used_percent"], "resources": ["/"]}}}}
+                  JSON
+                    "$AGENT" -a fetch-config -m ec2 -s -c file:/etc/pgw/cloudwatch.json >/dev/null || echo "WARNING: the CloudWatch agent did not start; logs stay on the instance"
+                  fi
 
-              # Check the machine and the connection, fetch and verify the model, make the first masks.
-              /usr/local/sbin/pgw-fetch-secrets
-              runuser -u pgw -- env PGW_CACHE_DIR=/var/lib/pgw/cache PGW_STATE_DIR=/var/lib/pgw/state HOME=/var/lib/pgw \
-                /opt/pgw/bin/pgw setup --model '${Model}' --api-key-file /run/pgw-gateway/api-key | tee /var/log/pgw-setup.log
+                  # ---- the right zone (speed depends on it; `pgw setup` measures the link itself and says what it found)
+                  ZONE=$(imds placement/availability-zone-id || true)
+                  if [ -n "$PGW_SERVICE_ZONE_ID" ] && [ -n "$ZONE" ] && [ "$ZONE" != "$PGW_SERVICE_ZONE_ID" ]; then
+                    echo "WARNING: this server is in zone $ZONE, the PGW service is in $PGW_SERVICE_ZONE_ID: expect a much lower speed"
+                  fi
 
-              cat > /etc/systemd/system/pgw-gateway.service <<'UNIT'
-              [Unit]
-              Description=PGW gateway (OpenAI-compatible port)
-              After=network-online.target pgw-idle-hold.service
-              Wants=network-online.target
-              [Service]
-              Type=exec
-              User=pgw
-              Group=pgw
-              RuntimeDirectory=pgw-gateway
-              RuntimeDirectoryMode=0700
-              EnvironmentFile=/etc/pgw/gateway.env
-              EnvironmentFile=-/run/pgw-gateway/env
-              ExecStartPre=+/usr/local/sbin/pgw-fetch-secrets
-              ExecStart=/opt/pgw/bin/pgw sdk serve --host 0.0.0.0 --port ${GatewayPort} --model ${Model} --api-key-file /run/pgw-gateway/api-key
-              TimeoutStartSec=infinity
-              Restart=on-failure
-              RestartSec=15
-              NoNewPrivileges=yes
-              ProtectSystem=full
-              PrivateTmp=yes
-              [Install]
-              WantedBy=multi-user.target
-              UNIT
-              systemctl daemon-reload
-              systemctl enable --now pgw-gateway.service
+                  # ---- the release: pinned by version, the wheel checked by sha256 when one is given ----------------------------
+                  id pgw >/dev/null 2>&1 || useradd --system --home-dir "$PGW_HOME" --shell /sbin/nologin pgw
+                  install -d -m 0750 -o pgw -g pgw "$PGW_HOME" "$PGW_HOME/cache" "$PGW_HOME/state"
+                  if [ "$PGW_PREINSTALLED" != 1 ]; then
+                    python3.12 -m venv /opt/pgw
+                    W=/opt/pgw-release; rm -rf "$W"; install -d -m 0755 "$W"
+                    if [ -n "$PGW_PACKAGE_URL" ]; then
+                      [ -n "$PGW_PACKAGE_SHA256" ] || fail "PackageUrl needs PackageSha256: a release fetched from a URL is installed only when its hash matches"
+                      case "$PGW_PACKAGE_URL" in https://*) ;; *) fail "PackageUrl must be an https URL" ;; esac
+                      NAME=${PGW_PACKAGE_URL%%\?*}  # the file's name, without a signed link's query part
+                      curl -fsS --proto '=https' --tlsv1.2 -m 600 -o "$W/${NAME##*/}" "$PGW_PACKAGE_URL"
+                    else
+                      /opt/pgw/bin/pip download -q --no-deps --only-binary :all: -d "$W" "pgw-sdk==$PGW_PACKAGE_VERSION"
+                    fi
+                    WHEEL=$(ls "$W"/*.whl | head -n 1)
+                    if [ -n "$PGW_PACKAGE_SHA256" ]; then
+                      echo "$PGW_PACKAGE_SHA256  $WHEEL" | sha256sum -c - || fail "the PGW release does not match PackageSha256: nothing was installed"
+                    else
+                      echo "WARNING: no PackageSha256: the release is pinned by version only ($(sha256sum "$WHEEL" | cut -c1-64))"
+                    fi
+                    # RELEASE SIGNATURE HOOK: a signature over the wheel would be verified here, before the install (not built yet).
+                    /opt/pgw/bin/pip install -q "$WHEEL" --extra-index-url https://download.pytorch.org/whl/cpu
+                  fi
+                  /opt/pgw/bin/pgw --version || true
 
-              for _ in $(seq 1 360); do
-                if curl -fsS -o /dev/null http://127.0.0.1:${GatewayPort}/healthz; then
-                  VERDICT=$(grep -E '^(Ready\.|Warning:)' /var/log/pgw-setup.log | tr '\n' ' ' | cut -c1-900 || true)
-                  /opt/aws/bin/cfn-signal -e 0 -d "$VERDICT" '${ReadyHandle}'
-                  exit 0
-                fi
-                sleep 10
-              done
-              fail "the PGW gateway did not answer on its port within an hour; see 'journalctl -u pgw-gateway' on the instance"
-            - FetchKey: !If
-                - KeyInSecretsManager
-                - !Sub "aws secretsmanager get-secret-value --region ${AWS::Region} --secret-id '${ApiKeySecretName}' --query SecretString --output text"
-                - !Sub "aws ssm get-parameter --region ${AWS::Region} --with-decryption --name '${ApiKeySecretName}' --query Parameter.Value --output text"
+                  # ---- the key: read at each service start into memory (/run), never written to disk, a log or this script -----
+                  cat > /etc/pgw/endpoint.env <<ENV
+                  PGW_CACHE_DIR=$PGW_HOME/cache
+                  PGW_STATE_DIR=$PGW_HOME/state
+                  HOME=$PGW_HOME
+                  PYTHONUNBUFFERED=1
+                  ${PGW_PREVIEW_MODELS:+PGW_SDK_PREVIEW_MODELS=$PGW_PREVIEW_MODELS}
+                  ENV
+                  cat > /usr/local/sbin/pgw-fetch-key <<'SCRIPT'
+                  #!/bin/bash
+                  # usage: pgw-fetch-key SOURCE NAME REGION  ->  /run/pgw-endpoint/NAME (owner pgw, mode 0600)
+                  set -euo pipefail
+                  umask 077
+                  install -d -m 0700 -o pgw -g pgw /run/pgw-endpoint
+                  out="/run/pgw-endpoint/$2"
+                  case "$1" in
+                    secretsmanager:*) aws secretsmanager get-secret-value --region "$3" --secret-id "${1#secretsmanager:}" --query SecretString --output text > "$out.new" ;;
+                    ssm:*) aws ssm get-parameter --region "$3" --with-decryption --name "${1#ssm:}" --query Parameter.Value --output text > "$out.new" ;;
+                    file:*) cat "${1#file:}" > "$out.new" ;;
+                    *) echo "pgw-fetch-key: unknown source" >&2; exit 2 ;;
+                  esac
+                  test -s "$out.new"
+                  chown pgw:pgw "$out.new"
+                  mv -f "$out.new" "$out"
+                  SCRIPT
+                  chmod 0755 /usr/local/sbin/pgw-fetch-key
+                  /usr/local/sbin/pgw-fetch-key "$PGW_KEY_SOURCE" api-key "$PGW_REGION" || fail "could not read the API key from its store (the instance role, the secret's name)"
 
-  Gateway:
-    Type: AWS::EC2::Instance
+                  # ---- the machine: the root helper first (CPUs kept awake, interrupt coalescing off, busy polling), then setup --
+                  /opt/pgw/bin/pgw sdk hold-idle --install || echo "WARNING: pgw sdk hold-idle --install failed; the service sets what it can itself"
+                  MODEL_ARG=""; [ "$PGW_MODEL" = default ] || MODEL_ARG="--model $PGW_MODEL"
+                  runuser -u pgw -- env $(grep -v '^$' /etc/pgw/endpoint.env | xargs) \
+                    /opt/pgw/bin/pgw setup $MODEL_ARG --api-key-file /run/pgw-endpoint/api-key | tee /var/log/pgw/setup.log
+
+                  # ---- the service --------------------------------------------------------------------------------------------
+                  TOKEN_PRE=""; TOKEN_ARG=""
+                  if [ -n "$PGW_TOKEN_SOURCE" ]; then
+                    TOKEN_PRE="ExecStartPre=+/usr/local/sbin/pgw-fetch-key $PGW_TOKEN_SOURCE token $PGW_REGION"
+                    TOKEN_ARG="--token-file /run/pgw-endpoint/token"
+                  fi
+                  touch /var/log/pgw/endpoint.log; chown pgw:pgw /var/log/pgw/endpoint.log
+                  cat > /etc/systemd/system/pgw-endpoint.service <<UNIT
+                  [Unit]
+                  Description=PGW endpoint (OpenAI-compatible port)
+                  After=network-online.target pgw-idle-hold.service
+                  Wants=network-online.target
+                  [Service]
+                  Type=exec
+                  User=pgw
+                  Group=pgw
+                  RuntimeDirectory=pgw-endpoint
+                  RuntimeDirectoryMode=0700
+                  RuntimeDirectoryPreserve=yes
+                  EnvironmentFile=/etc/pgw/endpoint.env
+                  ExecStartPre=+/usr/local/sbin/pgw-fetch-key $PGW_KEY_SOURCE api-key $PGW_REGION
+                  $TOKEN_PRE
+                  ExecStart=/opt/pgw/bin/pgw sdk serve --host 0.0.0.0 --port $PGW_PORT $MODEL_ARG --api-key-file /run/pgw-endpoint/api-key $TOKEN_ARG
+                  StandardOutput=append:/var/log/pgw/endpoint.log
+                  StandardError=append:/var/log/pgw/endpoint.log
+                  TimeoutStartSec=infinity
+                  Restart=always
+                  RestartSec=15
+                  NoNewPrivileges=yes
+                  ProtectSystem=full
+                  PrivateTmp=yes
+                  [Install]
+                  WantedBy=multi-user.target
+                  UNIT
+                  systemctl daemon-reload
+                  systemctl enable pgw-endpoint.service
+                  systemctl restart pgw-endpoint.service
+
+                  for _ in $(seq 1 360); do
+                    if curl -fsS -m 5 -o /dev/null "http://127.0.0.1:$PGW_PORT/healthz"; then
+                      echo "READY: the endpoint answers on port $PGW_PORT. $(grep -E '^(Ready\.|Warning:)' /var/log/pgw/setup.log | tr '\n' ' ' | cut -c1-600 || true)"
+                      signal 0 "ready"
+                      exit 0
+                    fi
+                    sleep 10
+                  done
+                  fail "the PGW endpoint did not answer on its port within an hour; see /var/log/pgw/endpoint.log (CloudWatch stream <instance>/endpoint)"
+                # END bootstrap.sh
+
+  LoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Metadata:
+      cfn-lint: {config: {ignore_checks: [W1030]}}  # the empty default of SubnetId is never used here (the Rules)
     Properties:
-      LaunchTemplate:
-        LaunchTemplateId: !Ref GatewayTemplate
-        Version: !GetAtt GatewayTemplate.LatestVersionNumber
-      SubnetId: !Ref SubnetId
-      Tags:
-        - {Key: Name, Value: !Sub "${AWS::StackName}-gateway"}
+      Name: !Join ["-", [pgw-ep, !Select [0, !Split ["-", !Select [2, !Split ["/", !Ref "AWS::StackId"]]]]]]
+      Type: network
+      Scheme: internal
+      Subnets: [!If [CreateSubnet, !Ref Subnet, !Ref SubnetId]]
+      SecurityGroups: [!Ref LoadBalancerSecurityGroup]
 
-  # ---- optional: the mask box (an auto-scaling group of one) -----------------------------------------------
-  MaskBoxTemplate:
-    Type: AWS::EC2::LaunchTemplate
-    Condition: WithMaskBox
+  TargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
     Properties:
-      LaunchTemplateData:
-        ImageId: !Ref ImageId
-        InstanceType: !Ref MaskWorkerInstanceType
-        IamInstanceProfile: {Arn: !GetAtt MaskBoxProfile.Arn}
-        SecurityGroupIds: [!Ref MaskBoxSecurityGroup]
-        MetadataOptions: {HttpTokens: required, HttpEndpoint: enabled, HttpPutResponseHopLimit: 1}
-        BlockDeviceMappings:
-          - DeviceName: /dev/xvda
-            Ebs: {VolumeSize: !Ref DiskGiB, VolumeType: gp3, Encrypted: true, DeleteOnTermination: true}
-        UserData:
-          Fn::Base64: !Sub |
-            #!/bin/bash
-            # PGW mask box bootstrap: makes masks from the model's public weights on this machine's CPUs and hands
-            # them to the gateway. It needs no API key and talks to no PGW service.
-            set -Euo pipefail
-            exec > >(tee -a /var/log/pgw-bootstrap.log) 2>&1
-            dnf install -y python3.12 python3.12-pip
-            id pgw >/dev/null 2>&1 || useradd --system --home-dir /var/lib/pgw --create-home --shell /sbin/nologin pgw
-            python3.12 -m venv /opt/pgw
-            /opt/pgw/bin/pip install --quiet '${PackageSpec}' --extra-index-url https://download.pytorch.org/whl/cpu
-            ADDR=$(hostname -I | cut -d' ' -f1)
-            cat > /etc/systemd/system/pgw-maskbox.service <<UNIT
-            [Unit]
-            Description=PGW mask box
-            After=network-online.target
-            Wants=network-online.target
-            [Service]
-            Type=exec
-            User=pgw
-            Group=pgw
-            Environment=HOME=/var/lib/pgw
-            ExecStart=/opt/pgw/bin/pgw maskbox serve --source plain --model ${Model} --allow-cpu --listen 0.0.0.0:8470 --advertise $ADDR:8470 --state /var/lib/pgw/maskbox
-            Restart=on-failure
-            RestartSec=30
-            NoNewPrivileges=yes
-            [Install]
-            WantedBy=multi-user.target
-            UNIT
-            systemctl daemon-reload
-            systemctl enable --now pgw-maskbox.service
-            # Publish one pairing string for the gateway as a SecureString parameter (never printed or logged).
-            umask 077
-            for _ in $(seq 1 360); do
-              if runuser -u pgw -- env HOME=/var/lib/pgw /opt/pgw/bin/pgw maskbox pairing-code --max-uses 100 \
-                  --expires-in never --state /var/lib/pgw/maskbox > /run/pgw-pairing.out 2>/dev/null \
-                  && grep -q -o 'pgwmb1:[^[:space:]]*' /run/pgw-pairing.out; then
-                printf '{"Name": "/pgw/${AWS::StackName}/mask-box-pairing", "Type": "SecureString", "Overwrite": true, "Value": "%s"}' \
-                  "$(grep -o 'pgwmb1:[^[:space:]]*' /run/pgw-pairing.out | head -n 1)" > /run/pgw-pairing.json
-                aws ssm put-parameter --region ${AWS::Region} --cli-input-json file:///run/pgw-pairing.json > /dev/null
-                rm -f /run/pgw-pairing.out /run/pgw-pairing.json
-                exit 0
-              fi
-              sleep 10
-            done
-            rm -f /run/pgw-pairing.out
-            exit 1
+      Name: !Join ["-", [pgw-ep, !Select [0, !Split ["-", !Select [2, !Split ["/", !Ref "AWS::StackId"]]]]]]
+      VpcId: !If [CreateVpc, !Ref Vpc, !Ref VpcId]
+      TargetType: instance
+      Protocol: TCP
+      Port: !Ref EndpointPort
+      HealthCheckProtocol: HTTP
+      HealthCheckPath: /healthz
+      HealthCheckIntervalSeconds: 30
+      HealthCheckTimeoutSeconds: 10
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 5
+      TargetGroupAttributes:
+        - {Key: deregistration_delay.timeout_seconds, Value: !Ref DrainSeconds}
+        - {Key: deregistration_delay.connection_termination.enabled, Value: "false"}
 
-  MaskBoxGroup:
+  Listener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref LoadBalancer
+      Port: !If [WithTls, 443, !Ref EndpointPort]
+      Protocol: !If [WithTls, TLS, TCP]
+      Certificates: !If [WithTls, [{CertificateArn: !Ref CertificateArn}], !Ref "AWS::NoValue"]
+      DefaultActions:
+        - {Type: forward, TargetGroupArn: !Ref TargetGroup}
+
+  EndpointGroup:
     Type: AWS::AutoScaling::AutoScalingGroup
-    Condition: WithMaskBox
+    DependsOn: [Listener, ServerFromLoadBalancer]
+    CreationPolicy:
+      ResourceSignal: {Count: !Ref Servers, Timeout: PT90M}
+    UpdatePolicy:
+      AutoScalingRollingUpdate:
+        MinInstancesInService: !If [SingleMax, 0, 1]
+        MaxBatchSize: 1
+        WaitOnResourceSignals: true
+        PauseTime: PT90M
+        SuspendProcesses: [HealthCheck, ReplaceUnhealthy, AZRebalance, AlarmNotification, ScheduledActions]
     Properties:
-      MinSize: "0"
-      MaxSize: "1"
-      DesiredCapacity: !Ref MaskWorkers
-      VPCZoneIdentifier: [!Ref SubnetId]
-      LaunchTemplate:
-        LaunchTemplateId: !Ref MaskBoxTemplate
-        Version: !GetAtt MaskBoxTemplate.LatestVersionNumber
+      MinSize: "1"
+      MaxSize: !Ref MaxServers
+      DesiredCapacity: !Ref Servers
+      VPCZoneIdentifier: [!If [CreateSubnet, !Ref Subnet, !Ref SubnetId]]
+      TargetGroupARNs: [!Ref TargetGroup]
+      HealthCheckType: ELB
+      HealthCheckGracePeriod: !FindInMap [Models, !Ref Model, Grace]
+      MixedInstancesPolicy:
+        InstancesDistribution:
+          OnDemandAllocationStrategy: prioritized
+          OnDemandBaseCapacity: 0
+          OnDemandPercentageAboveBaseCapacity: 100
+        LaunchTemplate:
+          LaunchTemplateSpecification:
+            LaunchTemplateId: !Ref ServerTemplate
+            Version: !GetAtt ServerTemplate.LatestVersionNumber
+          Overrides:
+            - {InstanceType: !FindInMap [Models, !Ref Model, T1]}
+            - {InstanceType: !FindInMap [Models, !Ref Model, T2]}
+            - {InstanceType: !FindInMap [Models, !Ref Model, T3]}
+            - {InstanceType: !FindInMap [Models, !Ref Model, T4]}
+            - {InstanceType: !FindInMap [Models, !Ref Model, T5]}
       Tags:
-        - {Key: Name, Value: !Sub "${AWS::StackName}-mask-box", PropagateAtLaunch: true}
+        - {Key: Name, Value: !Sub "${AWS::StackName}-server", PropagateAtLaunch: true}
+
+  # ---- UpdatePolicy automatic: replace every server on a schedule (EventBridge Scheduler, in this account) ----
+  RefreshRole:
+    Type: AWS::IAM::Role
+    Condition: AutomaticUpdates
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: scheduler.amazonaws.com}
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: {"aws:SourceAccount": !Ref "AWS::AccountId"}
+      Policies:
+        - PolicyName: refresh-this-group-only
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: autoscaling:StartInstanceRefresh
+                Resource: !Sub "arn:${AWS::Partition}:autoscaling:${AWS::Region}:${AWS::AccountId}:autoScalingGroup:*:autoScalingGroupName/${EndpointGroup}"
+
+  RefreshSchedule:
+    Type: AWS::Scheduler::Schedule
+    Condition: AutomaticUpdates
+    Properties:
+      Name: !Join ["-", [pgw-ep, !Select [0, !Split ["-", !Select [2, !Split ["/", !Ref "AWS::StackId"]]]], refresh]]
+      Description: Replaces the PGW endpoint servers by fresh ones (UpdatePolicy automatic)
+      ScheduleExpression: !Ref UpdateSchedule
+      ScheduleExpressionTimezone: UTC
+      FlexibleTimeWindow: {Mode: "OFF"}
+      Target:
+        Arn: arn:aws:scheduler:::aws-sdk:autoscaling:startInstanceRefresh
+        RoleArn: !GetAtt RefreshRole.Arn
+        Input: !If
+          - SingleMax
+          - !Sub '{"AutoScalingGroupName": "${EndpointGroup}", "Preferences": {"MinHealthyPercentage": 0}}'
+          - !Sub '{"AutoScalingGroupName": "${EndpointGroup}", "Preferences": {"MinHealthyPercentage": 100, "MaxHealthyPercentage": 200}}'
 
 Outputs:
-  Endpoint:
-    Description: Point your OpenAI client's base URL here (from inside your network).
-    Value: !Sub "http://${Gateway.PrivateIp}:${GatewayPort}/v1"
-  Result:
-    Description: What the setup on the instance reported (the expected speed, and anything to fix).
-    Value: !GetAtt Ready.Data
+  EndpointUrl:
+    Description: >-
+      Paste this as your OpenAI client's base_url (from inside your network). With a certificate, use the name on
+      the certificate instead of this address (point it here with a CNAME record).
+    Value: !If
+      - WithTls
+      - !Sub "https://${LoadBalancer.DNSName}/v1"
+      - !Sub "http://${LoadBalancer.DNSName}:${EndpointPort}/v1"
+  TryIt:
+    Description: A first request from a machine in your network (the token is read from your Secrets Manager; no secret is in this line).
+    Value: !Sub
+      - >-
+        curl -sS ${Scheme}://${LoadBalancer.DNSName}${Port}/v1/chat/completions -H 'Content-Type: application/json'
+        ${Auth} -d '{${ModelField}"messages": [{"role": "user", "content": "Hello"}]}'
+      - Scheme: !If [WithTls, https, http]
+        Port: !If [WithTls, "", !Sub ":${EndpointPort}"]
+        Auth: !If
+          - WithToken
+          - !Sub "-H \"Authorization: Bearer $(aws secretsmanager get-secret-value --region ${AWS::Region} --secret-id ${EndpointToken} --query SecretString --output text)\""
+          - ""
+        ModelField: !If [ModelDefault, "", !Sub "\"model\": \"${Model}\", "]
+  AccessTokenSecret:
+    Description: The Secrets Manager secret that holds the endpoint's access token (your applications' api_key); "none" without one.
+    Value: !If [WithToken, !Ref EndpointToken, none]
+  Logs:
+    Description: The CloudWatch Logs group with each server's start-up log (<instance>/bootstrap) and service log (<instance>/endpoint).
+    Value: !Ref LogGroup
+  Servers:
+    Description: The Auto Scaling group that keeps the servers running (replace them all - aws autoscaling start-instance-refresh --auto-scaling-group-name <this>).
+    Value: !Ref EndpointGroup
   Model:
-    Description: The model name to use in requests.
+    Description: The model name to use in requests ("default" - the model your key serves; GET /v1/models lists it).
     Value: !Ref Model

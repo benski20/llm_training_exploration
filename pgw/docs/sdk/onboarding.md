@@ -51,13 +51,14 @@ Masks: enough for about 5 answers.
 Everything is healthy.
 ```
 
-**For production on AWS** use the launch template instead of installing by hand: one stack creates a gateway
-instance in your VPC that serves an OpenAI-compatible endpoint to your applications, in three steps
-([deploy/aws/customer](../../deploy/aws/customer/README.md)). The path above is the fastest way to a first answer;
-the template is the way to run it.
+**If you have no server, or for production on AWS,** use the launch template instead of installing by hand: one
+stack creates, in your own account, a server behind an OpenAI-compatible endpoint for your applications, and
+keeps it healthy and updated ([Managed private endpoint](managed-endpoint.md); not launched for real yet). The
+path above is the fastest way to a first answer on a server you already have.
 
-**You choose** the region (the one your key belongs to) and, when you want another one than the default, the model
-(`pgw setup --model NAME`; with the launch template, also a size). **Everything else is automatic**: how the masks are made and how many, the machine settings for a fast connection, and scaling
+**You choose** the region (the one your key belongs to) and, when you want another one than the default, the
+model (`pgw setup --model NAME`). **Everything else is automatic**: how the masks are made and how many, the
+machine settings for a fast connection, and scaling
 when demand grows.
 
 ---

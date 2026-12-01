@@ -1,16 +1,24 @@
-"""Static checks of the customer-side AWS launch template (deploy/aws/customer): no cloud calls, no credentials.
+"""Static checks of the customer-side AWS template, version 2 (deploy/aws/customer): no cloud calls, no credentials.
 
 The template has not been launched for real. These tests keep it parseable and keep the contract its README
-states: four visible parameters, the API key only by the name of a secret, the gateway's port open to private
-addresses only, IMDSv2, bootstrap scripts that are valid shell and use CLI commands and options that exist.
-``cfn-lint`` runs when it is installed (1.61.0 passed when this was written).
+states: one required secret input (the API key, NoEcho, stored in Secrets Manager, never in user data, tags or
+outputs), nothing admitted from the internet, an Auto Scaling group with a list of instance types behind an internal
+load balancer with a health check, a role that reads only its own secrets and writes only its own logs, no role for
+the vendor, and one bootstrap script (``bootstrap.sh``) that the template carries verbatim and that is run here
+with every system command replaced by a stub. ``cfn-lint`` runs when it is installed (1.61.0 passed when this was
+written).
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
+import os
 import re
 import shutil
+import stat
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -18,8 +26,12 @@ import pytest
 import yaml
 from click.testing import CliRunner
 
-DIR = Path(__file__).resolve().parents[2] / "deploy" / "aws" / "customer"
+PGW = Path(__file__).resolve().parents[2]
+DIR = PGW / "deploy" / "aws" / "customer"
 TEMPLATE = DIR / "pgw-customer.yaml"
+BOOTSTRAP = DIR / "bootstrap.sh"
+DOC = PGW / "docs" / "sdk" / "managed-endpoint.md"
+PSEUDO = {"AWS::Region", "AWS::StackName", "AWS::AccountId", "AWS::Partition", "AWS::StackId", "AWS::NoValue"}
 
 
 class _Cfn(yaml.SafeLoader):
@@ -45,173 +57,517 @@ def tpl() -> dict[str, Any]:
     return data
 
 
-def _user_data(tpl: dict[str, Any], resource: str) -> str:
-    sub = tpl["Resources"][resource]["Properties"]["LaunchTemplateData"]["UserData"]["Fn::Base64"]["Fn::Sub"]
-    return str(sub[0] if isinstance(sub, list) else sub)
+def _walk(x: Any) -> Any:
+    """Every dict and list below ``x``, depth first."""
+    yield x
+    if isinstance(x, dict):
+        for v in x.values():
+            yield from _walk(v)
+    elif isinstance(x, list):
+        for v in x:
+            yield from _walk(v)
 
 
-def test_template_parses_and_has_the_sections(tpl: dict[str, Any]) -> None:
+def _refs(x: Any) -> set[str]:
+    """Names referenced below ``x`` by Ref, GetAtt and ``${Name}`` in Fn::Sub strings."""
+    out: set[str] = set()
+    for n in _walk(x):
+        if not isinstance(n, dict):
+            continue
+        if "Ref" in n:
+            out.add(n["Ref"])
+        if "Fn::GetAtt" in n:
+            att = n["Fn::GetAtt"]
+            out.add(att.split(".")[0] if isinstance(att, str) else att[0])
+        if "Fn::Sub" in n:
+            sub = n["Fn::Sub"]
+            text, local = (sub, {}) if isinstance(sub, str) else (sub[0], sub[1])
+            out |= {r.split(".")[0] for r in re.findall(r"\$\{([A-Za-z][A-Za-z0-9:.]*)\}", text)} - set(local)
+    return out
+
+
+def _user_data_parts(tpl: dict[str, Any]) -> list[Any]:
+    data = tpl["Resources"]["ServerTemplate"]["Properties"]["LaunchTemplateData"]
+    sep, parts = data["UserData"]["Fn::Base64"]["Fn::Join"]
+    assert sep == ""
+    return list(parts)
+
+
+def test_template_parses_and_every_reference_resolves(tpl: dict[str, Any]) -> None:
     assert tpl["AWSTemplateFormatVersion"] == "2010-09-09"
-    assert {"Parameters", "Resources", "Outputs", "Mappings", "Conditions", "Metadata"} <= set(tpl)
+    assert {"Parameters", "Rules", "Resources", "Outputs", "Mappings", "Conditions", "Metadata"} <= set(tpl)
+    assert "NOT YET LAUNCHED" in tpl["Description"] and "no role" in tpl["Description"]
     types = {k: v["Type"] for k, v in tpl["Resources"].items()}
-    assert types["Gateway"] == "AWS::EC2::Instance" and types["GatewaySecurityGroup"] == "AWS::EC2::SecurityGroup"
-    assert types["MaskBoxGroup"] == "AWS::AutoScaling::AutoScalingGroup"
-    assert set(tpl["Outputs"]) == {"Endpoint", "Result", "Model"}
-    assert "NOT YET LAUNCHED" in tpl["Description"]
-    # every Ref and GetAtt names something that exists
-    names = set(tpl["Parameters"]) | set(tpl["Resources"]) | {"AWS::Region", "AWS::StackName", "AWS::AccountId",
-                                                              "AWS::Partition"}
-
-    def walk(x: Any) -> None:
-        if isinstance(x, dict):
-            if "Ref" in x:
-                assert x["Ref"] in names, x
-            if "Fn::GetAtt" in x:
-                att = x["Fn::GetAtt"]
-                assert (att.split(".")[0] if isinstance(att, str) else att[0]) in names, x
-            for v in x.values():
-                walk(v)
-        elif isinstance(x, list):
-            for v in x:
-                walk(v)
-
-    walk(tpl["Resources"])
-    walk(tpl["Outputs"])
-    text = TEMPLATE.read_text(encoding="utf-8")
-    for ref in re.findall(r"\$\{([A-Za-z][A-Za-z0-9:.]*)\}", text):
-        assert ref.split(".")[0] in names | {"FetchKey"}, ref
+    assert types["EndpointGroup"] == "AWS::AutoScaling::AutoScalingGroup"
+    assert types["LoadBalancer"] == "AWS::ElasticLoadBalancingV2::LoadBalancer"
+    assert types["ApiKeySecret"] == types["EndpointToken"] == "AWS::SecretsManager::Secret"
+    assert "AWS::EC2::Instance" not in types.values()  # servers exist only through the group
+    names = set(tpl["Parameters"]) | set(tpl["Resources"]) | PSEUDO
+    assert _refs(tpl["Resources"]) | _refs(tpl["Outputs"]) | _refs(tpl["Rules"]) <= names
+    conditions = set(tpl["Conditions"])
+    for n in _walk([tpl["Resources"], tpl["Outputs"], tpl["Conditions"]]):
+        if isinstance(n, dict):
+            if "Fn::If" in n:
+                assert n["Fn::If"][0] in conditions, n
+            if isinstance(n.get("Condition"), str):
+                assert n["Condition"] in conditions, n
+    assert set(tpl["Outputs"]) == {"EndpointUrl", "TryIt", "AccessTokenSecret", "Logs", "Servers", "Model"}
+    assert "PlacementGroup" not in TEMPLATE.read_text(encoding="utf-8")  # nothing may depend on one
 
 
-def test_four_visible_parameters_everything_else_has_a_default(tpl: dict[str, Any]) -> None:
-    groups = tpl["Metadata"]["AWS::CloudFormation::Interface"]["ParameterGroups"]
-    assert groups[0]["Parameters"] == ["VpcId", "SubnetId", "Size", "ApiKeySecretName"]
-    assert groups[1]["Label"]["default"].startswith("Advanced")
+def test_one_required_secret_input_everything_else_defaulted(tpl: dict[str, Any]) -> None:
     params = tpl["Parameters"]
-    assert set(groups[0]["Parameters"]) | set(groups[1]["Parameters"]) == set(params)
-    required = {k for k, v in params.items() if "Default" not in v}
-    assert required == {"VpcId", "SubnetId", "ApiKeySecretName"}  # Size has a default too
-    assert params["Size"]["AllowedValues"] == ["Small", "Medium", "Large"] and params["Size"]["Default"] == "Medium"
+    groups = tpl["Metadata"]["AWS::CloudFormation::Interface"]["ParameterGroups"]
+    assert groups[0]["Parameters"] == ["ApiKey"]
+    grouped = [p for g in groups for p in g["Parameters"]]
+    assert sorted(grouped) == sorted(params) and len(grouped) == len(set(grouped))
+    # the API key, and the service's zone ID that the launch link fills in: nothing else is without a default
+    assert {k for k, v in params.items() if "Default" not in v} == {"ApiKey", "ServiceZoneId"}
+    assert [k for k, v in params.items() if v.get("NoEcho")] == ["ApiKey"]
     for v in params.values():
         assert v.get("Description")
-    sizes = tpl["Mappings"]["Sizes"]
-    assert set(sizes) == {"Small", "Medium", "Large"}
-    for s in sizes.values():  # AMX-capable types only (c7i or newer Intel generations)
-        assert re.fullmatch(r"[cmr][78]i\.\d*x?large", s["GatewayType"]), s
-    assert params["MaskWorkers"]["Default"] == 0  # the mask box is opt-in
-    # no placement group anywhere: nothing may depend on one
-    assert "PlacementGroup" not in TEMPLATE.read_text(encoding="utf-8")
+    assert re.fullmatch(params["ServiceZoneId"]["AllowedPattern"], "use2-az2")
+    assert not re.fullmatch(params["ServiceZoneId"]["AllowedPattern"], "us-east-2b")  # a zone name is refused
+    assert params["UpdatePolicy"]["AllowedValues"] == ["approve", "automatic"]
+    assert params["UpdatePolicy"]["Default"] == "approve"
+    assert params["EnableSessionManager"]["Default"] == "no" and params["PublicIp"]["Default"] == "auto"
+    assert params["Servers"]["Default"] == 1 and params["MaxServers"]["Default"] == 2
+    # values that end up in the server's settings file are single-quoted there: no pattern may admit a quote
+    for name in ("Model", "PackageVersion", "PackageUrl", "PackageSha256", "ServiceZoneId"):
+        p = params[name]
+        assert "AllowedValues" in p or not re.fullmatch(p["AllowedPattern"], "a'b"), name
+    url = params["PackageUrl"]["AllowedPattern"]
+    assert re.fullmatch(url, "") and re.fullmatch(url, "https://b.s3.us-east-2.amazonaws.com/pgw_sdk-0.1.0-cp312-abi3-linux_x86_64.whl"
+                                                  "?X-Amz-Credential=A%2F20261201&X-Amz-Signature=ab12")
+    assert not re.fullmatch(url, "http://example.com/a.whl") and not re.fullmatch(url, "https://example.com/a.whl'; x")
+    rules = tpl["Rules"]
+    assert set(rules) == {"OwnVpcNeedsOneSubnetChoice", "NewVpcTakesNoSubnet", "PackageUrlNeedsItsHash"}
 
 
-def test_the_api_key_is_named_never_held(tpl: dict[str, Any]) -> None:
+def test_model_table_sets_servers_and_disk(tpl: dict[str, Any]) -> None:
+    models = tpl["Mappings"]["Models"]
+    assert set(models) == set(tpl["Parameters"]["Model"]["AllowedValues"])
+    assert models["default"] == models["qwen2.5-7b-instruct"]  # the service's default model is the 7B
+    for name, row in models.items():
+        kinds = [row[f"T{i}"] for i in range(1, 6)]
+        assert kinds[0] == "c8i.8xlarge" and len(set(kinds)) == 5, name  # the measured type first, then fallbacks
+        for k in kinds:  # 32 vCPUs, Intel with AMX (generation 7 or newer)
+            assert re.fullmatch(r"[cmr][78]i\.8xlarge", k), k
+        assert row["DiskGiB"] >= 100 and 125 <= row["DiskMbps"] <= 1000 and row["Grace"] >= 1800
+        assert row["Preview"] == ("" if name in ("default", "qwen2.5-7b-instruct") else name)
+    group = tpl["Resources"]["EndpointGroup"]["Properties"]
+    mixed = group["MixedInstancesPolicy"]
+    assert [o["InstanceType"]["Fn::FindInMap"][2] for o in mixed["LaunchTemplate"]["Overrides"]] == [
+        "T1", "T2", "T3", "T4", "T5"]
+    dist = mixed["InstancesDistribution"]
+    assert dist["OnDemandAllocationStrategy"] == "prioritized" and dist["OnDemandPercentageAboveBaseCapacity"] == 100
+    data = tpl["Resources"]["ServerTemplate"]["Properties"]["LaunchTemplateData"]
+    assert "InstanceType" not in data and "KeyName" not in data  # the type comes from the list; no SSH key pair
+    ebs = data["BlockDeviceMappings"][0]["Ebs"]
+    assert ebs["Encrypted"] is True and ebs["VolumeType"] == "gp3"
+    assert ebs["VolumeSize"]["Fn::FindInMap"][2] == "DiskGiB" and ebs["Throughput"]["Fn::FindInMap"][2] == "DiskMbps"
+    assert data["MetadataOptions"] == {"HttpTokens": "required", "HttpEndpoint": "enabled", "HttpPutResponseHopLimit": 1}
+
+
+def test_the_api_key_goes_into_the_secret_and_nowhere_else(tpl: dict[str, Any]) -> None:
     text = TEMPLATE.read_text(encoding="utf-8")
     assert not re.search(r"pgw_(live|test)_[A-Za-z0-9]", text)
-    assert "NoEcho" not in text  # there is no secret parameter at all: only the secret's name
-    p = tpl["Parameters"]["ApiKeySecretName"]
-    assert "never the key" in p["Description"]
-    gw = _user_data(tpl, "GatewayTemplate")
-    assert "--api-key-file /run/pgw-gateway/api-key" in gw and "PGW_API_KEY" not in gw
-    fetch = tpl["Resources"]["GatewayTemplate"]["Properties"]["LaunchTemplateData"]["UserData"]["Fn::Base64"][
-        "Fn::Sub"][1]["FetchKey"]["Fn::If"]
-    assert "secretsmanager get-secret-value" in fetch[1]["Fn::Sub"] and "--with-decryption" in fetch[2]["Fn::Sub"]
-    # the gateway's role reads that one secret (or parameter) and the stack's own parameters, nothing else
-    stmts = tpl["Resources"]["GatewayRole"]["Properties"]["Policies"][0]["PolicyDocument"]["Statement"]
-    key = stmts[0]["Fn::If"]
-    assert key[1]["Action"] == "secretsmanager:GetSecretValue" and "${ApiKeySecretName}" in key[1]["Resource"]["Fn::Sub"]
-    assert key[2]["Action"] == "ssm:GetParameter" and "*" not in key[2]["Resource"]["Fn::Sub"]
-    assert stmts[1]["Resource"]["Fn::Sub"].endswith("parameter/pgw/${AWS::StackName}/*")
+    res = tpl["Resources"]
+    users = [name for name, r in res.items() if "ApiKey" in _refs(r)]
+    assert users == ["ApiKeySecret"] and res["ApiKeySecret"]["Properties"]["SecretString"] == {"Ref": "ApiKey"}
+    assert "ApiKey" not in _refs(tpl["Outputs"]) and "ApiKey" not in _refs(tpl["Conditions"])
+    for r in res.values():  # no tag carries it either (tags are plain text to anyone who can describe a resource)
+        assert "ApiKey" not in _refs(r.get("Properties", {}).get("Tags", []))
+    parts = _user_data_parts(tpl)
+    assert "ApiKey" not in _refs(parts) and "EndpointToken" not in {r for p in parts[:4] for r in _refs(p)}
+    conf = next(p for p in parts if isinstance(p, dict))["Fn::Sub"]
+    assert "PGW_KEY_SOURCE='secretsmanager:${ApiKeySecret}'" in conf[0]  # the secret's ARN, not its value
+    assert conf[1]["TokenSource"]["Fn::If"][1] == {"Fn::Sub": "secretsmanager:${EndpointToken}"}
+    assert "GenerateSecretString" in res["EndpointToken"]["Properties"]
+    # the outputs name secrets, they never resolve one
+    assert "{{resolve:" not in text
+    try_it = json.dumps(tpl["Outputs"]["TryIt"])
+    assert "aws secretsmanager get-secret-value" in try_it and "ApiKeySecret" not in try_it
 
 
-def test_network_rules(tpl: dict[str, Any]) -> None:
-    sg = tpl["Resources"]["GatewaySecurityGroup"]["Properties"]
-    private, single = sg["SecurityGroupIngress"]["Fn::If"][1:]
-    assert [r["CidrIp"] for r in private] == ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]
-    assert single[0]["CidrIp"] == {"Ref": "AllowedCidr"}
-    for r in [*private, *single]:  # only the gateway's port, never from everywhere
-        assert r["FromPort"] == r["ToPort"] == {"Ref": "GatewayPort"} and r["CidrIp"] != "0.0.0.0/0"
-    egress = sg["SecurityGroupEgress"]
+def test_user_data_is_settings_plus_the_bootstrap_script_verbatim(tpl: dict[str, Any]) -> None:
+    parts = _user_data_parts(tpl)
+    script = BOOTSTRAP.read_text(encoding="utf-8")
+    assert parts[0] == "#!/bin/bash\n" and parts[-1] == script, "run: python deploy/aws/customer/embed_bootstrap.py"
+    r = subprocess.run([sys.executable, str(DIR / "embed_bootstrap.py"), "--check"], check=False)  # noqa: S603
+    assert r.returncode == 0
+    conf = next(p for p in parts if isinstance(p, dict))["Fn::Sub"][0]
+    names = re.findall(r"^(PGW_[A-Z0-9_]+)=", conf, re.M)
+    for name in names:  # every setting the template writes is one the script reads
+        assert f"{name}" in script, name
+    assert "PGW_CFN_RESOURCE='EndpointGroup'" in conf and conf.rstrip().endswith("CONF")
+    # EC2 user data is limited to 16 KB before base64; the settings grow by the parameter values (two ARNs, a URL)
+    size = sum(len(p.encode()) if isinstance(p, str) else len(conf.encode()) for p in parts)
+    assert size + 2500 < 16384, size
+
+
+def test_nothing_is_admitted_from_the_internet(tpl: dict[str, Any]) -> None:
+    res = tpl["Resources"]
+    ingress: list[dict[str, Any]] = []
+    for r in res.values():
+        if r["Type"] == "AWS::EC2::SecurityGroupIngress":
+            ingress.append(r["Properties"])
+        if r["Type"] == "AWS::EC2::SecurityGroup":
+            ingress += [n for n in _walk(r["Properties"].get("SecurityGroupIngress", [])) if isinstance(n, dict)
+                        and "IpProtocol" in n]
+    assert len(ingress) >= 6
+    for rule in ingress:
+        assert rule.get("CidrIp") != "0.0.0.0/0" and "CidrIpv6" not in rule, rule
+        assert rule["IpProtocol"] == "tcp" and 22 not in (rule["FromPort"], rule["ToPort"]), rule
+    # the servers take connections from the load balancer only, on the endpoint's port
+    assert "SecurityGroupIngress" not in res["ServerSecurityGroup"]["Properties"]
+    server_in = [r["Properties"] for r in res.values() if r["Type"] == "AWS::EC2::SecurityGroupIngress"
+                 and r["Properties"]["GroupId"] == {"Ref": "ServerSecurityGroup"}]
+    assert len(server_in) == 1 and server_in[0]["SourceSecurityGroupId"] == {"Ref": "LoadBalancerSecurityGroup"}
+    lb_in = res["LoadBalancerSecurityGroup"]["Properties"]["SecurityGroupIngress"]["Fn::If"]
+    assert [r["CidrIp"] for r in lb_in[1]] == ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]
+    assert lb_in[2][0]["CidrIp"] == {"Ref": "AllowedCidr"}
+    assert res["LoadBalancerSecurityGroup"]["Properties"]["SecurityGroupEgress"][0]["DestinationSecurityGroupId"] == {
+        "Ref": "ServerSecurityGroup"}
+    egress = res["ServerSecurityGroup"]["Properties"]["SecurityGroupEgress"]
     assert len(egress) == 2 and egress[0]["CidrIp"] == {"Ref": "ProviderCidr"}
+    assert (egress[0]["FromPort"], egress[0]["ToPort"]) == ({"Ref": "ProviderPortFrom"}, {"Ref": "ProviderPortTo"})
     assert egress[1]["FromPort"] == egress[1]["ToPort"] == 443
-    # the mask box takes connections from the gateway's security group only
-    ing = tpl["Resources"]["MaskBoxFromGateway"]["Properties"]
-    assert ing["SourceSecurityGroupId"] == {"Ref": "GatewaySecurityGroup"} and ing["FromPort"] == 8470
-    assert "SecurityGroupIngress" not in tpl["Resources"]["MaskBoxSecurityGroup"]["Properties"]
-    for name in ("GatewayTemplate", "MaskBoxTemplate"):
-        data = tpl["Resources"][name]["Properties"]["LaunchTemplateData"]
-        assert data["MetadataOptions"]["HttpTokens"] == "required"
-        assert data["BlockDeviceMappings"][0]["Ebs"]["Encrypted"] is True
-    for name in ("MaskBoxSecurityGroup", "MaskBoxFromGateway", "GatewayToMaskBox", "MaskBoxRole", "MaskBoxProfile",
-                 "MaskBoxTemplate", "MaskBoxGroup"):
-        assert tpl["Resources"][name]["Condition"] == "WithMaskBox"
+    lb = res["LoadBalancer"]["Properties"]
+    assert lb["Scheme"] == "internal" and lb["Type"] == "network"
+    assert lb["SecurityGroups"] == [{"Ref": "LoadBalancerSecurityGroup"}]
+    # a public address is for outbound connections only and never the default in the customer's own subnet
+    nic = res["ServerTemplate"]["Properties"]["LaunchTemplateData"]["NetworkInterfaces"][0]
+    assert nic["AssociatePublicIpAddress"] == {"Fn::If": ["WithPublicIp", True, False]}
+    cond = tpl["Conditions"]["WithPublicIp"]["Fn::Or"]
+    assert cond[1] == {"Fn::And": [{"Fn::Equals": [{"Ref": "PublicIp"}, "auto"]}, {"Condition": "CreateVpc"}]}
+    assert res["Subnet"]["Properties"]["MapPublicIpOnLaunch"] is False
 
 
-def _shell(script: str) -> str:
-    """The user data as the shell sees it: ``${Name}`` of Fn::Sub replaced by a plain word."""
-    return re.sub(r"\$\{[A-Za-z][A-Za-z0-9:.]*\}", "X", script)
+def test_placement_by_zone_id_with_or_without_the_customers_vpc(tpl: dict[str, Any]) -> None:
+    res = tpl["Resources"]
+    subnet = res["Subnet"]
+    assert subnet["Condition"] == "CreateSubnet"
+    assert subnet["Properties"]["AvailabilityZoneId"] == {"Ref": "ServiceZoneId"}
+    assert "AvailabilityZone" not in subnet["Properties"]  # zone names differ per account
+    for name in ("Vpc", "InternetGateway", "InternetGatewayAttachment", "RouteTable", "DefaultRoute", "SubnetRoutes"):
+        assert res[name]["Condition"] == "CreateVpc", name
+    use = {"Fn::If": ["CreateSubnet", {"Ref": "Subnet"}, {"Ref": "SubnetId"}]}
+    assert res["EndpointGroup"]["Properties"]["VPCZoneIdentifier"] == [use]  # one subnet: the service's zone
+    assert res["LoadBalancer"]["Properties"]["Subnets"] == [use]
+    for name in ("ProviderEndpoint", "ProviderEndpointSecurityGroup", "ServerToProviderEndpoint"):
+        assert res[name]["Condition"] == "WithPrivateLink", name  # the PrivateLink design: off unless asked for
+    assert tpl["Parameters"]["ProviderServiceName"]["Default"] == ""
+    assert "DESIGN ONLY" in tpl["Parameters"]["ProviderServiceName"]["Description"]
 
 
-@pytest.mark.parametrize("resource", ["GatewayTemplate", "MaskBoxTemplate"])
-def test_bootstrap_scripts_are_valid_shell(tpl: dict[str, Any], resource: str, tmp_path: Path) -> None:
+def test_self_healing_and_updates(tpl: dict[str, Any]) -> None:
+    res = tpl["Resources"]
+    group = res["EndpointGroup"]
+    props = group["Properties"]
+    assert props["MinSize"] == "1" and props["MaxSize"] == {"Ref": "MaxServers"}
+    assert props["DesiredCapacity"] == {"Ref": "Servers"}
+    assert props["HealthCheckType"] == "ELB" and props["TargetGroupARNs"] == [{"Ref": "TargetGroup"}]
+    assert props["HealthCheckGracePeriod"]["Fn::FindInMap"][2] == "Grace"
+    tg = res["TargetGroup"]["Properties"]
+    assert tg["HealthCheckProtocol"] == "HTTP" and tg["HealthCheckPath"] == "/healthz" and tg["Protocol"] == "TCP"
+    assert tg["HealthCheckIntervalSeconds"] * tg["UnhealthyThresholdCount"] >= 120  # slow to call a busy server dead
+    drain = {a["Key"]: a["Value"] for a in tg["TargetGroupAttributes"]}
+    assert drain["deregistration_delay.timeout_seconds"] == {"Ref": "DrainSeconds"}
+    assert res["Listener"]["Properties"]["DefaultActions"][0]["TargetGroupArn"] == {"Ref": "TargetGroup"}
+    # the stack is complete only when the endpoint answers; an update starts the new server before the old one stops
+    assert group["CreationPolicy"]["ResourceSignal"]["Count"] == {"Ref": "Servers"}
+    roll = group["UpdatePolicy"]["AutoScalingRollingUpdate"]
+    assert roll["WaitOnResourceSignals"] is True and roll["MaxBatchSize"] == 1
+    assert roll["MinInstancesInService"] == {"Fn::If": ["SingleMax", 0, 1]}
+    lt = props["MixedInstancesPolicy"]["LaunchTemplate"]["LaunchTemplateSpecification"]
+    assert lt["Version"] == {"Fn::GetAtt": "ServerTemplate.LatestVersionNumber"}  # a new release is a new version
+    # UpdatePolicy automatic: a schedule that may start a refresh of this one group and nothing else
+    assert res["RefreshSchedule"]["Condition"] == res["RefreshRole"]["Condition"] == "AutomaticUpdates"
+    stmt = res["RefreshRole"]["Properties"]["Policies"][0]["PolicyDocument"]["Statement"]
+    assert len(stmt) == 1 and stmt[0]["Action"] == "autoscaling:StartInstanceRefresh"
+    assert "${EndpointGroup}" in stmt[0]["Resource"]["Fn::Sub"]
+    target = res["RefreshSchedule"]["Properties"]["Target"]
+    assert target["Arn"].endswith("aws-sdk:autoscaling:startInstanceRefresh")
+    for branch in target["Input"]["Fn::If"][1:]:
+        body = json.loads(branch["Fn::Sub"].replace("${EndpointGroup}", "g"))
+        assert body["AutoScalingGroupName"] == "g" and "MinHealthyPercentage" in body["Preferences"]
+    assert tpl["Parameters"]["ImageId"]["Default"].startswith("resolve:ssm:")  # a fresh server gets the newest image
+
+
+def test_least_privilege_and_no_role_for_the_vendor(tpl: dict[str, Any]) -> None:
+    res = tpl["Resources"]
+    roles = {k: v for k, v in res.items() if v["Type"] == "AWS::IAM::Role"}
+    assert set(roles) == {"ServerRole", "RefreshRole"}
+    for name, role in roles.items():  # only AWS services of this account assume a role: no account, no vendor
+        for st in role["Properties"]["AssumeRolePolicyDocument"]["Statement"]:
+            assert set(st["Principal"]) == {"Service"}, name
+            assert st["Principal"]["Service"] in ("ec2.amazonaws.com", "scheduler.amazonaws.com")
+    text = TEMPLATE.read_text(encoding="utf-8")
+    assert not re.search(r"arn:aws[a-z-]*:iam::\d{12}:", text) and "sts:ExternalId" not in text
+    role = res["ServerRole"]["Properties"]
+    managed = role["ManagedPolicyArns"]["Fn::If"]
+    assert managed[0] == "WithSessionManager" and managed[2] == {"Ref": "AWS::NoValue"}  # no shell by default
+    assert "AmazonSSMManagedInstanceCore" in managed[1][0]["Fn::Sub"]
+    stmts = {s["Sid"]: s for s in role["Policies"][0]["PolicyDocument"]["Statement"]}
+    assert set(stmts) == {"ReadOwnSecrets", "WriteOwnLogs", "WriteOwnMetrics"}
+    secrets = stmts["ReadOwnSecrets"]
+    assert secrets["Action"] == "secretsmanager:GetSecretValue"
+    assert secrets["Resource"] == [{"Ref": "ApiKeySecret"},
+                                   {"Fn::If": ["WithToken", {"Ref": "EndpointToken"}, {"Ref": "AWS::NoValue"}]}]
+    assert stmts["WriteOwnLogs"]["Resource"] == {"Fn::GetAtt": "LogGroup.Arn"}
+    assert all(a.startswith("logs:") and "Delete" not in a and "CreateLogGroup" not in a
+               for a in stmts["WriteOwnLogs"]["Action"])
+    metrics = stmts["WriteOwnMetrics"]
+    assert metrics["Action"] == "cloudwatch:PutMetricData"
+    assert metrics["Condition"]["StringEquals"]["cloudwatch:namespace"] == {"Fn::Sub": "PGW/${AWS::StackName}"}
+    for s in stmts.values():
+        if s is not metrics:
+            assert s["Resource"] != "*"
+    assert res["LogGroup"]["Properties"]["LogGroupName"] == {"Fn::Sub": "/pgw/${AWS::StackName}"}
+
+
+# ---- the bootstrap script --------------------------------------------------------------------------------------
+
+def test_bootstrap_is_valid_shell_and_uses_commands_that_exist() -> None:
+    from pgw.cli import cli
+
     bash = shutil.which("bash")
     if bash is None:
         pytest.skip("bash is not installed")
-    script = _user_data(tpl, resource)
+    script = BOOTSTRAP.read_text(encoding="utf-8")
     assert script.startswith("#!/bin/bash\n") and "set -Euo pipefail" in script
-    assert "${!" not in script and "set -x" not in script  # nothing echoes commands (they could carry a secret)
-    f = tmp_path / "user-data.sh"
-    f.write_text(_shell(script))
-    r = subprocess.run([bash, "-n", str(f)], capture_output=True, text=True, check=False)  # noqa: S603
-    assert r.returncode == 0, r.stderr
-    # the script written by a heredoc is checked on its own too
-    inner = re.search(r"<<'SCRIPT'\n(.*?)\nSCRIPT\n", _shell(script), re.S)
-    if resource == "GatewayTemplate":
-        assert inner is not None
-        g = tmp_path / "fetch.sh"
-        g.write_text(inner.group(1))
-        r = subprocess.run([bash, "-n", str(g)], capture_output=True, text=True, check=False)  # noqa: S603
+    assert "set -x" not in script and "xtrace" not in script  # nothing echoes commands
+    for name in (BOOTSTRAP, DIR / "runinstances_test.sh"):
+        r = subprocess.run([bash, "-n", str(name)], capture_output=True, text=True, check=False)  # noqa: S603
         assert r.returncode == 0, r.stderr
-
-
-def test_bootstrap_uses_commands_and_options_that_exist(tpl: dict[str, Any]) -> None:
-    from pgw.cli import cli
-
-    gw, box = _user_data(tpl, "GatewayTemplate"), _user_data(tpl, "MaskBoxTemplate")
     # the order matters: the root helper first (so the setup finds the idle states held), then setup, then the service
-    assert gw.index("pgw sdk hold-idle --install") < gw.index("pgw setup --model") < gw.index("pgw sdk serve ")
-    assert "ExecStartPre=+/usr/local/sbin/pgw-fetch-secrets" in gw and "User=pgw" in gw
-    assert "cfn-signal -e 0" in gw and "cfn-signal -e 1" in gw
+    assert script.index("pgw sdk hold-idle --install") < script.index("pgw setup $MODEL_ARG") < script.index("pgw sdk serve ")
+    assert "ExecStartPre=+/usr/local/sbin/pgw-fetch-key" in script and "User=pgw" in script
+    assert "RELEASE SIGNATURE HOOK" in script and "sha256sum -c" in script
     used = {
         ("setup",): ["--model", "--api-key-file"],
-        ("sdk", "serve"): ["--host", "--port", "--model", "--api-key-file"],
+        ("sdk", "serve"): ["--host", "--port", "--model", "--api-key-file", "--token-file"],
         ("sdk", "hold-idle"): ["--install"],
-        ("maskbox", "serve"): ["--source", "--model", "--allow-cpu", "--listen", "--advertise", "--state"],
-        ("maskbox", "pairing-code"): ["--max-uses", "--expires-in", "--state"],
     }
     runner = CliRunner()
     for path, options in used.items():
-        text = gw if path[0] != "maskbox" else box
-        assert "pgw " + " ".join(path) in text, path
         r = runner.invoke(cli, [*path, "--help"])
         assert r.exit_code == 0, r.output
         for opt in options:
-            assert opt in r.output, (path, opt)
-            assert opt in text, (path, opt)
-    assert "PGW_MASK_BOX=%s" in gw and "mask-box-pairing" in gw and "mask-box-pairing" in box
+            assert opt in r.output and opt in script, (path, opt)
+    job = (DIR / "runinstances_test.sh").read_text(encoding="utf-8")
+    assert "bash deploy/aws/customer/bootstrap.sh" in job and "PGW_PREINSTALLED=1" in job
+    assert 'PGW_KEY_SOURCE="file:$K"' in job  # the key arrives as a file on the server, never as a job variable
 
 
-def test_readme_is_short_first_and_says_it_was_not_launched() -> None:
+_STUBS = {
+    "dnf": 'echo "dnf $*" >> "$CALLS"',
+    "useradd": 'echo "useradd $*" >> "$CALLS"',
+    "id": "exit 1",
+    "chown": "exit 0",
+    "install": 'a=(); while [ $# -gt 0 ]; do case "$1" in -o|-g) shift;; *) a+=("$1");; esac; shift; done; '
+               'exec /usr/bin/install "${a[@]}"',
+    "runuser": 'shift 3; echo "runuser $*" >> "$CALLS"; exec "$@"',
+    "systemctl": 'echo "systemctl $*" >> "$CALLS"',
+    "aws": 'echo "aws $*" >> "$CALLS"; printf "pgw_live_STUBKEYVALUE"',
+    "python3.12": 'd="$3"; mkdir -p "$d/bin"; cp "$STUBDIR/pip" "$STUBDIR/pgw" "$d/bin/"',
+    "pip": 'echo "pip $*" >> "$CALLS"; if [ "$1" = download ]; then touch "$7/pgw_sdk-0.1.0-py3-none-any.whl"; fi',
+    "pgw": 'echo "pgw $*" >> "$CALLS"; if [ "$1" = setup ]; then echo "Ready. Expect about 18.2 tokens per second."; fi',
+    "curl": 'echo "curl $*" >> "$CALLS"; case "$*" in *api/token*) echo tok;; *availability-zone-id*) echo use2-az1;; '
+            '*placement/region*) echo us-east-2;; *.whl*) while [ $# -gt 0 ]; do if [ "$1" = -o ]; then echo wheel > "$2"; fi; '
+            'shift; done;; esac',
+    "cfn-signal": 'echo "cfn-signal $*" >> "$CALLS"',
+    "amazon-cloudwatch-agent-ctl": 'echo "cwagent $*" >> "$CALLS"',
+}
+
+
+def _stub_run(tmp_path: Path, env: dict[str, str], preinstalled: bool = False) -> tuple[int, str, list[str], Path]:
+    """Run bootstrap.sh with its absolute paths moved under ``tmp_path`` and every system command a stub."""
+    root = tmp_path / "root"
+    stubs = root / "bin"
+    for d in ("bin", "etc/systemd/system", "var/log", "var/lib", "usr/local/sbin", "run", "opt/aws/bin",
+              "opt/aws/amazon-cloudwatch-agent/bin"):
+        (root / d).mkdir(parents=True)
+    script = BOOTSTRAP.read_text(encoding="utf-8")
+    for path in ("/etc/pgw", "/var/log/pgw", "/usr/local/sbin", "/opt/pgw", "/run/pgw-endpoint", "/etc/systemd/system",
+                 "/opt/aws", "/var/lib/pgw"):
+        script = script.replace(path, f"{root}{path}")
+    (root / "bootstrap.sh").write_text(script)
+    for name, body in _STUBS.items():
+        where = {"cfn-signal": root / "opt/aws/bin",
+                 "amazon-cloudwatch-agent-ctl": root / "opt/aws/amazon-cloudwatch-agent/bin"}.get(name, stubs)
+        f = where / name
+        f.write_text(f"#!/bin/bash\n{body}\n")
+        f.chmod(f.stat().st_mode | stat.S_IXUSR)
+    if preinstalled:
+        (root / "opt/pgw/bin").mkdir(parents=True)
+        for name in ("pip", "pgw"):
+            shutil.copy(stubs / name, root / "opt/pgw/bin" / name)
+    calls = root / "calls.txt"
+    calls.touch()
+    full = {"PATH": f"{stubs}:{os.environ['PATH']}", "CALLS": str(calls), "STUBDIR": str(stubs), **env}
+    r = subprocess.run(["bash", str(root / "bootstrap.sh")], capture_output=True, text=True, env=full,  # noqa: S603, S607
+                       check=False, timeout=120)
+    return r.returncode, r.stdout + r.stderr, calls.read_text().splitlines(), root
+
+
+def _leaks(root: Path, needle: str) -> list[str]:
+    out = []
+    for f in root.rglob("*"):
+        if f.is_file() and needle.encode() in f.read_bytes():
+            out.append(str(f.relative_to(root)))
+    return sorted(out)
+
+
+@pytest.mark.skipif(shutil.which("bash") is None or not Path("/usr/bin/install").exists(), reason="needs bash")
+def test_bootstrap_stub_run_as_the_template_starts_it(tmp_path: Path) -> None:
+    wheel_sha = hashlib.sha256(b"wheel\n").hexdigest()
+    rc, out, calls, root = _stub_run(tmp_path, {
+        "PGW_KEY_SOURCE": "secretsmanager:arn:aws:secretsmanager:us-east-2:111122223333:secret:s-api-key-ab12",
+        "PGW_TOKEN_SOURCE": "secretsmanager:arn:aws:secretsmanager:us-east-2:111122223333:secret:s-access-token-ab12",
+        "PGW_MODEL": "qwen2.5-32b-instruct", "PGW_PREVIEW_MODELS": "qwen2.5-32b-instruct",
+        "PGW_PACKAGE_URL": "https://example.invalid/pgw_sdk-0.1.0-py3-none-any.whl?X-Amz-Credential=a%2Fb&X-Amz-Signature=c",
+        "PGW_PACKAGE_SHA256": wheel_sha, "PGW_SERVICE_ZONE_ID": "use2-az2", "PGW_LOG_GROUP": "/pgw/s",
+        "PGW_METRIC_NAMESPACE": "PGW/s", "PGW_CFN_STACK": "s", "PGW_CFN_RESOURCE": "EndpointGroup"})
+    assert rc == 0, out
+    assert "READY: the endpoint answers on port 8000. Ready. Expect about 18.2 tokens per second." in out
+    assert "WARNING: this server is in zone use2-az1, the PGW service is in use2-az2" in out
+    order = [next(i for i, c in enumerate(calls) if c.startswith(p)) for p in (
+        "dnf install", "cwagent ", "curl -fsS --proto =https", "pip install", "aws secretsmanager get-secret-value",
+        "pgw sdk hold-idle --install", "pgw setup --model qwen2.5-32b-instruct", "systemctl restart pgw-endpoint",
+        "cfn-signal -e 0")]
+    assert order == sorted(order), calls
+    assert calls[-1] == "cfn-signal -e 0 -r ready --stack s --resource EndpointGroup --region us-east-2"
+    unit = (root / "etc/systemd/system/pgw-endpoint.service").read_text()
+    assert "User=pgw\n" in unit and "Restart=always" in unit
+    assert unit.count("ExecStartPre=+") == 2 and "--token-file" in unit and "--host 0.0.0.0 --port 8000" in unit
+    assert "PGW_SDK_PREVIEW_MODELS=qwen2.5-32b-instruct" in (root / "etc/pgw/endpoint.env").read_text()
+    agent = json.loads((root / "etc/pgw/cloudwatch.json").read_text())
+    files = agent["logs"]["logs_collected"]["files"]["collect_list"]
+    assert {f["log_group_name"] for f in files} == {"/pgw/s"} and agent["metrics"]["namespace"] == "PGW/s"
+    assert agent["metrics"]["append_dimensions"] == {"InstanceId": "${aws:InstanceId}"}
+    # the key the stub secret store returned is in memory (/run) and nowhere else: no log, unit or settings file
+    # (the access token is read by the service's own start, which systemd does: not part of this run)
+    assert _leaks(root, "STUBKEYVALUE") == ["bin/aws", "run/pgw-endpoint/api-key"]
+    assert stat.S_IMODE((root / "run/pgw-endpoint/api-key").stat().st_mode) == 0o600
+
+
+@pytest.mark.skipif(shutil.which("bash") is None or not Path("/usr/bin/install").exists(), reason="needs bash")
+def test_bootstrap_stub_run_refuses_a_release_that_does_not_match(tmp_path: Path) -> None:
+    rc, out, calls, _ = _stub_run(tmp_path, {
+        "PGW_KEY_SOURCE": "secretsmanager:x", "PGW_PACKAGE_URL": "https://example.invalid/a.whl",
+        "PGW_PACKAGE_SHA256": "0" * 64, "PGW_CFN_STACK": "s", "PGW_CFN_RESOURCE": "EndpointGroup"})
+    assert rc == 1 and "does not match PackageSha256: nothing was installed" in out
+    assert not any(c.startswith(("pip install", "pgw ", "aws ", "systemctl")) for c in calls), calls
+    assert any(c.startswith("cfn-signal -e 1 ") for c in calls)  # the stack fails with the reason
+    rc, out, calls, _ = _stub_run(tmp_path / "nohash", {"PGW_KEY_SOURCE": "secretsmanager:x",
+                                                        "PGW_PACKAGE_URL": "https://example.invalid/a.whl"})
+    assert rc == 1 and "PackageUrl needs PackageSha256" in out and not any(c.startswith("pip") for c in calls)
+
+
+@pytest.mark.skipif(shutil.which("bash") is None or not Path("/usr/bin/install").exists(), reason="needs bash")
+def test_bootstrap_stub_run_as_a_plain_launch(tmp_path: Path) -> None:
+    """The RunInstances path of the test kit: the package is there already, the key is a file, no CloudFormation."""
+    key = tmp_path / "key"
+    key.write_text("pgw_live_FILEKEYVALUE")
+    rc, out, calls, root = _stub_run(tmp_path, {"PGW_KEY_SOURCE": f"file:{key}", "PGW_PREINSTALLED": "1",
+                                                "PGW_PORT": "8001"}, preinstalled=True)
+    assert rc == 0, out
+    assert "READY: the endpoint answers on port 8001" in out
+    assert not any(c.startswith(("pip", "aws", "cfn-signal", "cwagent")) for c in calls), calls
+    assert any(c.startswith("pgw setup --api-key-file") for c in calls)  # no --model: the key's own model
+    unit = (root / "etc/systemd/system/pgw-endpoint.service").read_text()
+    assert "--token-file" not in unit and unit.count("ExecStartPre=+") == 1 and "--model" not in unit
+    assert _leaks(root, "FILEKEYVALUE") == ["run/pgw-endpoint/api-key"]
+    # without a hash the release is pinned by version only, and the log says so
+    rc, out, calls, _ = _stub_run(tmp_path / "index", {"PGW_KEY_SOURCE": "ssm:/pgw/key"})
+    assert rc == 0 and "WARNING: no PackageSha256" in out
+    assert any(c.startswith("pip download") and c.endswith("pgw-sdk==0.1.0") for c in calls)
+    assert any(c.startswith("aws ssm get-parameter") and "--with-decryption" in c for c in calls)
+
+
+# ---- what goes with the template -------------------------------------------------------------------------------
+
+def test_launch_policy_is_scoped_to_the_name_prefix() -> None:
+    policy = json.loads((DIR / "launch-policy.json").read_text(encoding="utf-8"))
+    stmts = {s["Sid"]: s for s in policy["Statement"]}
+    assert len(stmts) == len(policy["Statement"])
+    services = set()
+    for sid, s in stmts.items():
+        actions = [s["Action"]] if isinstance(s["Action"], str) else s["Action"]
+        assert s["Effect"] == "Allow" and all("*" not in a for a in actions), sid  # no wildcard action anywhere
+        services |= {a.split(":")[0] for a in actions}
+        resources = [s["Resource"]] if isinstance(s["Resource"], str) else s["Resource"]
+        if resources == ["*"]:  # only lookups, checks, or a statement with a condition
+            assert "Condition" in s or all(re.search(r":(Describe|List|Validate|Get)", a) for a in actions), sid
+        else:
+            assert all("pgw-ep-" in r or "pgw-test-" in r or "ami-amazon-linux" in r for r in resources), sid
+    assert services == {"cloudformation", "s3", "iam", "secretsmanager", "logs", "autoscaling", "elasticloadbalancing",
+                        "scheduler", "ec2", "ssm"}
+    assert stmts["PassThoseRolesToServersAndTheScheduler"]["Condition"]["StringEquals"]["iam:PassedToService"] == [
+        "ec2.amazonaws.com", "scheduler.amazonaws.com"]
+    assert "iam:CreateUser" not in json.dumps(policy) and "iam:CreateAccessKey" not in json.dumps(policy)
+    # the names the template gives match the prefixes the policy allows
+    text = TEMPLATE.read_text(encoding="utf-8")
+    assert text.count('!Join ["-", [pgw-ep, ') == 3 and 'LogGroupName: !Sub "/pgw/${AWS::StackName}"' in text
+    readme = (DIR / "README.md").read_text(encoding="utf-8")
+    assert "launch-policy.json" in readme and "start with `pgw-ep-`" in readme
+
+
+def test_readme_is_short_first_and_labels_what_was_not_launched(tpl: dict[str, Any]) -> None:
     text = (DIR / "README.md").read_text(encoding="utf-8")
     head, sep, ref = text.partition("\n## Reference")
     assert sep and "has not been launched" in head
-    steps = re.findall(r"^\d\. ", head, re.M)
-    assert steps == ["1. ", "2. ", "3. "] and "quickcreate?templateURL=" in head
+    assert re.findall(r"^\d\. ", head, re.M) == ["1. ", "2. ", "3. "] and "quickcreate?templateURL=" in head
     assert len(head.splitlines()) <= 40
-    for word in ("placement group", "PrivateLink", "peering"):
+    for word in ("placement group", "PrivateLink", "peering", "Terraform"):
         assert word not in head  # advanced material stays in the reference
-    for word in ("PrivateLink", "VPC peering", "NAT gateway", "10 MB per token", "to verify", "ApiKeySecretName",
-                 "MaskWorkers"):
+    assert "param_ApiKey" not in text and "Never pre-fill `ApiKey`" in ref
+    for word in ("never launched", "not launched", "design only", "Not built or run", "to verify", "PrivateLink",
+                 "RunInstances", "runinstances_test.sh", "RELEASE SIGNATURE HOOK", "There is no signature",
+                 "aws.amazon.com/privatelink/pricing", "No placement", "vendor lifecycle role", "DrainSeconds"):
         assert word in ref, word
-    for name in yaml.load(TEMPLATE.read_text(encoding="utf-8"), Loader=_Cfn)["Parameters"]:  # noqa: S506
+    assert not re.search(r"\$0\.\d+ per (GB|gigabyte)", text)  # no per-gigabyte prices of our own
+    for name in tpl["Parameters"]:
         assert f"`{name}`" in ref, name
+    for name in tpl["Outputs"]:
+        assert f"`{name}`" in ref, name
+    for name in ("bootstrap.sh", "runinstances_test.sh", "launch-policy.json", "endpoint.Dockerfile",
+                 "embed_bootstrap.py"):
+        assert (DIR / name).is_file() and name in ref
+
+
+def test_customer_page_says_what_it_is_and_that_it_was_not_launched(tpl: dict[str, Any]) -> None:
+    text = DOC.read_text(encoding="utf-8")
+    assert text.startswith("# ") and "not launched yet" in text
+    for word in ("EndpointUrl", "AccessTokenSecret", "TryIt", "PackageVersion", "UpdatePolicy=approve",
+                 "vendor lifecycle role", "releases are not signed", "Removing it", "2026-12-01", "We cannot see them",
+                 "We have no access"):
+        assert word in text, word
+    for name in re.findall(r"`([A-Z][A-Za-z]+)`", text):  # every stack name the page uses exists
+        assert name in tpl["Parameters"] or name in tpl["Outputs"], name
+    # the prices quoted are the ones the test tooling records, with their date
+    sys.path.insert(0, str(PGW / "deploy" / "aws"))
+    try:
+        import awsrun
+    finally:
+        sys.path.pop(0)
+    for kind, price in re.findall(r"\| ([cmr]\di\.8xlarge)[^|]*\| \$(\d+\.\d+) \|", text):
+        assert abs(awsrun.PRICES[kind] - float(price)) < 0.006, kind
+    assert len(re.findall(r"\| [cmr]\di\.8xlarge", text)) == 5
+
+
+def test_container_file_keeps_the_key_out_and_says_it_was_not_built() -> None:
+    text = (DIR / "endpoint.Dockerfile").read_text(encoding="utf-8")
+    assert "NOT BUILT OR RUN" in text
+    instr = [ln for ln in text.splitlines() if ln and not ln.startswith("#")]
+    assert any(ln.startswith("USER 10001") for ln in instr) and "sha256sum -c" in text
+    assert re.search(r"^ARG PYTHON_IMAGE=\S+@sha256:[0-9a-f]{64}$", text, re.M)  # the base image pinned by digest
+    for ln in instr:  # the key is a mounted file: never a build argument or an environment value
+        if ln.startswith(("ARG", "ENV")) or ln.lstrip().startswith("PGW_"):
+            assert "API_KEY" not in ln and "pgw_live" not in ln, ln
+    assert "--api-key-file" in text and "pgw setup" in text and "pgw sdk serve" in text
 
 
 def test_cfn_lint_when_installed() -> None:

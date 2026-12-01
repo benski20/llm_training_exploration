@@ -84,9 +84,21 @@ _CAP_NET_ADMIN = 12
 Runner = Callable[[Sequence[str]], tuple[int, str]]
 
 
+#: Where system tools live when the caller's PATH lacks them (a service user's PATH often has no sbin).
+_SBIN = "/usr/sbin:/sbin:/usr/local/sbin"
+
+
+def _which(name: str) -> str | None:
+    """``shutil.which`` that also looks in the system directories."""
+    return shutil.which(name) or shutil.which(name, path=_SBIN)
+
+
 def _run(argv: Sequence[str]) -> tuple[int, str]:
+    argv = list(argv)
+    if argv and "/" not in argv[0]:
+        argv[0] = _which(argv[0]) or argv[0]
     try:
-        r = subprocess.run(list(argv), capture_output=True, text=True, timeout=10, check=False)  # noqa: S603
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=10, check=False)  # noqa: S603
     except (OSError, subprocess.SubprocessError) as exc:
         return 127, str(exc)
     return r.returncode, (r.stdout or "") + (r.stderr or "")
@@ -567,7 +579,7 @@ def _both(devices: Sequence[str], *, change: bool, runner: Runner, env: Mapping[
 
 def apply(devices: Sequence[str], *, holder: str | None = None, pid: int | None = None, runner: Runner = _run,
           env: Mapping[str, str] | None = None, admin: bool | None = None, state_file: Path = STATE_FILE,
-          proc_core: Path = _PROC_CORE, which: Callable[[str], str | None] = shutil.which, fix: str | None = None
+          proc_core: Path = _PROC_CORE, which: Callable[[str], str | None] = _which, fix: str | None = None
           ) -> tuple[NetStatus, NetStatus]:
     """Turn interrupt coalescing off on ``devices`` and busy polling on, where this process may and the switches
     allow; record the previous values. With ``holder`` (``"client"``, ``"helper"`` or ``"service"``) this process
@@ -580,7 +592,7 @@ def apply(devices: Sequence[str], *, holder: str | None = None, pid: int | None 
 
 def check(devices: Sequence[str], *, runner: Runner = _run, env: Mapping[str, str] | None = None,
           admin: bool | None = None, proc_core: Path = _PROC_CORE,
-          which: Callable[[str], str | None] = shutil.which, fix: str | None = None) -> tuple[NetStatus, NetStatus]:
+          which: Callable[[str], str | None] = _which, fix: str | None = None) -> tuple[NetStatus, NetStatus]:
     """What :func:`apply` would report, without changing anything (``pgw setup``'s check lines)."""
     return _both(devices, change=False, runner=runner, env=env, admin=admin, state_file=STATE_FILE,
                  proc_core=proc_core, which=which, fix=fix)
