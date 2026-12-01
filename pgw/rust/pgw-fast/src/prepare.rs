@@ -623,7 +623,7 @@ pub mod pool {
     }
 
     #[cfg(target_os = "linux")]
-    fn pin_to(cpu: usize) {
+    pub(crate) fn pin_to(cpu: usize) {
         // SAFETY: a zeroed cpu_set_t is a valid empty set; the index is checked against its size;
         // sched_setaffinity(0, ...) only changes the calling thread's mask.
         unsafe {
@@ -636,7 +636,7 @@ pub mod pool {
     }
 
     #[cfg(not(target_os = "linux"))]
-    fn pin_to(_cpu: usize) {}
+    pub(crate) fn pin_to(_cpu: usize) {}
 
     /// Lifetime-erased task function. Only called for task indices `< n`, while the submitting
     /// caller waits in [`Pool::run`], so the borrow it points to is alive at every call.
