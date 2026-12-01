@@ -273,6 +273,13 @@ impl TlsIo {
 
     /// Header and body as one batch of TLS records, written with vectored socket writes.
     pub fn send(&mut self, hdr: &[u8], body: &[u8]) -> io::Result<()> {
+        self.queue(hdr, body)?;
+        self.flush_tls()
+    }
+
+    /// Encrypt header and body into the connection's outgoing records without touching the socket
+    /// (never blocks on the peer; the buffer has no cap). [`TlsIo::flush_tls`] sends them.
+    pub fn queue(&mut self, hdr: &[u8], body: &[u8]) -> io::Result<()> {
         let mut bufs = [IoSlice::new(hdr), IoSlice::new(body)];
         let mut slices: &mut [IoSlice<'_>] = &mut bufs;
         while !slices.is_empty() && slices.iter().any(|b| !b.is_empty()) {
@@ -282,10 +289,11 @@ impl TlsIo {
             }
             IoSlice::advance_slices(&mut slices, n);
         }
-        self.flush_tls()
+        Ok(())
     }
 
-    fn flush_tls(&mut self) -> io::Result<()> {
+    /// Write every queued record to the socket.
+    pub fn flush_tls(&mut self) -> io::Result<()> {
         while self.conn.wants_write() {
             match self.conn.write_tls(&mut self.sock) {
                 Ok(_) => {}

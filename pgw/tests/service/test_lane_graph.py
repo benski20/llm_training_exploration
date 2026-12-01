@@ -71,6 +71,9 @@ class _Handler:
         self.draining = False
         self.calls = 0
 
+    def lane_compute_inline(self, fp: str, linear: str, ring: RingParams, rows: int, body: bytes) -> bytes | None:
+        return None  # as the service's handler when the batcher would not run the call inline
+
     async def lane_compute(self, fp: str, linear: str, ring: RingParams, rows: int, body: bytes, tenant: str) -> bytes:
         k = self.reg.get(fp).kernel(linear)
         self.calls += 1

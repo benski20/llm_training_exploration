@@ -1,0 +1,620 @@
+{
+ "gpu": "NVIDIA L40S",
+ "torch": "2.15.0+cu132",
+ "rows": [
+  2,
+  3,
+  4,
+  6
+ ],
+ "sweep": [
+  {
+   "linear": "qkv",
+   "m": 4608,
+   "n": 3584,
+   "nw": 3584,
+   "rows": 2,
+   "service_us": 17.51,
+   "best_us": 9.22,
+   "service_config": "GemvConfig(block_r=16, block_m=64, block_n=128, split_k=7, num_warps=4, dot=True, stream=False)",
+   "best_config": "GemvConfig(block_r=2, block_m=8, block_n=128, split_k=1, num_warps=8, dot=False, stream=True)",
+   "gb_per_s": 1792.0,
+   "top": [
+    [
+     "GemvConfig(block_r=2, block_m=8, block_n=128, split_k=1, num_warps=8, dot=False, stream=True)",
+     9.52
+    ],
+    [
+     "GemvConfig(block_r=2, block_m=16, block_n=256, split_k=1, num_warps=4, dot=False, stream=True)",
+     10.65
+    ],
+    [
+     "GemvConfig(block_r=2, block_m=32, block_n=128, split_k=8, num_warps=4, dot=False, stream=True)",
+     11.05
+    ],
+    [
+     "GemvConfig(block_r=2, block_m=8, block_n=256, split_k=1, num_warps=4, dot=False, stream=True)",
+     11.06
+    ],
+    [
+     "GemvConfig(block_r=2, block_m=64, block_n=64, split_k=4, num_warps=4, dot=False, stream=True)",
+     11.16
+    ],
+    [
+     "GemvConfig(block_r=2, block_m=16, block_n=256, split_k=1, num_warps=8, dot=False, stream=True)",
+     11.47
+    ]
+   ]
+  },
+  {
+   "linear": "qkv",
+   "m": 4608,
+   "n": 3584,
+   "nw": 3584,
+   "rows": 3,
+   "service_us": 17.97,
+   "best_us": 12.44,
+   "service_config": "GemvConfig(block_r=16, block_m=64, block_n=128, split_k=7, num_warps=4, dot=True, stream=False)",
+   "best_config": "GemvConfig(block_r=3, block_m=8, block_n=128, split_k=1, num_warps=8, dot=False, stream=True)",
+   "gb_per_s": 1327.4,
+   "top": [
+    [
+     "GemvConfig(block_r=3, block_m=8, block_n=128, split_k=1, num_warps=8, dot=False, stream=True)",
+     13.0
+    ],
+    [
+     "GemvConfig(block_r=3, block_m=16, block_n=32, split_k=4, num_warps=4, dot=False, stream=True)",
+     14.02
+    ],
+    [
+     "GemvConfig(block_r=3, block_m=32, block_n=32, split_k=4, num_warps=8, dot=False, stream=True)",
+     14.54
+    ],
+    [
+     "GemvConfig(block_r=3, block_m=8, block_n=64, split_k=2, num_warps=4, dot=False, stream=True)",
+     14.64
+    ],
+    [
+     "GemvConfig(block_r=3, block_m=16, block_n=64, split_k=2, num_warps=8, dot=False, stream=True)",
+     14.74
+    ],
+    [
+     "GemvConfig(block_r=3, block_m=32, block_n=32, split_k=8, num_warps=4, dot=False, stream=True)",
+     14.85
+    ]
+   ]
+  },
+  {
+   "linear": "qkv",
+   "m": 4608,
+   "n": 3584,
+   "nw": 3584,
+   "rows": 4,
+   "service_us": 18.07,
+   "best_us": 18.07,
+   "service_config": "GemvConfig(block_r=16, block_m=64, block_n=128, split_k=7, num_warps=4, dot=True, stream=False)",
+   "best_config": "GemvConfig(block_r=16, block_m=64, block_n=128, split_k=7, num_warps=4, dot=True, stream=False)",
+   "gb_per_s": 913.8,
+   "top": [
+    [
+     "GemvConfig(block_r=16, block_m=64, block_n=128, split_k=7, num_warps=4, dot=True, stream=False)",
+     18.07
+    ],
+    [
+     "GemvConfig(block_r=4, block_m=8, block_n=64, split_k=1, num_warps=8, dot=False, stream=True)",
+     18.73
+    ],
+    [
+     "GemvConfig(block_r=4, block_m=32, block_n=32, split_k=4, num_warps=4, dot=False, stream=True)",
+     18.74
+    ],
+    [
+     "GemvConfig(block_r=4, block_m=8, block_n=128, split_k=1, num_warps=8, dot=False, stream=True)",
+     18.84
+    ],
+    [
+     "GemvConfig(block_r=4, block_m=64, block_n=32, split_k=8, num_warps=8, dot=False, stream=True)",
+     19.56
+    ],
+    [
+     "GemvConfig(block_r=4, block_m=64, block_n=32, split_k=4, num_warps=8, dot=False, stream=True)",
+     19.87
+    ]
+   ]
+  },
+  {
+   "linear": "qkv",
+   "m": 4608,
+   "n": 3584,
+   "nw": 3584,
+   "rows": 6,
+   "service_us": 18.43,
+   "best_us": 18.43,
+   "service_config": "GemvConfig(block_r=16, block_m=64, block_n=128, split_k=7, num_warps=4, dot=True, stream=False)",
+   "best_config": "GemvConfig(block_r=16, block_m=64, block_n=128, split_k=7, num_warps=4, dot=True, stream=False)",
+   "gb_per_s": 896.0,
+   "top": [
+    [
+     "GemvConfig(block_r=16, block_m=64, block_n=128, split_k=7, num_warps=4, dot=True, stream=False)",
+     18.43
+    ],
+    [
+     "GemvConfig(block_r=6, block_m=32, block_n=32, split_k=4, num_warps=4, dot=False, stream=True)",
+     24.17
+    ],
+    [
+     "GemvConfig(block_r=6, block_m=32, block_n=32, split_k=8, num_warps=4, dot=False, stream=True)",
+     25.91
+    ],
+    [
+     "GemvConfig(block_r=6, block_m=8, block_n=64, split_k=1, num_warps=8, dot=False, stream=True)",
+     26.93
+    ],
+    [
+     "GemvConfig(block_r=6, block_m=8, block_n=128, split_k=1, num_warps=8, dot=False, stream=True)",
+     27.75
+    ],
+    [
+     "GemvConfig(block_r=6, block_m=8, block_n=32, split_k=1, num_warps=4, dot=False, stream=True)",
+     28.36
+    ]
+   ]
+  },
+  {
+   "linear": "o",
+   "m": 3584,
+   "n": 3584,
+   "nw": 3584,
+   "rows": 2,
+   "service_us": 14.13,
+   "best_us": 8.55,
+   "service_config": "GemvConfig(block_r=16, block_m=64, block_n=128, split_k=7, num_warps=4, dot=True, stream=False)",
+   "best_config": "GemvConfig(block_r=2, block_m=8, block_n=128, split_k=1, num_warps=8, dot=False, stream=True)",
+   "gb_per_s": 1502.3,
+   "top": [
+    [
+     "GemvConfig(block_r=2, block_m=8, block_n=128, split_k=1, num_warps=8, dot=False, stream=True)",
+     8.9
+    ],
+    [
+     "GemvConfig(block_r=2, block_m=64, block_n=64, split_k=8, num_warps=4, dot=False, stream=True)",
+     8.91
+    ],
+    [
+     "GemvConfig(block_r=2, block_m=32, block_n=128, split_k=4, num_warps=4, dot=False, stream=True)",
+     9.11
+    ],
+    [
+     "GemvConfig(block_r=2, block_m=64, block_n=64, split_k=4, num_warps=4, dot=False, stream=True)",
+     9.32
+    ],
+    [
+     "GemvConfig(block_r=2, block_m=16, block_n=256, split_k=2, num_warps=4, dot=False, stream=True)",
+     10.04
+    ],
+    [
+     "GemvConfig(block_r=2, block_m=32, block_n=128, split_k=8, num_warps=4, dot=False, stream=True)",
+     10.04
+    ]
+   ]
+  },
+  {
+   "linear": "o",
+   "m": 3584,
+   "n": 3584,
+   "nw": 3584,
+   "rows": 3,
+   "service_us": 14.59,
+   "best_us": 11.11,
+   "service_config": "GemvConfig(block_r=16, block_m=64, block_n=128, split_k=7, num_warps=4, dot=True, stream=False)",
+   "best_config": "GemvConfig(block_r=3, block_m=8, block_n=128, split_k=1, num_warps=8, dot=False, stream=True)",
+   "gb_per_s": 1156.1,
+   "top": [
+    [
+     "GemvConfig(block_r=3, block_m=8, block_n=128, split_k=1, num_warps=8, dot=False, stream=True)",
+     11.57
+    ],
+    [
+     "GemvConfig(block_r=3, block_m=16, block_n=32, split_k=4, num_warps=4, dot=False, stream=True)",
+     12.39
+    ],
+    [
+     "GemvConfig(block_r=3, block_m=32, block_n=32, split_k=4, num_warps=8, dot=False, stream=True)",
+     12.8
+    ],
+    [
+     "GemvConfig(block_r=3, block_m=64, block_n=32, split_k=8, num_warps=8, dot=False, stream=True)",
+     12.9
+    ],
+    [
+     "GemvConfig(block_r=3, block_m=32, block_n=32, split_k=8, num_warps=4, dot=False, stream=True)",
+     13.62
+    ],
+    [
+     "GemvConfig(block_r=3, block_m=8, block_n=64, split_k=4, num_warps=4, dot=False, stream=True)",
+     14.03
+    ]
+   ]
+  },
+  {
+   "linear": "o",
+   "m": 3584,
+   "n": 3584,
+   "nw": 3584,
+   "rows": 4,
+   "service_us": 14.59,
+   "best_us": 14.03,
+   "service_config": "GemvConfig(block_r=16, block_m=64, block_n=128, split_k=7, num_warps=4, dot=True, stream=False)",
+   "best_config": "GemvConfig(block_r=4, block_m=32, block_n=32, split_k=8, num_warps=4, dot=False, stream=True)",
+   "gb_per_s": 915.6,
+   "top": [
+    [
+     "GemvConfig(block_r=4, block_m=32, block_n=32, split_k=8, num_warps=4, dot=False, stream=True)",
+     14.34
+    ],
+    [
+     "GemvConfig(block_r=16, block_m=64, block_n=128, split_k=7, num_warps=4, dot=True, stream=False)",
+     14.59
+    ],
+    [
+     "GemvConfig(block_r=4, block_m=64, block_n=32, split_k=4, num_warps=8, dot=False, stream=True)",
+     14.75
+    ],
+    [
+     "GemvConfig(block_r=4, block_m=8, block_n=64, split_k=1, num_warps=8, dot=False, stream=True)",
+     16.08
+    ],
+    [
+     "GemvConfig(block_r=4, block_m=64, block_n=32, split_k=8, num_warps=4, dot=False, stream=True)",
+     16.26
+    ],
+    [
+     "GemvConfig(block_r=4, block_m=16, block_n=32, split_k=2, num_warps=8, dot=False, stream=True)",
+     17.82
+    ]
+   ]
+  },
+  {
+   "linear": "o",
+   "m": 3584,
+   "n": 3584,
+   "nw": 3584,
+   "rows": 6,
+   "service_us": 15.16,
+   "best_us": 15.16,
+   "service_config": "GemvConfig(block_r=16, block_m=64, block_n=128, split_k=7, num_warps=4, dot=True, stream=False)",
+   "best_config": "GemvConfig(block_r=16, block_m=64, block_n=128, split_k=7, num_warps=4, dot=True, stream=False)",
+   "gb_per_s": 847.6,
+   "top": [
+    [
+     "GemvConfig(block_r=16, block_m=64, block_n=128, split_k=7, num_warps=4, dot=True, stream=False)",
+     15.16
+    ],
+    [
+     "GemvConfig(block_r=6, block_m=32, block_n=32, split_k=4, num_warps=4, dot=False, stream=True)",
+     21.4
+    ],
+    [
+     "GemvConfig(block_r=6, block_m=64, block_n=32, split_k=4, num_warps=8, dot=False, stream=True)",
+     21.61
+    ],
+    [
+     "GemvConfig(block_r=6, block_m=8, block_n=64, split_k=1, num_warps=8, dot=False, stream=True)",
+     22.22
+    ],
+    [
+     "GemvConfig(block_r=6, block_m=64, block_n=32, split_k=8, num_warps=8, dot=False, stream=True)",
+     24.17
+    ],
+    [
+     "GemvConfig(block_r=6, block_m=16, block_n=128, split_k=1, num_warps=8, dot=False, stream=True)",
+     25.5
+    ]
+   ]
+  },
+  {
+   "linear": "gate_up",
+   "m": 37888,
+   "n": 3584,
+   "nw": 3584,
+   "rows": 2,
+   "service_us": 207.2,
+   "best_us": 190.16,
+   "service_config": "GemvConfig(block_r=16, block_m=64, block_n=128, split_k=4, num_warps=4, dot=True, stream=False)",
+   "best_config": "GemvConfig(block_r=2, block_m=16, block_n=256, split_k=4, num_warps=8, dot=False, stream=True)",
+   "gb_per_s": 714.1,
+   "top": [
+    [
+     "GemvConfig(block_r=2, block_m=16, block_n=256, split_k=4, num_warps=8, dot=False, stream=True)",
+     190.46
+    ],
+    [
+     "GemvConfig(block_r=2, block_m=8, block_n=256, split_k=1, num_warps=4, dot=False, stream=True)",
+     190.57
+    ],
+    [
+     "GemvConfig(block_r=2, block_m=8, block_n=256, split_k=4, num_warps=4, dot=False, stream=True)",
+     190.57
+    ],
+    [
+     "GemvConfig(block_r=2, block_m=16, block_n=256, split_k=2, num_warps=4, dot=False, stream=True)",
+     190.57
+    ],
+    [
+     "GemvConfig(block_r=2, block_m=32, block_n=256, split_k=4, num_warps=8, dot=False, stream=True)",
+     190.57
+    ],
+    [
+     "GemvConfig(block_r=2, block_m=32, block_n=256, split_k=2, num_warps=8, dot=False, stream=True)",
+     190.77
+    ]
+   ]
+  },
+  {
+   "linear": "gate_up",
+   "m": 37888,
+   "n": 3584,
+   "nw": 3584,
+   "rows": 3,
+   "service_us": 208.49,
+   "best_us": 192.26,
+   "service_config": "GemvConfig(block_r=16, block_m=64, block_n=128, split_k=4, num_warps=4, dot=True, stream=False)",
+   "best_config": "GemvConfig(block_r=3, block_m=8, block_n=256, split_k=1, num_warps=4, dot=False, stream=True)",
+   "gb_per_s": 706.3,
+   "top": [
+    [
+     "GemvConfig(block_r=3, block_m=8, block_n=256, split_k=1, num_warps=4, dot=False, stream=True)",
+     192.51
+    ],
+    [
+     "GemvConfig(block_r=3, block_m=8, block_n=256, split_k=2, num_warps=8, dot=False, stream=True)",
+     193.95
+    ],
+    [
+     "GemvConfig(block_r=3, block_m=8, block_n=256, split_k=2, num_warps=4, dot=False, stream=True)",
+     194.25
+    ],
+    [
+     "GemvConfig(block_r=3, block_m=16, block_n=256, split_k=2, num_warps=8, dot=False, stream=True)",
+     195.48
+    ],
+    [
+     "GemvConfig(block_r=3, block_m=8, block_n=256, split_k=1, num_warps=8, dot=False, stream=True)",
+     196.1
+    ],
+    [
+     "GemvConfig(block_r=3, block_m=8, block_n=256, split_k=4, num_warps=4, dot=False, stream=True)",
+     196.3
+    ]
+   ]
+  },
+  {
+   "linear": "gate_up",
+   "m": 37888,
+   "n": 3584,
+   "nw": 3584,
+   "rows": 4,
+   "service_us": 208.64,
+   "best_us": 197.48,
+   "service_config": "GemvConfig(block_r=16, block_m=64, block_n=128, split_k=4, num_warps=4, dot=True, stream=False)",
+   "best_config": "GemvConfig(block_r=4, block_m=8, block_n=256, split_k=1, num_warps=4, dot=False, stream=True)",
+   "gb_per_s": 687.6,
+   "top": [
+    [
+     "GemvConfig(block_r=4, block_m=8, block_n=256, split_k=1, num_warps=4, dot=False, stream=True)",
+     197.84
+    ],
+    [
+     "GemvConfig(block_r=4, block_m=8, block_n=256, split_k=1, num_warps=8, dot=False, stream=True)",
+     199.07
+    ],
+    [
+     "GemvConfig(block_r=16, block_m=64, block_n=128, split_k=4, num_warps=4, dot=True, stream=False)",
+     208.64
+    ],
+    [
+     "GemvConfig(block_r=4, block_m=8, block_n=256, split_k=2, num_warps=4, dot=False, stream=True)",
+     209.2
+    ],
+    [
+     "GemvConfig(block_r=4, block_m=8, block_n=128, split_k=1, num_warps=8, dot=False, stream=True)",
+     209.51
+    ],
+    [
+     "GemvConfig(block_r=4, block_m=16, block_n=128, split_k=1, num_warps=4, dot=False, stream=True)",
+     210.94
+    ]
+   ]
+  },
+  {
+   "linear": "gate_up",
+   "m": 37888,
+   "n": 3584,
+   "nw": 3584,
+   "rows": 6,
+   "service_us": 209.3,
+   "best_us": 209.3,
+   "service_config": "GemvConfig(block_r=16, block_m=64, block_n=128, split_k=4, num_warps=4, dot=True, stream=False)",
+   "best_config": "GemvConfig(block_r=16, block_m=64, block_n=128, split_k=4, num_warps=4, dot=True, stream=False)",
+   "gb_per_s": 648.8,
+   "top": [
+    [
+     "GemvConfig(block_r=16, block_m=64, block_n=128, split_k=4, num_warps=4, dot=True, stream=False)",
+     209.3
+    ],
+    [
+     "GemvConfig(block_r=6, block_m=8, block_n=128, split_k=1, num_warps=8, dot=False, stream=True)",
+     218.62
+    ],
+    [
+     "GemvConfig(block_r=6, block_m=16, block_n=128, split_k=1, num_warps=8, dot=False, stream=True)",
+     229.99
+    ],
+    [
+     "GemvConfig(block_r=6, block_m=8, block_n=128, split_k=1, num_warps=4, dot=False, stream=True)",
+     233.68
+    ],
+    [
+     "GemvConfig(block_r=6, block_m=8, block_n=128, split_k=2, num_warps=8, dot=False, stream=True)",
+     238.18
+    ],
+    [
+     "GemvConfig(block_r=6, block_m=8, block_n=128, split_k=2, num_warps=4, dot=False, stream=True)",
+     250.06
+    ]
+   ]
+  },
+  {
+   "linear": "down",
+   "m": 3584,
+   "n": 18944,
+   "nw": 18944,
+   "rows": 2,
+   "service_us": 64.2,
+   "best_us": 28.06,
+   "service_config": "GemvConfig(block_r=16, block_m=64, block_n=128, split_k=8, num_warps=4, dot=True, stream=False)",
+   "best_config": "GemvConfig(block_r=2, block_m=32, block_n=128, split_k=8, num_warps=4, dot=False, stream=True)",
+   "gb_per_s": 2419.9,
+   "top": [
+    [
+     "GemvConfig(block_r=2, block_m=32, block_n=128, split_k=8, num_warps=4, dot=False, stream=True)",
+     28.26
+    ],
+    [
+     "GemvConfig(block_r=2, block_m=32, block_n=128, split_k=4, num_warps=4, dot=False, stream=True)",
+     28.47
+    ],
+    [
+     "GemvConfig(block_r=2, block_m=64, block_n=64, split_k=8, num_warps=4, dot=False, stream=True)",
+     28.98
+    ],
+    [
+     "GemvConfig(block_r=2, block_m=16, block_n=256, split_k=8, num_warps=4, dot=False, stream=True)",
+     29.29
+    ],
+    [
+     "GemvConfig(block_r=2, block_m=32, block_n=256, split_k=8, num_warps=8, dot=False, stream=True)",
+     29.39
+    ],
+    [
+     "GemvConfig(block_r=2, block_m=16, block_n=256, split_k=4, num_warps=4, dot=False, stream=True)",
+     30.11
+    ]
+   ]
+  },
+  {
+   "linear": "down",
+   "m": 3584,
+   "n": 18944,
+   "nw": 18944,
+   "rows": 3,
+   "service_us": 64.56,
+   "best_us": 43.52,
+   "service_config": "GemvConfig(block_r=16, block_m=64, block_n=128, split_k=8, num_warps=4, dot=True, stream=False)",
+   "best_config": "GemvConfig(block_r=3, block_m=16, block_n=32, split_k=4, num_warps=4, dot=False, stream=True)",
+   "gb_per_s": 1560.1,
+   "top": [
+    [
+     "GemvConfig(block_r=3, block_m=16, block_n=32, split_k=4, num_warps=4, dot=False, stream=True)",
+     43.72
+    ],
+    [
+     "GemvConfig(block_r=3, block_m=16, block_n=64, split_k=8, num_warps=8, dot=False, stream=True)",
+     47.1
+    ],
+    [
+     "GemvConfig(block_r=3, block_m=64, block_n=32, split_k=8, num_warps=8, dot=False, stream=True)",
+     47.21
+    ],
+    [
+     "GemvConfig(block_r=3, block_m=8, block_n=128, split_k=1, num_warps=8, dot=False, stream=True)",
+     47.31
+    ],
+    [
+     "GemvConfig(block_r=3, block_m=8, block_n=64, split_k=2, num_warps=4, dot=False, stream=True)",
+     47.71
+    ],
+    [
+     "GemvConfig(block_r=3, block_m=32, block_n=32, split_k=4, num_warps=8, dot=False, stream=True)",
+     47.72
+    ]
+   ]
+  },
+  {
+   "linear": "down",
+   "m": 3584,
+   "n": 18944,
+   "nw": 18944,
+   "rows": 4,
+   "service_us": 64.61,
+   "best_us": 51.46,
+   "service_config": "GemvConfig(block_r=16, block_m=64, block_n=128, split_k=8, num_warps=4, dot=True, stream=False)",
+   "best_config": "GemvConfig(block_r=4, block_m=32, block_n=32, split_k=8, num_warps=4, dot=False, stream=True)",
+   "gb_per_s": 1319.5,
+   "top": [
+    [
+     "GemvConfig(block_r=4, block_m=32, block_n=32, split_k=8, num_warps=4, dot=False, stream=True)",
+     51.71
+    ],
+    [
+     "GemvConfig(block_r=4, block_m=64, block_n=32, split_k=4, num_warps=8, dot=False, stream=True)",
+     57.65
+    ],
+    [
+     "GemvConfig(block_r=4, block_m=16, block_n=32, split_k=8, num_warps=8, dot=False, stream=True)",
+     61.75
+    ],
+    [
+     "GemvConfig(block_r=4, block_m=8, block_n=128, split_k=8, num_warps=8, dot=False, stream=True)",
+     64.31
+    ],
+    [
+     "GemvConfig(block_r=16, block_m=64, block_n=128, split_k=8, num_warps=4, dot=True, stream=False)",
+     64.61
+    ],
+    [
+     "GemvConfig(block_r=4, block_m=64, block_n=32, split_k=8, num_warps=4, dot=False, stream=True)",
+     65.43
+    ]
+   ]
+  },
+  {
+   "linear": "down",
+   "m": 3584,
+   "n": 18944,
+   "nw": 18944,
+   "rows": 6,
+   "service_us": 65.08,
+   "best_us": 65.08,
+   "service_config": "GemvConfig(block_r=16, block_m=64, block_n=128, split_k=8, num_warps=4, dot=True, stream=False)",
+   "best_config": "GemvConfig(block_r=16, block_m=64, block_n=128, split_k=8, num_warps=4, dot=True, stream=False)",
+   "gb_per_s": 1043.3,
+   "top": [
+    [
+     "GemvConfig(block_r=16, block_m=64, block_n=128, split_k=8, num_warps=4, dot=True, stream=False)",
+     65.08
+    ],
+    [
+     "GemvConfig(block_r=6, block_m=32, block_n=32, split_k=4, num_warps=4, dot=False, stream=True)",
+     89.4
+    ],
+    [
+     "GemvConfig(block_r=6, block_m=64, block_n=32, split_k=4, num_warps=8, dot=False, stream=True)",
+     89.7
+    ],
+    [
+     "GemvConfig(block_r=6, block_m=64, block_n=32, split_k=8, num_warps=8, dot=False, stream=True)",
+     91.75
+    ],
+    [
+     "GemvConfig(block_r=6, block_m=16, block_n=32, split_k=8, num_warps=8, dot=False, stream=True)",
+     99.53
+    ],
+    [
+     "GemvConfig(block_r=6, block_m=16, block_n=64, split_k=8, num_warps=8, dot=False, stream=True)",
+     100.25
+    ]
+   ]
+  }
+ ]
+}

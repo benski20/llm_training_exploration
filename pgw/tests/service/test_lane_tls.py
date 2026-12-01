@@ -223,6 +223,37 @@ def test_tls_lane_large_replies_arrive_intact(pki: dict[str, Any], spin_us: int)
         svc.stop(2.0)
 
 
+def test_tls_lane_zero_copy_replies_arrive_intact(pki: dict[str, Any]) -> None:
+    """``zero_copy`` on the TLS lane: a reply is encrypted straight from the executor's buffer and sent after
+    the executor returns. Replies of one record and of many (1.9 MB), back to back on one connection, arrive
+    whole and in order, and the service counts every one."""
+    widths = [(64, 59136), (64, 896), (64, 12288)]
+    svc = fast.LaneService("", max_rows=8, zero_copy=True, bench_stub_us=[5, 1, 20], tls_addr="127.0.0.1:0",
+                           tls_cert_pem=pki["server_pem"], tls_key_pem=pki["server_key"])
+    try:
+        svc.set_model(0, [(n, m, kind) for (n, m), kind in zip(widths, ("gate_up", "o", "qkv"), strict=True)],
+                      [("K32A12C27", 4)])
+        ticket = secrets.token_bytes(32)
+        svc.add_ticket(ticket, "t", 0, 60.0, None)
+        ch = fast.TripChannel.connect_service_tls("127.0.0.1", int(svc.port), "127.0.0.1", pki["ca_pem"], ticket,
+                                                  10.0, 8, 0, None, None)
+        try:
+            calls = [(0, 1), (1, 1), (0, 8), (2, 3), (0, 5), (1, 8), (2, 8), (0, 2)]
+            for k, (li, rows) in enumerate(calls):
+                n, m = widths[li]
+                out = bytearray(b"\xff" * (rows * m * 4))
+                st, cu = ch.trip(0, li, rows, secrets.token_bytes(16), 0, secrets.token_bytes(rows * n * 4), out, 10.0)
+                assert st == 0, k
+                assert bytes(out) == bytes(rows * m * 4), k  # the stand-in device answers zeros from its buffer
+                assert cu >= 1
+        finally:
+            ch.close()
+        d = svc.drain_stats()
+        assert sum(c for _t, status, _b, _s, c in d["requests"] if status == "ok") == len(calls)
+    finally:
+        svc.stop(2.0)
+
+
 @pytest.mark.parametrize(("read_spin_us", "spin_auto_us"), [(0, 0), (2000, 4000)])
 def test_tls_lane_large_requests_arrive_intact(pki: dict[str, Any], read_spin_us: int, spin_auto_us: int) -> None:
     """Requests of many TLS records (30 KB to ~1.9 MB: the provider's batched ``recv`` calls, records split

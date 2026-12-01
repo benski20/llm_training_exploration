@@ -553,10 +553,17 @@ impl PyLaneService {
         self.graphs.prefetch_len()
     }
 
-    /// `(launched, skipped_busy, skipped_stale, predicted, trips)`.
+    /// `(launched, skipped_busy, skipped_stale, predicted, trips, overlapped, launch_ns)`.
     #[getter]
-    fn prefetch_stats(&self) -> (u64, u64, u64, u64, u64) {
+    fn prefetch_stats(&self) -> (u64, u64, u64, u64, u64, u64, u64) {
         self.graphs.prefetch_stats()
+    }
+
+    /// The listener's own time around the executor, summed over OK single calls:
+    /// `(calls, body_ns, exec_ns, write_ns, after_ns, gap_ns)` (see `TripTiming`).
+    #[getter]
+    fn trip_timing(&self) -> (u64, u64, u64, u64, u64, u64) {
+        self.server.shared().timing.snapshot()
     }
 
     fn disable_graphs(&self, reason: &str) {
