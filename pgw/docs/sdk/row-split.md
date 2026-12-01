@@ -133,11 +133,18 @@ number of round trips, the same bytes.
 | tokens per second | 7.17 | about 8.4 | about 9.1 |
 
 The measured column is Qwen2.5-32B on one L40S with the client in the same zone on 2026-12-01. The estimates
-assume that the GPU share is proportional to the weight bytes read. **No row split has been run on a GPU yet**;
+assume that the GPU share is proportional to the weight bytes read. They leave out the client's extra work per
+further provider, described below, which takes some of the saving back. **No row split has been run on a GPU yet**;
 these are not measurements. Reaching 10 tokens per second also needs a smaller lane or client share.
 
 A local benchmark without a model (`benchmarks/lane_rowsplit_bench.py`: the real lane code at 32B message
-sizes, a stub in place of each GPU) measures what driving several connections adds per round trip.
+sizes over loopback, a stub in place of each GPU) measures what driving several connections costs the client.
+With one thread driving all connections, the client's CPU time per round trip was 42.9 us with one provider,
+77.3 us with two and 122.3 us with four: 34 us more for the second provider, which is about 9 ms per token for
+that provider at 257 round trips. Part of that delays the later providers' start, so it takes back part
+of the GPU saving; loopback overstates it, and `PGW_ROW_SPLIT_THREADS=1` moves it to other cores. The benchmark
+machine was too busy to give round-trip times
+([results](../../benchmarks/results/rowsplit-20261201/README.md)).
 
 ## Not built yet
 

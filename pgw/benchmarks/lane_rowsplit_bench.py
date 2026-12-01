@@ -17,7 +17,10 @@ sizes by default (257 trips per token), with
 
 Per run it prints the time per trip and per token and the split: device time (the slowest provider's, as the
 providers report it), and everything else (lane, wire, the client's send / receive / placement). The difference
-of "everything else" between ``n`` and 1 is what driving ``n`` connections costs per trip.
+of "everything else" between ``n`` and 1 is what driving ``n`` connections costs per trip. It also prints the CPU
+time of the client's thread per trip; with the reply spin off (``--spin-us 0 --spin-auto-us 0``) that is the
+client's own work (encrypting and writing the request once per provider, reading and decrypting the replies),
+which does not depend on how busy the box is.
 
 A shared 4-vCPU box: with ``n`` providers ``2 n`` threads are busy during a trip (each provider's executor, the
 client's thread per connection), so ``n = 2`` is the largest count this box measures cleanly; medians of
@@ -123,6 +126,7 @@ def _measure(args: argparse.Namespace, ports: list[int], tickets: list[str], td:
         token()
     compute = 0
     before = ch.shard_stats()
+    cpu0 = time.thread_time()
     per_token: list[float] = []
     by_kind: dict[str, list[float]] = {}
     for _ in range(args.tokens):
@@ -130,6 +134,7 @@ def _measure(args: argparse.Namespace, ports: list[int], tickets: list[str], td:
         per_token.append(sum(lat))
         for (kind, _m, _n), v in zip(lins, lat, strict=True):
             by_kind.setdefault(kind, []).append(v)
+    cpu = time.thread_time() - cpu0
     after = ch.shard_stats()
     stats = ch.stats()
     ch.close()
@@ -144,6 +149,8 @@ def _measure(args: argparse.Namespace, ports: list[int], tickets: list[str], td:
     gpu = compute / total
     return {"providers": n, "token_ms": round(statistics.median(per_token) * 1e3, 3), "trip_us": round(trip_us, 1),
             "gpu_us": round(gpu, 1), "other_us": round(trip_us - gpu, 1),
+            # CPU time of the client's thread per trip (with the reply spin off: its work alone; the gap excluded)
+            "client_cpu_us": round(cpu / total * 1e6 - args.gap_us, 1),
             "kind_us": {k: round(statistics.median(v) * 1e6, 1) for k, v in by_kind.items()},
             "scatter_us": round(stats.get("row_scatter_us", 0.0) / max(1, stats["trips"]), 2),
             "blocked_frac": round(stats["blocked"] / max(1, stats["trips"]), 3), "shards": shards}
@@ -232,7 +239,7 @@ def main() -> None:
     for n in counts:
         rs = runs[n]
         med = {k: round(statistics.median(r[k] for r in rs), 2)
-               for k in ("token_ms", "trip_us", "gpu_us", "other_us", "scatter_us", "blocked_frac")}
+               for k in ("token_ms", "trip_us", "gpu_us", "other_us", "client_cpu_us", "scatter_us", "blocked_frac")}
         med["kind_us"] = {k: round(statistics.median(r["kind_us"][k] for r in rs), 1) for k in rs[0]["kind_us"]}
         med["stub_us"] = rs[0]["stub_us"]
         med["shards"] = [{k: round(statistics.median(r["shards"][j][k] for r in rs), 1)
@@ -241,11 +248,13 @@ def main() -> None:
     base = summary["providers"].get("1")
     print(f"\n{args.model}, {trips} trips per token, rows {args.rows}, mean {up // trips} B up / {down // trips} B "
           f"down per trip (whole reply); medians of {args.repeat} runs of {args.tokens} tokens")
-    print(f"{'providers':>9} {'token ms':>9} {'trip us':>8} {'device us':>9} {'other us':>9} {'other vs 1':>10}")
+    print(f"{'providers':>9} {'token ms':>9} {'trip us':>8} {'device us':>9} {'other us':>9} {'other vs 1':>10} "
+          f"{'client cpu us':>13}")
     for n in counts:
         m = summary["providers"][str(n)]
         d = f"{m['other_us'] - base['other_us']:+.1f}" if base is not None else "-"
-        print(f"{n:>9} {m['token_ms']:>9.2f} {m['trip_us']:>8.1f} {m['gpu_us']:>9.1f} {m['other_us']:>9.1f} {d:>10}")
+        print(f"{n:>9} {m['token_ms']:>9.2f} {m['trip_us']:>8.1f} {m['gpu_us']:>9.1f} {m['other_us']:>9.1f} {d:>10} "
+              f"{m['client_cpu_us']:>13.1f}")
     if args.out:
         with open(args.out, "a", encoding="utf-8") as f:
             f.write(json.dumps(summary) + "\n")
