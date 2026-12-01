@@ -1,0 +1,88 @@
+{
+  "preset": "7b",
+  "layers": 2,
+  "full_layers": 28,
+  "ring": "K32A12C27",
+  "local": "off",
+  "masked_head": true,
+  "float_ops": "native",
+  "wnorm_frac": 0.3,
+  "trip_fast": true,
+  "noise_monitor": true,
+  "trip_engine": true,
+  "deferred_check": true,
+  "float_threads": 1,
+  "local_kinds": [],
+  "tokens": 32,
+  "temperature": 0.0,
+  "logprobs": 0,
+  "best": {
+    "wall_ms_per_token": 9.711,
+    "cpu_ms_per_token": 10.366,
+    "backend_ms_per_token": 4.132,
+    "round_trips_per_token": 9.0
+  },
+  "median": {
+    "wall_ms_per_token": 10.348,
+    "cpu_ms_per_token": 10.982,
+    "backend_ms_per_token": 4.508,
+    "round_trips_per_token": 9.0
+  },
+  "head_and_sample_ms": 0.597,
+  "extrapolated_full_model": {
+    "cpu_ms_per_token": 145.99,
+    "wall_ms_per_token": 137.11,
+    "backend_ms_per_token": 63.12
+  },
+  "outputs_repeat_identical": true,
+  "prompt_len": 8,
+  "rows": 4,
+  "spec_mode": "tree",
+  "lane_ms_per_token": 1.696,
+  "client_ms_per_token": 8.747,
+  "lane_trips_per_token": 8.78,
+  "thread_cpu_ms_per_token": {
+    "python": 9.48,
+    "pgw-prep": 0.62,
+    "pgw-trip-r": 0.21
+  },
+  "prefill_ms": 16.25,
+  "first_tokens": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+  ],
+  "lane": {
+    "trips": 1160,
+    "fallbacks": {
+      "ineligible:items": 28
+    },
+    "channels": {
+      "trips": 1160,
+      "spin_hits": 739,
+      "blocked": 421,
+      "wait_us": 117964.926,
+      "trip_us": 227098.065,
+      "queue_us": 0,
+      "compute_us": 9922,
+      "spin_us": 169304.11,
+      "body_blocked": 40,
+      "transports": {
+        "uds": 1
+      }
+    }
+  },
+  "decode_native": true,
+  "decode_native_totals": {
+    "calls": 0,
+    "trips": 0,
+    "native_local_us_per_trip": 0.0,
+    "lane_us_per_trip": 0.0,
+    "run_thread_cpu_us_per_trip": 0.0
+  }
+}

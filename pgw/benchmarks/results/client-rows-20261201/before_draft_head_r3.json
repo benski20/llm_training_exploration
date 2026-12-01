@@ -1,0 +1,113 @@
+{
+  "preset": "7b",
+  "layers": 2,
+  "full_layers": 28,
+  "ring": "K32A12C27",
+  "local": "off",
+  "masked_head": true,
+  "float_ops": "native",
+  "wnorm_frac": 0.3,
+  "trip_fast": true,
+  "noise_monitor": true,
+  "trip_engine": true,
+  "deferred_check": true,
+  "float_threads": 1,
+  "local_kinds": [],
+  "tokens": 32,
+  "temperature": 0.0,
+  "logprobs": 0,
+  "best": {
+    "wall_ms_per_token": 7.763,
+    "cpu_ms_per_token": 8.497,
+    "backend_ms_per_token": 3.596,
+    "round_trips_per_token": 9.0
+  },
+  "median": {
+    "wall_ms_per_token": 8.106,
+    "cpu_ms_per_token": 8.858,
+    "backend_ms_per_token": 3.968,
+    "round_trips_per_token": 9.0
+  },
+  "head_and_sample_ms": 0.673,
+  "extrapolated_full_model": {
+    "cpu_ms_per_token": 115.27,
+    "wall_ms_per_token": 104.73,
+    "backend_ms_per_token": 55.55
+  },
+  "outputs_repeat_identical": true,
+  "prompt_len": 8,
+  "rows": 3,
+  "spec_mode": "draft_head",
+  "lane_ms_per_token": 0.925,
+  "client_ms_per_token": 7.274,
+  "lane_trips_per_token": 7.91,
+  "thread_cpu_ms_per_token": {
+    "python": 8.44,
+    "pgw-trip-r": 0.31
+  },
+  "prefill_ms": 19.11,
+  "first_tokens": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+  ],
+  "decode_native_phases_us_per_trip": {
+    "qkv": {
+      "trips": 162,
+      "prepare_us": 58.0,
+      "finish_us": 43.7,
+      "float_us": 45.2
+    },
+    "o": {
+      "trips": 162,
+      "prepare_us": 50.6,
+      "finish_us": 34.3,
+      "float_us": 5.0
+    },
+    "gate_up": {
+      "trips": 162,
+      "prepare_us": 47.2,
+      "finish_us": 306.2,
+      "float_us": 124.1
+    },
+    "down": {
+      "trips": 162,
+      "prepare_us": 227.1,
+      "finish_us": 35.6,
+      "float_us": 5.0
+    }
+  },
+  "lane": {
+    "trips": 1048,
+    "fallbacks": {
+      "ineligible:items": 140
+    },
+    "channels": {
+      "trips": 1048,
+      "spin_hits": 986,
+      "blocked": 62,
+      "wait_us": 40169.041,
+      "trip_us": 126776.933,
+      "queue_us": 0,
+      "compute_us": 5795,
+      "spin_us": 82252.405,
+      "body_blocked": 5,
+      "transports": {
+        "uds": 1
+      }
+    }
+  },
+  "decode_native": true,
+  "decode_native_totals": {
+    "calls": 311,
+    "trips": 864,
+    "native_local_us_per_trip": 247.4,
+    "lane_us_per_trip": 119.5,
+    "run_thread_cpu_us_per_trip": 372.1
+  }
+}
