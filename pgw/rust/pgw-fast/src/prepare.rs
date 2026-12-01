@@ -81,10 +81,10 @@ pub(crate) fn qmax_of(bits: u32) -> f64 {
 
 /// `2^52 + 2^51`: adding and subtracting it rounds any `|v| < 2^51` to an integer, ties to even
 /// (IEEE round-to-nearest-even), without SSE4.1 `roundsd` / a libm `roundeven` call.
-const ROUND_MAGIC: f64 = 6_755_399_441_055_744.0;
+pub(crate) const ROUND_MAGIC: f64 = 6_755_399_441_055_744.0;
 
 /// `ROUND_MAGIC + q` for an integer `|q| < 2^51` has the bit pattern `MAGIC_BITS + q`.
-const MAGIC_BITS: i64 = 0x4338_0000_0000_0000;
+pub(crate) const MAGIC_BITS: i64 = 0x4338_0000_0000_0000;
 
 /// `ROUND_MAGIC + clip(rint(v / s), -qmax, qmax)`, with `rint` exactly as numpy computes it.
 ///
