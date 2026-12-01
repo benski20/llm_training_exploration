@@ -405,6 +405,40 @@ thread_local! {
     static WR_SCRATCH: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
 }
 
+/// The words of a lease's check vector array (`u` or `uw`: a C-contiguous 2-D uint32 / uint64 / int64
+/// numpy array), as found when the lease was created.
+#[derive(Clone, Copy)]
+enum RawRing {
+    U64(*const u64, usize),
+    U32(*const u32, usize),
+}
+
+// SAFETY: the pointer is the data of a numpy array the lease owns a reference to (`TripLease::u` / `uw`),
+// so it lives as long as the lease; the array is the extent's shared read-only check vector, which nothing
+// writes while a lease of the extent exists (the reservation releases the vectors only after its leases
+// are closed), and a numpy array's buffer is never moved while another reference to the array exists.
+unsafe impl Send for RawRing {}
+unsafe impl Sync for RawRing {}
+
+impl RawRing {
+    fn of(r: &RoRing<'_>, name: &str) -> PyResult<Self> {
+        match r.src(name)?.0 {
+            Src::U64(s) => Ok(RawRing::U64(s.as_ptr(), s.len())),
+            Src::U32(s) => Ok(RawRing::U32(s.as_ptr(), s.len())),
+            Src::Bytes(_) => Err(verr(format!("{name} must be a 2-D numpy array"))),
+        }
+    }
+
+    /// # Safety
+    /// The array this was made from must be alive and unmodified for `'a` (see the `Send` note).
+    unsafe fn src<'a>(self) -> Src<'a> {
+        match self {
+            RawRing::U64(p, n) => Src::U64(std::slice::from_raw_parts(p, n)),
+            RawRing::U32(p, n) => Src::U32(std::slice::from_raw_parts(p, n)),
+        }
+    }
+}
+
 /// The next rows of one linear in one decrypted `W r` chunk of one segment extent (see the module
 /// docs). Created by the Python reservation; used by the gateway's native per-trip path.
 #[pyclass(module = "pgw_fast")]
@@ -421,6 +455,10 @@ pub struct TripLease {
     start_row: usize,
     u: Py<PyAny>,
     uw: Py<PyAny>,
+    /// The words of `u` / `uw` (validated at creation), for the decode driver: it reads them once per
+    /// checked trip and looked both arrays up again at every call.
+    u_raw: RawRing,
+    uw_raw: RawRing,
     c: usize,
     /// `W r` rows read in place as u32 words (K = 32 and an aligned buffer); else widened per trip.
     direct: bool,
@@ -497,13 +535,14 @@ impl TripLease {
             pieces.push(Piece { hold: Arc::new(hold), row_off, start: rows, rows: prows });
             rows += prows;
         }
-        let (c, field) = {
+        let (c, field, u_raw, uw_raw) = {
             let ua = RoRing::extract(u, "u", k)?;
             let uwa = RoRing::extract(uw, "uw", k)?;
             if matches!(ua, RoRing::B(_)) || matches!(uwa, RoRing::B(_)) {
                 return Err(verr("u and uw must be 2-D numpy arrays"));
             }
-            (check_iface::vectors(&ua, &uwa, m, n)?, check_iface::field(field, &ua, &uwa, k)?)
+            (check_iface::vectors(&ua, &uwa, m, n)?, check_iface::field(field, &ua, &uwa, k)?,
+             RawRing::of(&ua, "u")?, RawRing::of(&uwa, "uw")?)
         };
         Ok(TripLease {
             core: Arc::new(LeaseCore {
@@ -517,6 +556,8 @@ impl TripLease {
             start_row,
             u: u.clone().unbind(),
             uw: uw.clone().unbind(),
+            u_raw,
+            uw_raw,
             c,
             direct,
             r_ahead,
@@ -788,6 +829,16 @@ impl TripLease {
     }
     pub(crate) fn u_obj(&self) -> &Py<PyAny> {
         &self.u
+    }
+    /// The input-half vector `uw` as the kernels read it (the lease's own array, validated at creation).
+    pub(crate) fn uw_src(&self) -> Src<'_> {
+        // SAFETY: `self.uw` keeps the array alive for the lease's life (see `RawRing`).
+        unsafe { self.uw_raw.src() }
+    }
+    /// The output-half vector `u`, as [`TripLease::uw_src`].
+    pub(crate) fn u_src(&self) -> Src<'_> {
+        // SAFETY: `self.u` keeps the array alive for the lease's life (see `RawRing`).
+        unsafe { self.u_raw.src() }
     }
 
     /// The GIL-free core of `prepare` (the Python method and the decode driver, `decode.rs`):
