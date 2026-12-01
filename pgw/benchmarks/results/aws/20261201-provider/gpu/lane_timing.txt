@@ -1,0 +1,5 @@
+# provider log lines (PGW_SERVICE_LANE_TIMING_LOG_S=5) at the end of each run; means in us per OK call
+prefetch on, helper thread, device spin 3000 us: lane timing: {'calls': 57756.0, 'body': 11.53, 'exec': 81.47, 'write': 32.99, 'after': 6.98, 'gap': 3907.56} prefetch: {'graphs': 225, 'launched': 63171, 'skipped_busy': 291, 'skipped_stale': 3, 'predicted': 60664, 'trips': 63578, 'overlapped': 880, 'launch_ns': 1602202021
+prefetch off: lane timing: {'calls': 57756.0, 'body': 11.11, 'exec': 124.22, 'write': 33.12, 'after': 0.27, 'gap': 3584.99} prefetch: None
+prefetch on, helper thread: lane timing: {'calls': 57756.0, 'body': 12.05, 'exec': 83.37, 'write': 34.12, 'after': 6.38, 'gap': 3563.29} prefetch: {'graphs': 225, 'launched': 63139, 'skipped_busy': 313, 'skipped_stale': 14, 'predicted': 60665, 'trips': 63579, 'overlapped': 1236, 'launch_ns': 1701091442
+prefetch on, connection thread: lane timing: {'calls': 57756.0, 'body': 11.81, 'exec': 81.4, 'write': 33.37, 'after': 5.22, 'gap': 2917.17} prefetch: {'graphs': 225, 'launched': 63197, 'skipped_busy': 268, 'skipped_stale': 0, 'predicted': 60664, 'trips': 63578, 'overlapped': 86, 'launch_ns': 305415373

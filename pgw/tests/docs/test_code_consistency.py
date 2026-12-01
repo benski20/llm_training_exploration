@@ -185,6 +185,8 @@ _NON_FIELD_ENV = {
     "PGW_LANE_KEEPALIVE_S",  # keep-alive idle of TCP lane sockets (pgw.wire.lane / pgw_lane::tls; docs/sdk/wan.md)
     "PGW_LANE_MULTI",  # lane format 2 multi calls (pgw.wire.service_lane.build_lane_client; NATIVE_ENV sets it)
     "PGW_SERVICE_LANE_MULTI",  # lane format 2 offer of the service lane (pgw.service.lane._multi_items)
+    "PGW_SERVICE_LANE_PREFETCH",  # weight prefetch between trips (pgw.service.lane._prefetch_mb; docs/sdk/wan.md)
+    "PGW_SERVICE_LANE_ZERO_COPY",  # replies straight from the pinned buffer (pgw.service.lane._zero_copy_wanted)
     "PGW_SYNC_MULTI",  # several-answer decode passes on the plaintext thread (MaskedBackend; NATIVE_ENV sets it)
     "PGW_TRIP_NATIVE_MULTI",  # one native lease per answer in a shared trip (MaskedBackend; NATIVE_ENV sets it)
     "PGW_SAMPLE_THREADS",  # sampling threads per step (pgw.engine.generate.Generator; NATIVE_ENV sets it)

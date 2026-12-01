@@ -105,6 +105,31 @@ RTT: 20 tok/s at 7B / 32B is out of reach of mainstream consumer links with toda
 * the per-token latency target. The model gives 7B at about 17 tok/s at RTT 0.2 ms without speculation; to be
   confirmed by the RunPod sessions.
 
+## 2026-12-01 — Provider time per round trip on an L40S: 119 -> 75 us (AWS, 7B, live)
+
+Measured on a g6e.xlarge with a same-zone client (`benchmarks/results/aws/20261201-provider/README.md`). A one-row
+trip was bound by the memory rate of the GPU (0.7 TB/s over 7.07 GB of int8 weights per token), not by overhead:
+every weight is cold when its trip comes. Three provider-side changes, no change on the wire or in the client,
+answers bit-identical in every run:
+
+* **Weight prefetch between trips** (`PGW_SERVICE_LANE_PREFETCH=1`, off by default; `rust/pgw-lane/src/prefetch.rs`,
+  `pgw.service.lane.capture_prefetch`): after a reply is written the provider reads the first 80 MB of the next
+  trip's weight into the L40S's cache (order learned from the public linear indices; its own CUDA graph and
+  stream; skipped while the device is busy). Device time per token 13.5 -> 8.7 ms; 15.4 -> 17.2 tokens/s on a
+  16-vCPU client.
+* **L40S launch configurations** (built in, `pgw.core.triton_gemv.DEVICE_TABLES` / `DEVICE_TUNED`): one-row tiles and
+  the stream kernel for 2-4 rows. Device ms per pass at 1 / 2 / 3 / 4 / 6 rows with prefetch: 8.7 / 12.9 / 14.3 /
+  15.9 / 18.8 -> 8.5 / 11.6 / 13.1 / 15.4 / 19.0 (before the night, no prefetch: 13.7 / 17.0 / 18.5 / 19.8 / 23.0).
+  The 3- and 4-row numbers were measured with two presets (down) that were removed afterwards because they are
+  slower than the old kernel without prefetch; expect about 13.4 / 15.5 (estimate, not re-measured live).
+* **TLS replies from the pinned buffer** (`PGW_SERVICE_LANE_ZERO_COPY=1` now also on the TLS lane): 6 rows 19.0 ->
+  17.3 ms per pass; nothing at one row.
+
+Also: `graph_time_ms` timed nothing on torch 2.15 (so `PGW_SERVICE_TRITON_GEMV_TUNE_ROWS` chose from noise): fixed.
+`PGW_SERVICE_LANE_TIMING_LOG_S` logs where the listener's own time goes (read body 11-12 us, write reply 33 us per
+trip). Not reached: 60 us per trip (gate_up's 136 MB do not fit the cache) and a flat cost per extra row (about
+1.5 ms per row and pass is copying its bytes). Not tested: the fused variant, several sessions per GPU, other GPUs.
+
 ## 2026-11-25 — Client library integrated: one product, proven end to end on CPU (real Qwen2.5-0.5B-Instruct)
 
 The five parts of the client library (SDK, provisioning, provider accounts, console, packaging) were built against
