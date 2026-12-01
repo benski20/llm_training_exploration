@@ -45,9 +45,9 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-__all__ = ["REF_7B", "LinkInfo", "MachineInfo", "MaskPlan", "ModelShape", "SupplyTracker", "detect_machine",
-           "pass_ms", "pks_slots_per_s", "plain_slots_per_s", "plan_masks", "same_zone_tok_s", "scale_step",
-           "shape_from_pack", "supply_warning", "tok_s"]
+__all__ = ["REF_7B", "LinkInfo", "MachineInfo", "MaskPlan", "ModelShape", "StockFit", "SupplyTracker",
+           "detect_machine", "pass_ms", "pks_slots_per_s", "plain_slots_per_s", "plan_masks", "same_zone_tok_s",
+           "scale_step", "shape_from_pack", "stock_fit", "supply_warning", "tok_s"]
 
 MB = 1e6
 #: H100 time per MB of int8 weights read by a trip (``benchmarks/scaling_model.py``, the measured 7B calibration).
@@ -83,6 +83,15 @@ STOCK_REQUESTS = 4
 STOCK_DEMAND_S = 120.0
 STOCK_MAX_SLOTS = 16384
 STOCK_DISK_SHARE = 0.5
+#: The stock and memory (:func:`stock_fit`). Mask segments are written once and read once, so the kernel keeps
+#: the whole stock in its page cache when it can and pushes other files out when it cannot. Live on AWS (61 GB
+#: client, 33 GB of 32B model files, 2026-12-01): a 40 GB stock (2112 slots of 19.3 MB) pushed model files out, IO
+#: pressure rose to 15-29 % and the 32B chat fell from 6.75 to 4.66 tokens/s; with 16 GB it did not. So the model
+#: files that must stay cached, the client's working memory and the stock together stay under physical memory
+#: less this margin. Which part of a stock is really hot is not measured: all of it is counted.
+STOCK_MEM_MARGIN = 0.15
+STOCK_HOT_SHARE = 1.0
+CLIENT_WORK_BYTES = 4 << 30
 #: Most threads of one plain worker, most workers.
 PLAIN_THREADS_PER_WORKER = 16
 MAX_WORKERS = 64
@@ -351,6 +360,9 @@ class MaskPlan:
     reason: str
     warnings: tuple[str, ...] = ()
     alternatives: dict[str, float] = field(default_factory=dict)
+    #: The stock target on disk (bytes) and what set it ("limited by memory: 61 GB RAM, 33 GB model", ...).
+    target_bytes: int = 0
+    target_reason: str = ""
 
     def as_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -365,6 +377,58 @@ def _n(v: float) -> str:
     return f"{v:.0f}" if abs(v) >= 100 else f"{v:.1f}"
 
 
+@dataclass(frozen=True)
+class StockFit:
+    """The largest mask stock a machine carries (:func:`stock_fit`). ``slots``: ``None`` when neither the memory
+    nor the disk is known; ``limit``: ``"memory"`` or ``"disk"``, whichever is tighter; ``reason``: the plain
+    words for it."""
+
+    slots: int | None
+    limit: str = ""
+    reason: str = ""
+
+    def cap(self, target: int, floor: int = 64) -> tuple[int, str]:
+        """``(target, reason)``: ``target`` unless the machine carries less (never under ``floor``); the reason is
+        empty when the machine does not limit it."""
+        if self.slots is None or self.slots >= target:
+            return int(target), ""
+        return int(max(min(floor, target), self.slots)), self.reason
+
+
+def stock_fit(slot_bytes: int, *, mem_bytes: int | None = None, model_bytes: int = 0,
+              disk_free_bytes: int | None = None, stock_bytes_on_disk: int = 0) -> StockFit:
+    """The largest mask stock (slots of ``slot_bytes``) that fits this machine.
+
+    Memory: ``model_bytes`` (the model files that must stay in the page cache), the client's working memory
+    (:data:`CLIENT_WORK_BYTES`) and the stock stay under ``mem_bytes`` less :data:`STOCK_MEM_MARGIN`. Disk: the
+    stock takes at most :data:`STOCK_DISK_SHARE` of the disk that is free without it (``stock_bytes_on_disk``: the
+    stock already there, so a full stock does not halve its own target at the next start)."""
+    slot = max(1, int(slot_bytes))
+    best: tuple[int, str, str] | None = None
+    if mem_bytes:
+        room = mem_bytes * (1.0 - STOCK_MEM_MARGIN) - model_bytes - CLIENT_WORK_BYTES
+        best = (max(0, int(room / (slot * STOCK_HOT_SHARE))), "memory",
+                f"limited by memory: {mem_bytes / 2**30:.0f} GB RAM, {model_bytes / 2**30:.0f} GB model")
+    if disk_free_bytes is not None:
+        free = disk_free_bytes + max(0, int(stock_bytes_on_disk))
+        fit = int(free * STOCK_DISK_SHARE // slot)
+        if best is None or fit < best[0]:
+            best = (fit, "disk", f"limited by the disk: {free / 2**30:.0f} GB free, "
+                    f"{STOCK_DISK_SHARE:.0%} of it for masks")
+    return StockFit(None) if best is None else StockFit(*best)
+
+
+def budget_set(options: Any, env: Any = None) -> bool:
+    """Whether the user asked for a mask stock budget (``PGW_MASK_STORE_GB``, or a ``mask_store_gb`` other than
+    the default): a budget that was asked for wins over a larger size chosen by ``pgw setup``."""
+    e = os.environ if env is None else env
+    try:
+        return bool(str(e.get("PGW_MASK_STORE_GB", "")).strip()) or (
+            float(options.mask_store_gb) != float(type(options).mask_store_gb))
+    except (AttributeError, TypeError, ValueError):
+        return False
+
+
 def _plain_layout(threads: int) -> tuple[int, int]:
     workers = min(MAX_WORKERS, max(1, math.ceil(threads / PLAIN_THREADS_PER_WORKER)))
     return workers, max(1, threads // workers)
@@ -373,7 +437,7 @@ def _plain_layout(threads: int) -> tuple[int, int]:
 def plan_masks(shape: ModelShape, machine: MachineInfo, link: LinkInfo, *, rows: int = 1, tau: float = 1.0,
                streams: int = 1, allow_assist: bool = False, scheme: str = "auto", fused: bool = False,
                head: bool = True, threads_budget: int | None = None, cpus_for: Any = None,
-               same_zone: bool = False) -> MaskPlan:
+               same_zone: bool = False, model_bytes: int | None = None) -> MaskPlan:
     """The mask method and sizes for ``shape`` on ``machine`` over ``link`` (the rule of the module docstring).
 
     Args:
@@ -386,6 +450,9 @@ def plan_masks(shape: ModelShape, machine: MachineInfo, link: LinkInfo, *, rows:
             :mod:`pgw.sdk.profile`: the cores left after the decode cores). cpus_for: with it, the machine size
             (CPUs) that gives a number of factory threads, for the warning's fix.
         same_zone: The same-zone server profile applies: the speed comes from :func:`same_zone_tok_s`.
+        model_bytes: The model's files on disk that must stay in the page cache (default: the int8 weights). The
+            stock target is kept under what memory leaves beside them (:func:`stock_fit`), never under one
+            typical request.
     """
     rows, streams = max(1, int(rows)), max(1, int(streams))
     link_tok = tok_s(shape, link, rows=rows, tau=tau, fused=fused, head=head, same_zone=same_zone)
@@ -432,8 +499,11 @@ def plan_masks(shape: ModelShape, machine: MachineInfo, link: LinkInfo, *, rows:
     # one stream cannot run faster than the link; the masks bound the total over all streams
     sustained = min(link_tok, supply / (rows * DEMAND_HEADROOM * streams) * tau) if supply > 0 else 0.0
     typical = 256 + 256 * rows + 16
-    target = max(STOCK_REQUESTS * streams * typical, math.ceil(demand * STOCK_DEMAND_S))
-    target = min(target, STOCK_MAX_SLOTS)
+    by_requests, by_demand = STOCK_REQUESTS * streams * typical, math.ceil(demand * STOCK_DEMAND_S)
+    target = min(max(by_requests, by_demand), STOCK_MAX_SLOTS)
+    sized_by = (f"the largest stock, {STOCK_MAX_SLOTS} slots" if target == STOCK_MAX_SLOTS else
+                f"{STOCK_DEMAND_S:.0f} s of demand" if by_demand > by_requests else
+                f"{STOCK_REQUESTS} typical requests per answer at once")
     slot = max(1, shape.slot_bytes(head, 56 if fused else 32))
     if machine.disk_free_bytes is not None:
         fit = int(machine.disk_free_bytes * STOCK_DISK_SHARE // slot)
@@ -445,6 +515,20 @@ def plan_masks(shape: ModelShape, machine: MachineInfo, link: LinkInfo, *, rows:
             warnings.append("the free disk cannot hold the masks of one typical request (256 prompt + 256 answer "
                             "tokens): requests of that size will fail until disk space is freed")
     target = max(64, target)
+    target_reason = "limited by the disk" if any("free disk holds" in w for w in warnings) else sized_by
+    if target_reason == "limited by the disk" and machine.disk_free_bytes is not None:
+        target_reason = (f"limited by the disk: {machine.disk_free_bytes / 2**30:.0f} GB free, "
+                         f"{STOCK_DISK_SHARE:.0%} of it for masks")
+    # memory: a stock larger than what is left beside the model files pushes them out of the page cache
+    files = int(model_bytes) if model_bytes is not None else shape.weight_bytes(head)
+    mem_fit = stock_fit(slot, mem_bytes=machine.mem_bytes, model_bytes=files)
+    capped, why = mem_fit.cap(target, floor=typical)
+    if why:
+        if (mem_fit.slots or 0) < typical and machine.mem_bytes:
+            warnings.append(f"{machine.mem_bytes / 2**30:.0f} GiB of memory does not hold the model's files "
+                            f"({files / 2**30:.0f} GiB), the client and the masks of one typical request together: "
+                            "the stock is kept at one request")
+        target, target_reason = capped, why
     if machine.mem_bytes is not None and chosen == "plain":
         need = shape.weight_bytes(head) * 1.3 + (4 << 30)
         if machine.mem_bytes < need:
@@ -462,7 +546,8 @@ def plan_masks(shape: ModelShape, machine: MachineInfo, link: LinkInfo, *, rows:
                     demand_slots_per_s=round(demand, 2), link_tok_s=round(link_tok, 2),
                     sustained_tok_s=round(sustained, 2), keeps_up=keeps_up, reason=reason,
                     warnings=tuple(warnings),
-                    alternatives={"plain": round(plain, 2), "pks-v3": round(pks, 2)})
+                    alternatives={"plain": round(plain, 2), "pks-v3": round(pks, 2)},
+                    target_bytes=int(target) * slot, target_reason=target_reason)
 
 
 def supply_warning(scheme: str, supply: float, demand: float, cpus: int, threads_total: int,

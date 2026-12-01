@@ -33,6 +33,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import sys
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, MutableMapping
 from dataclasses import dataclass, field
@@ -136,6 +137,17 @@ class ServiceState:
             # asked for but not served (it does not fit the GPU): public shapes and sizes only. The service is
             # ready for its other models; a client asking for a refused one gets this reason in its error
             details["refused"] = dict(self.refused)
+        # the machine settings of the latency profile (pgw.service.server.apply_latency_profile): whether the lane's
+        # read poll, the idle-state hold and the network settings are in effect, and the one root command when the
+        # service may not set them. Only when `pgw service serve` started this process (the module is loaded then)
+        srv = sys.modules.get("pgw.service.server")
+        lat = getattr(srv, "latency_state", None)
+        if lat is not None:
+            prof = await asyncio.to_thread(lat)
+            if public:
+                prof.pop("network_holders", None)  # process ids: on the operator's port only
+            if prof:
+                details["latency_profile"] = prof
         if self.lane is not None:
             details["lane"] = self.lane.status()
         if public:

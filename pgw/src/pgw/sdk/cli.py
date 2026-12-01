@@ -67,12 +67,38 @@ def status_report(cache_dir: Path | None = None, state_dir: Path | None = None, 
     plans = saved_setup(lay.state).get("models")
     if isinstance(plans, dict) and plans:
         rep["setup"] = plans  # what `pgw setup` decided per model (public values)
+    net = network_settings_report(rep)
+    if net is not None:
+        rep["network_settings"] = net
     if masks:
         for s in rep["sessions"]:
             stock = _mask_stock(lay, s["key_id"])
             if stock is not None:
                 s["mask_stock"] = stock
     return rep
+
+
+def network_settings_report(rep: dict[str, Any]) -> dict[str, Any] | None:
+    """The machine's two network settings of the same-zone profile as they are now (read only; whoever set them):
+    in effect or not, the pgw processes that hold them, and one line with the way back. ``None`` when no model of
+    this machine uses the same-zone profile, or they cannot be read."""
+    from pgw.core import nettune
+
+    plans: dict[str, Any] = rep["setup"] if isinstance(rep.get("setup"), dict) else {}
+    profs = [p.get("profile") for p in plans.values() if isinstance(p, dict)]
+    url = next((str(p["service_url"]) for p in plans.values() if isinstance(p, dict) and p.get("service_url")), None)
+    for s in rep.get("sessions") or []:
+        profs += [m.get("profile") for m in ((s.get("status") or {}).get("models") or {}).values()
+                  if isinstance(m, dict)]
+        url = url or (s.get("enrollment") or {}).get("service_url")
+    if not any(isinstance(p, dict) and p.get("name") == "same-zone" for p in profs):
+        return None
+    try:
+        co, bp = nettune.check(nettune.route_devices(nettune.service_address(url)))
+        return {"applied": nettune.effective(co, bp), "nic_coalesce": co.active, "busy_poll": bp.active,
+                "holders": [str(h) for h in nettune.holders()], "line": nettune.owner_line(co, bp)}
+    except Exception:
+        return None
 
 
 def _age(t: Any) -> str:
@@ -113,8 +139,10 @@ def supply_lines(name: str, m: dict[str, Any], plan: dict[str, Any] | None = Non
                    f"{fac.get('workers', '?')} worker(s) x {fac.get('threads', '?')} thread(s); rates appear once a "
                    "client has run for a few seconds")
     if p is not None:
+        size = (f" ({float(p['target_bytes']) / 1e9:.1f} GB; {p.get('target_reason') or 'sized by pgw setup'})"
+                if p.get("target_bytes") else "")
         out.append(f"plan (pgw setup): {p.get('scheme')}, {p.get('workers')} x {p.get('threads')}, target "
-                   f"{p.get('target_slots')} slots; about {float(p.get('sustained_tok_s') or 0):.1f} tokens/s "
+                   f"{p.get('target_slots')} slots{size}; about {float(p.get('sustained_tok_s') or 0):.1f} tokens/s "
                    f"expected, supply {float(p.get('supply_slots_per_s') or 0):.1f} of "
                    f"{float(p.get('demand_slots_per_s') or 0):.1f} slots/s needed")
         if not p.get("keeps_up") and not (sup and sup.get("warning")):
@@ -193,6 +221,9 @@ def _print_status(rep: dict[str, Any]) -> None:
     click.echo(f"cache  {rep['cache_dir']}")
     click.echo(f"state  {rep['state_dir']}")
     plans: dict[str, Any] = rep["setup"] if isinstance(rep.get("setup"), dict) else {}
+    net: dict[str, Any] = rep["network_settings"] if isinstance(rep.get("network_settings"), dict) else {}
+    if net.get("line"):
+        click.echo(str(net["line"]))  # machine-wide: in effect or not, held by whom, the way back
     if not rep["sessions"]:
         click.echo("no enrolled API key yet (run: pgw setup --model MODEL; or the first request of a client enrolls)")
         return
@@ -274,12 +305,14 @@ def profile_lines(m: dict[str, Any], rec: dict[str, Any] | None = None) -> list[
         line += f"; CPU idle states {prof['idle_states']}"
     if prof.get("nic_coalesce"):
         line += f"; interrupt coalescing {prof['nic_coalesce']}; busy polling {prof.get('busy_poll', '?')}"
+        if prof.get("net"):
+            line += f" (network settings {prof['net']} at this client's start; either one is enough)"
     out = [line]
     if prof.get("idle_fix"):
         out.append(f"WARNING: CPU idle states are not held. Fix: {prof['idle_fix']}")
     if prof.get("net_fix"):
-        out.append("WARNING: the network card's interrupt coalescing or socket busy polling is not set. Fix: "
-                   f"{prof['net_fix']}")
+        out.append("WARNING: neither the network card's interrupt coalescing nor socket busy polling is set (one of "
+                   f"them is enough). Fix: {prof['net_fix']}")
     return out
 
 
@@ -901,8 +934,10 @@ def hold_idle_cmd(install: bool, uninstall: bool, devices: tuple[str, ...]) -> N
     the CPUs are kept out of their deep idle states, the network card's interrupt coalescing is turned off and
     sockets busy-poll for 50 us (PGW_NIC_COALESCE=0 / PGW_BUSY_POLL=0 leave either alone; PGW_BUSY_POLL_US sets
     the microseconds). On a link in the same data centre as the service every message otherwise waits for a CPU to
-    wake and for the card's timer. The network settings are put back as they were when the command ends. One
-    helper serves every process of the machine."""
+    wake and for the card's timer. One helper serves every process of the machine: clients and a provider that are
+    not root need nothing else. The network settings are put back as they were when the command ends, unless a
+    running pgw client still holds them (it puts them back when it ends); 'pgw sdk net-restore' puts them back at
+    once."""
     import re
     import signal
     import subprocess
@@ -922,9 +957,10 @@ def hold_idle_cmd(install: bool, uninstall: bool, devices: tuple[str, ...]) -> N
             subprocess.run(["systemctl", "daemon-reload"], check=False, timeout=60)  # noqa: S607
         except (OSError, subprocess.SubprocessError) as exc:
             raise click.ClickException(f"could not remove {IDLE_UNIT} ({exc}); run this command as root") from None
-        for line in nettune.restore():  # the stopped helper did this already; this covers one that was killed
+        for line in nettune.release():  # the stopped helper did this already; this covers one that was killed
             click.echo(f"restored {line}")
         click.echo(f"stopped and removed {IDLE_UNIT}")
+        _say_still_held(nettune)
         return
     if install:
         env = {k: os.environ[k].strip() for k in _HELPER_ENV
@@ -941,7 +977,7 @@ def hold_idle_cmd(install: bool, uninstall: bool, devices: tuple[str, ...]) -> N
         return
     # block the signals first: only then does sigwait return (and the settings get put back) on systemctl stop
     signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM, signal.SIGINT})
-    net = nettune.apply(list(devices) or nettune.route_devices(None))
+    net = nettune.apply(list(devices) or nettune.route_devices(None), holder="helper")
     st = latency.hold_idle_states()
     if st.state != "held" and not any(n.ok for n in net):
         raise click.ClickException("; ".join([st.line(), *(n.line() for n in net)]))
@@ -960,5 +996,39 @@ def hold_idle_cmd(install: bool, uninstall: bool, devices: tuple[str, ...]) -> N
         with contextlib.suppress(OSError):
             pid_file.unlink()
         latency.release_idle_states()
-        for line in nettune.restore():
+        for line in nettune.release():
             click.echo(f"restored {line}", err=True)
+        _say_still_held(nettune)
+
+
+def _say_still_held(nettune: Any) -> None:
+    """After a release that restored nothing because pgw processes still hold the network settings: who, and how
+    to put them back anyway."""
+    held = nettune.holders()
+    if held:
+        click.echo(f"the network settings stay as they are: still held by {', '.join(map(str, held))}; they are put "
+                   f"back when the last of them stops, or now with '{nettune.RESTORE_COMMAND}'", err=True)
+
+
+@sdk_group.command("net-restore")
+def net_restore_cmd() -> None:
+    """Put the machine's network settings (the network card's interrupt coalescing, socket busy polling) back to
+    the values recorded before pgw first changed them, now, whoever holds them (needs root). Running clients and
+    the helper keep working, only slower on a same-data-centre link, and do not set them again until they are
+    restarted; stop the helper first ('pgw sdk hold-idle --uninstall') when it should not set them at its next
+    start. Values pgw never changed are left alone."""
+    from pgw.core import nettune
+
+    held = nettune.holders()
+    had = nettune.STATE_FILE.exists()
+    lines = nettune.restore()
+    for line in lines:
+        click.echo(f"restored {line}")
+    if not had:
+        click.echo(f"nothing to restore: no record in {nettune.STATE_FILE} (pgw has not changed the network settings "
+                   "of this machine, or they were put back already)")
+    elif not lines:
+        raise click.ClickException(f"nothing was put back; the record {nettune.STATE_FILE} is kept. Run this command "
+                                   "as root (sudo pgw sdk net-restore)")
+    elif held:
+        click.echo(f"note: {', '.join(map(str, held))} had asked for these settings and keep running without them")

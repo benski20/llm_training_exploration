@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -172,3 +173,80 @@ def test_same_zone_speed_matches_what_aws_measured() -> None:
     p = z.plan_masks(S7, _machine(32, "amx"), LinkInfo(0.10, 4000, 4900), threads_budget=12, same_zone=True)
     assert p.link_tok_s == pytest.approx(at, abs=0.01) and p.sustained_tok_s == p.link_tok_s and p.keeps_up
     assert (p.workers, p.threads) == (1, 12)
+
+
+# ---- the stock must fit the machine -------------------------------------------------------------------------------
+def test_stock_target_fits_memory_beside_the_model_files() -> None:
+    """Live on AWS, 2026-12-01: a 61 GB client with 33 GB of 32B model files got "target 2112" slots of 19.2 MB
+    (40 GB); the page cache was squeezed and the chat fell from 6.75 to 4.66 tokens/s. The 16 GB that ran well is
+    what the guard now chooses by itself."""
+    link = LinkInfo(0.12, 9000, 9000)
+    kw: dict[str, Any] = {"threads_budget": 12, "same_zone": True, "model_bytes": 33 * GB}
+    live = z.plan_masks(S32, _machine(32, "amx", disk_gb=400, mem_gb=61), link, **kw)
+    assert live.target_slots == 829 and live.target_bytes == 829 * S32.slot_bytes()
+    assert 15.5e9 < live.target_bytes < 16.5e9
+    assert live.target_reason == "limited by memory: 61 GB RAM, 33 GB model"
+    # 33 (model) + 4 (client) + the stock stay under 85 % of the memory
+    assert 33 * GB + z.CLIENT_WORK_BYTES + live.target_bytes <= 61 * GB * (1 - z.STOCK_MEM_MARGIN)
+    assert live.stock_slots == 528 and not any("memory" in w for w in live.warnings)  # still several requests
+    # a machine with room keeps the size the demand asks for, and says so
+    big = z.plan_masks(S32, _machine(32, "amx", disk_gb=400, mem_gb=256), link, **kw)
+    assert big.target_slots == 2112 and big.target_reason == "4 typical requests per answer at once"
+    # the disk is the tighter one here
+    disk = z.plan_masks(S32, _machine(32, "amx", disk_gb=20, mem_gb=256), link, **kw)
+    assert disk.target_slots == int(20 * GB * 0.5 // S32.slot_bytes())
+    assert disk.target_reason == "limited by the disk: 20 GB free, 50% of it for masks"
+    # never under one typical request: a machine that small is told, and requests still work
+    small = z.plan_masks(S7, _machine(8, "amx", mem_gb=16), LinkInfo(0.12, 9000, 9000))
+    assert small.target_slots == 528 and small.target_reason == "limited by memory: 16 GB RAM, 7 GB model"
+    assert any("the stock is kept at one request" in w for w in small.warnings)
+    # memory unknown (a container without the figure): the demand's size, as before
+    blind = z.plan_masks(S32, MachineInfo(32, "amx"), link, **kw)
+    assert blind.target_slots == 2112
+
+
+def test_stock_fit_and_its_cap() -> None:
+    slot = S32.slot_bytes()
+    fit = z.stock_fit(slot, mem_bytes=61 * GB, model_bytes=33 * GB, disk_free_bytes=400 * GB)
+    assert (fit.slots, fit.limit) == (829, "memory") and fit.cap(2112, floor=528) == (829, fit.reason)
+    assert fit.cap(600) == (600, "")  # a smaller wish is not touched
+    tiny = z.stock_fit(slot, mem_bytes=40 * GB, model_bytes=33 * GB)
+    assert tiny.slots == 0 and tiny.cap(2112, floor=528)[0] == 528 and tiny.cap(100, floor=528)[0] == 100
+    # a stock already on the disk counts as room: a full stock does not halve its own target at the next start
+    full = z.stock_fit(slot, disk_free_bytes=10 * GB, stock_bytes_on_disk=30 * GB)
+    assert (full.slots, full.limit) == (int(40 * GB * 0.5 // slot), "disk")
+    assert z.stock_fit(slot).slots is None and z.stock_fit(slot).cap(2112) == (2112, "")
+
+
+def test_a_smaller_budget_asked_for_later_wins_over_the_size_setup_saved(
+        caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The live case: ``pgw setup`` saved 2112 slots; the run after it asked for 16 GB and got 40."""
+    monkeypatch.delenv("PGW_MASK_STORE_GB", raising=False)
+    import logging
+    from types import SimpleNamespace
+
+    from pgw.sdk.engine import Engine
+    from pgw.sdk.options import SDKOptions
+
+    slot = S32.slot_bytes()
+
+    def levels(opts: SDKOptions, saved: Any, mem_gb: float | None = 256) -> tuple[int, int]:
+        fit = z.stock_fit(slot, mem_bytes=None if mem_gb is None else int(mem_gb * GB), model_bytes=33 * GB,
+                          disk_free_bytes=400 * GB)
+        eng = SimpleNamespace(options=opts, _slot_bytes=lambda rt: slot, _stock_fit=lambda rt, s: fit)
+        return Engine._mask_levels(eng, None, "plain", saved_target=saved)  # type: ignore[arg-type]
+
+    with caplog.at_level(logging.INFO, logger="pgw.sdk.engine"):
+        assert levels(SDKOptions(), 2112)[0] == 2112  # no budget asked for: what setup sized
+        target, low = levels(SDKOptions(mask_store_gb=16.0), 2112)
+    assert target == int(16e9 // slot) == 832 and low < target
+    assert any("mask stock target: 832 slots (16.0 GB): the mask_store_gb budget of 16 GB, smaller than the 2112 "
+               "slots pgw setup sized" in r.getMessage() for r in caplog.records)
+    assert levels(SDKOptions(mask_store_gb=64.0), 600)[0] == 600  # a larger budget does not grow setup's size
+    assert levels(SDKOptions(mask_target_slots=3000), 2112, mem_gb=61)[0] == 3000  # explicit slots: the user's
+    # without a setup: the default budget (8 GB), and in every case the machine's memory
+    assert levels(SDKOptions(), None)[0] == int(8e9 // slot)
+    assert levels(SDKOptions(), 2112, mem_gb=61)[0] == 829  # a record from a larger machine, or an older setup
+    assert levels(SDKOptions(mask_store_gb=64.0), None, mem_gb=61)[0] == 829
+    assert z.budget_set(SDKOptions(mask_store_gb=16.0), {}) and not z.budget_set(SDKOptions(), {})
+    assert z.budget_set(SDKOptions(), {"PGW_MASK_STORE_GB": "8"})  # asked for, even at the default's value

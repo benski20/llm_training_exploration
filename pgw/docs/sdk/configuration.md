@@ -26,7 +26,7 @@ behaviour of the OpenAI client it replaces.
 | `mask_low_water_slots` | plain: the target minus one segment; `pks-v3` / `mlwe`: half the target | below this stock the factory refills up to the target (`mask_target_slots`, else `mask_store_gb`). Plain: the stock is topped up whenever a segment fits, while idle and during answers |
 | `mask_autoscale` | `PGW_MASK_AUTOSCALE`, else `True` | when requests wait for masks, or demand exceeds production while the stock is under a quarter of its target, for 20 s: give the mask factory every CPU (one log line; `status()` shows it). `False`: keep the configured size. See [Onboarding](onboarding.md#kept-healthy-while-it-runs) |
 | `mask_assist` | `PGW_MASK_ASSIST`, else `"off"` | `"auto"`: a `plain` factory that cannot keep up on every CPU may switch to provider-assisted `pks-v3` masks, only when `pgw setup` measured a link that gives at least 1.5 times the local supply. Our service never receives masks either way |
-| `mask_store_gb` | 8 | disk budget of the mask stock per model. A request starts only when the stock covers the prompt + `max_tokens` of every running request: at 7B the default holds about one such request at a time; size it for your concurrency ([Scaling](scaling.md)) |
+| `mask_store_gb` | 8 | disk budget of the mask stock per model. A request starts only when the stock covers the prompt + `max_tokens` of every running request: at 7B the default holds about one such request at a time; size it for your concurrency ([Scaling](scaling.md)). The stock is also kept under what the machine's memory leaves beside the model's files, and under half of the free disk; a budget set here wins over a larger size `pgw setup` saved ([Onboarding](onboarding.md#the-mask-rule)) |
 | `mask_admission` | `PGW_MASK_ADMISSION`, else `"entitled"` | `"overcommit"` (opt-in): a request starts when the stock covers its prompt and one chunk per running answer; answers that find the stock short wait for the factory (up to 30 s) instead of new requests queueing ([Scaling](scaling.md#when-the-stock-runs-short-bursts)) |
 | `mask_wait_s` | 120 s | how long a request waits for masks when the stock is short. Longer during a model's first fill on a machine while the setup makes progress (up to `ready_timeout_s`), and while the factory is visibly making the segment the request needs and expects it within the request's `timeout` |
 | `factory_stall_s` | `PGW_FACTORY_STALL_S`, else 120 s | how long the background mask factory may make no progress because our service cannot be reached (or its runs keep failing) before requests waiting for masks fail with `APIConnectionError` naming the reason ([Reliability](reliability.md#the-background-mask-factory)); the factory keeps retrying and resumes by itself |
@@ -173,7 +173,7 @@ together with conversation prefix reuse (the choices share the prompt among them
 | `PGW_IDLE_HOLD` | `1` | `0`: under that profile, do not hold the CPUs' idle states |
 | `PGW_NIC_COALESCE` | `1` | `0`: under that profile, leave the network card's interrupt coalescing as it is. Otherwise it is turned off on the card that routes to the service (more interrupts under bulk traffic). Needs root or `CAP_NET_ADMIN`, else the `pgw sdk hold-idle` helper, which reads the same variable when it is installed |
 | `PGW_BUSY_POLL` | `1` | `0`: under that profile, leave socket busy polling as it is. Otherwise `net.core.busy_read` and `net.core.busy_poll` are set (kernel CPU time while a socket waits, machine-wide). Same rights and helper |
-| `PGW_BUSY_POLL_US` | `50` | the busy-poll microseconds, 1 to 1000. Unset, a non-zero value an operator already set is kept |
+| `PGW_BUSY_POLL_US` | `50` | the busy-poll microseconds, 1 to 1000. Unset, a non-zero value an operator already set is kept. Both network settings are put back when the last pgw process that holds them ends, or with `sudo pgw sdk net-restore` ([Onboarding](onboarding.md#who-owns-the-network-settings-and-the-way-back)) |
 | `PGW_PIN` | unset | under that profile: `0` pins nothing; `1` also keeps the calling process on the decode cores (`pgw sdk serve` does that by itself) |
 | `PGW_SPECULATION` | `off` (`draft` with a mask box) | `speculation` |
 | `PGW_ENGINE_DRAFT_MODEL` | off | `engine_draft_model` |
@@ -551,6 +551,36 @@ pgw sdk status             # enrolled keys, prepared models, mask stock and supp
 pgw sdk doctor             # the key's format, the cache and state directories, the mask workers
 pgw sdk doctor --online    # also contact the service and check its certificate authority against the key
 pgw sdk netcheck           # line check to the service named in PGW_API_KEY (round-trip time, throughput, advice)
+sudo pgw sdk hold-idle --install     # the root helper of the same-zone profile (onboarding.md); --uninstall removes it
+sudo pgw sdk net-restore   # put the network card's and busy polling's previous values back now, whoever holds them
 ```
 
 None of them prints your key or your service token.
+
+### The provider's side
+
+The provider has the same machine settings (`latency_profile`, `PGW_SERVICE_LATENCY_PROFILE`: `auto`, `on`,
+`off`). Under `auto`, with a trip lane configured:
+
+| setting | applied when | needs |
+|---|---|---|
+| the lane polls a connection for its next request (1000 us; one busy core per answering connection) | the host has at least 8 CPUs (or `on`) | nothing |
+| CPU idle states held | always | root, or the helper |
+| interrupt coalescing off, socket busy polling 50 us | always: they use no CPU at rest (0.3-0.6 % busy measured on a 4-vCPU provider, the same as the defaults); either one in effect is enough | root or `CAP_NET_ADMIN`, or the helper |
+
+The provider's service process normally runs as an unprivileged user (uid 10001 in our images and on AWS) with no
+capability, so it cannot set the last two rows itself. The root step belongs where the provider is started:
+`sudo pgw sdk hold-idle --install` once on the host, before or after the service starts (the AWS provider job,
+`deploy/aws/aws_job.py provider`, runs it before it starts the service). The helper is the smallest privilege
+that works: the service keeps no capability at all, where `CAP_NET_ADMIN` would let a network-facing process
+reconfigure the host's network. A service that may not set them logs one line and keeps serving:
+
+```text
+latency profile: network settings NOT applied: this service (uid 10001) may not change the network card's interrupt coalescing or socket busy polling (...). Run once as root on this host: sudo pgw sdk hold-idle --install   (it sets them for the whole machine and puts them back with --uninstall; no restart of the service is needed)
+```
+
+`GET /readyz` shows the state under `latency_profile`, read from the machine at most every 30 s, whoever set
+them: `"network": "applied"` or `"not applied"` (then with `"network_fix": "sudo pgw sdk hold-idle --install"`),
+`nic_coalesce`, `busy_poll`, `idle_states` and `read_spin_us` (`null` when the lane does not poll). A provider
+that runs as root sets them itself, is a holder like a client, and puts them back when it stops
+([who owns them](onboarding.md#who-owns-the-network-settings-and-the-way-back)).
