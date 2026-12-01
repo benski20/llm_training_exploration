@@ -33,6 +33,7 @@ import pstats
 import resource
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -552,11 +553,16 @@ def _install_timers(backend: Any, model: Any) -> dict[str, list[float]]:
     from pgw.engine import sampling
 
     timers: dict[str, list[float]] = {}
+    pass_thread = [0]  # the thread that runs the passes (set by the forward_total timer)
 
     def wrap(obj: Any, name: str, label: str, by_kind: bool = False) -> None:
         fn = getattr(obj, name)
 
         def timed(*a: Any, **k: Any) -> Any:
+            if label == "forward_total":
+                pass_thread[0] = threading.get_ident()
+            elif label.startswith(("lease.", "driver_")) and threading.get_ident() != pass_thread[0]:
+                return fn(*a, **k)  # helper threads: not on the pass's critical path
             t, c = time.perf_counter(), time.thread_time()
             try:
                 return fn(*a, **k)
@@ -572,6 +578,24 @@ def _install_timers(backend: Any, model: Any) -> dict[str, list[float]]:
 
         setattr(obj, name, timed)
 
+    # the per-pass Python around the native decode driver: mask leases, the sampled trips' noise statistics
+    wrap(backend, "_trip_lease_for", "driver_leases")
+    from pgw.engine import decode_native as _dn
+
+    wrap(_dn.NativeDecode, "_sampled", "driver_noise_stats")
+    wrap(_dn.NativeDecode, "_call", "driver_call")
+    wrap(_dn.NativeDecode, "run", "driver_pass")
+    from pgw.gateway.masks import WindowedReservation
+    from pgw.maskstore.store import MaskReservation
+
+    wrap(WindowedReservation, "trip_lease", "lease.window_trip_lease")
+    wrap(WindowedReservation, "ensure", "lease.window_ensure")
+    wrap(MaskReservation, "trip_lease", "lease.store_trip_lease")
+    wrap(MaskReservation, "_new_lease_locked", "lease.new_lease")
+    wrap(MaskReservation, "_compact_locked", "lease.check_vectors")
+    wrap(MaskReservation, "_ahead_take_locked", "lease.ahead_take")
+    wrap(MaskReservation, "_post_lease_locked", "lease.post")
+    wrap(MaskReservation, "_settle_locked", "lease.settle")
     wrap(backend, "_prepare", "trip_prepare", True)
     wrap(backend, "_finish", "trip_finish", True)
     wrap(backend, "forward_local", "local_linears")

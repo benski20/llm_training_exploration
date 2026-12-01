@@ -13,6 +13,7 @@ use pyo3::types::PyBytes;
 /// Add this module's functions to `pgw_fast`.
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(noise_dup_keys, m)?)?;
+    m.add_function(wrap_pyfunction!(noise_inspect, m)?)?;
     m.add_class::<DupHistory>()?;
     Ok(())
 }
@@ -188,4 +189,144 @@ fn noise_dup_keys<'py>(
         .map_err(|e| PyValueError::new_err(e.to_string()))?;
     let _ = py;
     Ok(PyArray2::from_owned_array(py, arr))
+}
+
+/// The six sums of [`noise_inspect`] for one row in 64-bit lanes (values already known to be in the ring):
+/// `x` split into 16-bit halves so that no partial sum can overflow for `k <= 32`, at most 65536 values and
+/// `|q| < 2^23`; the sums follow from `sum x q`, `sum q`, `sum q^2`, `sum of q where the top bit is set`,
+/// `sum x` and `sum x^2` (the same integers as the element-wise form). `false`: outside those bounds
+/// (nothing added; the caller adds the element-wise sums).
+fn corr_row_fast(row: &[i64], qrow: &[i64], k: u32, sums: &mut [i128; 6]) -> bool {
+    if k > 32 || row.len() > 65536 {
+        return false;
+    }
+    let (mut hq, mut lq, mut sq, mut sqq, mut bq, mut sx) = (0i64, 0i64, 0i64, 0i64, 0i64, 0i64);
+    let (mut hh, mut hl, mut ll) = (0i64, 0i64, 0i64);
+    let mut qor = 0i64;
+    let top = k - 1;
+    for (&v, &q) in row.iter().zip(qrow) {
+        let (xh, xl) = (v >> 16, v & 0xFFFF);
+        // |q| folded into a bound check after the loop (wrapping: a huge q is caught there)
+        qor |= q ^ (q >> 63);
+        hq = hq.wrapping_add(xh.wrapping_mul(q));
+        lq = lq.wrapping_add(xl.wrapping_mul(q));
+        sq = sq.wrapping_add(q);
+        sqq = sqq.wrapping_add(q.wrapping_mul(q));
+        bq = bq.wrapping_add((v >> top).wrapping_mul(q));
+        sx += v;
+        hh += xh * xh;
+        hl += xh * xl;
+        ll += xl * xl;
+    }
+    if qor >= (1i64 << 23) {
+        return false;
+    }
+    let modulus = 1i128 << k;
+    let one_m = 1 - modulus;
+    let n = row.len() as i128;
+    let sxq = (i128::from(hq) << 16) + i128::from(lq);
+    let sxx = (i128::from(hh) << 32) + (i128::from(hl) << 17) + i128::from(ll);
+    let (sq, sx) = (i128::from(sq), i128::from(sx));
+    sums[0] += 2 * sxq + one_m * sq;
+    sums[1] += 2 * (sxq - modulus * i128::from(bq)) + sq;
+    sums[2] += sq;
+    sums[3] += i128::from(sqq);
+    sums[4] += 2 * sx + n * one_m;
+    sums[5] += 4 * sxx + 4 * one_m * sx + n * one_m * one_m;
+    true
+}
+
+/// The statistics of one sampled call of the outbound-noise monitor
+/// (`OutboundNoiseMonitor._inspect`) in one pass on the calling thread: `x (rows, n)` masked values
+/// (`int64`), `xq` the quantized plaintext they were built from (same shape) or `None`, `k` the ring width.
+///
+/// Returns `None` when a value is outside `[0, 2^k)` (the caller keeps its own path), else
+/// `(top_hist, low_hist, top_ones, changes, col_ones, corr)`: the histograms of the top and the low byte
+/// (256 counts each), the number of set top bits, the number of top-bit changes between neighbouring
+/// columns of a row, the set top bits per column `(n,)`, and with `xq` the exact integer sums
+/// `(sum a q, sum b q, sum q, sum q^2, sum a, sum a^2)` with `a = 2 x + 1 - 2^k` and `b = 2 xc + 1`
+/// (`xc`: `x` centred into `[-2^(k-1), 2^(k-1))`), i.e. `u = a / 2^(k+1)` and `c = b / 2^(k+1)` are the
+/// monitor's zero-mean maps of `x`. Counts are exact; the sums are exact integers (the float path adds
+/// rounded products).
+#[pyfunction]
+#[pyo3(signature = (x, xq, k))]
+#[allow(clippy::type_complexity)]
+fn noise_inspect<'py>(
+    py: Python<'py>,
+    x: &Bound<'py, PyArray2<i64>>,
+    xq: Option<&Bound<'py, PyArray2<i64>>>,
+    k: u32,
+) -> PyResult<Option<(Bound<'py, PyArray1<i64>>, Bound<'py, PyArray1<i64>>, u64, u64, Bound<'py, PyArray1<i64>>,
+                      Option<(i128, i128, i128, i128, i128, i128)>)>> {
+    if !(8..=56).contains(&k) {
+        return Err(PyValueError::new_err("noise_inspect: k must be in [8, 56]"));
+    }
+    let (rows, n) = (x.shape()[0], x.shape()[1]);
+    let xr = x.try_readonly().map_err(|e| PyValueError::new_err(format!("x: {e}")))?;
+    let xs = xr.as_slice().map_err(|_| PyValueError::new_err("x must be C-contiguous"))?;
+    let qr = match xq {
+        Some(q) => {
+            if q.shape() != x.shape() {
+                return Err(PyValueError::new_err("noise_inspect: xq must have x's shape"));
+            }
+            Some(q.try_readonly().map_err(|e| PyValueError::new_err(format!("xq: {e}")))?)
+        }
+        None => None,
+    };
+    let qs: Option<&[i64]> = match &qr {
+        Some(r) => Some(r.as_slice().map_err(|_| PyValueError::new_err("xq must be C-contiguous"))?),
+        None => None,
+    };
+    let mut top_hist = vec![0i64; 256];
+    let mut low_hist = vec![0i64; 256];
+    let mut col_ones = vec![0i64; n];
+    let (mut top_ones, mut changes) = (0u64, 0u64);
+    let mut sums = [0i128; 6];
+    let ok = py.allow_threads(|| {
+        let modulus: i64 = 1i64 << k;
+        let half: i64 = 1i64 << (k - 1);
+        let shift = k - 8;
+        for t in 0..rows {
+            let row = &xs[t * n..(t + 1) * n];
+            let mut prev = 0u64;
+            for (j, &v) in row.iter().enumerate() {
+                if v < 0 || v >= modulus {
+                    return false;
+                }
+                let top = (v >> shift) as usize;
+                top_hist[top] += 1;
+                low_hist[(v & 0xFF) as usize] += 1;
+                let bit = (top >> 7) as u64;
+                top_ones += bit;
+                col_ones[j] += bit as i64;
+                if j > 0 {
+                    changes += bit ^ prev;
+                }
+                prev = bit;
+            }
+            if let Some(qs) = qs {
+                let qrow = &qs[t * n..(t + 1) * n];
+                if !corr_row_fast(row, qrow, k, &mut sums) {
+                    for (&v, &q) in row.iter().zip(qrow) {
+                        let a = i128::from(2 * v + 1 - modulus);
+                        let b = i128::from(2 * (if v >= half { v - modulus } else { v }) + 1);
+                        let q = i128::from(q);
+                        sums[0] += a * q;
+                        sums[1] += b * q;
+                        sums[2] += q;
+                        sums[3] += q * q;
+                        sums[4] += a;
+                        sums[5] += a * a;
+                    }
+                }
+            }
+        }
+        true
+    });
+    if !ok {
+        return Ok(None);
+    }
+    let corr = qs.map(|_| (sums[0], sums[1], sums[2], sums[3], sums[4], sums[5]));
+    Ok(Some((PyArray1::from_vec(py, top_hist), PyArray1::from_vec(py, low_hist), top_ones, changes,
+             PyArray1::from_vec(py, col_ones), corr)))
 }
