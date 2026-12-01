@@ -5,7 +5,9 @@
 #   2. `pgw sdk serve` (127.0.0.1:8000) and PGW Chat (127.0.0.1:8765) as systemd services with that key;
 #   3. the TLS front door with an access token made here (deploy/aws/demo_proxy.py, port PORT);
 #   4. a speed check through the front door, and what the automatic machine profile chose.
-# No tuning variable is set: the client runs with what `pgw setup` chose (root, so the idle-state hold applies).
+# No tuning variable is set: the client runs with what `pgw setup` chose. The root-only machine settings (CPU idle
+# states, network card interrupt coalescing, socket busy polling) come from the product's own helper, installed the
+# way the customer launch template installs it (`pgw sdk hold-idle --install`), never from jobs/tune.sh.
 # The key, the link and the token stay in /var/lib/pgw-demo (0700); the token and the certificate's fingerprint go
 # to the operator through the ACCESS peer object in the private bucket, never to this log.
 # Vars: SIGNUP (peer object with the sign-up link), ACCESS (peer object to write), MODEL, PORT; REUSE_KEY=1 runs it
@@ -21,6 +23,10 @@ PORT="${PORT:-443}"
 umask 077
 mkdir -p "$D" "$W"
 t_start=$(date +%s)
+
+# the root helper first, as in the customer launch template: `pgw setup` then finds the machine as a customer's is
+command -v ethtool >/dev/null || apt-get -o DPkg::Lock::Timeout=300 install -y -qq --no-install-recommends ethtool >/dev/null
+pgw sdk hold-idle --install || echo "pgw sdk hold-idle --install failed: the services set what they can themselves"
 
 if [ "${REUSE_KEY:-0}" = 1 ] && [ -s "$D/key" ]; then
   echo "REUSE_KEY=1: the onboarding flow ran before on this instance; restarting the services with its key"; onb=0
@@ -90,6 +96,11 @@ EOF
   grep -h -i "profile\|idle\|pinned\|spin" "$D/pgw-serve.log" "$D/pgw-chat.log" 2>/dev/null | cut -c1-240 | head -30
   echo "== machine"; lscpu | grep -E "Model name|^CPU\(s\)|Thread|Core"; cat /sys/devices/system/cpu/cpu0/cpuidle/state*/name 2>/dev/null | tr '\n' ' '; echo
   echo "cpu_dma_latency holders: $(pgrep -f 'hold-idle|pgw-dma-holder' | wc -l) helper process(es); the services hold it themselves when root"
+  echo "== network settings (set by the pgw-idle-hold helper; previous values in /run/pgw/net-tune.json)"
+  systemctl is-active pgw-idle-hold; journalctl -u pgw-idle-hold --no-pager -n 6 -o cat 2>/dev/null | cut -c1-240
+  dev="$(ip -o route show default | sed -E 's/.* dev ([^ ]+).*/\1/' | head -1)"
+  ethtool -c "$dev" 2>/dev/null | grep -E "Adaptive|^rx-usecs|^tx-usecs"; sysctl net.core.busy_read net.core.busy_poll
+  cat /run/pgw/net-tune.json 2>/dev/null
 } > "$out/profile.txt" 2>&1
 sed -n '1,60p' "$out/profile.txt"
 

@@ -123,6 +123,9 @@ _NON_FIELD_ENV = {
     "PGW_PROFILE",  # the same-zone server profile (pgw.sdk.profile: auto / off / same-zone)
     "PGW_IDLE_HOLD",  # that profile's idle-state hold (pgw.sdk.profile, pgw.core.latency)
     "PGW_PIN",  # that profile's CPU pinning (pgw.sdk.profile)
+    "PGW_NIC_COALESCE",  # that profile's network card setting (pgw.core.nettune; also the provider's profile)
+    "PGW_BUSY_POLL",  # that profile's socket busy polling (pgw.core.nettune)
+    "PGW_BUSY_POLL_US",  # its microseconds (pgw.core.nettune)
     "PGW_SERVICE_LANE_READ_SPIN_US",  # the lane server's read poll (pgw.service.lane._read_spin_us)
     "PGW_MASK_ASSIST",  # SDKOptions.mask_assist
     "PGW_SDK_LOG",

@@ -418,7 +418,7 @@ def apply_latency_profile(s: ServiceSettings) -> dict[str, Any]:
     Returns what was done (``{"applied": False, ...}`` when the profile does not apply)."""
     import os
 
-    from pgw.core import latency
+    from pgw.core import latency, nettune
     from pgw.core.cpus import available_cpus
 
     mode = s.latency_profile
@@ -427,6 +427,9 @@ def apply_latency_profile(s: ServiceSettings) -> dict[str, Any]:
         why = "latency_profile = off" if mode == "off" else (
             "no lane is configured" if s.lane == "off" else f"{cpus} CPU(s) is fewer than {LATENCY_MIN_CPUS}")
         log.info("latency profile: not applied (%s)", why)
+        if mode == "off":  # put back the network settings an earlier start of this service changed
+            for line in nettune.restore():
+                log.info("latency profile: %s (restored)", line)
         return {"applied": False, "reason": why}
     had = os.environ.get("PGW_SERVICE_LANE_READ_SPIN_US", "").strip()
     os.environ.setdefault("PGW_SERVICE_LANE_READ_SPIN_US", str(LATENCY_READ_SPIN_US))
@@ -436,7 +439,13 @@ def apply_latency_profile(s: ServiceSettings) -> dict[str, Any]:
              " (one busy core per answering connection; PGW_SERVICE_LATENCY_PROFILE=off turns it off)")
     idle = latency.hold_idle_states()
     (log.info if idle.ok else log.warning)("latency profile: %s", idle.line())
-    return {"applied": True, "read_spin_us": spin, "idle_states": idle.state}
+    # the network card of the default route (the clients' addresses are not known yet) and socket busy polling
+    net = nettune.apply(nettune.route_devices(None), fix="start the service as root or with CAP_NET_ADMIN, or run "
+                        "'sudo pgw sdk hold-idle --install' once on this host")
+    for st in net:
+        (log.warning if st.state == "denied" else log.info)("latency profile: %s", st.line())
+    return {"applied": True, "read_spin_us": spin, "idle_states": idle.state, "nic_coalesce": net[0].state,
+            "busy_poll": net[1].state}
 
 
 def serve(settings: ServiceSettings | None = None) -> None:

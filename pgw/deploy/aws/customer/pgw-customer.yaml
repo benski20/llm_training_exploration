@@ -288,7 +288,7 @@ Resources:
               fail() { /opt/aws/bin/cfn-signal -e 1 -r "$1" '${ReadyHandle}' || true; exit 1; }
               trap 'fail "PGW bootstrap failed at line $LINENO; see /var/log/pgw-bootstrap.log on the instance"' ERR
 
-              dnf install -y python3.12 python3.12-pip
+              dnf install -y python3.12 python3.12-pip ethtool
               id pgw >/dev/null 2>&1 || useradd --system --home-dir /var/lib/pgw --create-home --shell /sbin/nologin pgw
               python3.12 -m venv /opt/pgw
               /opt/pgw/bin/pip install --quiet '${PackageSpec}' --extra-index-url https://download.pytorch.org/whl/cpu
@@ -320,7 +320,8 @@ Resources:
               SCRIPT
               chmod 0755 /usr/local/sbin/pgw-fetch-secrets
 
-              # Root part of the performance profile: keep the CPUs awake between messages (one helper for the machine).
+              # Root part of the performance profile (one helper for the machine): the CPUs kept awake between
+              # messages, the network card's interrupt coalescing off, socket busy polling.
               /opt/pgw/bin/pgw sdk hold-idle --install
 
               # Check the machine and the connection, fetch and verify the model, make the first masks.

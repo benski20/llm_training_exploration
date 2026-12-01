@@ -331,8 +331,12 @@ class ServiceSettings(PGWSettings):
         "auto", description="Low-latency machine settings of the trip lane, applied at start by 'pgw service serve' "
         "(timing only; nothing on the wire changes): the lane polls a connection for its next request for 1000 us "
         "before blocking (PGW_SERVICE_LANE_READ_SPIN_US, when that variable is not set; one busy core per "
-        "connection while it answers) and the CPUs' idle states are held at 0 (/dev/cpu_dma_latency; needs root, "
-        "reported once when not permitted). 'auto' (default) = when a lane is configured (lane != 'off') and the "
+        "connection while it answers), the CPUs' idle states are held at 0 (/dev/cpu_dma_latency; needs root, "
+        "reported once when not permitted), the interrupt coalescing of the default route's network card is turned "
+        "off (more interrupts under bulk traffic) and sockets busy-poll for 50 us (net.core.busy_read / busy_poll; "
+        "kernel CPU time while a socket waits); the last two need root or CAP_NET_ADMIN, keep their previous "
+        "values in /run/pgw/net-tune.json (put back by 'off'), and have the client's switches (PGW_NIC_COALESCE=0, "
+        "PGW_BUSY_POLL=0, PGW_BUSY_POLL_US). 'auto' (default) = when a lane is configured (lane != 'off') and the "
         "host has at least 8 CPUs; 'on' = always; 'off' = never (the previous behaviour)",
     )
 
