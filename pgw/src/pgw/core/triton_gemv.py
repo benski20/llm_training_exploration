@@ -274,7 +274,9 @@ DEVICE_TABLES: dict[str, tuple[TableRule, ...]] = {
 #: ``(rows, m, nw) -> config``. Installed by :func:`self_check` (each after its exactness check on the device,
 #: unless the few-row mode is ``off``) and then used like a :func:`tune_rows` pick. L40S: the tensor-core
 #: kernel takes the same time for 2 to 16 rows (7B layer: 303 us against 233 us for one row); for 2-4 rows
-#: the stream kernel is faster (236 / 259 / 281 us), from 6 rows it is not.
+#: the stream kernel is faster, from 6 rows it is not. No preset for down at 3 and 4 rows: the stream tiles
+#: that win there with the weight in cache (64.6 -> 43.5 / 51.5 us) take twice the tensor-core kernel's time
+#: when the weight is cold (372 against 189 us per trip), i.e. on a provider that runs without the prefetch.
 DEVICE_TUNED: dict[str, dict[tuple[int, int, int], GemvConfig]] = {
     "NVIDIA L40S": {
         (2, 4608, 3584): GemvConfig(2, 8, 128, 1, 8, stream=True),      # 7B qkv: 17.5 -> 9.2 us
@@ -285,8 +287,6 @@ DEVICE_TUNED: dict[str, dict[tuple[int, int, int], GemvConfig]] = {
         (3, 37888, 3584): GemvConfig(3, 8, 256, 1, 4, stream=True),     # 209 -> 192
         (4, 37888, 3584): GemvConfig(4, 8, 256, 1, 4, stream=True),     # 209 -> 198
         (2, 3584, 18944): GemvConfig(2, 32, 128, 8, 4, stream=True),    # 7B down: 64.2 -> 28.1
-        (3, 3584, 18944): GemvConfig(3, 16, 32, 4, 4, stream=True),     # 64.6 -> 43.5
-        (4, 3584, 18944): GemvConfig(4, 32, 32, 8, 4, stream=True),     # 64.6 -> 51.5
     },
 }
 
