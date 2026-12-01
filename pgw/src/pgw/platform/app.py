@@ -536,7 +536,8 @@ def create_platform_app(accounts: AccountsClient | None, settings: PlatformSetti
         assert accounts is not None
         models, keys = await asyncio.gather(call(accounts.models, ctx.principal.org_id),
                                             call(accounts.list_keys, ctx.principal.org_id))
-        return pages.quickstart_page(ctx, models=models, has_keys=any(k.active for k in keys))
+        return pages.quickstart_page(ctx, models=models, has_keys=any(k.active for k in keys),
+                                     model=request.query_params.get("model"))
 
     @page("keys", "API keys")
     async def keys(request: Request, ctx: pages.Ctx, sess: ConsoleSession) -> Any:

@@ -30,6 +30,14 @@ from dataclasses import dataclass
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import scaling_model as sm
 
+try:
+    from pgw.sdk.sizing import ModelShape
+    from pgw.sdk.sizing import pass_ms as _pass_ms
+except ImportError:  # run from a checkout without the package installed
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
+    from pgw.sdk.sizing import ModelShape
+    from pgw.sdk.sizing import pass_ms as _pass_ms
+
 MODELS = {"7B": "qwen2.5-7b", "32B": "qwen2.5-32b"}
 
 
@@ -55,22 +63,16 @@ ACCESS = [
 ]
 
 
+def _shape(model: str) -> ModelShape:
+    s = sm.SHAPES[MODELS[model]]
+    return ModelShape.from_arch(s.name, s.layers, s.hidden, s.inter, s.heads, s.kv_heads, s.head_dim, s.vocab)
+
+
 def pass_ms(model: str, rtt_ms: float, down_mbit: float, up_mbit: float, *, rows: int = 1, fused: bool = False,
             o_ms: float = 0.15, bpe: float | None = None, head: bool = True) -> dict[str, float]:
-    shape = sm.SHAPES[MODELS[model]]
-    trips = (2 if fused else 4) * shape.layers + (1 if head else 0)
-    bpe = bpe if bpe is not None else (5.0 if fused else 4.0)
-    layer_mb = sum(n * m for _, n, m in shape.linears()) / sm.MB
-    device = shape.layers * layer_mb * sm.DEVICE_MS_PER_MB * (1.0 if not fused else 1.15)
-    if head:
-        device += shape.hidden * shape.vocab / sm.MB * sm.DEVICE_MS_PER_MB
-    up = rows * (shape.sum_n(with_head=False) * bpe + (shape.hidden * 4 if head else 0))
-    down = rows * (shape.sum_m(with_head=False) * bpe + (shape.vocab * 4 if head else 0))
-    net = trips * rtt_ms
-    ser = (up * 8 / (up_mbit * 1e6) + down * 8 / (down_mbit * 1e6)) * 1e3
-    total = net + trips * o_ms + device + ser
-    return {"trips": trips, "network_ms": net, "o_ms": trips * o_ms, "device_ms": device, "serialise_ms": ser,
-            "up_mb": up / 1e6, "down_mb": down / 1e6, "pass_ms": total}
+    """One verify pass of ``model`` ("7B" / "32B"): the formula lives in the package (``pgw.sdk.sizing.pass_ms``,
+    which ``pgw setup`` uses with the shape of the customer's own pack)."""
+    return _pass_ms(_shape(model), rtt_ms, down_mbit, up_mbit, rows=rows, fused=fused, o_ms=o_ms, bpe=bpe, head=head)
 
 
 def maskgen_ms_per_token(model: str, down_mbit: float, up_mbit: float) -> float:

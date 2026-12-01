@@ -1,0 +1,516 @@
+"""Automatic mask supply: what a machine and a link can sustain, and the mask method and sizes that follow.
+
+Pure functions (no I/O except :func:`detect_machine` and :func:`shape_from_pack`), used by ``pgw setup``, the status
+view and the run-time scaler of the client library. Every size comes from the model's own shape (its pack's linear
+specs), never from a model name: a 32B pack gets 32B numbers.
+
+**The network model** (:func:`pass_ms`; the same formula as ``benchmarks/wan_model.py``, which imports it)::
+
+    pass = trips x (RTT + o) + device + up_bytes / up_bw + down_bytes / down_bw       tok/s = tau / pass
+
+**The mask rule** (:func:`plan_masks`; the numbers are the module constants below, measured at 7B and scaled by the
+model's shape):
+
+1. *Demand*: ``streams x rows x passes/s x 1.25``, where ``passes/s`` is what the link allows (:func:`pass_ms` plus
+   the client's own work per pass) and ``rows`` is the mask rows per pass (1, or ``spec_rows`` with speculation). The
+   1.25 covers prompts (one slot per prompt token).
+2. *CPU budget*: every CPU but one (but two from 8 CPUs) for the mask factory, at the lowest priority.
+3. *Plain supply*: ``threads x per-thread rate x (7B int8 weights / this model's int8 weights)``; per-thread rate at
+   7B: 7.8 slots/s with AMX, 6.0 with AVX-512 VNNI, 4.6 with AVX-VNNI, 4.0 with AVX2, 0.9 otherwise.
+4. *Provider-assisted supply* (``pks-v3``): the smaller of the CPU bound (35 ms of one core per slot at 7B, scaled by
+   the model's output elements) and the link bound (12.9 MB per slot at 7B, scaled the same way, on at most half of
+   the measured throughput in each direction).
+5. *Choice*: plain when it covers the demand. Otherwise ``pks-v3`` only when it is allowed, the link's throughput
+   was measured and it gives at least 1.5 times the plain supply. Otherwise plain, with a warning and the fix.
+6. *Workers and threads*: plain one worker per 16 threads; ``pks-v3`` one single-threaded worker per budgeted CPU
+   (at most 64).
+7. *Stock*: the target is four typical requests per stream (256 prompt + 256 answer tokens times ``rows``), at
+   least two minutes of demand, at most 16384 slots and at most half of the free disk; the initial stock is one
+   typical request.
+
+**The run-time scaler** (:class:`SupplyTracker`, :func:`scale_step`): when requests wait for masks, or consumption
+outruns production while the stock is below a quarter of its target, for 20 s, the factory is given every CPU; when
+that is not enough and ``mask_assist="auto"`` and the measured link allow it, it switches to ``pks-v3``.
+"""
+
+from __future__ import annotations
+
+import math
+import os
+import shutil
+import sys
+from collections import deque
+from collections.abc import Iterable
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any
+
+__all__ = ["REF_7B", "LinkInfo", "MachineInfo", "MaskPlan", "ModelShape", "SupplyTracker", "detect_machine",
+           "pass_ms", "plain_slots_per_s", "plan_masks", "pks_slots_per_s", "scale_step", "shape_from_pack",
+           "supply_warning", "tok_s"]
+
+MB = 1e6
+#: H100 time per MB of int8 weights read by a trip (``benchmarks/scaling_model.py``, the measured 7B calibration).
+DEVICE_MS_PER_MB = 0.186 / 233.0
+#: Client (gateway) work per pass and row at 7B, measured (``scaling_model.GW_7B_MS_PER_TOKEN``); scaled by the
+#: model's output elements.
+CLIENT_7B_MS_PER_ROW = 10.8
+#: Plain masks at 7B, slots/s per factory thread (4 threads on 4 vCPUs, ``benchmarks/results/
+#: laptop-masks-20261130``: 31.1 / 24.0 / 18.4 / 16.0 slots/s; without AVX2 the float64 path, 3.6).
+PLAIN_7B_SLOTS_PER_THREAD: dict[str, float] = {"amx": 7.8, "avx512_vnni": 6.0, "avx_vnni": 4.6, "avx2": 4.0,
+                                               "none": 0.9}
+#: pks-v3 at 7B: client CPU per slot on one core (1024-slot segments) and bytes on the wire per slot (up + down).
+PKS_7B_CLIENT_MS_PER_SLOT = 35.0
+PKS_7B_WIRE_UP_MB = 6.6
+PKS_7B_WIRE_DOWN_MB = 6.3
+#: pks-v3 may use this share of the measured throughput (the rest stays for the answers' own traffic).
+PKS_LINK_SHARE = 0.5
+#: pks-v3 is chosen only when it gives at least this many times the plain supply.
+PKS_MIN_GAIN = 1.5
+#: Demand headroom for prompts (one mask slot per prompt token).
+DEMAND_HEADROOM = 1.25
+#: Stock sizing: typical requests per stream in the target, seconds of demand, the largest target, the disk share.
+STOCK_REQUESTS = 4
+STOCK_DEMAND_S = 120.0
+STOCK_MAX_SLOTS = 16384
+STOCK_DISK_SHARE = 0.5
+#: Most threads of one plain worker, most workers.
+PLAIN_THREADS_PER_WORKER = 16
+MAX_WORKERS = 64
+#: Tokens accepted per pass by speculation mode (estimates: docs/sdk/wan.md, docs/sdk/configuration.md).
+TAU_ESTIMATE: dict[str, float] = {"off": 1.0, "lookup": 1.05, "draft_head": 1.64, "draft": 2.8, "tree": 2.8}
+#: The run-time scaler: sampling window, the time a shortage must last, and the low-stock share of the target.
+SCALE_WINDOW_S = 60.0
+SCALE_SUSTAIN_S = 20.0
+SCALE_LOW_STOCK = 0.25
+
+
+# ---- the model's shape -------------------------------------------------------------------------------------
+@dataclass(frozen=True)
+class ModelShape:
+    """What the sizing needs of a model: per row, the elements that go up (``sum_n``) and come down (``sum_m``) over
+    the layers' masked linears, their int8 weights (``sum_mn``) and the LM head (``head_n`` x ``head_m``)."""
+
+    name: str
+    layers: int
+    sum_n: int
+    sum_m: int
+    sum_mn: int
+    head_n: int = 0
+    head_m: int = 0
+
+    @classmethod
+    def from_arch(cls, name: str, layers: int, hidden: int, inter: int, heads: int, kv_heads: int, head_dim: int,
+                  vocab: int) -> ModelShape:
+        """A Qwen2 / Llama style decoder (qkv, o, gate_up, down per layer; SPEC 2)."""
+        q, kv = heads * head_dim, kv_heads * head_dim
+        lin = [(hidden, q + 2 * kv), (q, hidden), (hidden, 2 * inter), (inter, hidden)]
+        return cls(name, layers, layers * sum(n for n, _ in lin), layers * sum(m for _, m in lin),
+                   layers * sum(n * m for n, m in lin), hidden, vocab)
+
+    @classmethod
+    def from_linears(cls, name: str, linears: Iterable[tuple[str, int, int]], *, head: tuple[int, int] | None = None
+                     ) -> ModelShape:
+        """From ``(key "<layer>.<kind>", out_features, in_features)`` of every masked linear; a ``lm_head`` entry (or
+        ``head = (in, out)``) is the LM head."""
+        layers = sum_n = sum_m = sum_mn = 0
+        hn, hm = head if head is not None else (0, 0)
+        for key, m, n in linears:
+            layer, _, kind = str(key).partition(".")
+            if kind == "lm_head":
+                hn, hm = int(n), int(m)
+                continue
+            layers = max(layers, int(layer) + 1)
+            sum_n, sum_m, sum_mn = sum_n + int(n), sum_m + int(m), sum_mn + int(n) * int(m)
+        return cls(name, layers, sum_n, sum_m, sum_mn, hn, hm)
+
+    def out_elements(self, head: bool = True) -> int:
+        """Output elements per row (one mask word each)."""
+        return self.sum_m + (self.head_m if head else 0)
+
+    def in_elements(self, head: bool = True) -> int:
+        return self.sum_n + (self.head_n if head else 0)
+
+    def weight_bytes(self, head: bool = True) -> int:
+        """Int8 weights of the masked linears (one byte each)."""
+        return self.sum_mn + (self.head_n * self.head_m if head else 0)
+
+    def slot_bytes(self, head: bool = True, k: int = 32) -> int:
+        """Disk bytes of one mask slot (``k`` bits per output element)."""
+        return self.out_elements(head) * k // 8
+
+
+#: Qwen2.5-7B-Instruct: the shape the measured constants refer to.
+REF_7B = ModelShape.from_arch("qwen2.5-7b", 28, 3584, 18944, 28, 4, 128, 152064)
+
+
+def shape_from_pack(path: Path | str, name: str | None = None) -> ModelShape:
+    """The shape of a model pack, from its manifest (no weights are read)."""
+    from pgw.modelpack import ModelPack
+
+    with ModelPack.open(Path(path)) as pack:
+        specs = [(str(s.id.key), int(s.out_features), int(s.in_features)) for s in pack.linear_specs()]
+        arch = pack.arch
+        head = (int(arch.hidden_size), int(arch.vocab_size))
+        return ModelShape.from_linears(name or str(pack.name), specs, head=head)
+
+
+# ---- the machine and the link ------------------------------------------------------------------------------
+@dataclass(frozen=True)
+class MachineInfo:
+    cpus: int
+    kernel: str  # the best int8 kernel: "amx", "avx512_vnni", "avx_vnni", "avx2" or "none"
+    mem_bytes: int | None = None
+    disk_free_bytes: int | None = None
+    features: tuple[str, ...] = ()
+
+    def kernel_label(self) -> str:
+        return {"amx": "AMX", "avx512_vnni": "AVX-512 VNNI", "avx_vnni": "AVX-VNNI", "avx2": "AVX2",
+                "none": "no AVX2"}.get(self.kernel, self.kernel)
+
+
+def kernel_of(flags: Iterable[str]) -> str:
+    """The best int8 kernel the CPU flags allow."""
+    f = set(flags)
+    if {"amx_int8", "amx_tile"} <= f:
+        return "amx"
+    if "avx512_vnni" in f:
+        return "avx512_vnni"
+    if "avx_vnni" in f:
+        return "avx_vnni"
+    return "avx2" if "avx2" in f else "none"
+
+
+def _cpu_flags(cpuinfo: Path = Path("/proc/cpuinfo")) -> tuple[str, ...]:
+    try:
+        for line in cpuinfo.read_text(encoding="utf-8", errors="replace").splitlines():
+            if line.startswith(("flags", "Features")):
+                return tuple(sorted(line.partition(":")[2].split()))
+    except OSError:
+        pass
+    return ()
+
+
+def _memory_bytes(cgroup: Path = Path("/sys/fs/cgroup")) -> int | None:
+    total = None
+    try:
+        total = int(os.sysconf("SC_PAGE_SIZE")) * int(os.sysconf("SC_PHYS_PAGES"))
+    except (ValueError, OSError, AttributeError):
+        pass
+    try:
+        raw = (cgroup / "memory.max").read_text().strip()
+        if raw.isdigit():
+            total = min(total, int(raw)) if total else int(raw)
+    except OSError:
+        pass
+    return total
+
+
+def detect_machine(disk_path: Path | None = None) -> MachineInfo:
+    """This machine: usable CPUs (affinity and container quota), int8 kernel, memory and the free disk at
+    ``disk_path`` (its nearest existing parent)."""
+    from pgw.core.cpus import available_cpus
+
+    flags = _cpu_flags() if sys.platform.startswith("linux") else ()
+    free = None
+    if disk_path is not None:
+        probe = Path(disk_path).expanduser()
+        while not probe.exists() and probe != probe.parent:
+            probe = probe.parent
+        try:
+            free = int(shutil.disk_usage(probe).free)
+        except OSError:
+            free = None
+    keep = ("amx_int8", "amx_tile", "avx512_vnni", "avx_vnni", "avx512f", "avx2", "asimd", "sve")
+    return MachineInfo(cpus=available_cpus() or 1, kernel=kernel_of(flags), mem_bytes=_memory_bytes(),
+                       disk_free_bytes=free, features=tuple(f for f in keep if f in flags))
+
+
+@dataclass(frozen=True)
+class LinkInfo:
+    """The measured link to the provider. ``down_mbit`` / ``up_mbit`` are ``None`` when the provider offers no
+    throughput probe (the network model then assumes ``assumed_mbit`` both ways)."""
+
+    rtt_ms: float
+    down_mbit: float | None = None
+    up_mbit: float | None = None
+    assumed_mbit: float = 1000.0
+
+    @property
+    def measured(self) -> bool:
+        return self.down_mbit is not None and self.up_mbit is not None
+
+    @property
+    def down(self) -> float:
+        return float(self.down_mbit or self.assumed_mbit)
+
+    @property
+    def up(self) -> float:
+        return float(self.up_mbit or self.assumed_mbit)
+
+
+# ---- the network model -------------------------------------------------------------------------------------
+def pass_ms(shape: ModelShape, rtt_ms: float, down_mbit: float, up_mbit: float, *, rows: int = 1, fused: bool = False,
+            o_ms: float = 0.15, bpe: float | None = None, head: bool = True) -> dict[str, float]:
+    """One verify pass over a link (see the module docstring): its parts in ms, and the MB each way."""
+    trips = (2 if fused else 4) * shape.layers + (1 if head else 0)
+    bpe = bpe if bpe is not None else (5.0 if fused else 4.0)
+    device = shape.sum_mn / MB * DEVICE_MS_PER_MB * (1.0 if not fused else 1.15)
+    if head:
+        device += shape.head_n * shape.head_m / MB * DEVICE_MS_PER_MB
+    up = rows * (shape.sum_n * bpe + (shape.head_n * 4 if head else 0))
+    down = rows * (shape.sum_m * bpe + (shape.head_m * 4 if head else 0))
+    net = trips * rtt_ms
+    ser = (up * 8 / (up_mbit * 1e6) + down * 8 / (down_mbit * 1e6)) * 1e3
+    total = net + trips * o_ms + device + ser
+    return {"trips": trips, "network_ms": net, "o_ms": trips * o_ms, "device_ms": device, "serialise_ms": ser,
+            "up_mb": up / 1e6, "down_mb": down / 1e6, "pass_ms": total}
+
+
+def client_ms(shape: ModelShape, rows: int = 1) -> float:
+    """The client's own work per pass (masking, checks, attention), scaled from the measured 7B figure."""
+    return CLIENT_7B_MS_PER_ROW * rows * shape.out_elements() / REF_7B.out_elements()
+
+
+def tok_s(shape: ModelShape, link: LinkInfo, *, rows: int = 1, tau: float = 1.0, fused: bool = False,
+          head: bool = True) -> float:
+    """Modelled decode tokens/s of one stream on ``link`` (mask supply not considered)."""
+    p = pass_ms(shape, link.rtt_ms, link.down, link.up, rows=rows, fused=fused, head=head)
+    return 1e3 * max(tau, 1e-9) / (p["pass_ms"] + client_ms(shape, rows))
+
+
+# ---- mask supply -------------------------------------------------------------------------------------------
+def factory_threads(cpus: int) -> int:
+    """The factory's CPU budget: every CPU but one, but two from 8 CPUs (the client's own work comes first)."""
+    return max(1, cpus - (2 if cpus >= 8 else 1))
+
+
+def plain_slots_per_s(shape: ModelShape, kernel: str, threads: int, head: bool = True) -> float:
+    """Plain (local) mask slots/s of ``threads`` factory threads."""
+    per = PLAIN_7B_SLOTS_PER_THREAD.get(kernel, PLAIN_7B_SLOTS_PER_THREAD["none"])
+    return threads * per * REF_7B.weight_bytes() / max(1, shape.weight_bytes(head))
+
+
+def pks_slots_per_s(shape: ModelShape, workers: int, link: LinkInfo | None, head: bool = True) -> float:
+    """Provider-assisted (pks-v3) mask slots/s: the CPU bound of ``workers`` cores, and the link bound when the
+    link's throughput was measured (else 0: an unmeasured link never justifies pks-v3)."""
+    scale = shape.out_elements(head) / REF_7B.out_elements()
+    cpu = workers * 1e3 / (PKS_7B_CLIENT_MS_PER_SLOT * scale)
+    if link is None or not link.measured:
+        return 0.0
+    up = PKS_LINK_SHARE * link.up / (PKS_7B_WIRE_UP_MB * scale * 8)
+    down = PKS_LINK_SHARE * link.down / (PKS_7B_WIRE_DOWN_MB * scale * 8)
+    return min(cpu, up, down)
+
+
+@dataclass(frozen=True)
+class MaskPlan:
+    """The outcome of :func:`plan_masks` (public values only)."""
+
+    scheme: str
+    workers: int
+    threads: int
+    target_slots: int
+    stock_slots: int
+    supply_slots_per_s: float
+    demand_slots_per_s: float
+    link_tok_s: float
+    sustained_tok_s: float
+    keeps_up: bool
+    reason: str
+    warnings: tuple[str, ...] = ()
+    alternatives: dict[str, float] = field(default_factory=dict)
+
+    def as_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    def options(self) -> dict[str, Any]:
+        """The client options this plan sets (``SDKOptions`` names)."""
+        return {"mask_scheme": self.scheme, "mask_workers": self.workers, "mask_threads": self.threads,
+                "mask_target_slots": self.target_slots}
+
+
+def _n(v: float) -> str:
+    return f"{v:.0f}" if abs(v) >= 100 else f"{v:.1f}"
+
+
+def _plain_layout(threads: int) -> tuple[int, int]:
+    workers = min(MAX_WORKERS, max(1, math.ceil(threads / PLAIN_THREADS_PER_WORKER)))
+    return workers, max(1, threads // workers)
+
+
+def plan_masks(shape: ModelShape, machine: MachineInfo, link: LinkInfo, *, rows: int = 1, tau: float = 1.0,
+               streams: int = 1, allow_assist: bool = False, scheme: str = "auto", fused: bool = False,
+               head: bool = True) -> MaskPlan:
+    """The mask method and sizes for ``shape`` on ``machine`` over ``link`` (the rule of the module docstring).
+
+    Args:
+        rows: Mask rows per pass (1; ``spec_rows`` with speculation). tau: tokens accepted per pass.
+        streams: Answers generated at once that the supply should carry.
+        allow_assist: Whether provider-assisted ``pks-v3`` masks may be chosen.
+        scheme: ``"auto"``, or a scheme the user fixed (sized, not replaced).
+        fused: The fused schedule (model variants): its masks are ``pks-v3`` unless the user fixed a scheme.
+    """
+    rows, streams = max(1, int(rows)), max(1, int(streams))
+    link_tok = tok_s(shape, link, rows=rows, tau=tau, fused=fused, head=head)
+    passes = link_tok / max(tau, 1e-9)
+    demand = streams * rows * passes * DEMAND_HEADROOM
+    budget = factory_threads(machine.cpus)
+    plain = plain_slots_per_s(shape, machine.kernel, budget, head)
+    pks = pks_slots_per_s(shape, budget, link, head)
+    warnings: list[str] = []
+    if fused and scheme == "auto":
+        # the fused schedule's masks cost 1.0-1.2 s of one core per slot at 7B (docs/sdk/mask-box.md)
+        scale = shape.out_elements(head) / REF_7B.out_elements()
+        chosen, supply = "pks-v3", budget / (1.1 * scale)
+        reason = "the fused schedule (a model variant) makes its masks with the provider's help (pks-v3)"
+    elif scheme not in ("auto", "plain"):
+        chosen, supply = scheme, pks if scheme == "pks-v3" else 0.0
+        reason = f"mask_scheme={scheme} was set explicitly"
+        if scheme == "pks-v3" and not link.measured:
+            supply = budget * 1e3 / (PKS_7B_CLIENT_MS_PER_SLOT * shape.out_elements(head) / REF_7B.out_elements())
+    elif scheme == "plain" or plain >= demand:
+        chosen, supply = "plain", plain
+        reason = ("mask_scheme=plain was set explicitly" if scheme == "plain" else
+                  f"local masks cover the demand ({_n(plain)} of {_n(demand)} slots/s needed)")
+    elif allow_assist and link.measured and pks >= PKS_MIN_GAIN * plain:
+        chosen, supply = "pks-v3", pks
+        reason = (f"local masks give {_n(plain)} of {_n(demand)} slots/s needed; provider-assisted masks give "
+                  f"{_n(pks)} on this link")
+    else:
+        chosen, supply = "plain", plain
+        if not allow_assist and link.measured and pks >= PKS_MIN_GAIN * plain:
+            reason = (f"local masks give {_n(plain)} of {_n(demand)} slots/s needed; provider-assisted masks would "
+                      f"give {_n(pks)} but are not allowed")
+        elif not link.measured:
+            reason = (f"local masks give {_n(plain)} of {_n(demand)} slots/s needed; the link's throughput is not "
+                      "measured, so provider-assisted masks are not considered")
+        else:
+            reason = (f"local masks give {_n(plain)} of {_n(demand)} slots/s needed; provider-assisted masks would "
+                      f"give {_n(pks)} on this link, which is not enough of a gain")
+    if chosen == "plain":
+        workers, threads = _plain_layout(budget)
+    else:
+        workers, threads = min(MAX_WORKERS, budget), 1
+    keeps_up = supply >= demand
+    # one stream cannot run faster than the link; the masks bound the total over all streams
+    sustained = min(link_tok, supply / (rows * DEMAND_HEADROOM * streams) * tau) if supply > 0 else 0.0
+    typical = 256 + 256 * rows + 16
+    target = max(STOCK_REQUESTS * streams * typical, math.ceil(demand * STOCK_DEMAND_S))
+    target = min(target, STOCK_MAX_SLOTS)
+    slot = max(1, shape.slot_bytes(head, 56 if fused else 32))
+    if machine.disk_free_bytes is not None:
+        fit = int(machine.disk_free_bytes * STOCK_DISK_SHARE // slot)
+        if fit < target:
+            warnings.append(f"the free disk holds a mask stock of {fit} slots, not the {target} wanted "
+                            f"({slot / 1e6:.1f} MB per slot): free disk space for longer bursts")
+            target = fit
+        if fit < typical:
+            warnings.append("the free disk cannot hold the masks of one typical request (256 prompt + 256 answer "
+                            "tokens): requests of that size will fail until disk space is freed")
+    target = max(64, target)
+    if machine.mem_bytes is not None and chosen == "plain":
+        need = shape.weight_bytes(head) * 1.3 + (4 << 30)
+        if machine.mem_bytes < need:
+            warnings.append(f"{machine.mem_bytes / 2**30:.0f} GiB of memory is less than the {need / 2**30:.0f} GiB "
+                            "this model's local masks and the client want together; expect swapping")
+    if not keeps_up:
+        warnings.append(supply_warning(chosen, supply, demand, machine.cpus, workers * threads))
+    return MaskPlan(scheme=chosen, workers=workers, threads=threads, target_slots=int(target),
+                    stock_slots=int(min(typical, target)), supply_slots_per_s=round(supply, 2),
+                    demand_slots_per_s=round(demand, 2), link_tok_s=round(link_tok, 2),
+                    sustained_tok_s=round(sustained, 2), keeps_up=keeps_up, reason=reason,
+                    warnings=tuple(warnings),
+                    alternatives={"plain": round(plain, 2), "pks-v3": round(pks, 2)})
+
+
+def supply_warning(scheme: str, supply: float, demand: float, cpus: int, threads_total: int,
+                   assist: str = "off") -> str:
+    """One plain line for a supply that does not cover the demand, with the exact fix."""
+    need = math.ceil(threads_total * demand / max(supply, 1e-9)) + (2 if cpus >= 8 else 1) if supply > 0 else 0
+    fixes = []
+    if threads_total < cpus:
+        fixes.append(f"give the mask factory every CPU: PGW_MASK_THREADS={cpus}")
+    if need > cpus:
+        fixes.append(f"run on a machine with about {need} CPUs")
+    fixes.append("or run extra mask workers beside the application: pgw maskbox serve --api-key-file KEYFILE "
+                 "(docs/sdk/mask-box.md)")
+    if scheme == "plain" and assist != "auto":
+        fixes.append("or allow provider-assisted masks on a fast link: PGW_MASK_ASSIST=auto")
+    return (f"mask demand ({_n(demand)} slots/s) exceeds supply ({_n(supply)} slots/s): answers slow down to the "
+            f"masks' rate. Fix: " + "; ".join(fixes))
+
+
+# ---- the run-time scaler -----------------------------------------------------------------------------------
+class SupplyTracker:
+    """Production and consumption of a mask stock over a sliding window, from periodic samples of the stock, the
+    factory's total of slots made and the number of requests waiting for masks."""
+
+    def __init__(self, window_s: float = SCALE_WINDOW_S, sustain_s: float = SCALE_SUSTAIN_S):
+        self.window_s, self.sustain_s = float(window_s), float(sustain_s)
+        self._s: deque[tuple[float, int, int, int]] = deque()
+        self._short_since: float | None = None
+
+    def reset(self) -> None:
+        self._s.clear()
+        self._short_since = None
+
+    def observe(self, t: float, available: int, produced: int, waiting: int = 0, target: int = 0) -> None:
+        """A sample at time ``t`` (seconds, monotonic)."""
+        if self._s and produced < self._s[-1][2]:
+            self._s.clear()  # the factory's counters started again
+        self._s.append((float(t), int(available), int(produced), int(waiting)))
+        while len(self._s) > 2 and t - self._s[0][0] > self.window_s:
+            self._s.popleft()
+        prod, dem = self.rates()
+        low = target > 0 and available < SCALE_LOW_STOCK * target
+        short_now = waiting > 0 or (low and dem > 1.05 * prod and dem > 0)
+        if not short_now:
+            self._short_since = None
+        elif self._short_since is None:
+            self._short_since = float(t)
+
+    def rates(self) -> tuple[float, float]:
+        """``(production, demand)`` in slots/s over the window (0, 0 before two samples)."""
+        if len(self._s) < 2:
+            return 0.0, 0.0
+        (t0, a0, p0, _), (t1, a1, p1, _) = self._s[0], self._s[-1]
+        dt = t1 - t0
+        if dt <= 0:
+            return 0.0, 0.0
+        made = (p1 - p0) / dt
+        return made, max(0.0, made - (a1 - a0) / dt)
+
+    @property
+    def short(self) -> bool:
+        """Demand has outrun supply for ``sustain_s``."""
+        return (self._short_since is not None and bool(self._s)
+                and self._s[-1][0] - self._short_since >= self.sustain_s)
+
+
+def scale_step(scheme: str, workers: int, threads: int, cpus: int, *, assist_ok: bool = False
+               ) -> tuple[str, int, int, str] | None:
+    """The next step of a factory that cannot keep up: ``(scheme, workers, threads, what changed)`` or ``None``
+    when the machine has nothing more to give. Plain: every CPU; then, with ``assist_ok``, ``pks-v3`` on every
+    CPU. Encrypted schemes: twice the workers, up to one per CPU."""
+    total = workers * threads
+    if scheme == "plain":
+        if total < cpus:
+            w, t = _plain_layout(cpus)
+            return "plain", w, t, f"{workers} x {threads} -> {w} x {t} worker(s) x thread(s) (every CPU)"
+        if assist_ok:
+            w = min(MAX_WORKERS, max(1, cpus))
+            return "pks-v3", w, 1, f"plain -> provider-assisted pks-v3 masks, {w} worker(s)"
+        return None
+    if workers < min(MAX_WORKERS, cpus):
+        w = min(MAX_WORKERS, cpus, max(workers + 1, workers * 2))
+        return scheme, w, max(1, threads), f"{workers} -> {w} worker(s)"
+    return None
+
+
+def assist_ok(shape: ModelShape, machine: MachineInfo, link: LinkInfo | None, head: bool = True) -> bool:
+    """Whether the measured link makes provider-assisted masks worth it on this machine (rule 5)."""
+    if link is None or not link.measured:
+        return False
+    return pks_slots_per_s(shape, machine.cpus, link, head) >= PKS_MIN_GAIN * plain_slots_per_s(
+        shape, machine.kernel, machine.cpus, head)

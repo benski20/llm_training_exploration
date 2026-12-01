@@ -281,6 +281,8 @@ class FactoryProcess:
         self.backoff_s = 0.0
         #: restarts of a child waiting out a long back-off after the provider came back (not failures)
         self.nudges = 0
+        #: restarts with another plan (:meth:`replan`: the run-time scaler; not failures)
+        self.replans = 0
         # ---- the watch (owner only; see the module docstring) ----
         self._wmu = threading.Lock()
         self._spawn_wall = 0.0
@@ -417,6 +419,28 @@ class FactoryProcess:
             self._down_in_err = False
         log.info("mask factory for %s started (pid %d, %d worker(s), scheme %s)", self.plan.model, self._proc.pid,
                  self.plan.workers, self.plan.scheme)
+
+    def replan(self, plan: FactoryPlan) -> None:
+        """Run the factory with another plan from now on (more workers or threads, another scheme): the running
+        child is stopped (the segment it was making is dropped; the stock is untouched) and started again with
+        ``plan``. Not a failure. A process that does not own the factory only records the plan."""
+        with self._mu:
+            self.plan = plan
+            self.replans += 1
+            p = self._proc
+            if p is None or p.poll() is not None or self._stop.is_set():
+                return
+            with contextlib.suppress(OSError):
+                p.send_signal(signal.SIGTERM)
+            try:
+                p.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                with contextlib.suppress(OSError):
+                    p.kill()
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    p.wait(timeout=10)
+            self._proc = None
+            self._spawn()
 
     # ---- the watch: setup progress, provider reachability, stalls -------------------------------------------------
     def _restart_now(self, p: subprocess.Popen[bytes]) -> None:
@@ -842,7 +866,8 @@ class FactoryProcess:
         """Factory state for status displays (``factory-state.json`` of the child, halt flag; no secrets)."""
         out: dict[str, Any] = {"owner": self.owner, "running": self.running, "starts": self.starts,
                                "consecutive_failures": self.failures, "last_child_error": self.last_error,
-                               "workers": self.plan.workers, "scheme": self.plan.scheme,
+                               "workers": self.plan.workers, "threads": self.plan.threads,
+                               "scheme": self.plan.scheme, "replans": self.replans,
                                "factory_weights": self.plan.factory_weights,
                                "target_slots": self.plan.target_slots, "low_water_slots": self.plan.low_water_slots}
         out.update(read_factory_state(self.plan.state_dir))

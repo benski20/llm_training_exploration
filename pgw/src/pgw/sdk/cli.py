@@ -20,7 +20,7 @@ import click
 
 from pgw.core.cpus import available_cpus
 
-__all__ = ["doctor_report", "sdk_group", "status_report"]
+__all__ = ["doctor_report", "sdk_group", "setup_cmd", "status_cmd", "status_report", "supply_lines"]
 
 
 @click.group("sdk")
@@ -60,8 +60,13 @@ def status_report(cache_dir: Path | None = None, state_dir: Path | None = None, 
     """The data of ``pgw sdk status``."""
     from pgw.sdk.engine import read_status
 
+    from pgw.sdk.setup import saved_setup
+
     lay = _layout(cache_dir, state_dir)
     rep = read_status(lay)
+    plans = saved_setup(lay.state).get("models")
+    if isinstance(plans, dict) and plans:
+        rep["setup"] = plans  # what `pgw setup` decided per model (public values)
     if masks:
         for s in rep["sessions"]:
             stock = _mask_stock(lay, s["key_id"])
@@ -80,11 +85,51 @@ def _age(t: Any) -> str:
     return f"{d:.0f} s ago"
 
 
+def supply_lines(name: str, m: dict[str, Any], plan: dict[str, Any] | None = None, *, fresh_s: float = 120.0
+                 ) -> list[str]:
+    """The mask supply of one model for the status view: stock, production rate, recent demand, method, workers,
+    and a plain warning with the fix when demand exceeds supply. ``m``: the model's entry of ``status()``;
+    ``plan``: what ``pgw setup`` saved for it."""
+    out: list[str] = []
+    sup = m.get("mask_supply") if isinstance(m.get("mask_supply"), dict) else None
+    fac = m.get("factory") if isinstance(m.get("factory"), dict) else {}
+    p = (plan or {}).get("plan") if isinstance((plan or {}).get("plan"), dict) else None
+    if sup is not None:
+        live = time.time() - float(sup.get("updated_at") or 0) <= fresh_s
+        out.append(
+            f"masks: {sup.get('stock_slots', '?')} of {sup.get('target_slots', '?')} slots in stock; method "
+            f"{sup.get('scheme')}, {sup.get('workers')} worker(s) x {sup.get('threads')} thread(s); "
+            + (f"making {float(sup.get('production_slots_per_s') or 0):.1f} slots/s, demand "
+               f"{float(sup.get('demand_slots_per_s') or 0):.1f} slots/s (last minute)" if live else
+               f"no client running (last seen {_age(sup.get('updated_at'))})")
+            + (f"; a full segment runs at {float(sup['segment_slots_per_s']):.1f} slots/s"
+               if sup.get("segment_slots_per_s") else ""))
+        if sup.get("last_scale"):
+            out.append(f"scaled automatically: {sup['last_scale']}")
+        if live and sup.get("warning"):
+            out.append(f"WARNING: {sup['warning']}")
+    elif m.get("masks_available") is not None or fac:
+        out.append(f"masks: {m.get('masks_available', '?')} slots in stock; method {fac.get('scheme', '?')}, "
+                   f"{fac.get('workers', '?')} worker(s) x {fac.get('threads', '?')} thread(s); rates appear once a "
+                   "client has run for a few seconds")
+    if p is not None:
+        out.append(f"plan (pgw setup): {p.get('scheme')}, {p.get('workers')} x {p.get('threads')}, target "
+                   f"{p.get('target_slots')} slots; about {float(p.get('sustained_tok_s') or 0):.1f} tokens/s "
+                   f"expected, supply {float(p.get('supply_slots_per_s') or 0):.1f} of "
+                   f"{float(p.get('demand_slots_per_s') or 0):.1f} slots/s needed")
+        if not p.get("keeps_up") and not (sup and sup.get("warning")):
+            for w in p.get("warnings") or []:
+                if str(w).startswith("mask demand"):
+                    out.append(f"WARNING: {w}")
+    return out
+
+
 def _print_status(rep: dict[str, Any]) -> None:
     click.echo(f"cache  {rep['cache_dir']}")
     click.echo(f"state  {rep['state_dir']}")
+    plans = rep.get("setup") if isinstance(rep.get("setup"), dict) else {}
     if not rep["sessions"]:
-        click.echo("no enrolled API key yet (the first request of a client enrolls)")
+        click.echo("no enrolled API key yet (run: pgw setup --model MODEL; or the first request of a client enrolls)")
         return
     for s in rep["sessions"]:
         e = s.get("enrollment") or {}
@@ -102,9 +147,12 @@ def _print_status(rep: dict[str, Any]) -> None:
                        f"{m.get('integrity_failures', 0)} failure(s)"
                        + (f", last failure {_age(m.get('last_integrity_failure_at'))}"
                           if m.get("last_integrity_failure_at") else ""))
+            for line in supply_lines(name, m, plans.get(name)):
+                click.echo(f"    {line}")
             if m.get("state") not in ("ready", None) and m.get("progress"):
                 click.echo(f"    preparing: {m['progress']}")
-            if m.get("state") == "ready" and m.get("masks_available") in (0, None) and models:
+            if (m.get("state") == "ready" and m.get("masks_available") in (0, None) and models
+                    and not (m.get("mask_supply") or {}).get("stock_slots")):
                 click.echo("    (no masks yet: on first use the background factory prepares the one-time mask setup;"
                            " see the factory lines; 'pgw sdk prepare' does it ahead of the first traffic)")
             if m.get("error"):
@@ -467,6 +515,110 @@ def prepare_cmd(models: tuple[str, ...], cache_dir: Path | None, state_dir: Path
                           else "none (factory_weights=stream)"))
     if as_json:
         click.echo(json.dumps(out, indent=2))
+
+
+# ---- setup ---------------------------------------------------------------------------------------------
+@sdk_group.command("setup")
+@click.option("--model", "model", default=None, help="Model to set up (default: the only model your key serves)")
+@click.option("--api-key-file", type=click.Path(path_type=Path, exists=True, dir_okay=False), default=None,
+              help="File holding the API key (default: PGW_API_KEY, else a hidden prompt); the key is never printed")
+@click.option("--cache-dir", type=click.Path(path_type=Path), default=None,
+              help="Default: PGW_CACHE_DIR or ~/.cache/pgw")
+@click.option("--state-dir", type=click.Path(path_type=Path), default=None, help="Default: PGW_STATE_DIR")
+@click.option("--provider-masks/--no-provider-masks", "assist", default=None,
+              help="Allow provider-assisted pks-v3 masks when the link is fast enough and this machine's CPUs are "
+              "short (default: PGW_MASK_ASSIST, off). The provider never receives masks either way")
+@click.option("--streams", type=click.IntRange(min=1, max=256), default=1, show_default=True,
+              help="Answers generated at once that the mask supply should carry")
+@click.option("--stock-slots", type=click.IntRange(min=0), default=None,
+              help="Mask slots to make now (default: one typical request; 0: none)")
+@click.option("--stock-timeout", type=float, default=None, help="Seconds to wait for that stock (default 1800)")
+@click.option("--pin", "pins", multiple=True, metavar="MODEL=FINGERPRINT",
+              help="Extra fingerprint pin, as the client's model_fingerprints (repeatable)")
+@click.option("--json", "as_json", is_flag=True, help="Machine-readable summary (no secrets)")
+def setup_cmd(model: str | None, api_key_file: Path | None, cache_dir: Path | None, state_dir: Path | None,
+              assist: bool | None, streams: int, stock_slots: int | None, stock_timeout: float | None,
+              pins: tuple[str, ...], as_json: bool) -> None:
+    """From an API key and a model to a machine ready for the first call: checks the machine, measures the link,
+    fetches and verifies the model, sizes and starts the mask supply, fills a first stock, and prints the expected
+    speed and the code to copy. Safe to run again. The key is read from PGW_API_KEY, --api-key-file or a hidden
+    prompt, and is never printed."""
+    from pgw.core.errors import PGWError
+    from pgw.sdk.options import SDKOptions
+    from pgw.sdk.setup import run_setup
+
+    key_text = os.environ.get("PGW_API_KEY", "").strip()
+    if api_key_file is not None:
+        key_text = api_key_file.read_text(encoding="utf-8").strip()
+    if not key_text:
+        if not sys.stdin.isatty():
+            raise click.UsageError("set PGW_API_KEY or pass --api-key-file (the key is never printed)")
+        key_text = click.prompt("API key (pgw_live_...)", hide_input=True).strip()
+    fps: dict[str, str] = {}
+    for p in pins:
+        name, sep, fp = p.partition("=")
+        if not sep or not name.strip() or not fp.strip():
+            raise click.BadParameter(f"--pin expects MODEL=FINGERPRINT, not {p!r}")
+        fps[name.strip().lower()] = fp.strip().lower()
+    opts = SDKOptions.from_env(cache_dir=cache_dir, state_dir=state_dir, model_fingerprints=fps or None)
+    if model is None:
+        model = _only_model(key_text, opts)
+    last: dict[str, Any] = {"t": 0.0, "stage": ""}
+
+    def progress(line: str) -> None:
+        now, stage = time.monotonic(), line.split(":")[0]
+        if stage != last["stage"] or now - float(last["t"]) > 2.0:
+            last.update(t=now, stage=stage)
+            click.echo(f"      {line}", err=True)
+
+    def say(line: str) -> None:
+        click.echo(line, err=as_json)
+
+    try:
+        rec = run_setup(model, api_key=key_text, options=opts, say=say, progress=progress, allow_assist=assist,
+                        streams=streams, stock_slots=stock_slots, stock_timeout_s=stock_timeout)
+    except PGWError as exc:
+        raise click.ClickException(_scrub(exc.message, key_text)) from None
+    except Exception as exc:  # SDK errors (PGWAPIError) carry a message; nothing here may echo the key
+        raise click.ClickException(_scrub(str(getattr(exc, "message", None) or exc), key_text)) from None
+    if as_json:
+        click.echo(json.dumps({k: v for k, v in rec.items() if k != "snippet"}, indent=2, default=str))
+        return
+    click.echo("")
+    click.echo("Ready. Keep PGW_API_KEY in your process's environment" + (" and add:" if rec["extra_env"] else "."))
+    for line in rec["extra_env"]:
+        click.echo(f"  {line}")
+    click.echo("Then:")
+    click.echo("")
+    for line in str(rec["snippet"]).splitlines():
+        click.echo(f"    {line}")
+    click.echo("")
+    click.echo("Check the mask supply any time with: pgw status")
+
+
+def _scrub(text: str, secret: str) -> str:
+    return text.replace(secret, "[API key]") if secret else text
+
+
+def _only_model(key_text: str, opts: Any) -> str:
+    """The model to set up when none was named: the only supported one the key serves."""
+    from pgw.sdk.engine import Engine
+    from pgw.sdk.keys import parse_key
+    from pgw.sdk.options import SUPPORTED_MODELS
+
+    try:
+        eng = Engine(parse_key(key_text), opts)
+    except Exception as exc:
+        raise click.ClickException(_scrub(str(getattr(exc, "message", None) or exc), key_text)) from None
+    try:
+        served = [m for m in eng.call(eng.list_models()) if m in SUPPORTED_MODELS]
+    except Exception as exc:
+        raise click.ClickException(_scrub(str(getattr(exc, "message", None) or exc), key_text)) from None
+    finally:
+        eng.close()
+    if len(served) != 1:
+        raise click.UsageError("pass --model: your key serves " + (", ".join(served) or "no supported model"))
+    return str(served[0])
 
 
 # ---- mask box ------------------------------------------------------------------------------------------

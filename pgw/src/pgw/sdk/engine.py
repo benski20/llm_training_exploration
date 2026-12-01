@@ -232,6 +232,9 @@ class ModelHandle:
     #: mask_box: the engine's link to the customer mask box and this model's lane key there (no local factory)
     mask_box: Any = None
     mask_box_lane: str | None = None
+    #: the mask supply as last sampled (:meth:`Engine._supply_loop`): stock, production, demand, a warning
+    supply: dict[str, Any] | None = None
+    supply_task: asyncio.Task[None] | None = None
 
     @property
     def parallel(self) -> bool:
@@ -288,6 +291,8 @@ class ModelHandle:
         if self.factory is not None:
             with contextlib.suppress(Exception):
                 out["factory"] = self.factory.state()
+        if self.supply is not None:
+            out["mask_supply"] = dict(self.supply)
         if self.mask_box is not None and self.mask_box_lane is not None:
             with contextlib.suppress(Exception):
                 out["mask_box"] = {"lane": self.mask_box_lane, **self.mask_box.lane_state(self.mask_box_lane),
@@ -551,6 +556,8 @@ class Engine:
         log.warning("model %s: %s; starting the local mask factory (mask_box_fallback='local')", h.name, why)
         h.factory = FactoryProcess(self._factory_plan(h), stall_s=self.options.factory_stall_s,
                                    maskgen_stall_s=self.options.maskgen_stall_s).start()
+        with contextlib.suppress(RuntimeError):  # no running loop (a synchronous caller): no supply watch
+            self._watch_supply(h)
 
     def _store_error(self, exc: PGWError) -> PGWAPIError:
         """The mask store cannot be opened (its database, key or rollback counter is damaged or was changed outside
@@ -959,6 +966,7 @@ class Engine:
             try:
                 h.factory = FactoryProcess(self._factory_plan(h), stall_s=self.options.factory_stall_s,
                                            maskgen_stall_s=self.options.maskgen_stall_s).start()
+                self._watch_supply(h)
             except Exception as exc:  # the stock still serves; status shows it
                 log.error("mask factory for %s not started: %s", h.name, getattr(exc, "message", type(exc).__name__))
         self._write_status()
@@ -1219,7 +1227,118 @@ class Engine:
         return ClientPrefixCache(max_bytes=int(float(o.prefix_cache_mb) * (1 << 20)),
                                  ttl_s=float(o.prefix_cache_ttl_s), max_entries=int(cfg.prefix_cache_max_entries))
 
-    def _factory_plan(self, h: ModelHandle) -> FactoryPlan:
+    # ---- mask supply: status numbers and the run-time scaler (pgw.sdk.sizing) ------------------------------
+    def _watch_supply(self, h: ModelHandle) -> None:
+        if h.supply_task is None or h.supply_task.done():
+            h.supply_task = asyncio.get_running_loop().create_task(self._supply_loop(h), name="pgw-sdk-supply")
+
+    async def _supply_loop(self, h: ModelHandle, poll_s: float | None = None) -> None:
+        """Every few seconds, whatever the requests do (its timing does not depend on them): sample the stock and
+        the factory's output, publish the numbers in ``status()``, and scale the factory when demand has outrun
+        supply for a while (:meth:`_supply_tick`)."""
+        from pgw.sdk.sizing import SupplyTracker
+
+        poll = float(poll_s if poll_s is not None else os.environ.get("PGW_SDK_SUPPLY_POLL_S", "") or 5.0)
+        tracker = SupplyTracker()
+        state: dict[str, Any] = {"cooldown_until": 0.0, "steps": 0, "exhausted": False}
+        while h.factory is not None:
+            await asyncio.sleep(poll)
+            try:
+                await self._supply_tick(h, tracker, state)
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # the supply watch must never disturb a request
+                log.debug("mask supply watch error", exc_info=True)
+
+    async def _supply_tick(self, h: ModelHandle, tracker: Any, state: dict[str, Any]) -> None:
+        from pgw.sdk import sizing
+
+        fac, rt = h.factory, h.runtime
+        if fac is None or rt is None or not getattr(rt, "started", True):
+            return
+        avail = int(await asyncio.to_thread(rt._available_slots))
+        fst = await asyncio.to_thread(fac.state)
+        totals = fst.get("totals") if isinstance(fst.get("totals"), dict) else {}
+        produced = sum(int(_as_dict(t).get("slots") or 0) for t in totals.values())
+        tput = fst.get("throughput") if isinstance(fst.get("throughput"), dict) else {}
+        seg_rate = max((float(v) for v in tput.values() if isinstance(v, int | float)), default=0.0)
+        plan = fac.plan
+        now = time.monotonic()
+        tracker.observe(now, avail, produced, len(h.mask_waiters), int(plan.target_slots))
+        made, demand = tracker.rates()
+        cpus = available_cpus() or 1
+        short = bool(tracker.short)
+        supply: dict[str, Any] = {
+            "scheme": plan.scheme, "workers": plan.workers, "threads": plan.threads,
+            "stock_slots": avail, "target_slots": int(plan.target_slots),
+            "production_slots_per_s": round(made, 2), "demand_slots_per_s": round(demand, 2),
+            "segment_slots_per_s": round(seg_rate, 2) or None,
+            "requests_waiting_for_masks": len(h.mask_waiters), "short": short,
+            "autoscale": bool(self.options.mask_autoscale), "assist": self.options.mask_assist,
+            "scale_steps": int(state["steps"]), "updated_at": time.time(), "warning": None,
+        }
+        if h.supply is not None and h.supply.get("last_scale"):
+            supply["last_scale"] = h.supply["last_scale"]
+        if short:
+            capacity = max(made, seg_rate)
+            supply["warning"] = sizing.supply_warning(plan.scheme, capacity, max(demand, capacity), cpus,
+                                                      plan.workers * plan.threads, self.options.mask_assist)
+        if (short and self.options.mask_autoscale and fac.owner and now >= float(state["cooldown_until"])
+                and not state["exhausted"]):
+            new = self._scaled_plan(h)
+            if new is None:
+                state["exhausted"] = True
+                log.warning("model %s: mask demand (%.1f slots/s) exceeds supply (%.1f slots/s) and this machine has "
+                            "nothing more to give the mask factory. %s", h.name, demand, made, supply["warning"])
+            else:
+                plan2, what = new
+                log.warning("model %s: mask demand (%.1f slots/s) exceeds supply (%.1f slots/s): mask factory scaled, "
+                            "%s", h.name, demand, made, what)
+                await asyncio.to_thread(fac.replan, plan2)
+                state["steps"] = int(state["steps"]) + 1
+                state["cooldown_until"] = now + 120.0
+                tracker.reset()
+                supply.update(scheme=plan2.scheme, workers=plan2.workers, threads=plan2.threads,
+                              scale_steps=state["steps"], last_scale=what)
+        changed = h.supply is None or any(h.supply.get(k) != supply.get(k) for k in ("short", "scheme", "workers",
+                                                                                      "threads", "scale_steps"))
+        h.supply = supply
+        if changed:
+            self._write_status()
+        else:
+            self._write_status_soon()
+
+    def _scaled_plan(self, h: ModelHandle) -> tuple[FactoryPlan, str] | None:
+        """The factory's next plan when it cannot keep up (:func:`pgw.sdk.sizing.scale_step`), or ``None``.
+        Provider-assisted masks only with ``mask_assist="auto"``, on the standard schedule, and when the link
+        ``pgw setup`` measured for this provider makes them worth it."""
+        from pgw.sdk import sizing
+        from pgw.sdk.setup import saved_plan
+
+        fac = h.factory
+        assert fac is not None
+        plan = fac.plan
+        cpus = available_cpus() or 1
+        ok = False
+        if self.options.mask_assist == "auto" and plan.scheme == "plain" and plan.schedule == "standard" \
+                and plan.factory_weights == "pack":
+            with contextlib.suppress(Exception):
+                saved = saved_plan(self.options.state_dir, h.name)
+                ln = _as_dict(saved.get("link"))
+                if saved.get("service_url") == self.key.service_url and ln.get("down_mbit") and ln.get("up_mbit"):
+                    link = sizing.LinkInfo(float(ln["rtt_ms"]), float(ln["down_mbit"]), float(ln["up_mbit"]))
+                    specs = [(str(s.id.key), int(s.out_features), int(s.in_features))
+                             for s in h.runtime.pack.linear_specs()]
+                    shape = sizing.ModelShape.from_linears(h.name, specs)
+                    ok = sizing.assist_ok(shape, sizing.detect_machine(), link, head=True)
+        step = sizing.scale_step(plan.scheme, plan.workers, plan.threads, cpus, assist_ok=ok)
+        if step is None:
+            return None
+        scheme, workers, threads, what = step
+        return self._factory_plan(h, scheme=scheme, workers=workers, threads=threads), what
+
+    def _factory_plan(self, h: ModelHandle, *, scheme: str | None = None, workers: int | None = None,
+                      threads: int | None = None) -> FactoryPlan:
         o = self.options
         assert h.provisioned is not None and self.session is not None
         rt = h.runtime
@@ -1227,8 +1346,15 @@ class Engine:
         sdir = self.layout.session_state_dir(kid)
         prime = bool(getattr(getattr(rt, "backend", None), "prime_check", False))
         fused = h.schedule == "fused"
-        scheme = o.scheme_for(fused)
-        target, low = self._mask_levels(rt, scheme)
+        scheme = scheme or o.scheme_for(fused)
+        saved = self._saved_plan(h, scheme, fused)
+        if workers is None:
+            workers = o.mask_workers if o.mask_workers is not None else int(
+                saved.get("workers") or o.workers_for(scheme))
+        if threads is None:
+            threads = o.mask_threads if o.mask_threads is not None else int(
+                saved.get("threads") or o.threads_for(scheme))
+        target, low = self._mask_levels(rt, scheme, saved_target=saved.get("target_slots"))
         seg = max(16, min(o.segment_slots_for(scheme), target))
         hint_key = None
         if scheme == "pks-v3":
@@ -1252,7 +1378,7 @@ class Engine:
             state_dir=state_dir, demand_file=state_dir / "demand.json",
             store_root=self.layout.masks_dir(kid), kek_file=sdir / "masks.kek", counter_file=sdir / "masks.counter",
             scheme=scheme, check_field="p31" if prime else "ring", masked_head=h.masked_head and not fused,
-            workers=o.workers_for(scheme), threads=max(1, o.threads_for(scheme)), nice=o.nice_for(scheme),
+            workers=max(1, int(workers)), threads=max(1, int(threads)), nice=o.nice_for(scheme),
             target_slots=target, low_water_slots=low, segment_slots=seg,
             first_segment_slots=max(16, min(o.first_segment_slots_for(scheme), seg)),
             service_url=s.service_url, token_file=s.token_file, ca_file=s.ca_file,
@@ -1270,15 +1396,32 @@ class Engine:
             hint_source=_hint_source(o.hint, fused, scheme),
             store_fingerprint=getattr(rt, "fingerprint", None) or None, schedule="fused2" if fused else "standard",
             # one private set per worker start and per failed or aborted segment
-            check_stock_private=max(8, 2 * int(o.workers_for(scheme)) + 2))
+            check_stock_private=max(8, 2 * int(workers) + 2))
 
-    def _mask_levels(self, rt: Any, scheme: str | None = None) -> tuple[int, int]:
+    def _saved_plan(self, h: ModelHandle, scheme: str, fused: bool) -> dict[str, Any]:
+        """What ``pgw setup`` sized for this model on this machine (workers, threads, stock target), when it was
+        for the same provider, schedule and mask scheme; else ``{}`` (the defaults apply)."""
+        from pgw.sdk.setup import saved_plan
+
+        try:
+            rec = saved_plan(self.options.state_dir, h.name)
+            plan = _as_dict(rec.get("plan"))
+            if (rec.get("service_url") == self.key.service_url and plan.get("scheme") == scheme
+                    and rec.get("schedule") == ("fused" if fused else "standard")):
+                return plan
+        except Exception:  # pragma: no cover - a damaged file means the defaults
+            log.debug("setup.json not used", exc_info=True)
+        return {}
+
+    def _mask_levels(self, rt: Any, scheme: str | None = None, saved_target: Any = None) -> tuple[int, int]:
         """``(target, low water)`` of a model's mask stock (``mask_target_slots`` or the ``mask_store_gb`` budget).
         Default low water: plain the target minus one segment (local masks are made whenever a segment fits: the stock
         is topped up while idle and during an answer, so the next request finds it full); encrypted half the target
         (fewer, larger provider runs)."""
         o = self.options
         target = o.mask_target_slots
+        if target is None and isinstance(saved_target, int) and saved_target > 0:
+            target = int(saved_target)
         if target is None:
             target = int(max(64, min(16384, (o.mask_store_gb * 1e9) // max(1, self._slot_bytes(rt)))))
         low = o.mask_low_water_slots

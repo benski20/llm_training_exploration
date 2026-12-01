@@ -535,9 +535,40 @@ def _setup_expectation(model: str) -> str:
             "setup on your CPU: a few minutes for the small models, 20 to 30 minutes for a 7B model on 4 vCPUs.")
 
 
-def quickstart_page(ctx: Ctx, *, models: Sequence[ModelInfo], has_keys: bool) -> str:
-    model = quickstart_model(models)
+def setup_commands(model: str) -> str:
+    """The three commands from an empty machine to one that is ready for the first call."""
+    return (INSTALL.splitlines()[2] + "\n"
+            "export PGW_API_KEY='pgw_live_…'   # paste your key\n"
+            f"pgw setup --model {model}")
+
+
+def _three_commands(ctx: Ctx, model: str, models: Sequence[ModelInfo]) -> str:
+    """Choose a model, see the region, get a key, copy three commands."""
+    ids = [m.id for m in models if m.status != "unavailable"] or [model]
+    options = "".join(f'<option value="{e(i)}"{" selected" if i == model else ""}>{e(i)}</option>' for i in ids)
+    picker = (f'<form class="filters" method="get" action="{e(ctx.url("/quickstart"))}">'
+              '<label class="field-label" for="qs-model">Model</label>'
+              f'<select class="input select" id="qs-model" name="model" data-autosubmit>{options}</select>'
+              '<noscript><button class="btn btn-ghost btn-sm" type="submit">Show</button></noscript></form>')
+    region = e(ctx.org.region) if ctx.org.region else "this service's region"
+    where = (f'<p class="qs-step-text" id="qs-region"><strong>Region: {region}.</strong> Your key is bound to this '
+             "service and its region: run these commands on a server in the same cloud region. In another region "
+             "every answer is many times slower (the last step prints the speed to expect on your machine and "
+             "link).</p>")
+    key = (f'<a class="btn btn-primary btn-sm" href="{e(ctx.url("/keys/new"))}">Create an API key</a>' if ctx.admin
+           else "Ask an admin of your organisation for a key.")
+    body = (picker + where + f'<p class="qs-step-text">{key}</p>'
+            + code_block(setup_commands(model), lang="shell", block_id="qs-three", title="Terminal")
+            + '<p class="qs-step-text"><code>pgw setup</code> checks the machine, measures the line to this service, '
+            "downloads and verifies the model, sizes and starts the mask supply, and prints the code for the first "
+            "call. Run it again at any time; <code>pgw status</code> shows the mask supply afterwards. The steps "
+            "below are the same path one command at a time.</p>")
+    return card(body, title="Three commands", desc="From sign-up to a first private answer.")
+
+
+def quickstart_page(ctx: Ctx, *, models: Sequence[ModelInfo], has_keys: bool, model: str | None = None) -> str:
     ids = {m.id for m in models}
+    model = model if model in ids else quickstart_model(models)
     head = page_head("Quickstart", "From an empty machine to a first private completion. The PGW client is a drop-in "
                      "for the OpenAI Python SDK: masking and result checks run inside your process.")
     key_hint = (f'<a href="{e(ctx.url("/keys/new"))}">Create a key</a>' if ctx.admin
@@ -573,7 +604,8 @@ def quickstart_page(ctx: Ctx, *, models: Sequence[ModelInfo], has_keys: bool) ->
         ("Prepare the model once",
          _setup_expectation(model) + " Everything is cached: later starts take seconds. Run it before real traffic "
          "(for example while you deploy); without it the first request waits for the setup. <code>pgw sdk status"
-         "</code> shows the progress.",
+         f"</code> shows the progress. <code>pgw setup --model {model}</code> does this step and the line check in "
+         "one go and sizes the mask supply for your machine.",
          code_block(f"pgw sdk prepare --model {model}", lang="shell", block_id="qs-prepare", title="Terminal")),
         ("Make the first call",
          "Replace <code>from openai import OpenAI</code>; the rest of your code stays the same." + variant_note,
@@ -613,7 +645,7 @@ def quickstart_page(ctx: Ctx, *, models: Sequence[ModelInfo], has_keys: bool) ->
         'model, token counts and timing.</span></li></ul>'
     )
     keys_note = "" if has_keys else callout(f"You have no API keys yet. {key_hint} to run these steps.", tone="info")
-    return (head + keys_note + placement + f'<div class="qs-layout"><ol class="qs-steps">{step_html}</ol>'
+    return (head + keys_note + _three_commands(ctx, model, models) + placement + f'<div class="qs-layout"><ol class="qs-steps">{step_html}</ol>'
             f'<aside class="qs-side">{card(how, title="How it works")}</aside></div>'
             + card(code_block(full, lang="python", block_id="qs-full", title="example.py"),
                    title="Streaming", desc="Works as with the OpenAI SDK; so do async clients "

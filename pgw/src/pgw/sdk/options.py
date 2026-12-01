@@ -250,6 +250,15 @@ class SDKOptions:
         mask_threads: Threads per factory worker (default: plain every CPU but one, at most 16; encrypted 1).
         mask_nice: Niceness increment of the factory processes (default: plain 19, the lowest priority, so the
             gateway's own work always runs first; encrypted 10).
+        mask_autoscale: [``PGW_MASK_AUTOSCALE``] ``True`` (default): when requests wait for masks, or consumption
+            outruns production while the stock is low, for 20 s, the client gives its mask factory every CPU of this
+            machine (and, with ``mask_assist="auto"``, may switch to provider-assisted masks); one log line says so
+            and ``status()`` shows it (:mod:`pgw.sdk.sizing`). ``False``: the factory keeps its configured size.
+        mask_assist: [``PGW_MASK_ASSIST``] ``"off"`` (default) or ``"auto"``: allow the client to switch a plain
+            factory that cannot keep up, on every CPU, to provider-assisted ``pks-v3`` masks (the provider computes
+            ``W8 r`` on encrypted ``r``; pending external review, see ``mask_scheme``). It switches only when the link
+            measured by ``pgw setup`` is fast enough for at least 1.5 times the local supply. The provider never
+            receives masks either way.
         mask_store_gb: Disk budget of the mask stock per model; sets the factory target [``PGW_MASK_STORE_GB``].
         mask_target_slots / mask_low_water_slots: Explicit stock target / refill threshold (slots; default low water:
             plain the target minus one segment, so the factory tops the stock up whenever a segment fits, idle or
@@ -429,6 +438,8 @@ class SDKOptions:
     mask_workers: int | None = None
     mask_threads: int | None = None
     mask_nice: int | None = None
+    mask_autoscale: bool = True
+    mask_assist: Literal["off", "auto"] = "off"
     mask_store_gb: float = 8.0
     mask_target_slots: int | None = None
     mask_low_water_slots: int | None = None
@@ -537,6 +548,12 @@ class SDKOptions:
         aud = os.environ.get("PGW_MASK_BOX_AUDIT", "").strip()
         if aud:
             base["mask_box_audit"] = aud
+        auto = os.environ.get("PGW_MASK_AUTOSCALE", "").strip().lower()
+        if auto:
+            base["mask_autoscale"] = auto not in ("0", "false", "off", "no")
+        assist = os.environ.get("PGW_MASK_ASSIST", "").strip()
+        if assist:
+            base["mask_assist"] = assist
         base.update({k: v for k, v in overrides.items() if v is not None})
         if str(base.get("mask_box") or "").strip().lower() in ("off", "none", "0", "false"):
             base["mask_box"] = None
@@ -552,6 +569,8 @@ class SDKOptions:
         """Raise ``ValueError`` on an invalid combination."""
         if self.mask_admission not in ("entitled", "overcommit"):
             raise ValueError("mask_admission must be 'entitled' or 'overcommit'")
+        if self.mask_assist not in ("off", "auto"):
+            raise ValueError("mask_assist must be 'off' or 'auto'")
         if self.mask_scheme not in MASK_SCHEMES:
             raise ValueError("mask_scheme must be 'auto', 'plain', 'pks-v3' or 'mlwe'")
         if self.lane not in ("auto", "stream", "off"):

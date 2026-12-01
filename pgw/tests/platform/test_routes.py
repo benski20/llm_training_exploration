@@ -141,6 +141,22 @@ def test_quickstart_has_install_setup_placement_and_first_call(client: TestClien
         assert f'data-copy="#{block}"' in html
 
 
+def test_quickstart_three_commands_for_a_chosen_model_and_the_region(client: TestClient) -> None:
+    """Choose a model and see the region, get a key, copy three commands."""
+    html = client.get("/platform/quickstart").text
+    assert 'data-copy="#qs-three"' in html and "Region: eu-west." in html and 'id="qs-model"' in html
+    assert "pgw setup --model qwen2.5-7b-instruct-fast" in html and "/platform/keys/new" in html
+    three = html.split('id="qs-three">', 1)[1].split("</code>", 1)[0]
+    assert three.count("\n") == 2 and three.startswith("pip install pgw-sdk") and "export PGW_API_KEY=" in three
+    picked = client.get("/platform/quickstart", params={"model": "qwen2.5-7b-instruct"}).text
+    assert "pgw setup --model qwen2.5-7b-instruct\n" in picked.split('id="qs-three">', 1)[1] + "\n" or \
+        "pgw setup --model qwen2.5-7b-instruct<" in picked
+    assert 'value="qwen2.5-7b-instruct" selected' in picked and "model=&quot;qwen2.5-7b-instruct&quot;" in picked
+    # a model the provider does not serve is ignored (never echoed into the page)
+    odd = client.get("/platform/quickstart", params={"model": "<script>x</script>"}).text
+    assert "<script>x" not in odd and "pgw setup --model qwen2.5-7b-instruct-fast" in odd
+
+
 def test_quickstart_model_follows_the_catalogue() -> None:
     from pgw.platform.client import ModelInfo
     from pgw.platform.pages import quickstart_model
