@@ -80,9 +80,11 @@ def test_setup_prints_the_note_before_the_long_steps(monkeypatch: pytest.MonkeyP
         said.clear()
         with pytest.raises(RuntimeError, match="stop here"):
             su.run_setup(model, api_key="k", options=SDKOptions(cache_dir=tmp_path / "c", state_dir=tmp_path / "s"),
-                         say=said.append, machine=mach, link=LinkInfo(rtt_ms=0.2, down_mbit=3000.0, up_mbit=1500.0))
-        assert said[0].startswith("[1/6]") and said[1].startswith("[2/6]")
-        assert said[2] == f"      {model}: {first_use_note(model)}" and len(said) == 3
+                         say=lambda _line: None, detail=said.append, machine=mach,
+                         link=LinkInfo(rtt_ms=0.2, down_mbit=3000.0, up_mbit=1500.0))
+        # the note is a verbose line: after the machine and link lines, before the long steps
+        assert f"      {model}: {first_use_note(model)}" in said
+        assert not any(ln.startswith("[3/6]") for ln in said)
 
 
 def test_setup_default_model_is_never_a_variant_next_to_its_base(capsys: pytest.CaptureFixture[str]) -> None:

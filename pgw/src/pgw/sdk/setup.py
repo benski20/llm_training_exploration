@@ -284,7 +284,7 @@ def run_setup(model: str, *, api_key: str | None = None, options: Any = None, sa
     from pgw.sdk.firstuse import first_use_note
 
     note = first_use_note(name)
-    say(f"      {name}: {note}")
+    more(f"      {name}: {note}")  # verbose only: the default view stays short
 
     # 3. the model's public data (no hint, no stock yet: the plan needs the model's shape first)
     first = prepare(name, api_key=key_text, options=opts, provisioner=provisioner, progress=progress,
