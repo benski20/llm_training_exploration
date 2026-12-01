@@ -167,6 +167,9 @@ together with conversation prefix reuse (the choices share the prompt among them
 | `PGW_MASK_THREADS` | plain: every CPU but one; encrypted: 1 | `mask_threads` |
 | `PGW_MASK_AUTOSCALE` | `1` | `mask_autoscale`: `0` keeps the mask factory at its configured size ([Onboarding](onboarding.md#kept-healthy-while-it-runs)) |
 | `PGW_MASK_ASSIST` | `off` | `mask_assist`: `auto` lets a factory that cannot keep up switch to provider-assisted `pks-v3` masks when the link measured by `pgw setup` is fast enough |
+| `PGW_PROFILE` | `auto` | the machine settings of a same-data-centre connection ([Onboarding](onboarding.md#the-same-zone-server-profile)): `auto` applies what `pgw setup` chose from its connection test, `off` never, `same-zone` always |
+| `PGW_IDLE_HOLD` | `1` | `0`: under that profile, do not hold the CPUs' idle states |
+| `PGW_PIN` | unset | under that profile: `0` pins nothing; `1` also keeps the calling process on the decode cores (`pgw sdk serve` does that by itself) |
 | `PGW_SPECULATION` | `off` (`draft` with a mask box) | `speculation` |
 | `PGW_ENGINE_DRAFT_MODEL` | off | `engine_draft_model` |
 | `PGW_ENGINE_DRAFT_AHEAD` | off | `engine_draft_ahead` |

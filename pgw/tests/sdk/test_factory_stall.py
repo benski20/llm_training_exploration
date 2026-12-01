@@ -118,7 +118,7 @@ def _status_text(root: Path) -> str:
 
     from pgw.sdk.cli import sdk_group
 
-    r = CliRunner().invoke(sdk_group, ["status", "--cache-dir", str(root / "cache"), "--state-dir",
+    r = CliRunner().invoke(sdk_group, ["status", "--verbose", "--cache-dir", str(root / "cache"), "--state-dir",
                                        str(root / "state"), "--no-masks"])
     assert r.exit_code == 0, r.output
     return r.output

@@ -3,6 +3,30 @@
 All notable changes to the PGW client library (`pgw-sdk`). Versions follow semantic versioning; while the
 major version is 0, minor versions may change interfaces, and such changes are listed here.
 
+## Unreleased: automatic machine settings, a short setup, an AWS launch template
+
+* **The same-zone server profile.** When `pgw setup` measures a fast, low-latency connection (round trip at most
+  0.5 ms, at least 8 CPUs), the client applies the machine settings that connection needs by itself at every
+  start: the mask factory keeps to its own cores (12 threads on a 16-core machine, pinned away from the decode
+  cores), the connection polls for replies (`PGW_LANE_SPIN_AUTO_US=4000`), and the CPUs' idle states are held
+  while it runs. Nothing to set; `PGW_PROFILE=off` turns it off. A laptop or a slower connection is unchanged.
+  See [Onboarding](onboarding.md#the-same-zone-server-profile).
+* **`pgw setup` is short by default**: a few plain lines, one verdict (`Ready. Expect about N tokens per
+  second.`) and three lines of code. A warning appears only when you can act on it, with the fix. The previous
+  per-step lines, plus checks of the placement, the CPUs and the idle states, are under `--verbose`. **Changed:**
+  scripts that read the `[n/6]` lines must pass `--verbose`.
+* **`pgw status` is three lines by default** (speed, masks ready as a number of answers, healthy or the one thing
+  to fix); the previous view is `pgw status --verbose`. **Changed:** scripts that read the old view must pass
+  `--verbose` or `--json`. `client.status()` gains `speed` (the last answer's tokens per second) and `profile`.
+* **New: `pgw sdk serve`**: the client behind an OpenAI-compatible HTTP port, for applications in other languages
+  or on other machines of your network.
+* **New: `pgw sdk hold-idle [--install]`**: a small root helper that keeps the CPUs out of their deep idle states
+  for every process of the machine.
+* **New: an AWS launch template** for the customer side (`deploy/aws/customer`): one stack, four choices. Not yet
+  launched for real.
+* The provider applies the matching settings itself (`PGW_SERVICE_LATENCY_PROFILE`, default `auto`).
+* New environment variables: `PGW_PROFILE`, `PGW_IDLE_HOLD`, `PGW_PIN`.
+
 ## Unreleased: round trips on a data-centre link
 
 * **New option `engine_draft_ahead`** (`PGW_ENGINE_DRAFT_AHEAD`, off by default; with `speculation="engine"` and

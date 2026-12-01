@@ -800,14 +800,16 @@ def join_mask_box_cmd(pairing: str | None, state_dir: Path | None, check: bool, 
 @click.option("--cache-dir", type=click.Path(path_type=Path), default=None,
               help="Default: PGW_CACHE_DIR or ~/.cache/pgw")
 @click.option("--state-dir", type=click.Path(path_type=Path), default=None, help="Default: PGW_STATE_DIR")
+@click.option("--pin", "pins", multiple=True, metavar="MODEL=FINGERPRINT",
+              help="Extra fingerprint pin, as the client's model_fingerprints (repeatable)")
 def serve_cmd(model: str | None, host: str, port: int, api_key_file: Path | None, token_file: Path | None,
-              cache_dir: Path | None, state_dir: Path | None) -> None:
+              cache_dir: Path | None, state_dir: Path | None, pins: tuple[str, ...]) -> None:
     """Serve the client library on an OpenAI-compatible HTTP port (POST /v1/chat/completions, GET /v1/models,
     GET /healthz) for applications on this machine or in your network. Run 'pgw setup' first. Prompts and answers
     are plaintext on this port: keep it inside your own network."""
-    from pgw.sdk.client import OpenAI
     from pgw.core.proc_tuning import apply_malloc_tuning
     from pgw.sdk import profile
+    from pgw.sdk.client import OpenAI
     from pgw.sdk.keys import parse_key
     from pgw.sdk.options import SDKOptions, canonical_model
     from pgw.sdk.serve import make_server
@@ -818,7 +820,13 @@ def serve_cmd(model: str | None, host: str, port: int, api_key_file: Path | None
         key_text = api_key_file.read_text(encoding="utf-8").strip()
     if not key_text:
         raise click.UsageError("set PGW_API_KEY or pass --api-key-file (the key is never printed)")
-    opts = SDKOptions.from_env(cache_dir=cache_dir, state_dir=state_dir)
+    fps: dict[str, str] = {}
+    for p in pins:
+        pinned, sep, fp = p.partition("=")
+        if not sep or not pinned.strip() or not fp.strip():
+            raise click.BadParameter(f"--pin expects MODEL=FINGERPRINT, not {p!r}")
+        fps[pinned.strip().lower()] = fp.strip().lower()
+    opts = SDKOptions.from_env(cache_dir=cache_dir, state_dir=state_dir, model_fingerprints=fps or None)
     try:
         if model is None:
             model = _only_model(key_text, opts)

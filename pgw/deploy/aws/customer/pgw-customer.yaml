@@ -1,0 +1,467 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  PGW customer side: one gateway instance that serves an OpenAI-compatible port inside your VPC and keeps your
+  prompts and answers on your machines. NOT YET LAUNCHED FOR REAL: validated offline only (see README.md).
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: {default: "Your choices"}
+        Parameters: [VpcId, SubnetId, Size, ApiKeySecretName]
+      - Label: {default: "Advanced (the defaults are right for most installations)"}
+        Parameters:
+          - Model
+          - AllowedCidr
+          - GatewayPort
+          - ApiKeyStore
+          - ProviderCidr
+          - ProviderPortFrom
+          - ProviderPortTo
+          - MaskWorkers
+          - MaskWorkerInstanceType
+          - DiskGiB
+          - PackageSpec
+          - ImageId
+    ParameterLabels:
+      VpcId: {default: "Network (VPC)"}
+      SubnetId: {default: "Subnet (in the availability zone we name for your region)"}
+      Size: {default: "Size"}
+      ApiKeySecretName: {default: "Name of the secret that holds your PGW API key"}
+
+Parameters:
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: The VPC your applications run in.
+  SubnetId:
+    Type: AWS::EC2::Subnet::Id
+    Description: >-
+      A subnet of that VPC in the availability zone we name for your region (by zone ID, for example use1-az4),
+      with a route to the internet.
+  Size:
+    Type: String
+    Default: Medium
+    AllowedValues: [Small, Medium, Large]
+    Description: >-
+      Small: 16 vCPUs, for trying it out. Medium: 32 vCPUs, the measured configuration. Large: 48 vCPUs, for
+      several answers at once.
+  ApiKeySecretName:
+    Type: String
+    MinLength: 1
+    MaxLength: 256
+    AllowedPattern: "[A-Za-z0-9/_+=.@-]+"
+    Description: >-
+      Name of the AWS Secrets Manager secret whose value is your PGW API key (pgw_live_...). Only the name goes
+      here, never the key.
+  Model:
+    Type: String
+    Default: qwen2.5-7b-instruct
+    AllowedPattern: "[a-z0-9][a-z0-9._-]{0,63}"
+    Description: The model the gateway serves.
+  AllowedCidr:
+    Type: String
+    Default: ""
+    AllowedPattern: "(|(\\d{1,3}\\.){3}\\d{1,3}/\\d{1,2})"
+    Description: >-
+      Who may call the gateway's port. Empty (default): private addresses only (10.0.0.0/8, 172.16.0.0/12,
+      192.168.0.0/16). Set your VPC's CIDR to admit nothing but your VPC.
+  GatewayPort:
+    Type: Number
+    Default: 8000
+    MinValue: 1024
+    MaxValue: 65535
+    Description: The gateway's OpenAI-compatible port (plain HTTP inside your network).
+  ApiKeyStore:
+    Type: String
+    Default: SecretsManager
+    AllowedValues: [SecretsManager, SsmParameter]
+    Description: >-
+      Where the API key is kept: a Secrets Manager secret (default) or an SSM Parameter Store SecureString
+      parameter of that name.
+  ProviderCidr:
+    Type: String
+    Default: 0.0.0.0/0
+    AllowedPattern: "(\\d{1,3}\\.){3}\\d{1,3}/\\d{1,2}"
+    Description: The address range of the PGW service your key names; narrows the outbound rule below.
+  ProviderPortFrom:
+    Type: Number
+    Default: 8443
+    MinValue: 1
+    MaxValue: 65535
+    Description: First TCP port of the PGW service (its API port; see the address in your key's Quickstart page).
+  ProviderPortTo:
+    Type: Number
+    Default: 8444
+    MinValue: 1
+    MaxValue: 65535
+    Description: Last TCP port of the PGW service (its connection port).
+  MaskWorkers:
+    Type: Number
+    Default: 0
+    AllowedValues: [0, 1]
+    Description: >-
+      1 adds a mask box: an auto-scaling group of one extra instance that makes masks for the gateway. 0
+      (default): the gateway makes its own masks.
+  MaskWorkerInstanceType:
+    Type: String
+    Default: c7i.8xlarge
+    AllowedPattern: "[a-z0-9-]+\\.[a-z0-9]+"
+    Description: Instance type of the mask box (an Intel type with AMX, c7i or newer).
+  DiskGiB:
+    Type: Number
+    Default: 200
+    MinValue: 60
+    MaxValue: 2000
+    Description: Disk of each instance in GiB (the model's public data and the mask stock).
+  PackageSpec:
+    Type: String
+    Default: pgw-sdk
+    AllowedPattern: "[A-Za-z0-9._=<>!~\\[\\],-]+"
+    Description: The pip requirement that is installed (pin a version for repeatable launches).
+  ImageId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+    Description: The machine image (Amazon Linux 2023, x86-64).
+
+Mappings:
+  Sizes:
+    Small: {GatewayType: c7i.4xlarge}
+    Medium: {GatewayType: c7i.8xlarge}
+    Large: {GatewayType: c7i.12xlarge}
+
+Conditions:
+  PrivateRangesOnly: !Equals [!Ref AllowedCidr, ""]
+  KeyInSecretsManager: !Equals [!Ref ApiKeyStore, SecretsManager]
+  WithMaskBox: !Equals [!Ref MaskWorkers, 1]
+
+Resources:
+  # ---- who may talk to whom --------------------------------------------------------------------------------
+  GatewaySecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: PGW gateway - its port from your own network only, outbound to the PGW service and HTTPS
+      VpcId: !Ref VpcId
+      SecurityGroupIngress: !If
+        - PrivateRangesOnly
+        - - {IpProtocol: tcp, FromPort: !Ref GatewayPort, ToPort: !Ref GatewayPort, CidrIp: 10.0.0.0/8,
+             Description: gateway port from private addresses}
+          - {IpProtocol: tcp, FromPort: !Ref GatewayPort, ToPort: !Ref GatewayPort, CidrIp: 172.16.0.0/12,
+             Description: gateway port from private addresses}
+          - {IpProtocol: tcp, FromPort: !Ref GatewayPort, ToPort: !Ref GatewayPort, CidrIp: 192.168.0.0/16,
+             Description: gateway port from private addresses}
+        - - {IpProtocol: tcp, FromPort: !Ref GatewayPort, ToPort: !Ref GatewayPort, CidrIp: !Ref AllowedCidr,
+             Description: gateway port from your network}
+      SecurityGroupEgress:
+        - {IpProtocol: tcp, FromPort: !Ref ProviderPortFrom, ToPort: !Ref ProviderPortTo, CidrIp: !Ref ProviderCidr,
+           Description: the PGW service}
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0,
+           Description: HTTPS - packages and the model's public data and AWS APIs}
+      Tags:
+        - {Key: Name, Value: !Sub "${AWS::StackName}-gateway"}
+
+  MaskBoxSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Condition: WithMaskBox
+    Properties:
+      GroupDescription: PGW mask box - reachable from the gateway only
+      VpcId: !Ref VpcId
+      SecurityGroupEgress:
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0,
+           Description: HTTPS - packages and the model's public data and AWS APIs}
+      Tags:
+        - {Key: Name, Value: !Sub "${AWS::StackName}-mask-box"}
+
+  MaskBoxFromGateway:
+    Type: AWS::EC2::SecurityGroupIngress
+    Condition: WithMaskBox
+    Properties:
+      GroupId: !Ref MaskBoxSecurityGroup
+      IpProtocol: tcp
+      FromPort: 8470
+      ToPort: 8470
+      SourceSecurityGroupId: !Ref GatewaySecurityGroup
+      Description: masks for the gateway
+
+  GatewayToMaskBox:
+    Type: AWS::EC2::SecurityGroupEgress
+    Condition: WithMaskBox
+    Properties:
+      GroupId: !Ref GatewaySecurityGroup
+      IpProtocol: tcp
+      FromPort: 8470
+      ToPort: 8470
+      DestinationSecurityGroupId: !Ref MaskBoxSecurityGroup
+      Description: masks from the mask box
+
+  # ---- what the instances may read -------------------------------------------------------------------------
+  GatewayRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: ec2.amazonaws.com}
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore"
+      Policies:
+        - PolicyName: read-the-api-key
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - !If
+                - KeyInSecretsManager
+                - Effect: Allow
+                  Action: secretsmanager:GetSecretValue
+                  Resource: !Sub "arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${ApiKeySecretName}-??????"
+                - Effect: Allow
+                  Action: ssm:GetParameter
+                  Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${ApiKeySecretName}"
+              - Effect: Allow
+                Action: ssm:GetParameter
+                Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/pgw/${AWS::StackName}/*"
+
+  GatewayProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles: [!Ref GatewayRole]
+
+  MaskBoxRole:
+    Type: AWS::IAM::Role
+    Condition: WithMaskBox
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: ec2.amazonaws.com}
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore"
+      Policies:
+        - PolicyName: publish-the-pairing-string
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: ssm:PutParameter
+                Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/pgw/${AWS::StackName}/*"
+
+  MaskBoxProfile:
+    Type: AWS::IAM::InstanceProfile
+    Condition: WithMaskBox
+    Properties:
+      Roles: [!Ref MaskBoxRole]
+
+  # ---- the gateway -----------------------------------------------------------------------------------------
+  ReadyHandle:
+    Type: AWS::CloudFormation::WaitConditionHandle
+
+  Ready:
+    Type: AWS::CloudFormation::WaitCondition
+    DependsOn: Gateway
+    Properties:
+      Handle: !Ref ReadyHandle
+      Timeout: "7200"
+      Count: 1
+
+  GatewayTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateData:
+        ImageId: !Ref ImageId
+        InstanceType: !FindInMap [Sizes, !Ref Size, GatewayType]
+        IamInstanceProfile: {Arn: !GetAtt GatewayProfile.Arn}
+        SecurityGroupIds: [!Ref GatewaySecurityGroup]
+        MetadataOptions: {HttpTokens: required, HttpEndpoint: enabled, HttpPutResponseHopLimit: 1}
+        BlockDeviceMappings:
+          - DeviceName: /dev/xvda
+            Ebs: {VolumeSize: !Ref DiskGiB, VolumeType: gp3, Encrypted: true, DeleteOnTermination: true}
+        UserData:
+          Fn::Base64: !Sub
+            - |
+              #!/bin/bash
+              # PGW gateway bootstrap. The API key is read from your secret at each start and kept in memory
+              # (/run) only; it is never written to this script, the template or a log.
+              set -Euo pipefail
+              exec > >(tee -a /var/log/pgw-bootstrap.log) 2>&1
+              fail() { /opt/aws/bin/cfn-signal -e 1 -r "$1" '${ReadyHandle}' || true; exit 1; }
+              trap 'fail "PGW bootstrap failed at line $LINENO; see /var/log/pgw-bootstrap.log on the instance"' ERR
+
+              dnf install -y python3.12 python3.12-pip
+              id pgw >/dev/null 2>&1 || useradd --system --home-dir /var/lib/pgw --create-home --shell /sbin/nologin pgw
+              python3.12 -m venv /opt/pgw
+              /opt/pgw/bin/pip install --quiet '${PackageSpec}' --extra-index-url https://download.pytorch.org/whl/cpu
+              install -d -m 0755 /etc/pgw
+              printf 'PGW_CACHE_DIR=/var/lib/pgw/cache\nPGW_STATE_DIR=/var/lib/pgw/state\nHOME=/var/lib/pgw\n' > /etc/pgw/gateway.env
+
+              # Reads the API key (and, with a mask box, its pairing string) into /run, owned by the service user.
+              cat > /usr/local/sbin/pgw-fetch-secrets <<'SCRIPT'
+              #!/bin/bash
+              set -euo pipefail
+              umask 077
+              install -d -m 0700 -o pgw -g pgw /run/pgw-gateway
+              ${FetchKey} > /run/pgw-gateway/api-key.new
+              test -s /run/pgw-gateway/api-key.new
+              chown pgw:pgw /run/pgw-gateway/api-key.new
+              mv -f /run/pgw-gateway/api-key.new /run/pgw-gateway/api-key
+              : > /run/pgw-gateway/env
+              if [ "${MaskWorkers}" = "1" ]; then
+                for _ in $(seq 1 120); do
+                  if PAIR=$(aws ssm get-parameter --region ${AWS::Region} --with-decryption \
+                      --name /pgw/${AWS::StackName}/mask-box-pairing --query Parameter.Value --output text 2>/dev/null); then
+                    printf 'PGW_MASK_BOX=%s\nPGW_MASK_BOX_FALLBACK=local\n' "$PAIR" > /run/pgw-gateway/env
+                    break
+                  fi
+                  sleep 10
+                done
+              fi
+              chown pgw:pgw /run/pgw-gateway/env
+              SCRIPT
+              chmod 0755 /usr/local/sbin/pgw-fetch-secrets
+
+              # Root part of the performance profile: keep the CPUs awake between messages (one helper for the machine).
+              /opt/pgw/bin/pgw sdk hold-idle --install
+
+              # Check the machine and the connection, fetch and verify the model, make the first masks.
+              /usr/local/sbin/pgw-fetch-secrets
+              runuser -u pgw -- env PGW_CACHE_DIR=/var/lib/pgw/cache PGW_STATE_DIR=/var/lib/pgw/state HOME=/var/lib/pgw \
+                /opt/pgw/bin/pgw setup --model '${Model}' --api-key-file /run/pgw-gateway/api-key | tee /var/log/pgw-setup.log
+
+              cat > /etc/systemd/system/pgw-gateway.service <<'UNIT'
+              [Unit]
+              Description=PGW gateway (OpenAI-compatible port)
+              After=network-online.target pgw-idle-hold.service
+              Wants=network-online.target
+              [Service]
+              Type=exec
+              User=pgw
+              Group=pgw
+              RuntimeDirectory=pgw-gateway
+              RuntimeDirectoryMode=0700
+              EnvironmentFile=/etc/pgw/gateway.env
+              EnvironmentFile=-/run/pgw-gateway/env
+              ExecStartPre=+/usr/local/sbin/pgw-fetch-secrets
+              ExecStart=/opt/pgw/bin/pgw sdk serve --host 0.0.0.0 --port ${GatewayPort} --model ${Model} --api-key-file /run/pgw-gateway/api-key
+              TimeoutStartSec=infinity
+              Restart=on-failure
+              RestartSec=15
+              NoNewPrivileges=yes
+              ProtectSystem=full
+              PrivateTmp=yes
+              [Install]
+              WantedBy=multi-user.target
+              UNIT
+              systemctl daemon-reload
+              systemctl enable --now pgw-gateway.service
+
+              for _ in $(seq 1 360); do
+                if curl -fsS -o /dev/null http://127.0.0.1:${GatewayPort}/healthz; then
+                  VERDICT=$(grep -E '^(Ready\.|Warning:)' /var/log/pgw-setup.log | tr '\n' ' ' | cut -c1-900 || true)
+                  /opt/aws/bin/cfn-signal -e 0 -d "$VERDICT" '${ReadyHandle}'
+                  exit 0
+                fi
+                sleep 10
+              done
+              fail "the PGW gateway did not answer on its port within an hour; see 'journalctl -u pgw-gateway' on the instance"
+            - FetchKey: !If
+                - KeyInSecretsManager
+                - !Sub "aws secretsmanager get-secret-value --region ${AWS::Region} --secret-id '${ApiKeySecretName}' --query SecretString --output text"
+                - !Sub "aws ssm get-parameter --region ${AWS::Region} --with-decryption --name '${ApiKeySecretName}' --query Parameter.Value --output text"
+
+  Gateway:
+    Type: AWS::EC2::Instance
+    Properties:
+      LaunchTemplate:
+        LaunchTemplateId: !Ref GatewayTemplate
+        Version: !GetAtt GatewayTemplate.LatestVersionNumber
+      SubnetId: !Ref SubnetId
+      Tags:
+        - {Key: Name, Value: !Sub "${AWS::StackName}-gateway"}
+
+  # ---- optional: the mask box (an auto-scaling group of one) -----------------------------------------------
+  MaskBoxTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Condition: WithMaskBox
+    Properties:
+      LaunchTemplateData:
+        ImageId: !Ref ImageId
+        InstanceType: !Ref MaskWorkerInstanceType
+        IamInstanceProfile: {Arn: !GetAtt MaskBoxProfile.Arn}
+        SecurityGroupIds: [!Ref MaskBoxSecurityGroup]
+        MetadataOptions: {HttpTokens: required, HttpEndpoint: enabled, HttpPutResponseHopLimit: 1}
+        BlockDeviceMappings:
+          - DeviceName: /dev/xvda
+            Ebs: {VolumeSize: !Ref DiskGiB, VolumeType: gp3, Encrypted: true, DeleteOnTermination: true}
+        UserData:
+          Fn::Base64: !Sub |
+            #!/bin/bash
+            # PGW mask box bootstrap: makes masks from the model's public weights on this machine's CPUs and hands
+            # them to the gateway. It needs no API key and talks to no PGW service.
+            set -Euo pipefail
+            exec > >(tee -a /var/log/pgw-bootstrap.log) 2>&1
+            dnf install -y python3.12 python3.12-pip
+            id pgw >/dev/null 2>&1 || useradd --system --home-dir /var/lib/pgw --create-home --shell /sbin/nologin pgw
+            python3.12 -m venv /opt/pgw
+            /opt/pgw/bin/pip install --quiet '${PackageSpec}' --extra-index-url https://download.pytorch.org/whl/cpu
+            ADDR=$(hostname -I | cut -d' ' -f1)
+            cat > /etc/systemd/system/pgw-maskbox.service <<UNIT
+            [Unit]
+            Description=PGW mask box
+            After=network-online.target
+            Wants=network-online.target
+            [Service]
+            Type=exec
+            User=pgw
+            Group=pgw
+            Environment=HOME=/var/lib/pgw
+            ExecStart=/opt/pgw/bin/pgw maskbox serve --source plain --model ${Model} --allow-cpu --listen 0.0.0.0:8470 --advertise $ADDR:8470 --state /var/lib/pgw/maskbox
+            Restart=on-failure
+            RestartSec=30
+            NoNewPrivileges=yes
+            [Install]
+            WantedBy=multi-user.target
+            UNIT
+            systemctl daemon-reload
+            systemctl enable --now pgw-maskbox.service
+            # Publish one pairing string for the gateway as a SecureString parameter (never printed or logged).
+            umask 077
+            for _ in $(seq 1 360); do
+              if runuser -u pgw -- env HOME=/var/lib/pgw /opt/pgw/bin/pgw maskbox pairing-code --max-uses 100 \
+                  --expires-in never --state /var/lib/pgw/maskbox > /run/pgw-pairing.out 2>/dev/null \
+                  && grep -q -o 'pgwmb1:[^[:space:]]*' /run/pgw-pairing.out; then
+                printf '{"Name": "/pgw/${AWS::StackName}/mask-box-pairing", "Type": "SecureString", "Overwrite": true, "Value": "%s"}' \
+                  "$(grep -o 'pgwmb1:[^[:space:]]*' /run/pgw-pairing.out | head -n 1)" > /run/pgw-pairing.json
+                aws ssm put-parameter --region ${AWS::Region} --cli-input-json file:///run/pgw-pairing.json > /dev/null
+                rm -f /run/pgw-pairing.out /run/pgw-pairing.json
+                exit 0
+              fi
+              sleep 10
+            done
+            rm -f /run/pgw-pairing.out
+            exit 1
+
+  MaskBoxGroup:
+    Type: AWS::AutoScaling::AutoScalingGroup
+    Condition: WithMaskBox
+    Properties:
+      MinSize: "0"
+      MaxSize: "1"
+      DesiredCapacity: !Ref MaskWorkers
+      VPCZoneIdentifier: [!Ref SubnetId]
+      LaunchTemplate:
+        LaunchTemplateId: !Ref MaskBoxTemplate
+        Version: !GetAtt MaskBoxTemplate.LatestVersionNumber
+      Tags:
+        - {Key: Name, Value: !Sub "${AWS::StackName}-mask-box", PropagateAtLaunch: true}
+
+Outputs:
+  Endpoint:
+    Description: Point your OpenAI client's base URL here (from inside your network).
+    Value: !Sub "http://${Gateway.PrivateIp}:${GatewayPort}/v1"
+  Result:
+    Description: What the setup on the instance reported (the expected speed, and anything to fix).
+    Value: !GetAtt Ready.Data
+  Model:
+    Description: The model name to use in requests.
+    Value: !Ref Model

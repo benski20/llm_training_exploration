@@ -120,6 +120,10 @@ _NON_FIELD_ENV = {
     "PGW_MASK_STORE_GB",
     "PGW_MASK_THREADS",  # SDKOptions.mask_threads
     "PGW_MASK_AUTOSCALE",  # SDKOptions.mask_autoscale (pgw.sdk.sizing: the run-time scaler)
+    "PGW_PROFILE",  # the same-zone server profile (pgw.sdk.profile: auto / off / same-zone)
+    "PGW_IDLE_HOLD",  # that profile's idle-state hold (pgw.sdk.profile, pgw.core.latency)
+    "PGW_PIN",  # that profile's CPU pinning (pgw.sdk.profile)
+    "PGW_SERVICE_LANE_READ_SPIN_US",  # the lane server's read poll (pgw.service.lane._read_spin_us)
     "PGW_MASK_ASSIST",  # SDKOptions.mask_assist
     "PGW_SDK_LOG",
     "PGW_FACTORY_WEIGHTS",  # SDKOptions.factory_weights (the factory child gets PGW_FACTORY_FACTORY_WEIGHTS)

@@ -406,3 +406,59 @@ def test_client_applies_the_same_zone_profile(provider: Provider, tmp_path: Path
     finally:
         profile._reset()
         os.environ.pop("PGW_LANE_SPIN_AUTO_US", None)
+
+
+def test_serve_command_answers_over_http(provider: Provider, tmp_path: Path) -> None:
+    """``pgw sdk serve`` (what the AWS launch template runs as a service): the key from a file, the port opens
+    when the model is ready, an OpenAI-style request is answered, and the key appears nowhere in its output."""
+    import http.client
+    import socket
+
+    from pgw.modelpack import ModelPack
+
+    with ModelPack.open(provider.pack_dir) as p:
+        fp = p.fingerprint
+    key = provider.new_key()
+    key_file = tmp_path / "api-key"
+    key_file.write_text(key + "\n")
+    key_file.chmod(0o600)
+    with socket.socket() as sk:
+        sk.bind(("127.0.0.1", 0))
+        port = sk.getsockname()[1]
+    env = {k: v for k, v in os.environ.items() if not k.startswith("PGW_")}
+    env["PYTHONPATH"] = os.pathsep.join([str(ROOT / "src"), str(ROOT), env.get("PYTHONPATH", "")])
+    log = tmp_path / "serve.log"
+    with log.open("w") as out:
+        proc = subprocess.Popen([sys.executable, "-m", "pgw.cli", "sdk", "serve", "--model", MODEL, "--port",  # noqa: S603
+                                 str(port), "--api-key-file", str(key_file), "--cache-dir", str(tmp_path / "cache"),
+                                 "--state-dir", str(tmp_path / "state"), "--pin", f"{MODEL}={fp}"], env=env, stdout=out,
+                                stderr=subprocess.STDOUT)
+    try:
+        deadline = time.monotonic() + 600
+        up = False
+        while not up and time.monotonic() < deadline and proc.poll() is None:
+            try:
+                c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                c.request("GET", "/healthz")
+                up = c.getresponse().status == 200
+                c.close()
+            except OSError:
+                time.sleep(0.5)
+        assert up, log.read_text()[-3000:]
+        c = http.client.HTTPConnection("127.0.0.1", port, timeout=600)
+        body = {"messages": [{"role": "user", "content": "Say hello."}], "max_tokens": 8, "temperature": 0}
+        c.request("POST", "/v1/chat/completions", body=json.dumps(body), headers={"Content-Type": "application/json"})
+        r = c.getresponse()
+        data = json.loads(r.read())
+        c.close()
+        assert r.status == 200, data
+        assert data["model"] == MODEL and isinstance(data["choices"][0]["message"]["content"], str)
+        assert data["usage"]["completion_tokens"] > 0
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(60)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+    text = log.read_text()
+    assert key not in text and f"ready: http://127.0.0.1:{port}/v1" in text

@@ -180,8 +180,8 @@ def main(argv: list[str] | None = None) -> int:
     # 4. pgw setup
     t0 = time.perf_counter()
     try:
-        r = _run([sys.executable, "-m", "pgw.cli", "setup", "--verbose", "--model", args.model, "--api-key-file", str(key_file),
-                  *pins, *dirs], env, args.setup_timeout)
+        r = _run([sys.executable, "-m", "pgw.cli", "setup", "--verbose", "--model", args.model, "--api-key-file",
+                  str(key_file), *pins, *dirs], env, args.setup_timeout)
         outputs += [r.stdout, r.stderr]
         steps = [ln for ln in r.stdout.splitlines() if re.match(r"\[\d/6\] ", ln)]
         (out / "setup.txt").write_text(res.secrets.redact(r.stdout + "\n--- stderr ---\n" + r.stderr[-20000:]))

@@ -1,38 +1,104 @@
 # Onboarding: from sign-up to the first answer
 
-The shortest path. You need a Linux server **in the same cloud region as our GPUs**, Python 3.11 to 3.13 and
-outbound HTTPS. No GPU on your side.
+You need a Linux server in the same cloud region as our GPUs, Python 3.11 to 3.13 and outbound HTTPS. No GPU on
+your side.
 
-## The path
+1. **Get a key.** Sign up with the link we send you. On the *Quickstart* page choose a model; the page shows the
+   region of your key. *Create an API key* shows the key once.
+2. **Run three commands** on your server:
 
-1. **Sign up.** Open the sign-up link we send you, name your organisation, and save the access token the page
-   shows once.
-2. **Choose a model, check the region, create a key.** On the *Quickstart* page of the platform, pick the model.
-   The page shows the region your key belongs to. *Create an API key* shows the key once.
-3. **Run three commands** on your server:
+   ```bash
+   pip install pgw-sdk --extra-index-url https://download.pytorch.org/whl/cpu
+   export PGW_API_KEY='pgw_live_...'
+   pgw setup --model qwen2.5-7b-instruct
+   ```
 
-```bash
-pip install pgw-sdk --extra-index-url https://download.pytorch.org/whl/cpu
-export PGW_API_KEY='pgw_live_...'
-pgw setup --model qwen2.5-7b-instruct
+3. **Paste the three lines** it prints into your application:
+
+   ```python
+   from pgw import OpenAI
+   reply = OpenAI().chat.completions.create(model="qwen2.5-7b-instruct", messages=[{"role": "user", "content": "Say hello."}])
+   print(reply.choices[0].message.content)
+   ```
+
+`pgw setup` checks the machine and the connection, downloads the model, makes the first masks and tells you the
+speed to expect:
+
+```text
+Machine: 32 CPUs, 64 GB memory.
+Connection: 0.12 ms to the service, same data centre. The fastest settings are on.
+Model: qwen2.5-7b-instruct downloaded and verified.
+Masks: ready, enough for about 8 answers; more are made in the background.
+Ready. Expect about 17 tokens per second.
 ```
 
-4. **Paste the code** that `pgw setup` prints into your application. It is the OpenAI client with one import
-   changed:
+If something is off it says so in one sentence with the fix. `pgw status` shows three lines at any time
+(the numbers in both examples illustrate a 32-CPU server next to our GPUs at 7B):
 
-```python
-from pgw import OpenAI
-
-client = OpenAI()  # reads PGW_API_KEY
-resp = client.chat.completions.create(
-    model="qwen2.5-7b-instruct",
-    messages=[{"role": "user", "content": "Say hello in one short sentence."}],
-    max_tokens=64,
-)
-print(resp.choices[0].message.content)
+```text
+Speed: 13.9 tokens per second (last answer, 30 s ago).
+Masks: enough for about 5 answers.
+Everything is healthy.
 ```
 
-There is nothing else to configure. `pgw status` shows the mask supply at any time.
+**For production on AWS** use the launch template instead of installing by hand: one stack creates a gateway
+instance in your VPC that serves an OpenAI-compatible endpoint to your applications, in three steps
+([deploy/aws/customer](../../deploy/aws/customer/README.md)). The path above is the fastest way to a first answer;
+the template is the way to run it.
+
+**You choose** the model, the region (the one your key belongs to) and, with the launch template, a size. **Everything
+else is automatic**: how the masks are made and how many, the machine settings for a fast connection, and scaling
+when demand grows.
+
+---
+
+Everything below is detail: read it when you want to know why, or when `pgw setup` asks you to fix something.
+
+## What is automatic
+
+| what | how it is decided | to change it |
+|---|---|---|
+| the mask method, workers, threads and stock | from the model's size, the machine and the measured connection ([the mask rule](#the-mask-rule)) | `mask_workers`, `mask_threads`, `mask_target_slots` |
+| growing the mask supply under load | when answers wait for masks for 20 s ([below](#kept-healthy-while-it-runs)) | `PGW_MASK_AUTOSCALE=0` |
+| the machine settings of a same-data-centre connection | from the connection test ([below](#the-same-zone-server-profile)) | `PGW_PROFILE=off` |
+| the provider's matching settings | set by our service at start | nothing to do |
+
+What still needs you: choosing the model, the region and the size; running the machine in our availability zone
+(`pgw setup` tells you when it is not); and, when the process does not run as root, one command so the CPUs can be
+kept awake (`sudo pgw sdk hold-idle --install`, which `pgw setup` names when it matters; the launch template runs
+it for you).
+
+## The same-zone server profile
+
+Measured with the client and our GPUs in one AWS availability zone (a 16-core, 32-vCPU client at 7B: 13.9
+tokens/s), speed depends on a handful of machine settings. `pgw setup` chooses them from its connection test, and
+the client applies them at every start with nothing for you to set:
+
+| setting | value | why |
+|---|---|---|
+| mask factory threads | one per physical core, after 4 cores are kept free for decoding (3 from 8 cores, 2 from 4): 12 threads on 16 cores | with the factory on every CPU a token took 65 % longer |
+| where they run | the factory's process is pinned to its own cores; under `pgw sdk serve` the serving process keeps to the others | the decode thread gets a core whose second hyperthread is idle |
+| reply polling | `PGW_LANE_SPIN_AUTO_US=4000` (400 otherwise) | the client polls for each reply instead of sleeping; costs one busy core while an answer is generated |
+| CPU idle states | held at 0 through `/dev/cpu_dma_latency` while the client runs | the round trip fell from about 0.45 ms to 0.10 ms |
+
+The profile applies when the round trip is at most 0.5 ms, the measured throughput (when our service offers the
+test) is at least 1000 Mbit/s each way, and the machine has at least 8 CPUs. On a laptop or a slower connection
+nothing changes: polling and awake CPUs would only cost power there. The thresholds and the split are pure
+functions (`pgw.sdk.profile.choose_profile`, `thread_split`; `tests/sdk/test_profile.py`).
+
+Holding the idle states needs root. A client that is not root reports it once, with the fix:
+`sudo pgw sdk hold-idle --install` installs one small root service that holds them for every process of the
+machine. In a container, run it privileged or run the helper on the host. Machines that expose no deep idle state
+need nothing.
+
+Every setting stays yours to override: `PGW_PROFILE=off` (never apply) or `same-zone` (always), `PGW_MASK_THREADS`,
+`PGW_LANE_SPIN_AUTO_US`, `PGW_IDLE_HOLD=0`, `PGW_PIN=0` (no pinning) or `PGW_PIN=1` (also keep your own process
+on the decode cores). `pgw status --verbose` shows what was applied. None of this changes what is sent or
+computed.
+
+`pgw sdk serve --model MODEL` runs the client behind an OpenAI-compatible HTTP port (`/v1/chat/completions`,
+streaming included) for applications that are not Python or run on other machines; it listens on localhost unless
+you pass `--host`, and the launch template runs it as a service.
 
 `qwen2.5-7b-instruct` is the model to start with: on a server in our region it works out of the box (the standard
 schedule, masks made on your machine). Measured on 2026-12-01 on a 16-vCPU server in our data center: 904 mask
@@ -70,9 +136,9 @@ your link and prints the speed to expect on it. That figure also counts your ser
 
 ## What `pgw setup` does
 
-It prints one line per step, is safe to run again (each step picks up what exists), and never prints the key.
-The key comes from `PGW_API_KEY`, from `--api-key-file`, or from a hidden prompt. After the link test it prints one
-line with the first-use setup time of the chosen model, from our measurements (`pgw.sdk.firstuse`).
+It is safe to run again (each step picks up what exists) and never prints the key. The key comes from
+`PGW_API_KEY`, from `--api-key-file`, or from a hidden prompt. By default it prints the few lines shown at the
+top; `pgw setup --verbose` prints one line per step and four checks.
 
 | step | what | time at 7B |
 |---|---|---|
@@ -83,22 +149,40 @@ line with the first-use setup time of the chosen model, from our measurements (`
 | 5 | starts the mask factory and fills a first stock: the masks of one typical request | under a minute (`qwen2.5-7b-instruct-fast`: its one-time setup first, see above) |
 | 6 | prints the sustained tokens/s to expect on this machine and link, and the code to copy | instant |
 
-Output on a 4-vCPU test machine against a local test service with a tiny test model (the numbers of a real
-model are in the table above):
+`pgw setup --verbose` on a 4-vCPU test machine against a local test service with a tiny test model (the numbers
+of a real model are in the table above):
 
 ```text
 [1/6] machine: 4 CPU(s), AMX, 15.7 GiB memory, 6.1 GiB free disk at /home/app/.cache/pgw
 [2/6] link to 127.0.0.1:41167: round trip 0.03 ms, download 5762 Mbit/s, upload 9302 Mbit/s
-      qwen2.5-0.5b-instruct: first use: not measured for this model (a download of its public data, then masks made on this machine; smaller models are faster than the 7B's 2 to 3 minutes)
+      placement: round trip 0.03 ms: same data centre as the service
 [3/6] model qwen2.5-0.5b-instruct: public data verified (fingerprint 33f68b8184cb, 0.3 MB on disk, 2 layers, 0.1 MB of int8 weights)
 [4/6] masks: plain (made on this machine), 1 worker(s) x 3 thread(s), stock target 16384 slots; local masks cover the demand (1830788 of 772 slots/s needed)
+      cpu: AMX, 4 CPU(s): local masks 1830788 slots/s; needed 772 now, 2991 with speculation: ok
+      idle states: CPU idle states: can be held at 0 (/dev/cpu_dma_latency is writable)
+      profile: standard (4 CPU(s) is fewer than the 8 the same-zone settings need; the same-zone settings would only cost CPU here)
 [5/6] initial stock: 992 mask slots ready (2 s)
 [6/6] expected: about 617 tokens/s sustained per answer, limited by the link (modelled, not measured: link 617 tokens/s; masks 1830788 slots/s for 772 needed)
 ```
 
+The four checks, each one line with the exact fix when something is off:
+
+| check | what it says |
+|---|---|
+| `placement` | the measured round trip, and plainly when the machine is not in our availability zone (above 1 ms). On AWS it adds the machine's zone ID; compare zone IDs such as `use1-az4`, not zone names, which differ per account |
+| `cpu` | the int8 instructions, the cores, what the masks need now and with speculation (about 50 slots/s at 7B), and the machine to use when it is short: one with AMX (AWS c7i or newer) and the CPU count it names |
+| `idle states` | whether the CPUs can be kept out of their deep idle states, and the command when not |
+| `profile` | the performance profile chosen for this connection and what it sets |
+
+On a same-zone link with the measured 32-vCPU client the profile line reads:
+
+```text
+      profile: same-zone server (round trip 0.12 ms, 32 CPUs): mask factory 12 thread(s) on CPUs 0-11,16-27, decoding on CPUs 12-15,28-31; reply polling up to 4000 us; applied by the client at start (PGW_PROFILE=off turns it off)
+```
+
 The link test sends zeros only. Nothing in the setup sends masks, keys or plaintext to our service.
 
-Options: `--streams N` sizes the mask supply for N answers at once (default 1). `--provider-masks` allows the
+Options: `--verbose` shows the lines above. `--streams N` sizes the mask supply for N answers at once (default 1). `--provider-masks` allows the
 provider-assisted method (below). `--stock-slots 0` skips step 5. `--json` prints the result for scripts.
 
 ## The mask rule
@@ -110,6 +194,8 @@ the downloaded model itself (its layers and matrix sizes), so a 32B model gets 3
 1. **Demand** in slots/s: answers at once x mask rows per pass (1; `spec_rows` with speculation) x passes/s the
    link allows x 1.25. The 1.25 covers prompts.
 2. **CPU budget**: every CPU but one for the mask factory, but two from 8 CPUs. It runs at the lowest priority.
+   Under the [same-zone server profile](#the-same-zone-server-profile): one thread per physical core that is not
+   kept for decoding.
 3. **Local supply** (`plain` masks): threads x the rate per thread, scaled by the model's int8 weights. Measured
    at 7B (7.1 GB of weights) on 4 threads:
 
@@ -152,7 +238,7 @@ never receives a mask: it computes on ciphertexts and your machine checks every 
 ## Kept healthy while it runs
 
 The client watches its own mask supply every 5 seconds: the stock, the production rate and the demand over the
-last minute. `client.status()["models"][model]["mask_supply"]` and `pgw status` show the same numbers:
+last minute. `client.status()["models"][model]["mask_supply"]` and `pgw status --verbose` show the same numbers:
 
 ```text
 masks: 1460 of 2541 slots in stock; method plain, 1 worker(s) x 3 thread(s); making 22.8 slots/s, demand 19.5 slots/s (last minute)
@@ -162,11 +248,13 @@ plan (pgw setup): plain, 1 x 3, target 2541 slots; about 16.9 tokens/s expected,
 When requests wait for masks, or demand exceeds production while the stock is under a quarter of its target,
 for 20 seconds:
 
-1. the client gives the mask factory every CPU of the machine and writes one log line
+1. the client gives the mask factory every CPU of the machine (under the same-zone server profile: every CPU
+   of the factory's own cores, never the decode cores) and writes one log line
    (`mask demand (15.0 slots/s) exceeds supply (9.0 slots/s): mask factory scaled, 1 x 3 -> 1 x 4 ...`);
 2. if that is not enough and you set `PGW_MASK_ASSIST=auto`, and `pgw setup` measured a link fast enough, it
    switches the factory to `pks-v3`;
-3. if the machine has nothing more to give, it logs one warning, and `pgw status` shows it with the fix:
+3. if the machine has nothing more to give, it logs one warning, and `pgw status --verbose` shows it with the
+   fix (`pgw status` says in one line that answers wait for masks):
 
 ```text
 WARNING: mask demand (15.0 slots/s) exceeds supply (9.0 slots/s): answers slow down to the masks' rate. Fix: run on a machine with about 8 CPUs; or run extra mask workers beside the application: pgw maskbox serve --api-key-file KEYFILE (docs/sdk/mask-box.md); or allow provider-assisted masks on a fast link: PGW_MASK_ASSIST=auto
