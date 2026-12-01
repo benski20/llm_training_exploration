@@ -1,0 +1,7 @@
+
+[notice] A new release of pip is available: 23.2.1 -> 26.3
+[notice] To update, run: python3.12 -m pip install --upgrade pip
+ImportError: /lib64/libc.so.6: version `GLIBC_2.38' not found (required by /tmp/uw/v/lib64/python3.12/site-packages/pgw_fast.abi3.so)
+pgw_ntt loads
+pgw_pks loads
+ldd (GNU libc) 2.34

@@ -8,10 +8,21 @@
 #   KEY_FILE=/var/lib/pgw-demo/key   a key the kit's onboarding flow put on this server (demo-up), or
 #   PEER=peer-NN                     a peer object in the private bucket whose JSON has a "key" (jobs/provider.sh)
 # Other vars: MODEL (default), PORT (8001), HOME_DIR (/var/lib/pgw-endpoint), TOKENS (16).
+# A FRESH server (nothing installed: no jobs/setup.sh): give PACKAGE_URL (an https link to the release wheel, e.g.
+# a presigned link to an object of the private bucket) and PACKAGE_SHA256, and BUNDLE (bundle-NN: only
+# deploy/aws/customer/ is taken from it). bootstrap.sh then installs Python, the wheel and its dependencies itself,
+# exactly as the template's user data does.
 # Not covered here (they need a real stack): the pip / wheel install, the Secrets Manager read, the CloudWatch
 # agent, cfn-signal, Amazon Linux 2023 (the kit's servers run Ubuntu 24.04 with /opt/pgw from the code bundle).
 set -uo pipefail
-cd /opt/pgw-src/current
+PRE=1
+if [ -n "${PACKAGE_URL:-}" ]; then
+  PRE=0
+  rm -rf /opt/pgw-kit && mkdir -p /opt/pgw-kit && cd /opt/pgw-kit
+  python3 "$PGW_AGENT" get "${BUNDLE:?BUNDLE=bundle-NN with PACKAGE_URL}" kit.tgz && tar xzf kit.tgz deploy/aws/customer && rm kit.tgz
+else
+  cd /opt/pgw-src/current
+fi
 umask 077
 K=/run/pgw-test-key; T=/run/pgw-test-token
 PORT="${PORT:-8001}"; out="${PGW_JOB_RESULT_DIR:-/tmp}"
@@ -19,14 +30,20 @@ if [ -n "${KEY_FILE:-}" ]; then
   install -m 0600 "$KEY_FILE" "$K" || { echo "no key at KEY_FILE"; exit 1; }
 else
   python3 "$PGW_AGENT" wait "${PEER:?KEY_FILE or PEER}" /run/pgw-test-peer.json 5400 || exit 1
-  /opt/pgw/bin/python -c 'import json,sys; open(sys.argv[2],"w").write(json.load(open(sys.argv[1]))["key"])' /run/pgw-test-peer.json "$K"
+  python3 -c 'import json,sys; open(sys.argv[2],"w").write(json.load(open(sys.argv[1]))["key"])' /run/pgw-test-peer.json "$K"
   rm -f /run/pgw-test-peer.json
 fi
-/opt/pgw/bin/python -c 'import secrets,sys; open(sys.argv[1],"w").write(secrets.token_urlsafe(32))' "$T"
+python3 -c 'import secrets,sys; open(sys.argv[1],"w").write(secrets.token_urlsafe(32))' "$T"
 
 t0=$(date +%s)
-PGW_KEY_SOURCE="file:$K" PGW_TOKEN_SOURCE="file:$T" PGW_PREINSTALLED=1 PGW_MODEL="${MODEL:-default}" PGW_PORT="$PORT" \
-  PGW_HOME="${HOME_DIR:-/var/lib/pgw-endpoint}" bash deploy/aws/customer/bootstrap.sh
+if [ "$PRE" = 1 ]; then   # the kit's server: /opt/pgw is there from the code bundle
+  PGW_KEY_SOURCE="file:$K" PGW_TOKEN_SOURCE="file:$T" PGW_PREINSTALLED=1 PGW_MODEL="${MODEL:-default}" PGW_PORT="$PORT" \
+    PGW_HOME="${HOME_DIR:-/var/lib/pgw-endpoint}" bash deploy/aws/customer/bootstrap.sh
+else                      # a fresh server: bootstrap.sh installs Python and the release wheel itself
+  PGW_KEY_SOURCE="file:$K" PGW_TOKEN_SOURCE="file:$T" PGW_PREINSTALLED=0 PGW_PACKAGE_URL="$PACKAGE_URL" \
+    PGW_PACKAGE_SHA256="${PACKAGE_SHA256:-}" PGW_MODEL="${MODEL:-default}" PGW_PORT="$PORT" \
+    PGW_HOME="${HOME_DIR:-/var/lib/pgw-endpoint}" bash deploy/aws/customer/bootstrap.sh
+fi
 boot=$?
 echo "bootstrap.sh: rc $boot after $(( $(date +%s) - t0 )) s"
 

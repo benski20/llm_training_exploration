@@ -1,0 +1,9 @@
+Machine: 32 CPUs, 62 GB memory.
+Connection: 0.13 ms to the service, same data centre. The fastest settings are on.
+Model: qwen2.5-7b-instruct downloaded and verified.
+Masks: ready, enough for about 1 answer; more are made in the background.
+Ready. Expect about 17.8 tokens per second.
+
+    from pgw import OpenAI
+    reply = OpenAI().chat.completions.create(model="qwen2.5-7b-instruct", messages=[{"role": "user", "content": "Say hello."}])
+    print(reply.choices[0].message.content)

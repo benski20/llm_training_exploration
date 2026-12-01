@@ -1,0 +1,4 @@
+Python 3.12.3
+ldd (Ubuntu GLIBC 2.39-0ubuntu8.12) 2.39
+Ubuntu 24.04.5 LTS
+rustc 1.89.0 (29483883e 2025-08-04)

@@ -1,0 +1,52 @@
+== PGW endpoint bootstrap 2026-12-01T20:01:48Z
+pgw 0.1.0 (protocol v1)
+Created symlink /etc/systemd/system/multi-user.target.wants/pgw-idle-hold.service → /etc/systemd/system/pgw-idle-hold.service.
+installed and started pgw-idle-hold.service
+Machine: 32 CPUs, 62 GB memory.
+Connection: 0.13 ms to the service, same data centre. The fastest settings are on.
+      catalog
+      artifacts: 8.4 / 2198.4 MB
+      artifacts: 528.5 / 2198.4 MB
+      artifacts: 1031.8 / 2198.4 MB
+      artifacts: 1543.0 / 2198.4 MB
+      artifacts: 2088.3 / 2198.4 MB
+      weights: 67.9 / 6525.3 MB
+      weights: 436.7 / 6525.3 MB
+      weights: 767.0 / 6525.3 MB
+      weights: 1135.9 / 6525.3 MB
+      weights: 1466.2 / 6525.3 MB
+      weights: 1835.0 / 6525.3 MB
+      weights: 2194.7 / 6525.3 MB
+      weights: 2563.5 / 6525.3 MB
+      weights: 2893.8 / 6525.3 MB
+      weights: 3262.6 / 6525.3 MB
+      weights: 3592.9 / 6525.3 MB
+      weights: 3961.8 / 6525.3 MB
+      weights: 4292.1 / 6525.3 MB
+      weights: 4631.6 / 6525.3 MB
+      weights: 4961.9 / 6525.3 MB
+      weights: 5330.7 / 6525.3 MB
+      weights: 5661.0 / 6525.3 MB
+      weights: 6029.8 / 6525.3 MB
+      weights: 6305.1 / 6525.3 MB
+      done: 1 / 1 models
+Model: qwen2.5-7b-instruct downloaded and verified.
+      catalog
+      done: 1 / 1 models
+      masks: 0/528 slots in stock
+      masks: 0/528 slots in stock
+      masks: 0/528 slots in stock; first-time setup in progress: starting the mask factory (loading the public weights; plain masks need no one-time hint)
+      masks: 32/528 slots in stock (2.6 slots/s)
+      masks: 96/528 slots in stock (6.8 slots/s)
+      masks: 224/528 slots in stock (13.9 slots/s)
+      masks: 352/528 slots in stock (19.5 slots/s)
+      masks: 480/528 slots in stock (23.9 slots/s)
+Masks: ready, enough for about 1 answer; more are made in the background.
+Ready. Expect about 17.8 tokens per second.
+
+    from pgw import OpenAI
+    reply = OpenAI().chat.completions.create(model="qwen2.5-7b-instruct", messages=[{"role": "user", "content": "Say hello."}])
+    print(reply.choices[0].message.content)
+Created symlink /etc/systemd/system/multi-user.target.wants/pgw-endpoint.service → /etc/systemd/system/pgw-endpoint.service.
+curl: (7) Failed to connect to 127.0.0.1 port 8001 after 0 ms: Couldn't connect to server
+READY: the endpoint answers on port 8001. Ready. Expect about 17.8 tokens per second. 

@@ -1,0 +1,151 @@
+{
+ "stages": {
+  "spec_off": {
+   "stock_wait_s": 29.0,
+   "spec_rows": 1,
+   "stock_before": 352,
+   "chat": {
+    "runs": [
+     {
+      "ms_per_token": 83.43,
+      "ms_per_pass": 83.43,
+      "device_ms_per_pass": 15.5,
+      "provider_queue_ms_per_pass": 0.0,
+      "lane_ms_per_pass": 44.83,
+      "client_ms_per_pass": 23.1,
+      "lane_trips_per_pass": 193.0,
+      "lane_blocked_frac": 0.113,
+      "lane_striped_up_frac": 0.0,
+      "lane_striped_down_frac": 0.0,
+      "tokens_per_pass": 1.0,
+      "draft_ms_per_token": 0.0,
+      "stock_before": 1144,
+      "stock_after": 1264,
+      "mask_yield": {
+       "enabled": false
+      },
+      "ttft_ms": 1629.8,
+      "decode_tok_s": 11.99,
+      "decode_ms_per_token_p50": 84.26,
+      "trips_per_token": 193.0,
+      "rows_per_trip": 1.0,
+      "provider_compute_us": 80.3,
+      "lane_trip_us": 312.6,
+      "lane_wait_beyond_compute_us": 115.3,
+      "bit_identical_to_off": true,
+      "client_cpu_ms_per_token": 350.67,
+      "factory_cpu_ms_per_token": 0.0,
+      "box_cores_busy": 6.42,
+      "wall_s": 51.61
+     }
+    ],
+    "summary": {
+     "ms_per_token": 83.43,
+     "ms_per_pass": 83.43,
+     "device_ms_per_pass": 15.5,
+     "provider_queue_ms_per_pass": 0.0,
+     "lane_ms_per_pass": 44.83,
+     "client_ms_per_pass": 23.1,
+     "lane_trips_per_pass": 193.0,
+     "lane_blocked_frac": 0.113,
+     "lane_striped_up_frac": 0.0,
+     "lane_striped_down_frac": 0.0,
+     "tokens_per_pass": 1.0,
+     "draft_ms_per_token": 0.0,
+     "stock_before": 1144,
+     "stock_after": 1264,
+     "ttft_ms": 1629.8,
+     "decode_tok_s": 11.99,
+     "decode_ms_per_token_p50": 84.26,
+     "trips_per_token": 193.0,
+     "rows_per_trip": 1.0,
+     "provider_compute_us": 80.3,
+     "lane_trip_us": 312.6,
+     "lane_wait_beyond_compute_us": 115.3,
+     "client_cpu_ms_per_token": 350.67,
+     "factory_cpu_ms_per_token": 0.0,
+     "box_cores_busy": 6.42,
+     "wall_s": 51.61
+    },
+    "bit_identical_to_off": true,
+    "answer_sha256": "dbe296cdd4818baf",
+    "decode_native_phases_us_per_trip": {
+     "qkv": {
+      "trips": 28752,
+      "prepare_us": 18.2,
+      "finish_us": 16.5,
+      "float_us": 155.6
+     },
+     "o": {
+      "trips": 28752,
+      "prepare_us": 22.4,
+      "finish_us": 7.5,
+      "float_us": 2.6
+     },
+     "gate_up": {
+      "trips": 28752,
+      "prepare_us": 18.0,
+      "finish_us": 25.5,
+      "float_us": 10.6
+     },
+     "down": {
+      "trips": 28752,
+      "prepare_us": 50.3,
+      "finish_us": 7.3,
+      "float_us": 2.6
+     },
+     "finish_split_us_per_layer": {
+      "prime_check": 3.9,
+      "unmask_rescale": 62.7
+     },
+     "prepare_split_us_per_layer": {
+      "scan_and_rows": 9.1,
+      "derive_r": 3.6,
+      "quantize_mask_pack": 81.2,
+      "fingerprints": 1.8
+     }
+    }
+   },
+   "spec_stats": null,
+   "stock_after": 1264,
+   "mask_yield": {
+    "enabled": false
+   },
+   "stage_s": 111.4
+  }
+ },
+ "errors": [],
+ "notes": [
+  "qwen2.5-14b-instruct: measurement-only preview (PGW_SDK_PREVIEW_MODELS); the provider's pack is verified against the baked pin"
+ ],
+ "model": "qwen2.5-14b-instruct",
+ "host_cpus": 32,
+ "args": {
+  "model": "qwen2.5-14b-instruct",
+  "spec": "off",
+  "spec_rows": 3,
+  "draft_head": null,
+  "tokens": 600,
+  "prompts": "chat",
+  "runs": 1,
+  "conc": "1",
+  "conc_tokens": 64,
+  "mask_store_gb": 12.0,
+  "max_fill_slots": 250,
+  "fill_timeout": 1800.0,
+  "mask_workers": 0,
+  "mask_threads": 0,
+  "admission": "overcommit",
+  "mask_scheme": "plain",
+  "preview": true,
+  "prefix_turns": 4,
+  "prefix_tokens": 16,
+  "cache": "/workspace/pgw-client14",
+  "out": "/opt/pgw-jobs/job-018-result/sdk-14b-long-off",
+  "stages": "spec",
+  "smoke": false,
+  "pack": null
+ },
+ "started": 1796151957.9268584,
+ "finished": 1796152119.5498233
+}

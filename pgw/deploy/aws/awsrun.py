@@ -78,11 +78,13 @@ AMI_PARAMS = {
     "gpu": "/aws/service/deeplearning/ami/x86_64/base-oss-nvidia-driver-gpu-ubuntu-24.04/latest/ami-id",
     "gpu22": "/aws/service/deeplearning/ami/x86_64/base-oss-nvidia-driver-gpu-ubuntu-22.04/latest/ami-id",
     "cpu": "/aws/service/canonical/ubuntu/server/24.04/stable/current/amd64/hvm/ebs-gp3/ami-id",
+    # Amazon Linux 2023, as the customer template uses (a fresh-server test of deploy/aws/customer/bootstrap.sh)
+    "al2023": "/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64",
 }
 MAX_TTL_MIN = 150
 JOB_SLOTS = 200
-SHARED = [*(f"bundle-{i:02d}" for i in range(1, 17)), *(f"blob-{i:02d}" for i in range(1, 9)),
-          *(f"peer-{i:02d}" for i in range(1, 41))]
+SHARED = [*(f"bundle-{i:02d}" for i in range(1, 41)), *(f"blob-{i:02d}" for i in range(1, 9)),
+          *(f"peer-{i:02d}" for i in range(1, 100))]
 URL_TTL_S = 12 * 3600
 
 
