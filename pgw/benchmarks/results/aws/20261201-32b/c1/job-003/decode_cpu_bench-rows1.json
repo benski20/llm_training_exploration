@@ -1,0 +1,212 @@
+{
+  "preset": "7b",
+  "layers": 28,
+  "full_layers": 28,
+  "ring": "K32A12C27",
+  "local": "attention",
+  "masked_head": true,
+  "float_ops": "torch",
+  "wnorm_frac": 0.0,
+  "trip_fast": true,
+  "noise_monitor": true,
+  "trip_engine": true,
+  "deferred_check": true,
+  "float_threads": 1,
+  "local_kinds": [
+    "o",
+    "qkv"
+  ],
+  "tokens": 32,
+  "temperature": 0.0,
+  "logprobs": 0,
+  "best": {
+    "wall_ms_per_token": 85.466,
+    "cpu_ms_per_token": 232.026,
+    "backend_ms_per_token": 60.027,
+    "round_trips_per_token": 57.0
+  },
+  "median": {
+    "wall_ms_per_token": 85.874,
+    "cpu_ms_per_token": 232.164,
+    "backend_ms_per_token": 60.392,
+    "round_trips_per_token": 57.0
+  },
+  "head_and_sample_ms": 1.077,
+  "extrapolated_full_model": {
+    "cpu_ms_per_token": 232.16,
+    "wall_ms_per_token": 85.87,
+    "backend_ms_per_token": 60.39
+  },
+  "outputs_repeat_identical": true,
+  "prompt_len": 8,
+  "rows": 1,
+  "spec_mode": "off",
+  "lane_ms_per_token": 2.791,
+  "client_ms_per_token": 82.858,
+  "lane_trips_per_token": 57.0,
+  "minor_faults_per_token": 39.1,
+  "thread_cpu_ms_per_token": {
+    "pgw-prep": 142.19,
+    "python": 87.71,
+    "pgw-trip-r": 1.46
+  },
+  "prefill_ms": 306.68,
+  "prefill_breakdown_ms": {
+    "driver_leases": {
+      "wall": 41.05,
+      "calls": 57.0
+    },
+    "forward_total": {
+      "wall": 300.996,
+      "calls": 1.0
+    },
+    "lease.ahead_take": {
+      "wall": 0.081,
+      "calls": 56.0
+    },
+    "lease.check_vectors": {
+      "wall": 20.853,
+      "calls": 57.0
+    },
+    "lease.new_lease": {
+      "wall": 38.988,
+      "calls": 57.0
+    },
+    "lease.post": {
+      "wall": 0.841,
+      "calls": 57.0
+    },
+    "lease.store_trip_lease": {
+      "wall": 40.412,
+      "calls": 57.0
+    },
+    "local_linears": {
+      "wall": 94.923,
+      "calls": 56.0
+    },
+    "sample": {
+      "wall": 0.219,
+      "calls": 1.0
+    },
+    "trip_prepare.down": {
+      "wall": 100.298,
+      "calls": 28.0
+    },
+    "trip_prepare.gate_up": {
+      "wall": 48.339,
+      "calls": 28.0
+    },
+    "trip_prepare.lm_head": {
+      "wall": 1.708,
+      "calls": 1.0
+    }
+  },
+  "breakdown_ms_per_token": {
+    "driver_leases": {
+      "wall": 3.694,
+      "thread_cpu": 3.694,
+      "calls_per_token": 57.0
+    },
+    "forward_total": {
+      "wall": 85.002,
+      "thread_cpu": 84.674,
+      "calls_per_token": 1.0
+    },
+    "lease.ahead_take": {
+      "wall": 0.055,
+      "thread_cpu": 0.055,
+      "calls_per_token": 9.69
+    },
+    "lease.check_vectors": {
+      "wall": 0.786,
+      "thread_cpu": 0.786,
+      "calls_per_token": 9.75
+    },
+    "lease.new_lease": {
+      "wall": 2.325,
+      "thread_cpu": 2.325,
+      "calls_per_token": 9.75
+    },
+    "lease.post": {
+      "wall": 0.203,
+      "thread_cpu": 0.204,
+      "calls_per_token": 9.75
+    },
+    "lease.settle": {
+      "wall": 0.504,
+      "thread_cpu": 0.506,
+      "calls_per_token": 6.19
+    },
+    "lease.store_trip_lease": {
+      "wall": 3.113,
+      "thread_cpu": 3.111,
+      "calls_per_token": 9.75
+    },
+    "lease.window_ensure": {
+      "wall": 0.16,
+      "thread_cpu": 0.161,
+      "calls_per_token": 9.75
+    },
+    "lease.window_trip_lease": {
+      "wall": 3.345,
+      "thread_cpu": 3.342,
+      "calls_per_token": 9.75
+    },
+    "local_linears": {
+      "wall": 34.9,
+      "thread_cpu": 34.879,
+      "calls_per_token": 56.0
+    },
+    "sample": {
+      "wall": 0.22,
+      "thread_cpu": 0.221,
+      "calls_per_token": 1.0
+    },
+    "trip_prepare.down": {
+      "wall": 17.861,
+      "thread_cpu": 17.85,
+      "calls_per_token": 28.0
+    },
+    "trip_prepare.gate_up": {
+      "wall": 8.014,
+      "thread_cpu": 7.873,
+      "calls_per_token": 28.0
+    },
+    "trip_prepare.lm_head": {
+      "wall": 0.497,
+      "thread_cpu": 0.431,
+      "calls_per_token": 1.0
+    }
+  },
+  "first_tokens": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+  ],
+  "lane": {
+    "trips": 7476,
+    "fallbacks": {},
+    "channels": {
+      "trips": 7476,
+      "spin_hits": 7402,
+      "blocked": 74,
+      "wait_us": 130846.57,
+      "trip_us": 401251.903,
+      "queue_us": 0,
+      "compute_us": 11312,
+      "spin_us": 373800.0,
+      "body_blocked": 242,
+      "striped_up": 0,
+      "striped_down": 0,
+      "transports": {
+        "uds": 1
+      }
+    }
+  },
+  "decode_native": true
+}

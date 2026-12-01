@@ -1,0 +1,8 @@
+CPU(s):                                  32
+Model name:                              Intel(R) Xeon(R) 6975P-C
+BIOS Model name:                         Intel(R) Xeon(R) 6975P-C  CPU @ 2.7GHz
+flags: amx_int8 amx_tile avx512_vnni avx512f 
+               total        used        free      shared  buff/cache   available
+Mem:              61           1          60           0           0          60
+/dev/root       145G  2.1G  143G   2% /
+7.0.0-1018-aws

@@ -1,0 +1,48 @@
+{
+ "devices": {
+  "NVIDIA L40S": [
+   {
+    "rows": 1,
+    "m": [
+     7168,
+     7168
+    ],
+    "nw": [
+     5120,
+     5120
+    ],
+    "config": {
+     "block_r": 1,
+     "block_m": 64,
+     "block_n": 128,
+     "split_k": 4,
+     "num_warps": 4,
+     "dot": false,
+     "stream": true
+    },
+    "note": "qkv 7168x5120: 17.4 -> 12.5 us"
+   },
+   {
+    "rows": 1,
+    "m": [
+     5120,
+     5120
+    ],
+    "nw": [
+     5120,
+     5120
+    ],
+    "config": {
+     "block_r": 1,
+     "block_m": 64,
+     "block_n": 128,
+     "split_k": 4,
+     "num_warps": 4,
+     "dot": false,
+     "stream": true
+    },
+    "note": "o 5120x5120: 13.7 -> 10.9 us"
+   }
+  ]
+ }
+}

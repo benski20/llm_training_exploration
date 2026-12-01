@@ -1,0 +1,22 @@
+ "rtt_p90_ms": 0.315,
+ "rtt_p99_ms": 0.356,
+ "rtt_min_ms": 0.242,
+ "per_token_floor_ms_at_26_trips": 6.7
+}
+100 packets transmitted, 100 received, 0% packet loss, time 5048ms
+rtt min/avg/max/mdev = 0.137/0.155/0.189/0.010 ms
+netprobe-1.json {'down_mbit': 4965.5, 'up_mbit': 4964.5, 'down4_mbit': 14787.2, 'up4_mbit': 14836.1, 'token_ms_7b': 18.6} {'rtt_64B': (0.088, 0.097), 'mean_trip_7b': (0.158, 0.192), 'down_7b': (0.261, 0.271), 'gate_up_7b': (0.262, 0.274)}
+netprobe-2.json {'down_mbit': 4965.8, 'up_mbit': 4965.3, 'down4_mbit': 13040.5, 'up4_mbit': 11273.9, 'token_ms_7b': 16.7} {'rtt_64B': (0.08, 0.09), 'mean_trip_7b': (0.135, 0.183), 'down_7b': (0.187, 0.227), 'gate_up_7b': (0.268, 0.305)}
+iperf3-down-P1.json 4.96 Gbit/s, retransmits 0
+iperf3-down-P4.json 14.9 Gbit/s, retransmits 2283
+iperf3-up-P1.json 4.96 Gbit/s, retransmits 0
+iperf3-up-P4.json 14.89 Gbit/s, retransmits 0
+[12:46:35] stage setup
+[12:47:35] setup 60s: {"state": "provisioning", "progress": "catalog", "error": null}
+[12:48:35] setup 120s: {"state": "provisioning", "progress": "weights: 4105.2 / 31205.6 MB", "error": null}
+[12:49:35] setup 180s: {"state": "provisioning", "progress": "weights: 12331.3 / 31205.6 MB", "error": null}
+[12:50:35] setup 240s: {"state": "provisioning", "progress": "weights: 19566.4 / 31205.6 MB", "error": null}
+[12:51:35] setup 300s: {"state": "provisioning", "progress": "weights: 25983.7 / 31205.6 MB", "error": null}
+[12:53:33] results in /opt/pgw-jobs/job-004-result/sdk-setup/results.json
+errors: []
+setup {"warmup_s": 358.8, "first_answer_s": 416.6, "first_ttft_s": 56.7, "cpu": {"client_cpu_ms_per_token": 275897.86, "factory_cpu_ms_per_token": 0.0, "box_cores_busy": 2.33, "wall_s": 416.98}, "lane": "open", "native": {"trip_engine": true, "trip_native": true, "decode_native": true, "prime_check": true}, "masked_head": true, "scheme": null}

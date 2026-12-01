@@ -78,6 +78,26 @@ sys.path.insert(0, str(HERE))
 SHAPES_7B = {"qkv": (4608, 3584), "o": (3584, 3584), "gate_up": (37888, 3584), "down": (3584, 18944)}
 HEAD_7B = (152064, 3584)
 LAYERS_7B = 28
+#: ``--model 32b``: Qwen2.5-32B's message sizes (64 layers: 257 trips, mean 42.9 KB up and 74.8 KB down per row;
+#: the ``gate_up`` reply is 221 KB). The child processes read the model from ``PGW_LANE_BENCH_MODEL``.
+MODELS = {"7b": (SHAPES_7B, HEAD_7B, LAYERS_7B),
+          "32b": ({"qkv": (7168, 5120), "o": (5120, 5120), "gate_up": (55296, 5120), "down": (5120, 27648)},
+                  (152064, 5120), 64)}
+MODEL_ENV = "PGW_LANE_BENCH_MODEL"
+
+
+def set_model(name: str) -> int:
+    """Use ``name``'s message sizes in this process and its children; returns its layer count."""
+    global SHAPES_7B, HEAD_7B, LAYERS_7B
+    if name not in MODELS:
+        raise SystemExit(f"unknown --model {name!r}; known: {sorted(MODELS)}")
+    SHAPES_7B, HEAD_7B, LAYERS_7B = MODELS[name]
+    os.environ[MODEL_ENV] = name
+    return LAYERS_7B
+
+
+if os.environ.get(MODEL_ENV, "7b") != "7b":
+    set_model(os.environ[MODEL_ENV])
 BPE = 4  # K = 32
 PLAIN_REQ = struct.Struct("<4sIII32x")  # magic, body bytes, reply bytes, stub us (48 bytes, as the lane's header)
 PLAIN_REP = 40
@@ -245,7 +265,8 @@ def _serve(args: argparse.Namespace) -> None:
     info = {"port": svc.port, "plain_port": plain.getsockname()[1], "tickets": tickets}
     if args.serve_remote:  # the other machine needs the CA and the tickets: the bundle file
         bundle = {**info, "ca_pem": (td / "ca.pem").read_text(), "stub_us": int(args.stub_us),
-                  "layers": int(args.layers), "read_spin_us": int(args.read_spin_us)}
+                  "layers": int(args.layers), "read_spin_us": int(args.read_spin_us),
+                  "model": os.environ.get(MODEL_ENV, "7b")}
         fd = os.open(args.bundle, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w") as f:
             json.dump(bundle, f)
@@ -409,6 +430,7 @@ def _measure(args: argparse.Namespace, mode: str, port: int, td: Path, ticket: s
 def _remote_run(args: argparse.Namespace) -> dict[str, Any]:
     """The modes against a ``--serve-remote`` provider on another machine (its bundle file)."""
     bundle = json.loads(Path(args.remote).read_text())
+    set_model(str(bundle.get("model", "7b")))  # the provider's message sizes
     args.stub_us, args.layers = int(bundle["stub_us"]), int(bundle["layers"])
     args.read_spin_us = int(bundle.get("read_spin_us", 0))
     used = Path(args.remote + ".used")
@@ -520,7 +542,9 @@ def main() -> None:
     ap.add_argument("--warm-tokens", type=int, default=3)
     ap.add_argument("--repeat", type=int, default=5)
     ap.add_argument("--rows", type=int, default=1)
-    ap.add_argument("--layers", type=int, default=LAYERS_7B)
+    ap.add_argument("--layers", type=int, default=0, help="default: the model's (7b: 28, 32b: 64)")
+    ap.add_argument("--model", default=os.environ.get(MODEL_ENV, "7b"), choices=sorted(MODELS),
+                    help="whose message sizes to send (with --remote: the provider's bundle decides)")
     ap.add_argument("--stub-us", type=int, default=100, help="device time per call (the benchmark executor)")
     ap.add_argument("--gap-us", type=float, default=0.0, help="client busy-waits this long before each trip")
     ap.add_argument("--read-spin-us", type=int, default=0, help="provider: poll for the next request this long")
@@ -560,6 +584,9 @@ def main() -> None:
     ap.add_argument("--serve", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--serve-dir", help=argparse.SUPPRESS)
     args = ap.parse_args()
+    model_layers = set_model(args.model)
+    if args.layers <= 0:
+        args.layers = model_layers
     if args.serve_remote:
         from wire_overhead_bench import _make_tls
 
