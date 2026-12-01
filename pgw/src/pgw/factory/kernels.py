@@ -82,6 +82,7 @@ __all__ = [
     "FACTORY_BACKENDS",
     "FactoryBackend",
     "RingKernel",
+    "check_path",
     "combine_digit_planes",
     "cpu_int8_available",
     "describe_backend",
@@ -215,10 +216,16 @@ def resolve_device(device: str | torch.device) -> torch.device:
 def resolve_backend(device: torch.device, backend: str = "auto", k: int | None = None) -> str:
     """Pick the concrete kernel for ``device``.
 
-    ``auto`` on a CPU: ``cpu_native`` where the native kernel passed its probe and the ring fits it (``k``, the ring
-    width, ``<= 32``; ``None``: not known yet), unless ``torch._int_mm`` is exact, fast (:func:`cpu_int8_fast`) and
-    measured faster than it on a factory-sized product (:func:`_native_beats_int8`: no known CPU, since the native
-    kernel has an AMX path); else ``cpu_int8`` where that is exact and fast; else ``cpu_f64``.
+    ``auto`` on a CPU decides for the whole mask segment, not for the product alone:
+
+    * ``cpu_native`` where the native kernel passed its probe, the ring fits it (``k``, the ring width, ``<= 32``;
+      ``None``: not known yet) and it runs its AMX path: only that kernel computes a segment's check vectors inside
+      the product's pass (:meth:`RingKernel.supports_checks`), so it wins the segment even where ``torch._int_mm``
+      wins a timed product (measured live at 32B on a Sapphire Rapids: the product probe preferred ``cpu_int8`` by
+      1.28x on one start, and its segments then took 10.4 s against 6.9 s). No product is timed in this case.
+    * without AMX in the native kernel: ``cpu_native`` unless ``torch._int_mm`` is exact, fast
+      (:func:`cpu_int8_fast`) and clearly faster on a factory-sized product (:func:`_native_beats_int8`, timed at
+      the factory's thread count); else ``cpu_int8`` where that is exact and fast; else ``cpu_f64``.
 
     Raises:
         ConfigError: unknown backend name.
@@ -241,6 +248,10 @@ def resolve_backend(device: torch.device, backend: str = "auto", k: int | None =
         if device.type == "cuda":
             return "cuda_int8"
         native = (k is None or k <= 32) and native_ringmm_ok()
+        if native and _native_isa() == "amx":
+            log.info("factory backend: cpu_native (%s): chosen for the whole segment (the check vectors are "
+                     "computed in its pass); no product was timed", describe_backend("cpu_native"))
+            return "cpu_native"
         if cpu_int8_fast() and not (native and _native_beats_int8()):
             log.info("factory backend: cpu_int8 (%s)", describe_backend("cpu_int8"))
             return "cpu_int8"
@@ -272,6 +283,30 @@ def _native_ringmm() -> Any:
     except ImportError:
         return None
     return pgw_pks if hasattr(pgw_pks, "ringmm_wrap32") else None
+
+
+def _native_isa() -> str:
+    """The instruction set the native plain-mask kernel runs with here (``PGW_RINGMM_ISA`` caps it); ``""`` if it
+    is not available."""
+    nat = _native_ringmm()
+    if nat is None:
+        return ""
+    try:
+        return str(nat.ringmm_isa("auto"))
+    except Exception:  # pragma: no cover - defensive
+        return ""
+
+
+def _factory_threads() -> int:
+    """The thread count the factory's kernels will run with: ``PGW_FACTORY_CPU_THREADS`` when the factory process
+    was given one (it may not have applied it to torch yet when the backend is resolved), else torch's."""
+    import os
+
+    try:
+        n = int(os.environ.get("PGW_FACTORY_CPU_THREADS", "0") or 0)
+    except ValueError:
+        n = 0
+    return n if n > 0 else _vecmat_threads()
 
 
 def _int_reference32(r: np.ndarray, w: np.ndarray, k: int) -> np.ndarray:
@@ -380,14 +415,21 @@ def _native_beats_int8() -> bool:
         kern.matmul(r, ring).zero_()
         return time.perf_counter() - t0
 
-    once(nat), once(i8)
-    t_nat = t_i8 = float("inf")
-    for _ in range(5):
-        t_nat, t_i8 = min(t_nat, once(nat)), min(t_i8, once(i8))
+    before, threads = torch.get_num_threads(), _factory_threads()
+    if threads != before:
+        torch.set_num_threads(threads)  # time what the factory will run
+    try:
+        once(nat), once(i8)
+        t_nat = t_i8 = float("inf")
+        for _ in range(5):
+            t_nat, t_i8 = min(t_nat, once(nat)), min(t_i8, once(i8))
+    finally:
+        if threads != before:
+            torch.set_num_threads(before)
     faster = t_nat < _GATE_MARGIN * t_i8
     gmac = rows * m * n / 1e9
     log.info("plain-mask K32 product (%d rows, %d x %d weight, %d threads): native (%s) %.1f ms = %.0f GMAC/s, "
-             "cpu_int8 %.1f ms = %.0f GMAC/s: using %s", rows, m, n, _vecmat_threads(), describe_backend("cpu_native"),
+             "cpu_int8 %.1f ms = %.0f GMAC/s: using %s", rows, m, n, threads, describe_backend("cpu_native"),
              t_nat * 1e3, gmac / t_nat, t_i8 * 1e3, gmac / t_i8, "cpu_native" if faster else "cpu_int8")
     return faster
 
@@ -814,6 +856,18 @@ def _exact_vecmat_probe() -> bool:
     except Exception as exc:
         log.warning("native check-vector kernel failed its probe (%s: %s); not used", type(exc).__name__, exc)
         return False
+
+
+def check_path(backend: str, params: RingParams) -> str:
+    """How a local CPU factory with ``backend`` computes a segment's check vectors: ``"fused"`` (inside the
+    product's pass), ``"one-pass"`` (one AMX pass of their own per linear) or ``"separate"`` (one pass per kind of
+    vector). What :class:`pgw.factory.generator.MaskGenerator` logs at start; the generator decides per linear with
+    the same tests."""
+    if backend == "cpu_native" and RingKernel(torch.zeros((1, 1), dtype=torch.int8), backend).supports_checks(params):
+        return "fused"
+    if backend.startswith("cpu") and params.k <= 32 and exact_vecmat_ok():
+        return "one-pass"
+    return "separate"
 
 
 def exact_vecmat_ok() -> bool:
