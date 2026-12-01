@@ -240,6 +240,11 @@ impl Launch for CudaLaunch {
         Ok(())
     }
 
+    fn running(&self, spec: &PrefetchSpec) -> bool {
+        // SAFETY: a registered live stream; cuStreamQuery only reads its state (any thread of the context).
+        driver().is_ok_and(|d| unsafe { (d.stream_query)(spec.stream as CuStream) } == CUDA_ERROR_NOT_READY)
+    }
+
     fn wait(&self, spec: &PrefetchSpec) {
         if let Ok(d) = driver() {
             if self.make_current(d, spec.device).is_ok() {
@@ -335,13 +340,18 @@ impl GraphExecutor {
         )
     }
 
+    /// Launch prefetches on a helper thread (`true`) or on the calling connection thread (default).
+    pub fn set_prefetch_threaded(&self, on: bool) {
+        self.prefetch.set_threaded(on);
+    }
+
     /// Number of registered prefetch graphs.
     pub fn prefetch_len(&self) -> usize {
         self.prefetch.len()
     }
 
-    /// Prefetch counters: `(launched, skipped_busy, skipped_stale, predicted, trips)`.
-    pub fn prefetch_stats(&self) -> (u64, u64, u64, u64, u64) {
+    /// Prefetch counters: `(launched, skipped_busy, skipped_stale, predicted, trips, overlapped, launch_ns)`.
+    pub fn prefetch_stats(&self) -> (u64, u64, u64, u64, u64, u64, u64) {
         self.prefetch.stats()
     }
 
@@ -508,6 +518,7 @@ impl GraphExecutor {
         let t_start = Instant::now();
         // SAFETY: h_in holds at least in_len bytes (register contract) and no launch runs (lock).
         unsafe { std::ptr::copy_nonoverlapping(body.as_ptr(), g.h_in as *mut u8, g.in_len) };
+        self.prefetch.trip_start();
         if let Err(e) = self.launch_and_wait(d, &g) {
             self.disable(&e);
             return Err(Refusal::new(Status::Internal));

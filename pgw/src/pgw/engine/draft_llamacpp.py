@@ -15,10 +15,11 @@ default; pass ``expected_sha256`` for another quantization (see :data:`KNOWN_GGU
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import hashlib
 import os
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -31,7 +32,10 @@ __all__ = [
     "Q4_K_M_SHA256",
     "Q8_0_SHA256",
     "LlamaCppDrafter",
+    "draft_cpus",
+    "draft_threads",
     "file_sha256",
+    "pinned",
 ]
 
 #: sha256 of ``qwen2.5-0.5b-instruct-q8_0.gguf`` from ``Qwen/Qwen2.5-0.5B-Instruct-GGUF`` (675,710,816 bytes).
@@ -42,6 +46,66 @@ KNOWN_GGUF_SHA256: dict[str, str] = {
     "qwen2.5-0.5b-instruct-q8_0.gguf": Q8_0_SHA256,
     "qwen2.5-0.5b-instruct-q4_k_m.gguf": Q4_K_M_SHA256,
 }
+
+
+
+def draft_cpus() -> tuple[int, ...]:
+    """``PGW_DRAFT_CPUS`` (unset: no pinning): the CPUs the draft model's threads run on, e.g. ``"12-15"`` or
+    ``"12,13,28,29"``. Give the draft model cores the mask factory (``PGW_MASK_THREADS`` / its own CPU list) and
+    the decode thread do not use: llama.cpp's threads busy-wait between operations, so on shared cores every
+    draft step and every round trip beside it slows down. Linux only; ignored elsewhere. CPUs this process may
+    not use are dropped."""
+    raw = os.environ.get("PGW_DRAFT_CPUS", "").strip()
+    if not raw or not hasattr(os, "sched_setaffinity"):
+        return ()
+    out: list[int] = []
+    for part in raw.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        lo, _, hi = part.partition("-")
+        try:
+            a, b = int(lo), int(hi) if hi else int(lo)
+        except ValueError:
+            raise ConfigError(f"PGW_DRAFT_CPUS: {raw!r} is not a CPU list such as '12-15' or '4,5,6'") from None
+        if a < 0 or b < a or b >= 4096:
+            raise ConfigError(f"PGW_DRAFT_CPUS: {raw!r} is not a CPU list such as '12-15' or '4,5,6'")
+        out.extend(range(a, b + 1))
+    allowed = os.sched_getaffinity(0)
+    return tuple(sorted({c for c in out if c in allowed}))
+
+
+def draft_threads(default: int) -> int:
+    """Threads of the draft model: ``PGW_DRAFT_THREADS``, else one per CPU of ``PGW_DRAFT_CPUS``, else
+    ``default``."""
+    raw = os.environ.get("PGW_DRAFT_THREADS", "").strip()
+    if raw:
+        try:
+            n = int(raw)
+        except ValueError:
+            raise ConfigError(f"PGW_DRAFT_THREADS must be a whole number of threads, got {raw!r}") from None
+        if not 1 <= n <= 256:
+            raise ConfigError(f"PGW_DRAFT_THREADS must be in [1, 256], got {n}")
+        return n
+    cpus = draft_cpus()
+    return len(cpus) if cpus else int(default)
+
+
+@contextlib.contextmanager
+def pinned(cpus: Sequence[int]) -> Iterator[None]:
+    """Run the block with the calling thread restricted to ``cpus`` (nothing when empty): threads created inside
+    it (llama.cpp starts its workers from the calling thread) inherit that set. The thread's previous set is
+    restored afterwards."""
+    if not cpus or not hasattr(os, "sched_setaffinity"):
+        yield
+        return
+    before = os.sched_getaffinity(0)
+    os.sched_setaffinity(0, set(cpus))
+    try:
+        yield
+    finally:
+        os.sched_setaffinity(0, before)
+
 
 _BACKEND_READY = False
 _LOG_CB: Any = None  # keeps the ctypes log callback alive
@@ -95,6 +159,8 @@ class LlamaCppDrafter:
     def __init__(self, llama_cpp: Any, internals: Any, model: Any, ctx: Any, *, n_ctx: int, n_batch: int,
                  n_seq: int, vocab_limit: int | None) -> None:
         self._L = llama_cpp
+        #: CPUs the model's threads run on (``PGW_DRAFT_CPUS``; empty: wherever the scheduler puts them).
+        self.cpus: tuple[int, ...] = draft_cpus()
         self._model = model
         self._ctx = ctx
         self._batch = internals.LlamaBatch(n_tokens=n_batch, embd=0, n_seq_max=n_seq, verbose=False)
@@ -153,7 +219,8 @@ class LlamaCppDrafter:
         if hasattr(cp, "kv_unified"):
             cp.kv_unified = True  # all sequences share one n_ctx-sized cache (cheap seq copies)
         try:
-            ctx = internals.LlamaContext(model=model, params=cp, verbose=False)
+            with pinned(draft_cpus()):  # a thread pool created with the context starts on the draft CPUs
+                ctx = internals.LlamaContext(model=model, params=cp, verbose=False)
         except ValueError as e:
             raise ConfigError(f"llama.cpp could not create a context for {p.name}: {e}") from e
         return cls(L, internals, model, ctx, n_ctx=n_ctx, n_batch=n_batch, n_seq=int(cp.n_seq_max),
@@ -204,7 +271,8 @@ class LlamaCppDrafter:
             b.seq_id[i][0] = seq
             b.logits[i] = False
         b.logits[n - 1] = True
-        rc = self._L.llama_decode(self._ctx.ctx, b)
+        with pinned(self.cpus):
+            rc = self._L.llama_decode(self._ctx.ctx, b)
         if rc != 0:
             raise RuntimeError(f"llama_decode returned {rc}")
 
@@ -330,7 +398,8 @@ class LlamaCppDrafter:
                     b.n_seq_id[j] = 1
                     b.seq_id[j][0] = j + 1
                     b.logits[j] = True
-                rc = self._L.llama_decode(self._ctx.ctx, b)
+                with pinned(self.cpus):
+                    rc = self._L.llama_decode(self._ctx.ctx, b)
                 if rc != 0:
                     raise RuntimeError(f"llama_decode returned {rc}")
                 nxt = [int(np.argmax(self._logits(j))) for j in range(width)]

@@ -173,6 +173,8 @@ together with conversation prefix reuse (the choices share the prompt among them
 | `PGW_SPECULATION` | `off` (`draft` with a mask box) | `speculation` |
 | `PGW_ENGINE_DRAFT_MODEL` | off | `engine_draft_model` |
 | `PGW_ENGINE_DRAFT_AHEAD` | off | `engine_draft_ahead` |
+| `PGW_DRAFT_THREADS` | half the CPUs, at most 4 | threads of the local draft model (llama.cpp) |
+| `PGW_DRAFT_CPUS` | unset | CPUs the draft model's threads are pinned to, e.g. `12-15` (Linux). Give it cores the mask factory does not use: see [The speculation engine](#the-speculation-engine) |
 | `PGW_SCHEDULE` | `standard` | `schedule` |
 | `PGW_ROUTING` | `off` | `routing` |
 | `PGW_SDK_LINK_RTT_MS` | unset | `schedule="auto"`: use this round-trip time (ms) instead of measuring the link (tests, or a link you know) |
@@ -330,6 +332,13 @@ What your process spends per round, single-threaded, at 7B shapes (the shipped 7
 `benchmarks/spec_engine_cpu_bench.py`): 1.2 / 2.4 / 3.6 / 5.8 / 8.1 ms at `spec_rows` 2 / 3 / 4 / 6 / 8, the same as
 `draft_head`. The draft model adds about 13 ms per draft row (0.5B q8_0 GGUF on llama.cpp, 4 shared vCPUs): 37 ms at
 `spec_rows` 4, 82 ms at 8, in series with the round. That is why `engine_draft_model` is off by default.
+
+The 13 ms holds on quiet cores. llama.cpp's threads wait busily between operations, so on cores they share with
+the mask factory a draft step takes three to four times as long (45-50 ms per drafted token was measured beside
+12 mask threads) and the round trips next to it slow down too. Give the draft model cores of its own:
+`PGW_DRAFT_CPUS=12-15` pins its threads to those CPUs and sets their number, `PGW_DRAFT_THREADS` sets the number
+alone; size `PGW_MASK_THREADS` so the factory, the draft model and one core for your process's own thread do not
+overlap.
 
 `engine_draft_ahead=True` takes those steps out of the series. The draft model's next chain needs the round's
 outcome (how many drafts were accepted and the model's own next token), so it cannot simply start earlier; what

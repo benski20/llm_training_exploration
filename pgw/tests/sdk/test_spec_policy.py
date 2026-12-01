@@ -65,3 +65,26 @@ def test_policy_takes_no_request_data() -> None:
     assert set(PassCosts.__dataclass_fields__) == {"trips", "trip_ms", "row_trip_ms", "draft_row_ms", "fixed_ms",
                                                    "mask_slots_per_s", "duty"}
     assert spec_policy.main(["--trips", "113", "--trip-ms", "0.45", "--row-trip-ms", "0.06"]) == 0
+
+
+def test_engine_draft_env_does_not_break_other_modes(monkeypatch: object) -> None:
+    """``PGW_ENGINE_DRAFT_AHEAD`` / ``PGW_ENGINE_DRAFT_MODEL`` set for an engine run must not make a client with
+    speculation off (or the engine without the draft model) fail in the same process."""
+    import pytest
+
+    from pgw.sdk.options import SDKOptions
+
+    mp = pytest.MonkeyPatch()
+    try:
+        mp.setenv("PGW_ENGINE_DRAFT_AHEAD", "1")
+        mp.setenv("PGW_ENGINE_DRAFT_MODEL", "1")
+        build = next(getattr(SDKOptions, n) for n in ("from_env", "resolve", "build") if hasattr(SDKOptions, n))
+        off = build(speculation="off")
+        assert off.speculation == "off" and not off.engine_draft_ahead and not off.engine_draft_model
+        eng = build(speculation="engine")
+        assert eng.engine_draft_model and eng.engine_draft_ahead
+        mp.delenv("PGW_ENGINE_DRAFT_MODEL")
+        eng2 = build(speculation="engine")
+        assert not eng2.engine_draft_ahead
+    finally:
+        mp.undo()

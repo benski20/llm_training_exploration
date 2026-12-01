@@ -1,0 +1,199 @@
+{
+ "gpu": "NVIDIA L40S",
+ "torch": "2.15.0+cu132",
+ "rows": [
+  1
+ ],
+ "sweep": [
+  {
+   "linear": "gate_up",
+   "m": 37888,
+   "n": 3584,
+   "nw": 3584,
+   "rows": 1,
+   "service_us": 189.95,
+   "best_us": 184.32,
+   "service_config": "GemvConfig(block_r=1, block_m=32, block_n=1024, split_k=2, num_warps=4, dot=False, stream=False)",
+   "best_config": "GemvConfig(block_r=1, block_m=4, block_n=2048, split_k=4, num_warps=8, dot=False, stream=False)",
+   "gb_per_s": 736.7,
+   "top": [
+    [
+     "GemvConfig(block_r=1, block_m=4, block_n=2048, split_k=4, num_warps=8, dot=False, stream=False)",
+     184.63
+    ],
+    [
+     "GemvConfig(block_r=1, block_m=4, block_n=2048, split_k=8, num_warps=8, dot=False, stream=False)",
+     184.63
+    ],
+    [
+     "GemvConfig(block_r=1, block_m=4, block_n=2048, split_k=2, num_warps=8, dot=False, stream=False)",
+     184.73
+    ],
+    [
+     "GemvConfig(block_r=1, block_m=4, block_n=2048, split_k=1, num_warps=8, dot=False, stream=False)",
+     185.14
+    ],
+    [
+     "GemvConfig(block_r=1, block_m=8, block_n=2048, split_k=2, num_warps=8, dot=False, stream=False)",
+     186.57
+    ],
+    [
+     "GemvConfig(block_r=1, block_m=8, block_n=2048, split_k=4, num_warps=8, dot=False, stream=False)",
+     186.57
+    ]
+   ]
+  },
+  {
+   "linear": "head",
+   "m": 152064,
+   "n": 3584,
+   "nw": 3584,
+   "rows": 1,
+   "service_us": 748.49,
+   "best_us": 735.49,
+   "service_config": "GemvConfig(block_r=1, block_m=32, block_n=1024, split_k=1, num_warps=4, dot=False, stream=False)",
+   "best_config": "GemvConfig(block_r=1, block_m=4, block_n=2048, split_k=1, num_warps=8, dot=False, stream=False)",
+   "gb_per_s": 741.0,
+   "top": [
+    [
+     "GemvConfig(block_r=1, block_m=4, block_n=2048, split_k=1, num_warps=8, dot=False, stream=False)",
+     735.95
+    ],
+    [
+     "GemvConfig(block_r=1, block_m=4, block_n=2048, split_k=4, num_warps=8, dot=False, stream=False)",
+     739.02
+    ],
+    [
+     "GemvConfig(block_r=1, block_m=4, block_n=2048, split_k=8, num_warps=8, dot=False, stream=False)",
+     739.12
+    ],
+    [
+     "GemvConfig(block_r=1, block_m=4, block_n=2048, split_k=2, num_warps=8, dot=False, stream=False)",
+     739.23
+    ],
+    [
+     "GemvConfig(block_r=1, block_m=8, block_n=2048, split_k=1, num_warps=8, dot=False, stream=False)",
+     739.23
+    ],
+    [
+     "GemvConfig(block_r=1, block_m=8, block_n=2048, split_k=1, num_warps=4, dot=False, stream=False)",
+     739.33
+    ]
+   ]
+  },
+  {
+   "linear": "qkv",
+   "m": 4608,
+   "n": 3584,
+   "nw": 3584,
+   "rows": 1,
+   "service_us": 9.63,
+   "best_us": 7.27,
+   "service_config": "GemvConfig(block_r=1, block_m=16, block_n=1024, split_k=7, num_warps=4, dot=False, stream=False)",
+   "best_config": "GemvConfig(block_r=1, block_m=64, block_n=128, split_k=8, num_warps=4, dot=False, stream=True)",
+   "gb_per_s": 2271.5,
+   "top": [
+    [
+     "GemvConfig(block_r=1, block_m=64, block_n=128, split_k=8, num_warps=4, dot=False, stream=True)",
+     7.37
+    ],
+    [
+     "GemvConfig(block_r=1, block_m=8, block_n=128, split_k=1, num_warps=8, dot=False, stream=True)",
+     7.68
+    ],
+    [
+     "GemvConfig(block_r=1, block_m=32, block_n=128, split_k=4, num_warps=4, dot=False, stream=True)",
+     7.88
+    ],
+    [
+     "GemvConfig(block_r=1, block_m=32, block_n=256, split_k=4, num_warps=4, dot=False, stream=True)",
+     7.88
+    ],
+    [
+     "GemvConfig(block_r=1, block_m=64, block_n=256, split_k=4, num_warps=8, dot=False, stream=True)",
+     7.88
+    ],
+    [
+     "GemvConfig(block_r=1, block_m=64, block_n=128, split_k=4, num_warps=4, dot=False, stream=True)",
+     7.99
+    ]
+   ]
+  },
+  {
+   "linear": "o",
+   "m": 3584,
+   "n": 3584,
+   "nw": 3584,
+   "rows": 1,
+   "service_us": 8.81,
+   "best_us": 6.4,
+   "service_config": "GemvConfig(block_r=1, block_m=16, block_n=1024, split_k=7, num_warps=4, dot=False, stream=False)",
+   "best_config": "GemvConfig(block_r=1, block_m=8, block_n=128, split_k=1, num_warps=8, dot=False, stream=True)",
+   "gb_per_s": 2007.0,
+   "top": [
+    [
+     "GemvConfig(block_r=1, block_m=8, block_n=128, split_k=1, num_warps=8, dot=False, stream=True)",
+     6.66
+    ],
+    [
+     "GemvConfig(block_r=1, block_m=64, block_n=128, split_k=8, num_warps=4, dot=False, stream=True)",
+     6.66
+    ],
+    [
+     "GemvConfig(block_r=1, block_m=32, block_n=128, split_k=8, num_warps=4, dot=False, stream=True)",
+     6.84
+    ],
+    [
+     "GemvConfig(block_r=1, block_m=16, block_n=256, split_k=4, num_warps=4, dot=False, stream=True)",
+     7.17
+    ],
+    [
+     "GemvConfig(block_r=1, block_m=32, block_n=256, split_k=4, num_warps=4, dot=False, stream=True)",
+     7.17
+    ],
+    [
+     "GemvConfig(block_r=1, block_m=32, block_n=256, split_k=4, num_warps=8, dot=False, stream=True)",
+     7.27
+    ]
+   ]
+  },
+  {
+   "linear": "down",
+   "m": 3584,
+   "n": 18944,
+   "nw": 18944,
+   "rows": 1,
+   "service_us": 24.73,
+   "best_us": 18.59,
+   "service_config": "GemvConfig(block_r=1, block_m=16, block_n=1024, split_k=8, num_warps=4, dot=False, stream=False)",
+   "best_config": "GemvConfig(block_r=1, block_m=64, block_n=128, split_k=8, num_warps=4, dot=False, stream=True)",
+   "gb_per_s": 3653.1,
+   "top": [
+    [
+     "GemvConfig(block_r=1, block_m=64, block_n=128, split_k=8, num_warps=4, dot=False, stream=True)",
+     18.74
+    ],
+    [
+     "GemvConfig(block_r=1, block_m=32, block_n=128, split_k=8, num_warps=4, dot=False, stream=True)",
+     19.35
+    ],
+    [
+     "GemvConfig(block_r=1, block_m=32, block_n=256, split_k=8, num_warps=8, dot=False, stream=True)",
+     20.38
+    ],
+    [
+     "GemvConfig(block_r=1, block_m=32, block_n=256, split_k=4, num_warps=4, dot=False, stream=True)",
+     20.99
+    ],
+    [
+     "GemvConfig(block_r=1, block_m=16, block_n=256, split_k=4, num_warps=4, dot=False, stream=True)",
+     21.09
+    ],
+    [
+     "GemvConfig(block_r=1, block_m=16, block_n=256, split_k=8, num_warps=4, dot=False, stream=True)",
+     21.09
+    ]
+   ]
+  }
+ ]
+}

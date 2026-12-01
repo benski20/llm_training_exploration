@@ -1,0 +1,674 @@
+{
+ "what": "benchmarks/decode_cpu_bench.py --preset 7b --layers 2 --local off --masked-head --float-ops native --lane-proc --native-env --prime --wnorm-frac 0.3 --tokens 32 --repeat 3 --spin-auto-us 400 --window 8 --window-ahead --breakdown --rows R --spec-mode M (PGW_BENCH_VOCAB=8192); best of the interleaved runs per cell by client time; 4 shared vCPUs",
+ "cells": [
+  {
+   "mode": "chain",
+   "rows": 1,
+   "runs_client_ms": [
+    3.027,
+    3.074,
+    3.437,
+    4.127
+   ],
+   "client_ms_per_pass": 3.027,
+   "layer_native_us": 378.8,
+   "per_kind_us_per_trip": {
+    "qkv": {
+     "prepare": 39.0,
+     "finish": 15.7,
+     "float": 25.2,
+     "sum": 79.9
+    },
+    "o": {
+     "prepare": 32.3,
+     "finish": 11.1,
+     "float": 3.1,
+     "sum": 46.5
+    },
+    "gate_up": {
+     "prepare": 26.9,
+     "finish": 47.5,
+     "float": 32.6,
+     "sum": 107.0
+    },
+    "down": {
+     "prepare": 128.8,
+     "finish": 14.2,
+     "float": 2.4,
+     "sum": 145.4
+    }
+   },
+   "finish_split_us_per_layer": {
+    "prime_check": 46.0,
+    "unmask_rescale": 47.9
+   },
+   "prepare_split_us_per_layer": {
+    "scan_and_rows": 69.7,
+    "derive_r": 18.2,
+    "quantize_mask_pack": 131.7,
+    "fingerprints": 1.8,
+    "r_derived_ahead": [
+     711,
+     858
+    ]
+   },
+   "finishes_copied_runs_all": [
+    0,
+    18,
+    858
+   ],
+   "leases_ms_per_pass": 0.437,
+   "noise_stats_ms_per_pass": 0.089,
+   "head_trip_prepare_ms_per_pass": 0.199,
+   "head_trip_finish_ms_per_pass": null,
+   "sampling_ms_per_pass": 0.067,
+   "driver_pass_ms": 2.461,
+   "forward_ms": 3.238,
+   "native_driver_trips": 1034,
+   "lane_fallbacks": {}
+  },
+  {
+   "mode": "chain",
+   "rows": 2,
+   "runs_client_ms": [
+    3.894,
+    4.24,
+    4.769,
+    4.902
+   ],
+   "client_ms_per_pass": 3.894,
+   "layer_native_us": 558.9,
+   "per_kind_us_per_trip": {
+    "qkv": {
+     "prepare": 48.3,
+     "finish": 19.5,
+     "float": 34.7,
+     "sum": 102.5
+    },
+    "o": {
+     "prepare": 42.1,
+     "finish": 14.1,
+     "float": 4.6,
+     "sum": 60.8
+    },
+    "gate_up": {
+     "prepare": 36.7,
+     "finish": 90.5,
+     "float": 58.6,
+     "sum": 185.8
+    },
+    "down": {
+     "prepare": 190.1,
+     "finish": 15.9,
+     "float": 3.8,
+     "sum": 209.8
+    }
+   },
+   "finish_split_us_per_layer": {
+    "prime_check": 68.8,
+    "unmask_rescale": 76.7
+   },
+   "prepare_split_us_per_layer": {
+    "scan_and_rows": 60.5,
+    "derive_r": 37.5,
+    "quantize_mask_pack": 201.7,
+    "fingerprints": 2.1,
+    "r_derived_ahead": [
+     564,
+     840
+    ]
+   },
+   "finishes_copied_runs_all": [
+    0,
+    195,
+    840
+   ],
+   "leases_ms_per_pass": 0.636,
+   "noise_stats_ms_per_pass": 0.09,
+   "head_trip_prepare_ms_per_pass": 0.318,
+   "head_trip_finish_ms_per_pass": 0.036,
+   "sampling_ms_per_pass": 0.095,
+   "driver_pass_ms": 3.021,
+   "forward_ms": 3.936,
+   "native_driver_trips": 1034,
+   "lane_fallbacks": {
+    "ineligible:items": 24
+   }
+  },
+  {
+   "mode": "draft_head",
+   "rows": 2,
+   "runs_client_ms": [
+    4.878
+   ],
+   "client_ms_per_pass": 4.878,
+   "layer_native_us": 640.8,
+   "per_kind_us_per_trip": {
+    "qkv": {
+     "prepare": 53.9,
+     "finish": 23.4,
+     "float": 40.9,
+     "sum": 118.2
+    },
+    "o": {
+     "prepare": 47.2,
+     "finish": 16.4,
+     "float": 5.3,
+     "sum": 68.9
+    },
+    "gate_up": {
+     "prepare": 41.0,
+     "finish": 108.8,
+     "float": 65.6,
+     "sum": 215.4
+    },
+    "down": {
+     "prepare": 213.7,
+     "finish": 20.0,
+     "float": 4.6,
+     "sum": 238.3
+    }
+   },
+   "finish_split_us_per_layer": {
+    "prime_check": 87.4,
+    "unmask_rescale": 86.9
+   },
+   "prepare_split_us_per_layer": {
+    "scan_and_rows": 72.7,
+    "derive_r": 40.7,
+    "quantize_mask_pack": 221.5,
+    "fingerprints": 2.5,
+    "r_derived_ahead": [
+     564,
+     840
+    ]
+   },
+   "finishes_copied_runs_all": [
+    0,
+    195,
+    840
+   ],
+   "leases_ms_per_pass": 0.744,
+   "noise_stats_ms_per_pass": 0.164,
+   "head_trip_prepare_ms_per_pass": 0.406,
+   "head_trip_finish_ms_per_pass": 0.04,
+   "sampling_ms_per_pass": 0.114,
+   "driver_pass_ms": 3.738,
+   "forward_ms": 4.899,
+   "native_driver_trips": 1034,
+   "lane_fallbacks": {
+    "ineligible:items": 24
+   }
+  },
+  {
+   "mode": "tree",
+   "rows": 2,
+   "runs_client_ms": [
+    4.175,
+    4.562,
+    5.112,
+    5.331
+   ],
+   "client_ms_per_pass": 4.175,
+   "layer_native_us": 600.2,
+   "per_kind_us_per_trip": {
+    "qkv": {
+     "prepare": 48.7,
+     "finish": 22.3,
+     "float": 38.1,
+     "sum": 109.1
+    },
+    "o": {
+     "prepare": 43.3,
+     "finish": 15.4,
+     "float": 4.6,
+     "sum": 63.3
+    },
+    "gate_up": {
+     "prepare": 39.0,
+     "finish": 94.0,
+     "float": 67.3,
+     "sum": 200.3
+    },
+    "down": {
+     "prepare": 206.4,
+     "finish": 17.5,
+     "float": 3.6,
+     "sum": 227.5
+    }
+   },
+   "finish_split_us_per_layer": {
+    "prime_check": 73.1,
+    "unmask_rescale": 80.4
+   },
+   "prepare_split_us_per_layer": {
+    "scan_and_rows": 62.8,
+    "derive_r": 49.3,
+    "quantize_mask_pack": 204.5,
+    "fingerprints": 2.2,
+    "r_derived_ahead": [
+     564,
+     840
+    ]
+   },
+   "finishes_copied_runs_all": [
+    0,
+    195,
+    840
+   ],
+   "leases_ms_per_pass": 0.629,
+   "noise_stats_ms_per_pass": 0.168,
+   "head_trip_prepare_ms_per_pass": 0.3,
+   "head_trip_finish_ms_per_pass": 0.038,
+   "sampling_ms_per_pass": 0.094,
+   "driver_pass_ms": 3.394,
+   "forward_ms": 4.332,
+   "native_driver_trips": 1034,
+   "lane_fallbacks": {
+    "ineligible:items": 24
+   }
+  },
+  {
+   "mode": "chain",
+   "rows": 3,
+   "runs_client_ms": [
+    5.154,
+    5.268,
+    5.317,
+    5.67
+   ],
+   "client_ms_per_pass": 5.154,
+   "layer_native_us": 816.9,
+   "per_kind_us_per_trip": {
+    "qkv": {
+     "prepare": 59.9,
+     "finish": 26.2,
+     "float": 50.5,
+     "sum": 136.6
+    },
+    "o": {
+     "prepare": 55.2,
+     "finish": 18.9,
+     "float": 6.1,
+     "sum": 80.2
+    },
+    "gate_up": {
+     "prepare": 53.3,
+     "finish": 147.2,
+     "float": 96.5,
+     "sum": 297.0
+    },
+    "down": {
+     "prepare": 275.8,
+     "finish": 22.0,
+     "float": 5.3,
+     "sum": 303.1
+    }
+   },
+   "finish_split_us_per_layer": {
+    "prime_check": 102.9,
+    "unmask_rescale": 117.6
+   },
+   "prepare_split_us_per_layer": {
+    "scan_and_rows": 59.3,
+    "derive_r": 69.6,
+    "quantize_mask_pack": 284.8,
+    "fingerprints": 2.8,
+    "r_derived_ahead": [
+     438,
+     831
+    ]
+   },
+   "finishes_copied_runs_all": [
+    0,
+    408,
+    831
+   ],
+   "leases_ms_per_pass": 0.924,
+   "noise_stats_ms_per_pass": 0.135,
+   "head_trip_prepare_ms_per_pass": 0.455,
+   "head_trip_finish_ms_per_pass": 0.11,
+   "sampling_ms_per_pass": 0.129,
+   "driver_pass_ms": 4.18,
+   "forward_ms": 5.343,
+   "native_driver_trips": 1034,
+   "lane_fallbacks": {
+    "ineligible:items": 36
+   }
+  },
+  {
+   "mode": "draft_head",
+   "rows": 3,
+   "runs_client_ms": [
+    6.492
+   ],
+   "client_ms_per_pass": 6.492,
+   "layer_native_us": 945.2,
+   "per_kind_us_per_trip": {
+    "qkv": {
+     "prepare": 72.6,
+     "finish": 31.6,
+     "float": 57.5,
+     "sum": 161.7
+    },
+    "o": {
+     "prepare": 63.9,
+     "finish": 24.6,
+     "float": 7.6,
+     "sum": 96.1
+    },
+    "gate_up": {
+     "prepare": 61.2,
+     "finish": 174.3,
+     "float": 102.9,
+     "sum": 338.4
+    },
+    "down": {
+     "prepare": 313.6,
+     "finish": 28.7,
+     "float": 6.7,
+     "sum": 349.0
+    }
+   },
+   "finish_split_us_per_layer": {
+    "prime_check": 125.1,
+    "unmask_rescale": 139.3
+   },
+   "prepare_split_us_per_layer": {
+    "scan_and_rows": 70.5,
+    "derive_r": 72.3,
+    "quantize_mask_pack": 326.2,
+    "fingerprints": 3.6,
+    "r_derived_ahead": [
+     438,
+     831
+    ]
+   },
+   "finishes_copied_runs_all": [
+    0,
+    408,
+    831
+   ],
+   "leases_ms_per_pass": 1.096,
+   "noise_stats_ms_per_pass": 0.163,
+   "head_trip_prepare_ms_per_pass": 0.574,
+   "head_trip_finish_ms_per_pass": 0.147,
+   "sampling_ms_per_pass": 0.156,
+   "driver_pass_ms": 5.118,
+   "forward_ms": 6.667,
+   "native_driver_trips": 1034,
+   "lane_fallbacks": {
+    "ineligible:items": 36
+   }
+  },
+  {
+   "mode": "tree",
+   "rows": 3,
+   "runs_client_ms": [
+    5.503,
+    5.903,
+    5.948,
+    6.118
+   ],
+   "client_ms_per_pass": 5.503,
+   "layer_native_us": 827.0,
+   "per_kind_us_per_trip": {
+    "qkv": {
+     "prepare": 64.1,
+     "finish": 26.5,
+     "float": 54.3,
+     "sum": 144.9
+    },
+    "o": {
+     "prepare": 56.1,
+     "finish": 19.7,
+     "float": 6.8,
+     "sum": 82.6
+    },
+    "gate_up": {
+     "prepare": 52.6,
+     "finish": 146.5,
+     "float": 90.9,
+     "sum": 290.0
+    },
+    "down": {
+     "prepare": 279.5,
+     "finish": 23.2,
+     "float": 6.8,
+     "sum": 309.5
+    }
+   },
+   "finish_split_us_per_layer": {
+    "prime_check": 107.3,
+    "unmask_rescale": 114.0
+   },
+   "prepare_split_us_per_layer": {
+    "scan_and_rows": 63.1,
+    "derive_r": 66.0,
+    "quantize_mask_pack": 293.7,
+    "fingerprints": 2.9,
+    "r_derived_ahead": [
+     438,
+     831
+    ]
+   },
+   "finishes_copied_runs_all": [
+    0,
+    408,
+    831
+   ],
+   "leases_ms_per_pass": 0.958,
+   "noise_stats_ms_per_pass": 0.112,
+   "head_trip_prepare_ms_per_pass": 0.511,
+   "head_trip_finish_ms_per_pass": 0.136,
+   "sampling_ms_per_pass": 0.125,
+   "driver_pass_ms": 4.354,
+   "forward_ms": 5.741,
+   "native_driver_trips": 1034,
+   "lane_fallbacks": {
+    "ineligible:items": 36
+   }
+  },
+  {
+   "mode": "chain",
+   "rows": 4,
+   "runs_client_ms": [
+    6.412,
+    6.767,
+    8.128,
+    8.337
+   ],
+   "client_ms_per_pass": 6.412,
+   "layer_native_us": 1099.7,
+   "per_kind_us_per_trip": {
+    "qkv": {
+     "prepare": 72.2,
+     "finish": 31.2,
+     "float": 65.1,
+     "sum": 168.5
+    },
+    "o": {
+     "prepare": 68.6,
+     "finish": 23.5,
+     "float": 8.0,
+     "sum": 100.1
+    },
+    "gate_up": {
+     "prepare": 68.7,
+     "finish": 192.5,
+     "float": 128.7,
+     "sum": 389.9
+    },
+    "down": {
+     "prepare": 408.7,
+     "finish": 26.1,
+     "float": 6.4,
+     "sum": 441.2
+    }
+   },
+   "finish_split_us_per_layer": {
+    "prime_check": 124.5,
+    "unmask_rescale": 152.9
+   },
+   "prepare_split_us_per_layer": {
+    "scan_and_rows": 52.6,
+    "derive_r": 143.0,
+    "quantize_mask_pack": 373.6,
+    "fingerprints": 3.3,
+    "r_derived_ahead": [
+     276,
+     816
+    ]
+   },
+   "finishes_copied_runs_all": [
+    0,
+    464,
+    816
+   ],
+   "leases_ms_per_pass": 1.287,
+   "noise_stats_ms_per_pass": 0.222,
+   "head_trip_prepare_ms_per_pass": 0.56,
+   "head_trip_finish_ms_per_pass": 0.179,
+   "sampling_ms_per_pass": 0.168,
+   "driver_pass_ms": 5.337,
+   "forward_ms": 6.651,
+   "native_driver_trips": 1034,
+   "lane_fallbacks": {
+    "ineligible:items": 56
+   }
+  },
+  {
+   "mode": "draft_head",
+   "rows": 4,
+   "runs_client_ms": [
+    7.868
+   ],
+   "client_ms_per_pass": 7.868,
+   "layer_native_us": 1223.1,
+   "per_kind_us_per_trip": {
+    "qkv": {
+     "prepare": 81.3,
+     "finish": 34.1,
+     "float": 69.5,
+     "sum": 184.9
+    },
+    "o": {
+     "prepare": 72.1,
+     "finish": 24.9,
+     "float": 9.2,
+     "sum": 106.2
+    },
+    "gate_up": {
+     "prepare": 71.2,
+     "finish": 221.6,
+     "float": 140.2,
+     "sum": 433.0
+    },
+    "down": {
+     "prepare": 461.4,
+     "finish": 29.3,
+     "float": 8.3,
+     "sum": 499.0
+    }
+   },
+   "finish_split_us_per_layer": {
+    "prime_check": 144.1,
+    "unmask_rescale": 169.0
+   },
+   "prepare_split_us_per_layer": {
+    "scan_and_rows": 59.7,
+    "derive_r": 159.3,
+    "quantize_mask_pack": 404.6,
+    "fingerprints": 4.1,
+    "r_derived_ahead": [
+     276,
+     816
+    ]
+   },
+   "finishes_copied_runs_all": [
+    0,
+    464,
+    816
+   ],
+   "leases_ms_per_pass": 1.597,
+   "noise_stats_ms_per_pass": 0.264,
+   "head_trip_prepare_ms_per_pass": 0.718,
+   "head_trip_finish_ms_per_pass": 0.225,
+   "sampling_ms_per_pass": 0.203,
+   "driver_pass_ms": 6.685,
+   "forward_ms": 8.404,
+   "native_driver_trips": 1034,
+   "lane_fallbacks": {
+    "ineligible:items": 56
+   }
+  },
+  {
+   "mode": "tree",
+   "rows": 4,
+   "runs_client_ms": [
+    7.02,
+    7.176,
+    7.894,
+    8.305
+   ],
+   "client_ms_per_pass": 7.02,
+   "layer_native_us": 1179.2,
+   "per_kind_us_per_trip": {
+    "qkv": {
+     "prepare": 78.2,
+     "finish": 34.4,
+     "float": 70.6,
+     "sum": 183.2
+    },
+    "o": {
+     "prepare": 73.0,
+     "finish": 24.7,
+     "float": 8.9,
+     "sum": 106.6
+    },
+    "gate_up": {
+     "prepare": 71.2,
+     "finish": 216.7,
+     "float": 137.8,
+     "sum": 425.7
+    },
+    "down": {
+     "prepare": 427.9,
+     "finish": 29.2,
+     "float": 6.6,
+     "sum": 463.7
+    }
+   },
+   "finish_split_us_per_layer": {
+    "prime_check": 141.5,
+    "unmask_rescale": 168.7
+   },
+   "prepare_split_us_per_layer": {
+    "scan_and_rows": 55.9,
+    "derive_r": 155.9,
+    "quantize_mask_pack": 384.8,
+    "fingerprints": 3.6,
+    "r_derived_ahead": [
+     276,
+     816
+    ]
+   },
+   "finishes_copied_runs_all": [
+    0,
+    464,
+    816
+   ],
+   "leases_ms_per_pass": 1.422,
+   "noise_stats_ms_per_pass": 0.139,
+   "head_trip_prepare_ms_per_pass": 0.64,
+   "head_trip_finish_ms_per_pass": 0.21,
+   "sampling_ms_per_pass": 0.144,
+   "driver_pass_ms": 5.919,
+   "forward_ms": 7.498,
+   "native_driver_trips": 1034,
+   "lane_fallbacks": {
+    "ineligible:items": 56
+   }
+  }
+ ]
+}

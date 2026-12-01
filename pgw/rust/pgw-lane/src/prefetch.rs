@@ -8,9 +8,11 @@
 //!
 //! The Python service captures one **prefetch graph** per linear (the fused GEMV of the linear's first
 //! megabytes on a zero input into a scratch output, on its own stream) and registers it here. After
-//! every OK graph trip [`Prefetcher::after_trip`] learns "which linear did this tenant call after that
-//! one" (per model) and hands the predicted next linear to a helper thread, which launches its
-//! prefetch graph without waiting for it; the reply is never delayed by the launch. Nothing a trip
+//! every OK graph trip, once its reply is written, [`Prefetcher::after_trip`] learns "which linear did
+//! this tenant call after that one" (per model) and launches the predicted next linear's prefetch
+//! graph without waiting for it: on the connection's own thread by default (it has nothing to do until
+//! the next request, and no other core is disturbed while the reply is still leaving), or handed to a
+//! helper thread ([`Prefetcher::set_threaded`]). The reply is never delayed by the launch. Nothing a trip
 //! computes changes: a prefetch reads public weights and writes only its own scratch buffer; the trip
 //! graphs, their buffers and their stream are untouched, so replies are the same bytes. What is
 //! predicted and prefetched depends only on public header fields the provider sees anyway (tenant,
@@ -23,9 +25,10 @@
 
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::Instant;
 
 use crate::exec::DeviceLock;
 use crate::sync::{MutexExt, RwLockExt};
@@ -36,6 +39,10 @@ pub trait Launch: Send + Sync {
     fn launch(&self, spec: &PrefetchSpec) -> Result<(), String>;
     /// Wait until everything launched for `spec` has finished (before its graph is forgotten).
     fn wait(&self, spec: &PrefetchSpec);
+    /// True while something launched for `spec` is still running (statistics only).
+    fn running(&self, _spec: &PrefetchSpec) -> bool {
+        false
+    }
 }
 
 /// One registered prefetch graph. The pointers belong to torch objects the Python side keeps alive
@@ -71,28 +78,40 @@ pub struct PrefetchStats {
     pub predicted: AtomicU64,
     /// Trips seen.
     pub trips: AtomicU64,
+    /// Trips that started while the last prefetch was still running on the device.
+    pub overlapped: AtomicU64,
+    /// Nanoseconds from a request for a prefetch to its launch call returning (summed over launches).
+    pub launch_ns: AtomicU64,
 }
 
 struct Shared {
     graphs: RwLock<HashMap<(u32, u32), (PrefetchSpec, Arc<DeviceLock>)>>,
     stats: PrefetchStats,
+    /// The prefetch launched last (for the overlap statistic).
+    last: Mutex<Option<PrefetchSpec>>,
 }
 
 /// See the module docs.
 pub struct Prefetcher {
     shared: Arc<Shared>,
     pred: Mutex<Predictor>,
-    tx: Mutex<Option<Sender<(u32, u32)>>>,
+    tx: Mutex<Option<Sender<(u32, u32, Instant)>>>,
     launcher: Mutex<Option<Arc<dyn Launch>>>,
+    threaded: AtomicBool,
 }
 
 impl Default for Prefetcher {
     fn default() -> Self {
         Prefetcher {
-            shared: Arc::new(Shared { graphs: RwLock::new(HashMap::new()), stats: PrefetchStats::default() }),
+            shared: Arc::new(Shared {
+                graphs: RwLock::new(HashMap::new()),
+                stats: PrefetchStats::default(),
+                last: Mutex::new(None),
+            }),
             pred: Mutex::new(Predictor::default()),
             tx: Mutex::new(None),
             launcher: Mutex::new(None),
+            threaded: AtomicBool::new(false),
         }
     }
 }
@@ -103,22 +122,29 @@ fn tenant_hash(tenant: &str) -> u64 {
     h.finish()
 }
 
-fn worker(shared: Arc<Shared>, launcher: Arc<dyn Launch>, rx: Receiver<(u32, u32)>) {
-    while let Ok(mut key) = rx.recv() {
+/// Launch the prefetch of `(model, linear)` unless its device is busy; `asked`: when it was requested.
+fn launch_one(shared: &Shared, launcher: &dyn Launch, model: u32, linear: u32, asked: Instant) {
+    let graphs = shared.graphs.pread();
+    let Some((spec, lock)) = graphs.get(&(model, linear)) else { return };
+    if lock.locked() {
+        shared.stats.skipped_busy.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    if launcher.launch(spec).is_ok() {
+        shared.stats.launched.fetch_add(1, Ordering::Relaxed);
+        shared.stats.launch_ns.fetch_add(asked.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        *shared.last.plock() = Some(spec.clone());
+    }
+}
+
+fn worker(shared: Arc<Shared>, launcher: Arc<dyn Launch>, rx: Receiver<(u32, u32, Instant)>) {
+    while let Ok(mut req) = rx.recv() {
         // only the newest request matters: older ones were for trips that have come and gone
         while let Ok(newer) = rx.try_recv() {
             shared.stats.skipped_stale.fetch_add(1, Ordering::Relaxed);
-            key = newer;
+            req = newer;
         }
-        let graphs = shared.graphs.pread();
-        let Some((spec, lock)) = graphs.get(&key) else { continue };
-        if lock.locked() {
-            shared.stats.skipped_busy.fetch_add(1, Ordering::Relaxed);
-            continue;
-        }
-        if launcher.launch(spec).is_ok() {
-            shared.stats.launched.fetch_add(1, Ordering::Relaxed);
-        }
+        launch_one(&shared, launcher.as_ref(), req.0, req.1, req.2);
     }
 }
 
@@ -151,6 +177,12 @@ impl Prefetcher {
         Ok(())
     }
 
+    /// `true`: prefetches are launched by the helper thread; `false` (default): by the thread that
+    /// calls [`Prefetcher::after_trip`].
+    pub fn set_threaded(&self, on: bool) {
+        self.threaded.store(on, Ordering::Relaxed);
+    }
+
     /// Number of registered prefetch graphs.
     pub fn len(&self) -> usize {
         self.shared.graphs.pread().len()
@@ -175,6 +207,21 @@ impl Prefetcher {
             }
         }
         *self.pred.plock() = Predictor::default();
+        *self.shared.last.plock() = None;
+    }
+
+    /// A trip is about to launch: count it if the last prefetch is still running (statistics only; one
+    /// stream query).
+    pub fn trip_start(&self) {
+        if self.tx.plock().is_none() {
+            return;
+        }
+        let last = self.shared.last.plock().clone();
+        if let (Some(spec), Some(l)) = (last, self.launcher.plock().as_ref()) {
+            if l.running(&spec) {
+                self.shared.stats.overlapped.fetch_add(1, Ordering::Relaxed);
+            }
+        }
     }
 
     /// Record that `tenant` called `(model, linear)` and return the linear predicted next (learned:
@@ -191,18 +238,27 @@ impl Prefetcher {
         p.succ.get(&(model, linear)).copied()
     }
 
-    /// After an OK trip: learn, and ask the helper thread to prefetch the predicted next linear.
-    /// Cheap and never blocks on the device (one small lock, one channel send).
+    /// After an OK trip (its reply written): learn, and prefetch the predicted next linear, here or on
+    /// the helper thread. Never waits for the device (small locks and one graph launch, or one channel
+    /// send).
     pub fn after_trip(&self, tenant: &str, model: u32, linear: u32) {
         let tx = self.tx.plock();
         let Some(tx) = tx.as_ref() else { return }; // nothing registered: no prediction state either
-        if let Some(next) = self.observe(tenant, model, linear) {
-            let _ = tx.send((model, next));
+        let Some(next) = self.observe(tenant, model, linear) else { return };
+        let asked = Instant::now();
+        if self.threaded.load(Ordering::Relaxed) {
+            let _ = tx.send((model, next, asked));
+            return;
+        }
+        drop(tx);
+        let launcher = self.launcher.plock().clone();
+        if let Some(l) = launcher {
+            launch_one(&self.shared, l.as_ref(), model, next, asked);
         }
     }
 
-    /// `(launched, skipped_busy, skipped_stale, predicted, trips)`.
-    pub fn stats(&self) -> (u64, u64, u64, u64, u64) {
+    /// `(launched, skipped_busy, skipped_stale, predicted, trips, overlapped, launch_ns)`.
+    pub fn stats(&self) -> (u64, u64, u64, u64, u64, u64, u64) {
         let s = &self.shared.stats;
         (
             s.launched.load(Ordering::Relaxed),
@@ -210,6 +266,8 @@ impl Prefetcher {
             s.skipped_stale.load(Ordering::Relaxed),
             s.predicted.load(Ordering::Relaxed),
             s.trips.load(Ordering::Relaxed),
+            s.overlapped.load(Ordering::Relaxed),
+            s.launch_ns.load(Ordering::Relaxed),
         )
     }
 }
@@ -217,7 +275,7 @@ impl Prefetcher {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     #[derive(Default)]
     struct Rec {
@@ -261,7 +319,7 @@ mod tests {
         assert_eq!(p.observe("a", 0, 2), Some(3));
         // another model has its own table
         assert_eq!(p.observe("a", 1, 2), None);
-        let (_, _, _, predicted, trips) = p.stats();
+        let (_, _, _, predicted, trips, ..) = p.stats();
         assert_eq!((predicted, trips), (2, 9));
     }
 
@@ -278,6 +336,7 @@ mod tests {
         }
         assert!(p.register(0, 9, PrefetchSpec { device: 0, exec: 0, stream: 7 }, lock.clone(), rec.clone()).is_err());
         assert_eq!(p.len(), 3);
+        p.set_threaded(true);
         for l in [0, 1, 2, 0] {
             p.after_trip("a", 0, l);
         }
@@ -297,5 +356,28 @@ mod tests {
         p.after_trip("a", 0, 0);
         std::thread::sleep(Duration::from_millis(20));
         assert_eq!(rec.launched.plock().len(), 2);
+    }
+
+    #[test]
+    fn launches_on_the_calling_thread_by_default() {
+        let p = Prefetcher::default();
+        let rec = Arc::new(Rec::default());
+        let lock = Arc::new(DeviceLock::default());
+        for l in 0..2u32 {
+            p.register(0, l, PrefetchSpec { device: 0, exec: 200 + l as usize, stream: 9 }, lock.clone(), rec.clone())
+                .unwrap();
+        }
+        for l in [0, 1, 0] {
+            p.after_trip("a", 0, l);
+        }
+        // launched before after_trip returned: nothing to wait for
+        assert_eq!(rec.launched.plock().as_slice(), [201]);
+        assert!(lock.try_acquire());
+        p.after_trip("a", 0, 1);
+        assert_eq!((rec.launched.plock().len(), p.stats().1), (1, 1));
+        lock.release();
+        p.after_trip("a", 0, 0);
+        assert_eq!(rec.launched.plock().as_slice(), [201, 201]);
+        assert_eq!(p.stats().0, 2);
     }
 }

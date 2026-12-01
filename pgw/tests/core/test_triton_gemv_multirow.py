@@ -267,6 +267,42 @@ def test_t4_table_matches_the_measured_shapes() -> None:
     assert next(r for r in rules if r.matches(1, 3584, 18944)).config == GemvConfig(1, 32, 1024, 8)
 
 
+def test_l40s_table_and_few_row_presets(fresh: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The L40S one-row rules and few-row presets are valid configs of the 7B shapes; presets are installed
+    only after their check passes, are used like a tuned pick, and never in few-row mode ``off``."""
+    key = str(META)
+    for r in tg.DEVICE_TABLES["NVIDIA L40S"]:
+        r.validate()
+        assert r.rows == 1 and (r.m[0], r.nw[0]) in SHAPES_7B.values()
+    presets = tg.DEVICE_TUNED["NVIDIA L40S"]
+    for (b, m, nw), cfg in presets.items():
+        cfg.validate()
+        assert 2 <= b <= tg.MULTIROW_MAX_ROWS and cfg.stream and cfg.block_r == b and (m, nw) in SHAPES_7B.values()
+    monkeypatch.setattr(tg, "device_name", lambda device: "NVIDIA L40S")
+    checked: list[tuple[int, GemvConfig]] = []
+
+    def ok(device: object, entries: list[tuple[int, GemvConfig, object]], *, quick: bool = False) -> list[str]:
+        checked.extend((b, c) for b, c, _ in entries)
+        return []
+
+    monkeypatch.setattr(tg, "check_configs", ok)
+    before = gemv_config(2, 4608, 3584, META)
+    assert before.dot
+    assert tg._install_presets(key, META) == len(presets) == len(checked)
+    assert gemv_config(2, 4608, 3584, META) == presets[(2, 4608, 3584)] == tg.tuned_config(META, 2, 4608, 3584)
+    assert gemv_config(6, 4608, 3584, META).dot and gemv_config(2, 4608, 3616, META).dot  # other rows and shapes
+    assert gemv_config(1, 4608, 3584, META) == gemv_config(1, 4608, 3584)  # one row: presets never apply
+    tg._TUNED.pop(key)
+    monkeypatch.setattr(tg, "check_configs", lambda *a, **k: ["bad"])  # a failing check installs nothing
+    assert tg._install_presets(key, META) == 0 and gemv_config(2, 4608, 3584, META) == before
+    monkeypatch.setattr(tg, "check_configs", ok)
+    tg.configure(multirow="off")
+    try:
+        assert tg._install_presets(key, META) == 0
+    finally:
+        tg._SETTINGS.pop("multirow", None)
+
+
 # ---- interpreter (CPU) exactness -----------------------------------------------------------
 @needs_triton
 @pytest.mark.usefixtures("interp")

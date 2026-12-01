@@ -276,9 +276,11 @@ def _flag(name: str) -> bool:
 
 
 def _zero_copy_wanted() -> bool:
-    """``PGW_SERVICE_LANE_ZERO_COPY=1`` (default off): a UDS connection's OK replies are written straight from
-    the CUDA graph's pinned output buffer (non-blocking ``writev`` while the device lock is held; a remainder
-    the socket does not take at once is copied and sent after the lock). Same bytes, one copy less."""
+    """``PGW_SERVICE_LANE_ZERO_COPY=1`` (default off): OK replies are taken straight from the CUDA graph's pinned
+    output buffer. UDS: a non-blocking ``writev`` while the device lock is held; a remainder the socket does not
+    take at once is copied and sent after the lock. TLS: the reply is encrypted from the pinned buffer into the
+    connection's records while the lock is held (the socket is not touched) and written after it. Same bytes,
+    one copy less."""
     return _flag("PGW_SERVICE_LANE_ZERO_COPY")
 
 
@@ -401,6 +403,9 @@ class LaneManager:
         #: fused2 pair items (opt-in, :mod:`pgw.service.fused2_lane`): lane fingerprint -> entry, slot -> entry
         self.fused2: dict[str, Any] = {}
         self._f2slots: dict[int, Any] = {}
+        self._timing_every = float(os.environ.get("PGW_SERVICE_LANE_TIMING_LOG_S", "0") or 0)
+        self._timing_at = 0.0
+        self._timing_calls = 0.0
 
     # ---- lifecycle ---------------------------------------------------------------------------
     @classmethod
@@ -724,8 +729,22 @@ class LaneManager:
             try:
                 self.drain_metrics()
                 await self._check_revocations()
+                self._log_timing()
             except Exception:  # metrics must never stop the lane
                 log.exception("lane metrics drain failed")
+
+    def _log_timing(self) -> None:
+        """``PGW_SERVICE_LANE_TIMING_LOG_S`` (default off): every so many seconds with traffic, log the
+        listener's per-call time split and the prefetch counters (measurement runs)."""
+        every = self._timing_every
+        if every <= 0 or time.monotonic() - self._timing_at < every:
+            return
+        self._timing_at = time.monotonic()
+        st = self.status()
+        calls = st.get("trip_timing_us", {}).get("calls", 0.0)
+        if calls != self._timing_calls:
+            self._timing_calls = calls
+            log.info("lane timing: %s prefetch: %s", st.get("trip_timing_us"), st.get("prefetch"))
 
     async def _check_revocations(self) -> None:
         """Close the lane connections of tenants whose token was revoked. ``still_valid`` may stat or
@@ -776,10 +795,24 @@ class LaneManager:
         out = {"running": True, "transport": self.transport, **where, "connections": self.svc.connections(),
                "graphs": self.svc.graph_count, "graphs_disabled": self.svc.graphs_disabled_reason}
         if self.graph_report.prefetch:
-            names = ("launched", "skipped_busy", "skipped_stale", "predicted", "trips")
+            names = ("launched", "skipped_busy", "skipped_stale", "predicted", "trips", "overlapped", "launch_ns")
             out["prefetch"] = {"graphs": self.graph_report.prefetch,
-                               **dict(zip(names, self.svc.prefetch_stats, strict=True))}
+                               **dict(zip(names, self.svc.prefetch_stats, strict=False))}
+        timing = self.trip_timing()
+        if timing:
+            out["trip_timing_us"] = timing
         return out
+
+    def trip_timing(self) -> dict[str, float]:
+        """The listener's own time per OK single call, microseconds (means since start): reading the body,
+        admission + executor + counters, writing the reply, the after-reply hook, and the idle gap before a
+        request (the client's work and the network as seen from here). Empty without calls."""
+        snap = getattr(self.svc, "trip_timing", None)
+        if not snap or not snap[0]:
+            return {}
+        n = snap[0]
+        names = ("body", "exec", "write", "after", "gap")
+        return {"calls": float(n), **{k: round(v / n / 1e3, 2) for k, v in zip(names, snap[1:], strict=True)}}
 
     # ---- CUDA --------------------------------------------------------------------------------
     def _devices(self) -> set[str]:
@@ -1053,6 +1086,9 @@ def capture_prefetch(mgr: LaneManager, device: torch.device, items: list[tuple[i
     cap_mb = _prefetch_mb()
     if not cap_mb or not hasattr(mgr.svc, "register_prefetch") or not items:
         return
+    if _flag("PGW_SERVICE_LANE_PREFETCH_THREAD") and hasattr(mgr.svc, "set_prefetch_threaded"):
+        # default: the connection's own thread launches the prefetch after it wrote the reply; 1: a helper thread
+        mgr.svc.set_prefetch_threaded(True)
     from pgw.core.triton_gemv import ring_gemv, self_check
 
     try:

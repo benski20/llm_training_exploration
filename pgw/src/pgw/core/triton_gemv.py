@@ -79,6 +79,7 @@ from pgw.core.errors import ShapeError
 
 __all__ = [
     "DEVICE_TABLES",
+    "DEVICE_TUNED",
     "MULTIROW_MAX_ROWS",
     "MULTIROW_MODES",
     "TRITON_GEMV_KS",
@@ -260,6 +261,33 @@ DEVICE_TABLES: dict[str, tuple[TableRule, ...]] = {
         TableRule(1, GemvConfig(1, 32, 1024, 8), (16384, 1 << 31), (2048, 8192), "wide (7B gate_up)"),
         TableRule(1, GemvConfig(1, 32, 1024, 8), (2048, 8192), (8192, 1 << 31), "deep (7B down)"),
     ),
+    # L40S (g6e.xlarge, torch 2.15, Triton 3.9; benchmarks/results/aws/20261201-provider, device time per launch
+    # with the weight in the GPU's cache, as it is with the lane's prefetch): one row
+    "NVIDIA L40S": (
+        _exact(1, 4608, 3584, GemvConfig(1, 64, 128, 8, 4, stream=True), "7B qkv: 9.6 -> 7.4 us"),
+        _exact(1, 3584, 3584, GemvConfig(1, 8, 128, 1, 8, stream=True), "7B o: 8.8 -> 6.7 us"),
+        _exact(1, 3584, 18944, GemvConfig(1, 64, 128, 8, 4, stream=True), "7B down: 24.7 -> 18.7 us"),
+    ),
+}
+
+#: Measured few-row (2..8) configurations per GPU model: what :func:`tune_rows` would pick, saved, as
+#: ``(rows, m, nw) -> config``. Installed by :func:`self_check` (each after its exactness check on the device,
+#: unless the few-row mode is ``off``) and then used like a :func:`tune_rows` pick. L40S: the tensor-core
+#: kernel takes the same time for 2 to 16 rows (7B layer: 303 us against 233 us for one row); for 2-4 rows
+#: the stream kernel is faster (236 / 259 / 281 us), from 6 rows it is not.
+DEVICE_TUNED: dict[str, dict[tuple[int, int, int], GemvConfig]] = {
+    "NVIDIA L40S": {
+        (2, 4608, 3584): GemvConfig(2, 8, 128, 1, 8, stream=True),      # 7B qkv: 17.5 -> 9.2 us
+        (3, 4608, 3584): GemvConfig(3, 8, 128, 1, 8, stream=True),      # 18.0 -> 12.4
+        (2, 3584, 3584): GemvConfig(2, 8, 128, 1, 8, stream=True),      # 7B o: 14.1 -> 8.6
+        (3, 3584, 3584): GemvConfig(3, 8, 128, 1, 8, stream=True),      # 14.6 -> 11.1
+        (2, 37888, 3584): GemvConfig(2, 16, 256, 4, 8, stream=True),    # 7B gate_up: 207 -> 190
+        (3, 37888, 3584): GemvConfig(3, 8, 256, 1, 4, stream=True),     # 209 -> 192
+        (4, 37888, 3584): GemvConfig(4, 8, 256, 1, 4, stream=True),     # 209 -> 198
+        (2, 3584, 18944): GemvConfig(2, 32, 128, 8, 4, stream=True),    # 7B down: 64.2 -> 28.1
+        (3, 3584, 18944): GemvConfig(3, 16, 32, 4, 4, stream=True),     # 64.6 -> 43.5
+        (4, 3584, 18944): GemvConfig(4, 32, 32, 8, 4, stream=True),     # 64.6 -> 51.5
+    },
 }
 
 _GUARD = threading.Lock()
@@ -895,12 +923,34 @@ def self_check(device: torch.device | str) -> bool:
                 rows = _enable_multirow(key, device)
                 if rows:
                     _MULTIROW[key] = rows
+                presets = _install_presets(key, device)
                 log.info("fused ring GEMV self-check passed on %s (up to %d rows; %d table rules; stream variant "
-                         "up to %d rows)", key, max_rows(key), len(_RULES[key]), rows)
+                         "up to %d rows; %d few-row presets)", key, max_rows(key), len(_RULES[key]), rows, presets)
             else:
                 log.error("fused ring GEMV self-check FAILED on %s (%s); using the digit-GEMM path", key, why)
         _SELF_CHECK[key] = ok
         return ok
+
+
+def _install_presets(key: str, device: torch.device | str) -> int:
+    """Install the device model's :data:`DEVICE_TUNED` configurations that pass the exactness check on
+    ``device`` (not when the few-row mode is ``off``); returns how many. Caller holds ``_GUARD``."""
+    presets = DEVICE_TUNED.get(device_name(device), {})
+    if not presets or _multirow_mode() == "off":
+        return 0
+    n = 0
+    for (b, m, nw), cfg in presets.items():
+        try:
+            cfg.validate()
+            if not 2 <= b <= max_rows(key) or check_configs(device, [(b, cfg, None)], quick=True):
+                raise ShapeError("failed its check")
+        except Exception as exc:
+            log.error("fused ring GEMV: few-row preset %s for %s failed on %s (%s); not used", cfg, (b, m, nw), key,
+                      str(exc)[:200])
+            continue
+        _TUNED.setdefault(key, {})[(b, m, nw)] = cfg
+        n += 1
+    return n
 
 
 def _reset(device: torch.device | str) -> None:

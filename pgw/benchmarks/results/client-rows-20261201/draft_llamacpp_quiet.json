@@ -1,0 +1,60 @@
+{
+ "busy_threads": 0,
+ "cpus": 4,
+ "cells": [
+  {
+   "threads": 1,
+   "draft_tokens": 1,
+   "ms_per_pass": 46.74,
+   "ms_per_draft_token": 46.74
+  },
+  {
+   "threads": 1,
+   "draft_tokens": 2,
+   "ms_per_pass": 94.57,
+   "ms_per_draft_token": 47.29
+  },
+  {
+   "threads": 1,
+   "draft_tokens": 3,
+   "ms_per_pass": 144.29,
+   "ms_per_draft_token": 48.1
+  },
+  {
+   "threads": 2,
+   "draft_tokens": 1,
+   "ms_per_pass": 25.04,
+   "ms_per_draft_token": 25.04
+  },
+  {
+   "threads": 2,
+   "draft_tokens": 2,
+   "ms_per_pass": 52.0,
+   "ms_per_draft_token": 26.0
+  },
+  {
+   "threads": 2,
+   "draft_tokens": 3,
+   "ms_per_pass": 77.31,
+   "ms_per_draft_token": 25.77
+  },
+  {
+   "threads": 4,
+   "draft_tokens": 1,
+   "ms_per_pass": 14.63,
+   "ms_per_draft_token": 14.63
+  },
+  {
+   "threads": 4,
+   "draft_tokens": 2,
+   "ms_per_pass": 129.15,
+   "ms_per_draft_token": 64.57
+  },
+  {
+   "threads": 4,
+   "draft_tokens": 3,
+   "ms_per_pass": 112.67,
+   "ms_per_draft_token": 37.56
+  }
+ ]
+}

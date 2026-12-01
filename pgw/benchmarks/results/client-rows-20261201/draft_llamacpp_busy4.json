@@ -1,0 +1,60 @@
+{
+ "busy_threads": 4,
+ "cpus": 4,
+ "cells": [
+  {
+   "threads": 1,
+   "draft_tokens": 1,
+   "ms_per_pass": 73.19,
+   "ms_per_draft_token": 73.19
+  },
+  {
+   "threads": 1,
+   "draft_tokens": 2,
+   "ms_per_pass": 189.93,
+   "ms_per_draft_token": 94.97
+  },
+  {
+   "threads": 1,
+   "draft_tokens": 3,
+   "ms_per_pass": 217.45,
+   "ms_per_draft_token": 72.48
+  },
+  {
+   "threads": 2,
+   "draft_tokens": 1,
+   "ms_per_pass": 61.89,
+   "ms_per_draft_token": 61.89
+  },
+  {
+   "threads": 2,
+   "draft_tokens": 2,
+   "ms_per_pass": 196.83,
+   "ms_per_draft_token": 98.41
+  },
+  {
+   "threads": 2,
+   "draft_tokens": 3,
+   "ms_per_pass": 237.84,
+   "ms_per_draft_token": 79.28
+  },
+  {
+   "threads": 4,
+   "draft_tokens": 1,
+   "ms_per_pass": 4938.13,
+   "ms_per_draft_token": 4938.13
+  },
+  {
+   "threads": 4,
+   "draft_tokens": 2,
+   "ms_per_pass": 7675.25,
+   "ms_per_draft_token": 3837.62
+  },
+  {
+   "threads": 4,
+   "draft_tokens": 3,
+   "ms_per_pass": 14307.96,
+   "ms_per_draft_token": 4769.32
+  }
+ ]
+}

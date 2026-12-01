@@ -26,6 +26,23 @@ major version is 0, minor versions may change interfaces, and such changes are l
   launched for real.
 * The provider applies the matching settings itself (`PGW_SERVICE_LATENCY_PROFILE`, default `auto`).
 * New environment variables: `PGW_PROFILE`, `PGW_IDLE_HOLD`, `PGW_PIN`.
+## Unreleased: more rows per round for less of your CPU
+
+* Rounds of `speculation="engine"` and `"tree"` run on the native decode driver (they ran through Python, one
+  call per round trip), as do rounds of four or more rows at 7B widths. The same answers.
+* A round trip whose rows cross a chunk of the mask store no longer copies its masks before unmasking (at 7B a
+  quarter of all round trips at 2 rows per round, half at 3-4): the MLP's unmask at 2 / 3 / 4 rows took
+  161 / 338 / 535 us and takes 106 / 167 / 222 us.
+* The outbound-noise monitor inspects a sampled round trip in one native pass on your process's own thread. It
+  used torch's thread pool from two rows on, which cost milliseconds per sampled round trip when the mask factory
+  had the cores (4 ms at 2 rows, 35 ms at 3, 70 ms at 4 on a busy 4-core machine; now 0.3-0.5 ms). Its counts
+  are the same integers; its correlation sums are exact integer sums instead of rounded float products.
+* The element-wise kernels use 512-bit lanes on CPUs with AVX-512 (same bits): a layer's work at 2 rows
+  659 -> 579 us at 7B shapes.
+* `PGW_DRAFT_THREADS` and `PGW_DRAFT_CPUS`: the local draft model's thread count and the CPUs its threads are
+  pinned to. See [The speculation engine](configuration.md#the-speculation-engine).
+* `benchmarks/decode_cpu_bench.py --rows R --spec-mode chain|draft_head|tree`: your process's time per round at
+  1-8 rows, per kind of round trip; results in `benchmarks/results/client-rows-20261201/`.
 
 ## Unreleased: round trips on a data-centre link
 

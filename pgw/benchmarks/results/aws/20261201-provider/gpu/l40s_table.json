@@ -1,0 +1,237 @@
+{
+ "devices": {
+  "NVIDIA L40S": [
+   {
+    "rows": 2,
+    "m": [
+     4608,
+     4608
+    ],
+    "nw": [
+     3584,
+     3584
+    ],
+    "config": {
+     "block_r": 2,
+     "block_m": 8,
+     "block_n": 128,
+     "split_k": 1,
+     "num_warps": 8,
+     "dot": false,
+     "stream": true
+    },
+    "note": "7B qkv: 17.5 -> 9.2 us"
+   },
+   {
+    "rows": 3,
+    "m": [
+     4608,
+     4608
+    ],
+    "nw": [
+     3584,
+     3584
+    ],
+    "config": {
+     "block_r": 3,
+     "block_m": 8,
+     "block_n": 128,
+     "split_k": 1,
+     "num_warps": 8,
+     "dot": false,
+     "stream": true
+    },
+    "note": "7B qkv: 18.0 -> 12.4 us"
+   },
+   {
+    "rows": 2,
+    "m": [
+     3584,
+     3584
+    ],
+    "nw": [
+     3584,
+     3584
+    ],
+    "config": {
+     "block_r": 2,
+     "block_m": 8,
+     "block_n": 128,
+     "split_k": 1,
+     "num_warps": 8,
+     "dot": false,
+     "stream": true
+    },
+    "note": "7B o: 14.1 -> 8.6 us"
+   },
+   {
+    "rows": 3,
+    "m": [
+     3584,
+     3584
+    ],
+    "nw": [
+     3584,
+     3584
+    ],
+    "config": {
+     "block_r": 3,
+     "block_m": 8,
+     "block_n": 128,
+     "split_k": 1,
+     "num_warps": 8,
+     "dot": false,
+     "stream": true
+    },
+    "note": "7B o: 14.6 -> 11.1 us"
+   },
+   {
+    "rows": 4,
+    "m": [
+     3584,
+     3584
+    ],
+    "nw": [
+     3584,
+     3584
+    ],
+    "config": {
+     "block_r": 4,
+     "block_m": 32,
+     "block_n": 32,
+     "split_k": 8,
+     "num_warps": 4,
+     "dot": false,
+     "stream": true
+    },
+    "note": "7B o: 14.6 -> 14.0 us"
+   },
+   {
+    "rows": 2,
+    "m": [
+     37888,
+     37888
+    ],
+    "nw": [
+     3584,
+     3584
+    ],
+    "config": {
+     "block_r": 2,
+     "block_m": 16,
+     "block_n": 256,
+     "split_k": 4,
+     "num_warps": 8,
+     "dot": false,
+     "stream": true
+    },
+    "note": "7B gate_up: 207.2 -> 190.2 us"
+   },
+   {
+    "rows": 3,
+    "m": [
+     37888,
+     37888
+    ],
+    "nw": [
+     3584,
+     3584
+    ],
+    "config": {
+     "block_r": 3,
+     "block_m": 8,
+     "block_n": 256,
+     "split_k": 1,
+     "num_warps": 4,
+     "dot": false,
+     "stream": true
+    },
+    "note": "7B gate_up: 208.5 -> 192.3 us"
+   },
+   {
+    "rows": 4,
+    "m": [
+     37888,
+     37888
+    ],
+    "nw": [
+     3584,
+     3584
+    ],
+    "config": {
+     "block_r": 4,
+     "block_m": 8,
+     "block_n": 256,
+     "split_k": 1,
+     "num_warps": 4,
+     "dot": false,
+     "stream": true
+    },
+    "note": "7B gate_up: 208.6 -> 197.5 us"
+   },
+   {
+    "rows": 2,
+    "m": [
+     3584,
+     3584
+    ],
+    "nw": [
+     18944,
+     18944
+    ],
+    "config": {
+     "block_r": 2,
+     "block_m": 32,
+     "block_n": 128,
+     "split_k": 8,
+     "num_warps": 4,
+     "dot": false,
+     "stream": true
+    },
+    "note": "7B down: 64.2 -> 28.1 us"
+   },
+   {
+    "rows": 3,
+    "m": [
+     3584,
+     3584
+    ],
+    "nw": [
+     18944,
+     18944
+    ],
+    "config": {
+     "block_r": 3,
+     "block_m": 16,
+     "block_n": 32,
+     "split_k": 4,
+     "num_warps": 4,
+     "dot": false,
+     "stream": true
+    },
+    "note": "7B down: 64.6 -> 43.5 us"
+   },
+   {
+    "rows": 4,
+    "m": [
+     3584,
+     3584
+    ],
+    "nw": [
+     18944,
+     18944
+    ],
+    "config": {
+     "block_r": 4,
+     "block_m": 32,
+     "block_n": 32,
+     "split_k": 8,
+     "num_warps": 4,
+     "dot": false,
+     "stream": true
+    },
+    "note": "7B down: 64.6 -> 51.5 us"
+   }
+  ]
+ }
+}

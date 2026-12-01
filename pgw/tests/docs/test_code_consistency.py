@@ -191,6 +191,8 @@ _NON_FIELD_ENV = {
     "PGW_DECODE_NATIVE_MULTI",  # several answers per pass in the native decode driver (NATIVE_ENV sets it)
     "PGW_TRIP_LEASE_AHEAD",  # trip leases prepared on a background thread (pgw.maskstore.store; NATIVE_ENV sets it)
     "PGW_NATIVE_MULTINOMIAL",  # exact native torch.multinomial (pgw.engine.sampling; default on)
+    "PGW_DRAFT_THREADS",  # the llama.cpp draft model's threads and CPUs (pgw.engine.draft_llamacpp)
+    "PGW_DRAFT_CPUS",
     "PGW_NATIVE",  # native-extension switch read by pgw.core.native, pgw.hemask.ntt, pgw.hemask.pks_native
     "PGW_NTT",  # native NTT switch read by pgw.hemask.ntt
     "PGW_PKS_NATIVE",  # native pks-v3 switch read by pgw.hemask.pks_native
