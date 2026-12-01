@@ -216,6 +216,14 @@ async def test_health_ready_and_drain(tiny_pack_dir: Path, pack_fp: str) -> None
         body = r.json()
         assert body["ready"] and body["devices"] == {"cpu": True} and body["models"][0]["fp"] == pack_fp[:12]
         state = app.state.pgw
+        assert "refused" not in body
+        # a model variant the memory plan refused (it does not fit the GPU): the service stays ready for the
+        # models it serves, and /readyz names what was refused and why (pgw.service.fused2_lane.MemoryGate)
+        state.refused["m-fast"] = "m-fast does not fit RTX 4090: it needs 14.48 GiB of GPU memory"
+        r = await h.get("/readyz")
+        assert r.status_code == 200 and r.json()["ready"] is True
+        assert r.json()["refused"] == {"m-fast": "m-fast does not fit RTX 4090: it needs 14.48 GiB of GPU memory"}
+        state.refused.clear()
         state.begin_drain()
         assert (await h.get("/readyz")).status_code == 503
         assert (await h.get("/healthz")).status_code == 200

@@ -46,15 +46,25 @@ from pgw.core.ringmm import (
 )
 
 __all__ = [
+    "ENTRY_LATER_PARTS",
     "GPUS",
     "H100_RATES",
     "MODELS",
+    "EntryDecision",
     "GpuSpec",
+    "LaneEntryShape",
     "MemConfig",
     "MemPlan",
     "ModelShape",
     "PksRates",
+    "ServicePlan",
+    "admit_entries",
+    "admit_live",
     "check_fit",
+    "fused_entry_shape",
+    "hint_job_bytes",
+    "lane_entry_bytes",
+    "lane_graph_count",
     "main",
     "pks_device_hint",
     "pks_item_seconds",
@@ -63,7 +73,9 @@ __all__ = [
     "pks_throughput_table",
     "plan",
     "plan_model",
+    "plan_service",
     "plan_table",
+    "service_reserve_bytes",
 ]
 
 GIB = 1 << 30
@@ -180,6 +192,16 @@ class MemConfig:
     context_bytes: int = 512 * MIB  #: CUDA context, cuBLAS/cuBLASLt handles, Triton modules
     cublas_workspace_bytes: int = 32 * MIB  #: per stream that runs GEMMs
     fragmentation: float = 0.03  #: caching-allocator slack on non-weight memory
+    #: device memory of one captured trip-lane CUDA graph (its launch records and its share of the graph pool). An
+    #: ESTIMATE from one run, not a measurement of single graphs: RunPod 2026-12-01 run 2 (RTX 4090, the 7B, its
+    #: fused entry and a variant's) ran out of memory at graph 4,274 with about 2.3 GiB that weights and buffers do
+    #: not explain
+    lane_graph_bytes: int = 640 * 1024
+    #: the provisioning hint job runs on the device (``provision = true`` and CUDA: ``H = W8 A`` in row blocks)
+    provision_hint: bool = True
+    hint_block_rows: int = 2048  #: ``pgw.service.provision._H_BLOCK_ROWS``
+    #: split-K partial buffers of a fused pair op (``pgw.core.ring64.pair_config``: a few on real GPUs)
+    fused_split: int = 8
     rev: Rev = "current"
 
 
@@ -748,6 +770,233 @@ def plan(model: str, linears: Sequence[tuple[str, int, int]], gpu: GpuSpec, cfg:
     return MemPlan(model, gpu, cfg, plans)
 
 
+# ---- the whole service: the base model plus fused lane entries (model variants) ------------------------------
+@dataclass(frozen=True)
+class LaneEntryShape:
+    """A fused lane entry (:class:`pgw.service.fused2_lane.Fused2LaneEntry`) by its public shapes: one
+    ``(n1, m1, m2)`` per trip item (``m2 = 0``: a single item). ``maskgen``: the service also serves encrypted
+    maskgen for its linears (``PGW_SERVICE_FUSED2_MASKGEN``), which keeps a second, padded copy of every linear on
+    the device (:meth:`pgw.service.fused2_lane.Fused2MaskgenModel.kernel`, built on a linear's first use)."""
+
+    name: str
+    items: tuple[tuple[int, int, int], ...]
+    k: int = 56
+    maskgen: bool = True
+    variant: bool = False
+
+
+def fused_entry_shape(model: str, *, head: bool = True, maskgen: bool = True, name: str | None = None,
+                      variant: bool = False) -> LaneEntryShape:
+    """The fused (two trips per layer) entry of a preset model, as ``PGW_SERVICE_FUSED2_FROM_PACK`` derives it:
+    layer 0's ``qkv`` single, per layer the pairs ``(o, gate_up)`` and ``(down, next qkv)``, the last ``down``
+    single and, with ``head``, its pair with the folded LM head. A model variant converts some layers to one trip
+    with tables of about the same size, so a preset plans its entry with the same shapes (``variant=True`` only
+    labels it; a live service plans a variant from its real item table)."""
+    s = MODELS[model]
+    q, kv = s.heads * s.head_dim, s.kv_heads * s.head_dim
+    m_qkv, m_gu = q + 2 * kv, 2 * s.intermediate
+    items: list[tuple[int, int, int]] = [(s.hidden, m_qkv, 0)]
+    for i in range(s.layers):
+        items.append((q, s.hidden, m_gu))
+        items.append((s.intermediate, s.hidden, m_qkv if i + 1 < s.layers else 0))
+    if head:
+        items.append((s.intermediate, s.hidden, s.vocab))
+    return LaneEntryShape(name or f"{model}-fused", tuple(items), maskgen=maskgen, variant=variant)
+
+
+def lane_entry_bytes(entry: LaneEntryShape, cfg: MemConfig | None = None) -> dict[str, int]:
+    """Device bytes a fused lane entry holds, by part: the pair ops' int8 weights (unpadded, one copy per item:
+    :class:`pgw.core.ring64.PairOp`), their int64 multipliers and row buffers, the lane graphs (one per item and
+    row count) and, with ``entry.maskgen``, the maskgen kernels' padded weight copies with their per-row
+    constants."""
+    cfg = cfg or MemConfig()
+    r = cfg.lane_max_rows
+    bpe = entry.k // 8
+    weights = hmul = bufs = copies = 0
+    prev: tuple[int, int, int] | None = None
+    for n1, m1, m2 in entry.items:
+        weights += m1 * n1 + m2 * m1
+        pair = m2 > 0
+        if pair:
+            hmul += 8 * m1
+        in_e, out_e = n1 + (m1 if pair else 0), m1 + m2
+        bufs += r * in_e * bpe + r * in_e * 8 + r * m1 * 8 + r * out_e * bpe
+        # split-K partials: several for a short stage, one for a long one (pair_config aims at a few programs per SM)
+        bufs += sum(max(1, min(cfg.fused_split, -(-cfg.fused_split * 2048 // max(1, m)))) * r * 8 * max(1, m)
+                    for m in (m1, m2))
+        # one maskgen kernel per linear: the last down is the first stage of two items (alone, then with the head)
+        first_again = prev is not None and prev[2] == 0 and prev[:2] == (n1, m1)
+        for m, n in (() if first_again else ((m1, n1),)) + (((m2, m1),) if pair else ()):
+            mp, np_ = padded_shape(m, n)
+            copies += mp * np_ + 8 * mp + 2 * 8 * m
+        prev = (n1, m1, m2)
+    out = {"weights": weights, "multipliers": hmul, "row_buffers": bufs,
+           "lane_graphs": len(entry.items) * r * cfg.lane_graph_bytes if cfg.cuda_graphs and cfg.lane else 0}
+    if entry.maskgen:
+        out["maskgen_weight_copies"] = copies
+    return out
+
+
+def lane_graph_count(linears: Sequence[tuple[str, int, int]], cfg: MemConfig | None = None) -> int:
+    """Trip-lane CUDA graphs of a base model: one per linear, served ring and row count."""
+    cfg = cfg or MemConfig()
+    if not (cfg.lane and cfg.cuda_graphs):
+        return 0
+    return len(linears) * len(cfg.rings_k) * cfg.lane_max_rows
+
+
+def hint_job_bytes(n_max: int, cfg: MemConfig | None = None, cols: int = 4096) -> int:
+    """Transient device bytes of one provisioning hint block (:class:`pgw.hemask.hint_gpu.GpuHintPlanes` on
+    ``hint_block_rows`` rows of a linear with ``n_max`` inputs): the block's weights, ``A``'s byte planes (uint8,
+    then the int16 and int8 copies of one plane and its transpose), the int32 product, the int64 accumulator with
+    two temporaries and the output planes."""
+    cfg = cfg or MemConfig()
+    rows = cfg.hint_block_rows
+    return rows * n_max + n_max * cols * (8 + 2 + 1 + 1) + rows * cols * (4 + 3 * 8 + 8)
+
+
+def service_reserve_bytes(linears: Sequence[tuple[str, int, int]], gpu: GpuSpec, cfg: MemConfig | None = None,
+                          n_max: int | None = None) -> dict[str, int]:
+    """What a service still needs on the device beyond its base model's resident tensors, before any fused entry:
+    the CUDA context and workspaces, the base model's serving transients, its lane graphs and one provisioning
+    hint block."""
+    cfg = cfg or MemConfig()
+    d = plan("base", linears, gpu, cfg).devices[0]
+    out = {"context_workspaces": d.steady.get("context_workspaces", 0), "graph_pool": d.steady.get("graph_pool", 0),
+           "eager_call": d.serving.get("eager_call", 0), "maskgen_items": d.serving.get("maskgen_items", 0),
+           "lane_graphs": lane_graph_count(linears, cfg) * cfg.lane_graph_bytes}
+    if cfg.provision_hint:
+        out["hint_job"] = hint_job_bytes(n_max or max(n for _, _, n in linears), cfg)
+    return out
+
+
+@dataclass
+class EntryDecision:
+    """One fused lane entry in a :class:`ServicePlan`: what it needs and whether it is served."""
+
+    name: str
+    parts: dict[str, int]
+    fits: bool
+    free_before: int
+    variant: bool = False
+
+    @property
+    def need(self) -> int:
+        return sum(self.parts.values())
+
+    def message(self, gpu: str = "the GPU") -> str:
+        """One line for the log, ``/readyz`` and the client (public shapes only)."""
+        parts = ", ".join(f"{k} {v / GIB:.2f}" for k, v in self.parts.items() if v >= 0.05 * GIB)
+        if self.fits:
+            return (f"{self.name} needs {self.need / GIB:.2f} GiB of GPU memory ({parts}); "
+                    f"{self.free_before / GIB:.2f} GiB were free on {gpu}")
+        return (f"{self.name} does not fit {gpu}: it needs {self.need / GIB:.2f} GiB of GPU memory ({parts}) next "
+                f"to the models already served, and {max(0, self.free_before) / GIB:.2f} GiB are free "
+                f"({(self.need - self.free_before) / GIB:.2f} GiB short); serve it on a GPU with more memory")
+
+
+@dataclass
+class ServicePlan:
+    """The base model plus every enabled fused lane entry on one device."""
+
+    gpu: GpuSpec
+    base: dict[str, int]
+    entries: list[EntryDecision]
+
+    @property
+    def base_bytes(self) -> int:
+        return sum(self.base.values())
+
+    @property
+    def peak(self) -> int:
+        return self.base_bytes + sum(e.need for e in self.entries if e.fits)
+
+    @property
+    def headroom(self) -> int:
+        return self.gpu.total_bytes - self.peak
+
+    @property
+    def refused(self) -> list[EntryDecision]:
+        return [e for e in self.entries if not e.fits]
+
+    @property
+    def fits(self) -> bool:
+        return self.base_bytes <= self.gpu.total_bytes and not self.refused
+
+    def summary(self) -> dict[str, object]:
+        return {"gpu": self.gpu.name, "capacity_gib": round(self.gpu.total_bytes / GIB, 2),
+                "base_gib": round(self.base_bytes / GIB, 2), "peak_gib": round(self.peak / GIB, 2),
+                "headroom_gib": round(self.headroom / GIB, 2), "fits": self.fits,
+                "base": {k: round(v / GIB, 3) for k, v in self.base.items()},
+                "entries": [{"name": e.name, "need_gib": round(e.need / GIB, 2), "fits": e.fits,
+                             "variant": e.variant, "parts": {k: round(v / GIB, 3) for k, v in e.parts.items()}}
+                            for e in self.entries]}
+
+    def lines(self) -> list[str]:
+        """The plan as log lines: the base, one line per entry, the total."""
+        g = self.gpu
+        out = [f"{g.name} ({g.total_bytes / GIB:.2f} GiB): base model with its serving reserve "
+               f"{self.base_bytes / GIB:.2f} GiB ("
+               + ", ".join(f"{k} {v / GIB:.2f}" for k, v in self.base.items() if v >= 0.05 * GIB) + ")"]
+        out += [e.message(g.name) for e in self.entries]
+        out.append(f"planned peak {self.peak / GIB:.2f} GiB, headroom {self.headroom / GIB:.2f} GiB"
+                   + (f"; refused: {', '.join(e.name for e in self.refused)}" if self.refused else ""))
+        return out
+
+
+def admit_entries(capacity: int, committed: int, entries: Sequence[LaneEntryShape], cfg: MemConfig | None = None
+                  ) -> list[EntryDecision]:
+    """Admit fused lane entries in order next to ``committed`` bytes (resident plus reserved): an entry that does
+    not fit in what is left is refused and takes nothing (a later, smaller one may still fit)."""
+    cfg = cfg or MemConfig()
+    out: list[EntryDecision] = []
+    used = int(committed)
+    for e in entries:
+        parts = lane_entry_bytes(e, cfg)
+        need = sum(parts.values())
+        free = int(capacity) - used
+        ok = need <= free
+        out.append(EntryDecision(e.name, parts, ok, free, e.variant))
+        if ok:
+            used += need
+    return out
+
+
+#: Parts of a fused entry that are allocated after it loads (lane graphs at the lane's start, a maskgen kernel's
+#: weight copy on the linear's first maskgen item): a live service keeps them reserved for the entries it admitted.
+ENTRY_LATER_PARTS = ("lane_graphs", "maskgen_weight_copies")
+
+
+def admit_live(capacity: int, resident: int, reserve: int, pending: int, entry: LaneEntryShape,
+               cfg: MemConfig | None = None) -> EntryDecision:
+    """The decision for one fused entry on a live device: ``capacity`` (the device's total), ``resident`` bytes
+    allocated now (the base model and the entries loaded so far), ``reserve`` (:func:`service_reserve_bytes`, summed)
+    and ``pending`` (the :data:`ENTRY_LATER_PARTS` of the entries admitted so far)."""
+    parts = lane_entry_bytes(entry, cfg)
+    free = int(capacity) - int(resident) - int(reserve) - int(pending)
+    return EntryDecision(entry.name, parts, sum(parts.values()) <= free, free, entry.variant)
+
+
+def plan_service(linears: Sequence[tuple[str, int, int]], gpu: GpuSpec, entries: Sequence[LaneEntryShape],
+                 cfg: MemConfig | None = None, *, resident: int | None = None) -> ServicePlan:
+    """The memory plan of a service on one device: its base model (``linears``, with the masked head when served),
+    then each fused lane entry in order (:func:`admit_entries`).
+
+    ``resident``: bytes the live device already holds (``torch.cuda.memory_allocated`` after the base model
+    loaded); the plan then counts them in place of the planned resident tensors and adds what is still to come
+    (:func:`service_reserve_bytes`). Without it everything is planned from shapes."""
+    cfg = cfg or MemConfig()
+    widest = max([n for _, _, n in linears] + [max(n1, m1) for e in entries for n1, m1, _ in e.items])
+    reserve = service_reserve_bytes(linears, gpu, cfg, n_max=widest)
+    if resident is not None:
+        base = {"resident": int(resident), **reserve}
+    else:
+        d = plan("base", linears, gpu, cfg).devices[0]
+        base = {k: v for k, v in d.steady.items() if k not in reserve}
+        base.update(reserve)
+    return ServicePlan(gpu, base, admit_entries(gpu.total_bytes, sum(base.values()), entries, cfg))
+
+
 def plan_model(model: str, gpu: str, cfg: MemConfig | None = None) -> MemPlan:
     """:func:`plan` for a preset model (:data:`MODELS`) and GPU (:data:`GPUS`)."""
     cfg = cfg or MemConfig()
@@ -837,6 +1086,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                     help="--pks-throughput rates: h100 (datasheet estimates) or t4 (the Kaggle T4 measurements)")
     ap.add_argument("--pks-throughput", action="store_true",
                     help="ESTIMATED pks-v3 mask slots/s per GPU by hint path (H100 rates) instead of the memory plan")
+    ap.add_argument("--fused-entries", type=int, default=0,
+                    help="plan the whole service on one GPU: the base model plus this many fused lane entries with "
+                         "maskgen (1: the fused schedule; 2: plus one model variant such as qwen2.5-7b-instruct-fast)")
     ap.add_argument("--json", action="store_true", help="one JSON object per (model, GPU, TP) with the breakdown")
     a = ap.parse_args(argv)
     cfg = MemConfig(masked_head=not a.no_masked_head, lane=not a.no_lane, persistent=a.persistent,
@@ -858,6 +1110,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                     print(json.dumps(pks_throughput(model, path, cfg, PKS_RATES[a.pks_gpu])))
         else:
             print(pks_throughput_table(models, cfg, PKS_RATES[a.pks_gpu]))
+        return 0
+    if a.fused_entries:
+        # the whole service: the base model, its fused entry and model variants (each one more fused entry)
+        for model in models:
+            ents = [fused_entry_shape(model, name=f"{model} fused entry {i + 1}", variant=i > 0)
+                    for i in range(a.fused_entries)]
+            for g in gpus:
+                sp = plan_service(MODELS[model].linears(cfg.masked_head), GPUS[g], ents, cfg)
+                print(json.dumps(sp.summary()) if a.json else "\n".join(sp.lines()))
         return 0
     if a.json:
         for model in models:

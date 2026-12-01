@@ -160,6 +160,7 @@ _NON_FIELD_ENV = {
     "PGW_SERVICE_FUSED2_HEAD",  # the head-fold fused2 lane entry (pgw.service.fused2_lane.ENV_HEAD)
     "PGW_SERVICE_FUSED2_FROM_PACK",  # fused2 lane entries derived from the packs (pgw.service.fused2_lane)
     "PGW_SERVICE_FUSED2_MASKGEN",  # encrypted maskgen for the fused2 linears (pgw.service.fused2_lane)
+    "PGW_SERVICE_MEMPLAN",  # what a fused lane entry that does not fit the GPU does (pgw.service.fused2_lane.ENV_MEMPLAN)
     "PGW_FUSED2_HE_DIGITS",  # the K56 product plan of the encrypted fused2 factory (pgw.factory.fused2_he)
     "PGW_FUSED2_SPLIT",  # element ranges of the native fused2 driver on the pool (rust/pgw-fast decode_f2.rs)
     "PGW_RING64_CPU",  # CPU pair op: exact float64 digits (default) or the Triton kernels (pgw.core.ring64)

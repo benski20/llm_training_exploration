@@ -76,6 +76,9 @@ class _HintJob:
     last_used: float = field(default_factory=time.monotonic)
     lock: threading.Lock = field(default_factory=threading.Lock)
     a_cache: tuple[str, np.ndarray] | None = None
+    #: the linear being served: its public int8 weight, fetched once (a fused lane entry's lives on the GPU; copying
+    #: the whole matrix to the host for every row block cost up to 0.5 GB of traffic per block of the folded head)
+    w_cache: tuple[str, np.ndarray] | None = None
     blocks: OrderedDict[tuple[str, int], bytes] = field(default_factory=OrderedDict)
 
 
@@ -292,15 +295,22 @@ class ProvisionService:
         dev = self.device(fp)
         log.info("provision: hint job for %s (%d linears, tenant %s, %s)", short_fingerprint(fp), len(specs), tenant,
                  dev)
+        # max_rows: a client may ask for up to a whole computed block per request (row0 / rows instead of chunk);
+        # older clients keep asking for rows_per_chunk rows by chunk index
         return {"job": job.id, "scheme": "pks-v3", "form": "h56", "rows_per_chunk": H_ROWS_PER_CHUNK, "device": dev,
+                "max_rows": _H_BLOCK_ROWS,
                 "linears": [{"key": k, "m": m, "n": n, "chunks": -(-m // H_ROWS_PER_CHUNK)}
                             for k, (m, n) in specs.items()]}
 
     def _expire(self) -> None:
         now = time.monotonic()
         with self._lock:
-            for jid in [j.id for j in self._jobs.values() if now - j.last_used > self.job_ttl_s]:
+            old = [j.id for j in self._jobs.values() if now - j.last_used > self.job_ttl_s]
+            for jid in old:
                 self._jobs.pop(jid, None)
+            idle = bool(old) and not self._jobs
+        if idle:
+            self._release_device()
 
     def _job(self, tenant: str, jid: str) -> _HintJob:
         self._expire()
@@ -315,55 +325,125 @@ class ProvisionService:
         job = self._job(tenant, jid)
         with self._lock:
             self._jobs.pop(job.id, None)
+            idle = not self._jobs
+        if idle:
+            self._release_device()
 
-    def _h_rows(self, w: np.ndarray, a: np.ndarray) -> np.ndarray:
-        if self._gpu is not None:
-            from pgw.hemask.fastmm import planes_to_u64
-
+    def _release_device(self) -> None:
+        """No hint job is left: drop what the device hint operand keeps between blocks (``A``'s bytes of the last
+        linear, up to 0.6 GB at 7B, and the last weight block), so an idle service holds none of it."""
+        g = self._gpu
+        if g is None:
+            return
+        with self._compute:  # never under a running block
             try:
-                return planes_to_u64(self._gpu(w, a)) & _M56
+                g.release()
+            except Exception as exc:  # pragma: no cover - GPU only
+                log.debug("provision: releasing the hint operand's device memory failed: %s", exc)
+
+    def _h_block(self, w: np.ndarray, a: np.ndarray) -> bytes:
+        """The wire form (:func:`pgw.provision.hintcheck.encode_h56`) of ``H = w A mod 2^56`` for one row block."""
+        from pgw.provision.hintcheck import encode_h56
+
+        if self._gpu is not None:
+            try:
+                return planes_h56(self._gpu(w, a))
             except Exception as exc:  # pragma: no cover - GPU only
                 log.warning("provision: GPU hint operand failed (%s); using the CPU", exc)
                 self._gpu = None
         from pgw.hemask.lwe import matmul_mod64
 
-        return matmul_mod64(np.ascontiguousarray(w), a) & _M56
+        return encode_h56(matmul_mod64(np.ascontiguousarray(w), a) & _M56)
 
-    def h_chunk(self, tenant: str, jid: str, linear: str, i: int) -> bytes:
+    def h_rows(self, tenant: str, jid: str, linear: str, row0: int, rows: int) -> bytes:
+        """Rows ``[row0, row0 + rows)`` of ``H`` for ``linear`` (56-bit little endian, row major). The range starts
+        on a 32-row boundary, covers whole 32-row groups and lies within one computed block of
+        :data:`_H_BLOCK_ROWS` rows (a block is computed once and kept while its neighbours are read)."""
         from pgw.hemask import pks
-        from pgw.provision.hintcheck import encode_h56
 
         job = self._job(tenant, jid)
         if linear not in job.linears:
             raise NotFoundError(f"linear {linear!r} is not part of this job")
         m, n = job.linears[linear]
-        r0 = i * H_ROWS_PER_CHUNK
-        if not 0 <= r0 < m:
-            raise NotFoundError(f"{linear}: no chunk {i}")
-        b0 = r0 // _H_BLOCK_ROWS * _H_BLOCK_ROWS
+        if not 0 <= row0 < m:
+            raise NotFoundError(f"{linear}: no row {row0}")
+        b0 = row0 // _H_BLOCK_ROWS * _H_BLOCK_ROWS
+        if rows <= 0 or row0 % 32 or rows % 32 or row0 + rows > min(m, b0 + _H_BLOCK_ROWS):
+            raise ProtocolError(f"{linear}: rows [{row0}, {row0 + rows}) are not whole 32-row groups within one "
+                                f"{_H_BLOCK_ROWS}-row block")
         with job.lock:
             blk = job.blocks.get((linear, b0))
             if blk is None:
                 if job.a_cache is None or job.a_cache[0] != linear:
                     job.a_cache = None
-                    job.a_cache = (linear, pks.a_mlwe_rows(pks.public_ring_rows(job.a_seed, n, linear)))
-                w = self._weight(job.fingerprint, linear)
+                    job.a_cache = (linear, a_rows(job.a_seed, n, linear))
+                if job.w_cache is None or job.w_cache[0] != linear:
+                    job.w_cache = None
+                    job.w_cache = (linear, self._weight(job.fingerprint, linear))
+                w = job.w_cache[1]
                 if w.shape != (m, n):
                     raise ConfigError(f"{linear}: weight shape {w.shape} != ({m}, {n})")
                 with self._compute:
                     if not self._gpu_checked:
                         self.device(job.fingerprint)
-                    h = self._h_rows(w[b0:b0 + _H_BLOCK_ROWS], job.a_cache[1])
+                    blk = self._h_block(w[b0:b0 + _H_BLOCK_ROWS], job.a_cache[1])
                 self.h_blocks_computed += 1
-                blk = encode_h56(h)
-                del h
                 job.blocks[(linear, b0)] = blk
                 while len(job.blocks) > 2:
                     job.blocks.popitem(last=False)
         per_row = pks.NU * 7
-        lo = (r0 - b0) * per_row
-        rows = min(H_ROWS_PER_CHUNK, m - r0)
+        lo = (row0 - b0) * per_row
         return blk[lo:lo + rows * per_row]
+
+    def h_chunk(self, tenant: str, jid: str, linear: str, i: int) -> bytes:
+        """Chunk ``i`` of ``linear``: rows ``[256 i, 256 i + 256)`` (:meth:`h_rows`; the request of older clients)."""
+        job = self._job(tenant, jid)
+        if linear not in job.linears:
+            raise NotFoundError(f"linear {linear!r} is not part of this job")
+        m = job.linears[linear][0]
+        r0 = i * H_ROWS_PER_CHUNK
+        if not 0 <= r0 < m:
+            raise NotFoundError(f"{linear}: no chunk {i}")
+        return self.h_rows(tenant, jid, linear, r0, min(H_ROWS_PER_CHUNK, m - r0))
+
+
+def planes_h56(planes: np.ndarray) -> bytes:
+    """The wire form of ``H`` straight from :class:`pgw.hemask.hint_gpu.GpuHintPlanes`'s output (``(rows, 8,
+    cols)`` int8, plane ``d`` = byte ``d`` of each entry, each ``^ 0x80``): bytes 0..6 of every entry, row major.
+    Equal to ``encode_h56(planes_to_u64(planes) & (2^56 - 1))`` (``tests/provision/test_hint_pipeline.py``) with
+    one pass over the data instead of three."""
+    p = np.asarray(planes)
+    if p.ndim != 3 or p.shape[1] != 8:
+        raise ConfigError("hint planes must be (rows, 8, cols)")
+    out = np.ascontiguousarray(p.view(np.uint8)[:, :7, :].transpose(0, 2, 1))
+    np.bitwise_xor(out, np.uint8(0x80), out=out)
+    return out.tobytes()
+
+
+def a_rows(a_seed: bytes, n: int, linear: str) -> np.ndarray:
+    """``A`` of one linear (``n x 4096`` uint64 ``< 2^56``) from the customer's public seed: the same values as
+    ``pks.a_mlwe_rows(pks.public_ring_rows(...))``, built in ring-row blocks on every core (numpy releases the GIL
+    in its copies; one thread took 0.6 s per linear at ``n = 18944``). ``PGW_PROVISION_A_NATIVE=0``: one thread."""
+    import os
+    from concurrent.futures import ThreadPoolExecutor
+
+    from pgw.core.cpus import available_cpus
+    from pgw.hemask import pks
+
+    ring = pks.public_ring_rows(a_seed, n, linear)
+    nt = max(1, available_cpus() or 1)
+    nb = int(ring.shape[0])
+    if nt == 1 or nb < 2 * nt or os.environ.get("PGW_PROVISION_A_NATIVE", "1").strip() == "0":
+        return pks.a_mlwe_rows(ring)
+    out = np.empty((n, ring.shape[1]), dtype=np.uint64)
+    step = -(-nb // nt)
+
+    def part(c0: int) -> None:
+        out[pks.RANK * c0:pks.RANK * (c0 + step)] = pks.a_mlwe_rows(ring[c0:c0 + step])
+
+    with ThreadPoolExecutor(max_workers=nt) as ex:
+        list(ex.map(part, range(0, nb, step)))
+    return out
 
 
 def add_provision_routes(app: Any, state: Any) -> None:
@@ -499,10 +579,18 @@ def add_provision_routes(app: Any, state: Any) -> None:
             lin = request.query_params.get("linear")
             if not lin:
                 raise ProtocolError("query parameter 'linear' is required")
-            jid, chunk = str(request.path_params["job"]), int_param(request, "chunk")
+            jid = str(request.path_params["job"])
             job = svc._job(ident.tenant_id, jid)
-            admit(ident, job.fingerprint, H_ROWS_PER_CHUNK)  # hint work counts against the key's row rate (S10)
-            data = await asyncio.to_thread(svc.h_chunk, ident.tenant_id, jid, lin, chunk)
+            if "rows" in request.query_params:  # a row range (up to the job's max_rows), else a chunk index
+                row0, rows = int_param(request, "row0"), int_param(request, "rows")
+                if rows > _H_BLOCK_ROWS:
+                    raise ProtocolError(f"at most {_H_BLOCK_ROWS} rows per request")
+                admit(ident, job.fingerprint, rows)  # hint work counts against the key's row rate (S10)
+                data = await asyncio.to_thread(svc.h_rows, ident.tenant_id, jid, lin, row0, rows)
+            else:
+                chunk = int_param(request, "chunk")
+                admit(ident, job.fingerprint, H_ROWS_PER_CHUNK)
+                data = await asyncio.to_thread(svc.h_chunk, ident.tenant_id, jid, lin, chunk)
             return Response(content=data, media_type="application/octet-stream", headers={"Cache-Control": "no-store"})
         except Exception as exc:
             return fail(exc)

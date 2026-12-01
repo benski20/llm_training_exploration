@@ -229,9 +229,11 @@ class PKSHintStore:
 
     @classmethod
     def write(cls, root: Path, fingerprint: str, a_seed: bytes, ks_seed: bytes, linears: Any, *,
-              mac_key: bytes | None = None, extra_meta: dict[str, Any] | None = None,
+              mac_key: bytes | None = None,
+              extra_meta: dict[str, Any] | Callable[[], dict[str, Any]] | None = None,
               log_every_s: float = 30.0) -> PKSHintStore:
-        """Write a store from ``H = W8 A mod 2^56`` row blocks (the shared tail of every build).
+        """Write a store from ``H = W8 A mod 2^56`` row blocks (the shared tail of every build). ``extra_meta``
+        may be a callable, read after the last linear (metadata that depends on how the build went).
 
         ``linears`` yields :class:`HintLinear` items; each item's ``blocks`` yields ``(r0, H rows)`` with row counts
         that are multiples of 32 and may raise (e.g. a failed provider check) after its last block: then nothing
@@ -240,7 +242,7 @@ class PKSHintStore:
         try:
             for item in linears:
                 hb.add(item, log_every_s=log_every_s)
-            return hb.finish(extra_meta=extra_meta)
+            return hb.finish(extra_meta=extra_meta() if callable(extra_meta) else extra_meta)
         except BaseException:
             hb.abort()
             raise

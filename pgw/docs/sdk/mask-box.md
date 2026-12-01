@@ -9,8 +9,8 @@ laptop, prompts and answers exist in plaintext only there, and the laptop still 
 
 Every token position (prompt tokens included) needs one mask slot. Without a box, each laptop makes its own masks
 in a low-priority background process: on the standard schedule by default entirely on the laptop (`plain`: about 30
-slots/s at 7B on 4 vCPUs with AMX, 3.6 with AVX2 only), on the fused schedule (`qwen2.5-7b-instruct-fast`, the
-default 7B) with the heavy products done by our GPUs on encrypted data (pks-v3), whose laptop share still costs
+slots/s at 7B on 4 vCPUs with AMX, 3.6 with AVX2 only), on the fused schedule (`qwen2.5-7b-instruct-fast`, an
+opt-in variant) with the heavy products done by our GPUs on encrypted data (pks-v3), whose laptop share still costs
 3-4x the 35-46 ms of CPU per slot of the standard schedule, plus about 13 MB of network per K32 product. A 4-vCPU laptop cannot keep up with a busy user.
 Masks do not depend on prompts, so one machine can make them ahead of time for everyone, and its CPUs are shared
 by all laptops (most of which are idle most of the time).
@@ -160,7 +160,7 @@ with more torch threads does not get faster: measured slower with 4 threads than
 | model, schedule | CPU per slot, one core | slots/s per core | cores for one user decoding (~40 slots/s; estimate) | source of the CPU per slot |
 |---|---|---|---|---|
 | 7B standard | 35 ms | ~28 | ~1.4 | measured ([Scaling](scaling.md#mask-cost-per-slot-by-component), this repository's 4-vCPU box) |
-| 7B fused (`qwen2.5-7b-instruct-fast`, the default 7B) | 1.0-1.2 s | 0.8-1.0 | ~40-50 | measured: `benchmarks/fused2_he_split_bench.py` 1.22 s per slot on one thread (provider excluded), and the live 16-vCPU box 0.8-1.2 slots/s with its one production thread (2026-11-30) |
+| 7B fused (`qwen2.5-7b-instruct-fast`, the opt-in variant) | 1.0-1.2 s | 0.8-1.0 | ~40-50 | measured: `benchmarks/fused2_he_split_bench.py` 1.22 s per slot on one thread (provider excluded), and the live 16-vCPU box 0.8-1.2 slots/s with its one production thread (2026-11-30) |
 | 32B standard | 112 ms | ~9 | ~4.5 | measured ([Scaling](scaling.md#mask-cost-per-slot-by-component)) |
 | 72B standard | 166 ms | ~6 | ~6.6 | measured ([Scaling](scaling.md#mask-cost-per-slot-by-component)) |
 

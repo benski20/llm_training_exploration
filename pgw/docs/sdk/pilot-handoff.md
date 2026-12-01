@@ -22,7 +22,7 @@ ever seeing your prompts or the answers. This page is all you need to start.
   log (metadata only). Keys are personal to your organisation and can be revoked and reissued at any time.
 * **The client library** `pgw-sdk` for Python 3.11 to 3.13. Your code keeps the OpenAI client interface:
   change `from openai import OpenAI` to `from pgw import OpenAI`.
-* **Models:** Qwen2.5-Instruct 0.5B, 1.5B, 3B and 7B (`qwen2.5-7b-instruct` and so on); the default 7B is `qwen2.5-7b-instruct-fast` (faster, slightly different answers, below the usual quality bar by product decision: [Supported models](models.md)).
+* **Models:** Qwen2.5-Instruct 0.5B, 1.5B, 3B and 7B (`qwen2.5-7b-instruct` and so on). The 7B to start with is `qwen2.5-7b-instruct`: it works out of the box on a server in our data center. `qwen2.5-7b-instruct-fast` is an opt-in variant (fewer round trips per token, slightly different answers, below the usual quality bar, and a long first-use setup: [Supported models](models.md#first-use-setup-of-a-variant)).
 * **Our GPU service** in RunPod data center **`<DATA CENTER ID>`** for the pilot period (`<START>` to `<END>`).
 * **Support:** `<SUPPORT CONTACT>`, answered within `<RESPONSE TIME>` on working days.
 
@@ -75,7 +75,7 @@ ever seeing your prompts or the answers. This page is all you need to start.
    client = OpenAI()
    t0 = time.perf_counter(); first = None; n = 0
    for chunk in client.chat.completions.create(
-           model="qwen2.5-7b-instruct-fast", stream=True, max_tokens=200,
+           model="qwen2.5-7b-instruct", stream=True, max_tokens=200,
            messages=[{"role": "user", "content": "Explain in three bullet points what you can do."}]):
        if chunk.choices and chunk.choices[0].delta.content:
            first = first or time.perf_counter(); n += 1
@@ -84,12 +84,14 @@ ever seeing your prompts or the answers. This page is all you need to start.
    print(f"\n[first token {first - t0:.2f} s, {n} tokens, {(n - 1) / (end - first):.1f} tokens/s]", file=sys.stderr)
    ```
 
-   The very first run prepares the model on this machine: for the default 7B a one-time download of about
-   13 GB (6.5 GB of it public int8 weights) and the one-time mask setup, about 20 to 30 minutes on 4 vCPUs (21
-   minutes measured; less with more cores, longer on CPUs without AMX or AVX-512 VNNI; a minute or two for 0.5B),
-   all cached. To do this ahead of the first request, run `pgw sdk prepare --model qwen2.5-7b-instruct-fast` (the
-   model you call). Later runs start in seconds. `pgw sdk status` shows the progress and, afterwards, the
-   prepared models and the last integrity check.
+   The very first run prepares the model on this machine: for `qwen2.5-7b-instruct` a one-time download of about
+   11 GB (6.5 GB of it public int8 weights), then the first masks, which your machine makes itself; there is no
+   one-time mask setup. Measured on 2026-12-01 on a 16-vCPU pod in our data center: 904 mask slots in stock 2.3
+   minutes after a cold start, the download included (a minute or two for 0.5B). All of it is cached. To do this
+   ahead of the first request, run `pgw setup --model qwen2.5-7b-instruct` (the model you call). Later runs start
+   in seconds. `pgw sdk status` shows the progress and, afterwards, the prepared models and the last integrity
+   check. The opt-in variant `qwen2.5-7b-instruct-fast` takes much longer on first use (not ready after 33 minutes
+   in the same measurement; see [Supported models](models.md#first-use-setup-of-a-variant)).
 
 ## What to test
 

@@ -79,6 +79,9 @@ class ServiceState:
     body_budget: Any = None
     #: SDK keys, usage metering and quotas (``accounts_db``; :mod:`pgw.service.accounts`)
     accounts: Any = None
+    #: ``{public name: reason}`` of what was asked for but is not served because the memory plan says it does not
+    #: fit the GPU (a model variant, the fused schedule of a model; :class:`pgw.service.fused2_lane.MemoryGate`)
+    refused: dict[str, str] = field(default_factory=dict)
 
     @property
     def draining(self) -> bool:
@@ -127,6 +130,10 @@ class ServiceState:
                 details["maskgen_progress"] = prog.operator_view()
         if self.load_error:
             details["error"] = self.load_error
+        if self.refused:
+            # asked for but not served (it does not fit the GPU): public shapes and sizes only. The service is
+            # ready for its other models; a client asking for a refused one gets this reason in its error
+            details["refused"] = dict(self.refused)
         if self.lane is not None:
             details["lane"] = self.lane.status()
         if public:

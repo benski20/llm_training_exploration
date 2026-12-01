@@ -166,6 +166,24 @@ def apply_native_env(on: bool = True) -> None:
                 log.debug("mask store flag %s not set", name, exc_info=True)
 
 
+def provider_refusal(session: Any, model: str) -> str | None:
+    """Why the provider does not serve ``model`` although it was asked to: the reason its ``/readyz`` gives under
+    ``refused`` (a model variant whose tables do not fit the provider's GPU next to the base model), else ``None``.
+    Best effort: any failure is ``None`` (the caller's own error stands)."""
+    try:
+        with session.http_client(timeout_s=10.0) as c:
+            data = c.get("/readyz").json()
+        refused = data.get("refused") if isinstance(data, dict) else None
+        if not isinstance(refused, dict):
+            return None
+        for name, why in refused.items():
+            if str(name).lower() == str(model).lower():
+                return " ".join(str(why).split())[:600]
+    except Exception:
+        return None
+    return None
+
+
 def fused_pack_path(prov: Any) -> Path:
     """The pack the fused schedule derives its public tables from: they fold the model's int8 weights (public, like
     the checkpoint), which the weight-free gateway pack does not hold, so the verified full pack the factory keeps
@@ -303,8 +321,12 @@ class ModelHandle:
 def _hint_source(hint: str, fused: bool, scheme: str) -> str:
     """Where the factory takes a missing pks-v3 hint from (``SDKOptions.hint``): ``"auto"`` is ``"provider"`` on
     the fused schedule (the provider's verified ``H``: no local GEMM), ``"local"`` on the standard one (whose
-    provider hint, if any, comes from provisioning)."""
-    return "provider" if scheme == "pks-v3" and fused and hint in ("auto", "provider") else "local"
+    provider hint, if any, comes from provisioning). On the fused schedule ``"auto"`` stays ``"auto"`` for the
+    factory: it times the provider's ``H`` and this machine's own GEMM on the first two linears and takes the
+    faster source for each further one (:func:`pgw.provision.client.ensure_provider_hint`, ``auto``)."""
+    if scheme != "pks-v3" or not fused or hint not in ("auto", "provider"):
+        return "local"
+    return "auto" if hint == "auto" else "provider"
 
 
 class Engine:
@@ -808,8 +830,10 @@ class Engine:
             session = await self.ensure_session(force=True)  # the provider may serve it since enrollment
             entry = session.model_entry(h.name)
         if entry is None:
-            raise NotFoundError(f"the provider does not serve model {h.name!r} to this API key",
-                                details={"model": h.name})
+            why = await asyncio.to_thread(provider_refusal, session, h.name)
+            raise NotFoundError(f"the provider does not serve model {h.name!r} to this API key"
+                                + (f": the provider refused it at start-up ({why})" if why else ""),
+                                details={"model": h.name, **({"refused": why} if why else {})})
         h.state = "provisioning"
         self.layout.ensure()
         ensure_private_dir(self.layout.models_dir)

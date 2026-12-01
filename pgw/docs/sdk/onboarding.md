@@ -34,6 +34,23 @@ print(resp.choices[0].message.content)
 
 There is nothing else to configure. `pgw status` shows the mask supply at any time.
 
+`qwen2.5-7b-instruct` is the model to start with: on a server in our region it works out of the box (the standard
+schedule, masks made on your machine). Measured on 2026-12-01 on a 16-vCPU server in our data center: 904 mask
+slots in stock 2.3 minutes after a cold start, the download included. Without `--model`, `pgw setup` takes the
+only model your key serves, and never a faster variant next to its base model.
+
+### Opt-in: `qwen2.5-7b-instruct-fast`
+
+The variant `qwen2.5-7b-instruct-fast` needs about half the round trips per token and gives slightly different
+answers ([Supported models](models.md#model-variants-faster-slightly-different-answers)). It is an opt-in because
+its first use is long: on 2026-12-01 a 16-vCPU server in our data center was **not ready after 33 minutes**. With
+the changes made since, the parts we have measured add up to about 8 minutes (download 2, tables 3, one-time mask
+setup 3 on 4 AMX cores) plus the first encrypted masks, which we have not measured; the whole has not been timed
+against a live service yet ([details](models.md#first-use-setup-of-a-variant)). To use it, run
+`pgw setup --model qwen2.5-7b-instruct-fast` and call `model="qwen2.5-7b-instruct-fast"`. `pgw setup` prints the
+first-use time of the model it sets up before the long steps start; requests for `qwen2.5-7b-instruct` are answered
+while the variant sets up.
+
 ## Same region: required
 
 Every generated token is a chain of about a hundred round trips to our GPUs (113 at 7B, 257 at 32B), so the
@@ -54,15 +71,16 @@ your link and prints the speed to expect on it. That figure also counts your ser
 ## What `pgw setup` does
 
 It prints one line per step, is safe to run again (each step picks up what exists), and never prints the key.
-The key comes from `PGW_API_KEY`, from `--api-key-file`, or from a hidden prompt.
+The key comes from `PGW_API_KEY`, from `--api-key-file`, or from a hidden prompt. After the link test it prints one
+line with the first-use setup time of the chosen model, from our measurements (`pgw.sdk.firstuse`).
 
 | step | what | time at 7B |
 |---|---|---|
 | 1 | checks the machine: CPUs and their fastest int8 instructions (AMX, AVX-512 VNNI, AVX-VNNI, AVX2), memory, free disk | instant |
 | 2 | measures the link to the service your key names: round-trip time from 10 TCP handshakes, throughput from a probe of at most 2 s and 144 MB of zeros. If the service's probe is off, it measures the round-trip time only and says so | 2-4 s |
-| 3 | downloads the model's public data and verifies it against the fingerprint the library pins | minutes (about 13 GB) |
+| 3 | downloads the model's public data and verifies it against the fingerprint the library pins | minutes (about 11 GB; 13 GB for `qwen2.5-7b-instruct-fast`) |
 | 4 | chooses the mask method and sizes it (the rule below) and saves the plan | instant |
-| 5 | starts the mask factory and fills a first stock: the masks of one typical request | under a minute |
+| 5 | starts the mask factory and fills a first stock: the masks of one typical request | under a minute (`qwen2.5-7b-instruct-fast`: its one-time setup first, see above) |
 | 6 | prints the sustained tokens/s to expect on this machine and link, and the code to copy | instant |
 
 Output on a 4-vCPU test machine against a local test service with a tiny test model (the numbers of a real
@@ -71,6 +89,7 @@ model are in the table above):
 ```text
 [1/6] machine: 4 CPU(s), AMX, 15.7 GiB memory, 6.1 GiB free disk at /home/app/.cache/pgw
 [2/6] link to 127.0.0.1:41167: round trip 0.03 ms, download 5762 Mbit/s, upload 9302 Mbit/s
+      qwen2.5-0.5b-instruct: first use: not measured for this model (a download of its public data, then masks made on this machine; smaller models are faster than the 7B's 2 to 3 minutes)
 [3/6] model qwen2.5-0.5b-instruct: public data verified (fingerprint 33f68b8184cb, 0.3 MB on disk, 2 layers, 0.1 MB of int8 weights)
 [4/6] masks: plain (made on this machine), 1 worker(s) x 3 thread(s), stock target 16384 slots; local masks cover the demand (1830788 of 772 slots/s needed)
 [5/6] initial stock: 992 mask slots ready (2 s)

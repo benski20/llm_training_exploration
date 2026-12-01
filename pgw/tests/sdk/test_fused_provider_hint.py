@@ -137,7 +137,8 @@ def test_defaults_resolve_to_the_provider_hint_on_the_fused_schedule() -> None:
     from pgw.sdk.options import SDKOptions
 
     assert SDKOptions().hint == "auto"
-    assert _hint_source("auto", True, "pks-v3") == "provider"
+    # "auto": the provider's verified H for the first linear, then the faster of that and this machine's own GEMM
+    assert _hint_source("auto", True, "pks-v3") == "auto"
     assert _hint_source("provider", True, "pks-v3") == "provider"
     assert _hint_source("local", True, "pks-v3") == "local"  # the old path stays selectable
     assert _hint_source("auto", False, "pks-v3") == "local"  # the standard schedule is unchanged
@@ -162,7 +163,9 @@ def test_variant_with_the_default_masks_uses_the_provider_verified_hint(
         text = _factory_text(c)
         assert "provider's verified H" in text and "top-digit" in text, text[-3000:]
         store, meta = _fused_store(c)
-        assert meta["source"] == "provider-verified" and meta["check"]["soundness_bits"] >= 40
+        # "+local": hint="auto" computed some linears' H on this machine (the same matrix; compared below)
+        assert meta["source"] in ("provider-verified", "provider-verified+local")
+        assert meta["check"]["soundness_bits"] >= 40
         # a variant never builds (or downloads) a base-pack hint: only the fused store exists
         hints = [p for p in Path(c._engine.layout.root).rglob("meta.json")  # type: ignore[attr-defined]
                  if "hint" in str(p.parent.parent)]
@@ -209,7 +212,7 @@ def test_base_on_the_fused_schedule_uses_the_provider_hint(
         ref = fused_reference(ph_provider.pack_dir, GREEDY)
         assert _lpc(r) == ref["choices"][0]["logprobs"]["content"]
         _store, meta = _fused_store(c)
-        assert meta["source"] == "provider-verified"
+        assert meta["source"] in ("provider-verified", "provider-verified+local")
     finally:
         c.close()
 

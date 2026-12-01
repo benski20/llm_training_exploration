@@ -80,7 +80,7 @@ from pgw import OpenAI
 
 client = OpenAI()  # reads PGW_API_KEY
 resp = client.chat.completions.create(
-    model="qwen2.5-7b-instruct-fast",  # the default 7B (faster, slightly different answers); "qwen2.5-7b-instruct" = the exact original
+    model="qwen2.5-7b-instruct",
     messages=[{"role": "user", "content": "Say hello in one short sentence."}],
     max_tokens=64,
 )
@@ -94,22 +94,42 @@ The first call on a machine does three things before it answers:
    the model fingerprint, which the library itself pins for every supported model (a service serving anything
    else is refused): the tokenizer and the small plaintext parts of the model for your process, and the public
    int8 weights for the background mask generation (about 6.5 GB at 7B; your request handling never loads them).
-3. **Mask setup.** For the default `qwen2.5-7b-instruct-fast`, the library derives its public fused tables once
-   (8.6 GB on disk, about 4 minutes on 4 cores), and our service computes the expensive part of the one-time mask
-   setup, which your machine verifies before use (`hint="auto"`; masks by `pks-v3`). For `qwen2.5-7b-instruct`
-   (the standard schedule) there is no setup: a background process on your machine makes the masks itself from the
-   public weights (`mask_scheme="auto"` is `plain` there), on idle cores at the lowest priority; the first 32 mask
-   slots are ready after seconds to a minute at 7B.
+3. **Masks.** For `qwen2.5-7b-instruct` (the standard schedule) there is no setup: a background process on your
+   machine makes the masks itself from the public weights (`mask_scheme="auto"` is `plain` there), on idle cores
+   at the lowest priority; the first 32 mask slots are ready after seconds to a minute at 7B.
 
-All three are cached. Measured live for the default 7B on a 4 vCPU / 8 GB machine: ready to connect after 7
-minutes (6.5 GB download under 3 minutes, tables 4 minutes); plan for about 22 GB of disk (weights, tables, and an
-8 GB mask stock by default) and 8 or more cores. Later starts take seconds. **Before real traffic, run `pgw sdk prepare --model
-qwen2.5-7b-instruct-fast`** (the model you call) once on the machine (or on a bigger one and copy the result:
-[Configuration](configuration.md#preparing-a-model-ahead-of-time)): it does all three ahead of time, so your first
-requests do not wait for them (with plain masks it also makes a ready stock for one typical request). While a setup runs, `pgw sdk status` shows `first-time setup in progress` with the
-share done and an estimate of the time left. Mask generation keeps running in background
-processes while your process is up. The [Configuration reference](configuration.md#cache-directory) has the
-disk figures and the `hint="provider"` alternative.
+All three are cached. Measured on 2026-12-01 for `qwen2.5-7b-instruct` on a 16-vCPU server in our data center: 904
+mask slots in stock 2.3 minutes after a cold start, the download included; plan for about 26 GB of disk (the
+model's files and an 8 GB mask stock by default) and 16 cores. Later starts take seconds. **Before real traffic,
+run `pgw setup --model qwen2.5-7b-instruct`** (or `pgw sdk prepare --model qwen2.5-7b-instruct`) once on the
+machine, or on a bigger one and copy the result
+([Configuration](configuration.md#preparing-a-model-ahead-of-time)): it does all three ahead of time and makes a
+ready stock for one typical request, so your first requests do not wait. While a setup runs, `pgw sdk status`
+shows `first-time setup in progress` with the share done and an estimate of the time left. Mask generation keeps
+running in background processes while your process is up. The
+[Configuration reference](configuration.md#cache-directory) has the disk figures.
+
+### Opt-in: the faster variant `qwen2.5-7b-instruct-fast`
+
+`qwen2.5-7b-instruct-fast` is a variant of the 7B that needs about half the round trips per token (49 instead of
+113) and gives slightly different answers ([Supported models](models.md#model-variants-faster-slightly-different-answers)).
+It is not the default, because its first use is long:
+
+* it downloads 1.9 GB of tables on top of the 7B's files and derives its public fused tables once (8.6 GB on disk,
+  about 4 minutes on 4 cores);
+* its masks are made with `pks-v3`, which needs a one-time mask setup before the first mask. With `hint="auto"`
+  your machine takes the expensive part of it from our service (verified before use) or computes it itself,
+  whichever it measures to be faster on the first two layers;
+* measured on 2026-12-01 on a 16-vCPU server in our data center, before those changes: **not ready after 33
+  minutes**. With them, the parts we have measured add up to about 8 minutes (download 2, tables 3, one-time mask
+  setup 3 on 4 AMX cores, the last one on synthetic layers of the 7B's shapes) plus the first encrypted masks,
+  which we have not measured. The whole has not been timed against a live service yet.
+
+To use it, name it: `pgw setup --model qwen2.5-7b-instruct-fast` (or `pgw sdk prepare --model
+qwen2.5-7b-instruct-fast`) before real traffic, then `model="qwen2.5-7b-instruct-fast"` in your calls. Requests
+for `qwen2.5-7b-instruct` are answered in the meantime: the two are separate models with separate masks, and a
+request for the variant is never answered by the original (their answers differ). `pgw status` shows the
+variant's setup with the share done and the time left.
 
 **Placement.** Run the process that imports `pgw` in the same data center as our GPU service: every
 generated token needs about a hundred round trips to it ([Concepts](concepts.md#why-your-application-should-run-near-our-gpu)).
@@ -121,7 +141,7 @@ an idle round trip well below 1 ms means you are in the right place.
 
 ```python
 stream = client.chat.completions.create(
-    model="qwen2.5-7b-instruct-fast",  # the default 7B (faster, slightly different answers); "qwen2.5-7b-instruct" = the exact original
+    model="qwen2.5-7b-instruct",
     messages=[{"role": "user", "content": "Write a haiku about privacy."}],
     stream=True,
 )

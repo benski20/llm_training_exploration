@@ -518,7 +518,9 @@ def prepare_cmd(models: tuple[str, ...], cache_dir: Path | None, state_dir: Path
 
 # ---- setup ---------------------------------------------------------------------------------------------
 @sdk_group.command("setup")
-@click.option("--model", "model", default=None, help="Model to set up (default: the only model your key serves)")
+@click.option("--model", "model", default=None,
+              help="Model to set up (default: the only model your key serves; a faster variant such as "
+              "qwen2.5-7b-instruct-fast is never the default next to its base model: name it to opt in)")
 @click.option("--api-key-file", type=click.Path(path_type=Path, exists=True, dir_okay=False), default=None,
               help="File holding the API key (default: PGW_API_KEY, else a hidden prompt); the key is never printed")
 @click.option("--cache-dir", type=click.Path(path_type=Path), default=None,
@@ -600,7 +602,9 @@ def _scrub(text: str, secret: str) -> str:
 
 
 def _only_model(key_text: str, opts: Any) -> str:
-    """The model to set up when none was named: the only supported one the key serves."""
+    """The model to set up when none was named: the only supported one the key serves. A model variant (such as
+    ``qwen2.5-7b-instruct-fast``) is never the default next to its base model: the base works out of the box, the
+    variant is an opt-in with a long first-use setup (``--model`` names it)."""
     from pgw.sdk.engine import Engine
     from pgw.sdk.keys import parse_key
     from pgw.sdk.options import SUPPORTED_MODELS
@@ -615,9 +619,22 @@ def _only_model(key_text: str, opts: Any) -> str:
         raise click.ClickException(_scrub(str(getattr(exc, "message", None) or exc), key_text)) from None
     finally:
         eng.close()
-    if len(served) != 1:
+    return default_setup_model([str(m) for m in served])
+
+
+def default_setup_model(served: list[str]) -> str:
+    """The one model ``pgw setup`` takes without ``--model``: the only served model once the variants whose base
+    model is served too are left out; a usage error names the choice otherwise."""
+    from pgw.sdk.options import variant_base
+
+    bases = [m for m in served if variant_base(m) not in served]
+    pick = bases if len(bases) == 1 else served
+    if len(pick) != 1:
         raise click.UsageError("pass --model: your key serves " + (", ".join(served) or "no supported model"))
-    return str(served[0])
+    if len(served) > 1:
+        click.echo(f"      {pick[0]} is set up (the default); also served, as an opt-in with a longer first-use "
+                   f"setup: {', '.join(m for m in served if m != pick[0])} (pgw setup --model NAME)", err=True)
+    return pick[0]
 
 
 # ---- mask box ------------------------------------------------------------------------------------------

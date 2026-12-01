@@ -676,8 +676,28 @@ def _local_linear(key: str, w: np.ndarray, a_seed: bytes) -> Any:
     return HintLinear(key, m, n, row_norm(w), blocks())
 
 
+#: ``PGW_PROVISION_HINT_PIPELINE=0``: the pipeline before 2026-12-01 (256-row requests, every stage of a chunk one
+#: after another on the caller's thread). Same checks and the same store, slower; kept as a switch for comparison
+#: (``benchmarks/fused_setup_profile.py --compare``) and as a fallback.
+ENV_HINT_PIPELINE = "PGW_PROVISION_HINT_PIPELINE"
+#: Requests in flight ahead of the block being processed (each holds up to ``max_rows`` rows of ``H``: 59 MB on
+#: the wire, 67 MB decoded).
+_H_AHEAD = 2
+#: ``auto``: the source not in use is timed again on a linear of at most this many rows, this many linears after
+#: its last timing (at 7B: a ``qkv`` or ``o`` / ``down`` linear, 0.3 % of the rows each).
+_REPROBE_ROWS = 8192
+_REPROBE_EVERY = 8
+
+
+def _hint_pipeline() -> bool:
+    return os.environ.get(ENV_HINT_PIPELINE, "1").strip() != "0"
+
+
 class _ProviderH:
-    """The provider's ``H`` for one job: chunks fetched one or two ahead of their use (network next to CPU)."""
+    """The provider's ``H`` for one job, fetched ahead of its use (network and the provider's GEMM next to this
+    machine's check and key switch). With a provider that offers ``max_rows`` a request covers a whole block the
+    provider computes at once (2,048 rows instead of 256: an eighth of the requests), and the fetch threads also
+    turn the 56-bit wire form into uint64 rows."""
 
     def __init__(self, session: Any, fp: str, a_seed: bytes, masked_head: bool, keys: list[str]):
         self.session = session
@@ -688,24 +708,61 @@ class _ProviderH:
         self.rows = int(self.job["rows_per_chunk"])
         if self.rows <= 0 or self.rows % 32:
             raise IntegrityError("bad rows_per_chunk from the provider")
+        self.pipeline = _hint_pipeline()
+        #: rows per request: the provider's block when it serves row ranges, else its chunk
+        self.req_rows = self.rows
+        big = self.job.get("max_rows")
+        if self.pipeline and isinstance(big, int) and big >= self.rows and big % 32 == 0:
+            self.req_rows = min(int(big), 4096)
         self.info = {d["key"]: d for d in self.job["linears"]}
         self.bytes = 0
-        self.pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="pgw-provision-h")
+        self.fetch_s = 0.0
+        self.pool = ThreadPoolExecutor(max_workers=_H_AHEAD, thread_name_prefix="pgw-provision-h")
+
+    def _get(self, key: str, r0: int, rows: int) -> bytes:
+        jid = self.job["job"]
+        t0 = time.perf_counter()
+        if self.req_rows != self.rows:
+            data = self.session.get_bytes(f"/hint/{jid}/h", linear=key, row0=r0, rows=rows)
+        else:
+            data = self.session.get_bytes(f"/hint/{jid}/h", linear=key, chunk=r0 // self.rows)
+        self.fetch_s += time.perf_counter() - t0
+        return cast(bytes, data)
 
     def chunks(self, key: str, m: int) -> Iterator[tuple[int, bytes]]:
-        n_chunks = -(-m // self.rows)
-        jid = self.job["job"]
+        """``(r0, wire bytes)`` in row order, :data:`_H_AHEAD` requests ahead."""
+        for r0, _rows, data in self._ahead(key, m, self._get):
+            yield r0, data
 
-        def fetch(i: int) -> bytes:
-            return cast(bytes, self.session.get_bytes(f"/hint/{jid}/h", linear=key, chunk=i))
+    def blocks(self, key: str, m: int) -> Iterator[tuple[int, np.ndarray]]:
+        """``(r0, H rows as uint64)`` in row order: fetched and decoded :data:`_H_AHEAD` requests ahead."""
+        from pgw.provision.hintcheck import decode_h56
 
-        futs = {i: self.pool.submit(fetch, i) for i in range(min(2, n_chunks))}
-        for i in range(n_chunks):
-            data = futs.pop(i).result()
-            if i + 2 < n_chunks:
-                futs[i + 2] = self.pool.submit(fetch, i + 2)
-            self.bytes += len(data)
-            yield i * self.rows, data
+        def get(key: str, r0: int, rows: int) -> np.ndarray:
+            return decode_h56(self._get(key, r0, rows), rows)
+
+        for r0, _rows, h in self._ahead(key, m, get):
+            yield r0, h
+
+    def _ahead(self, key: str, m: int, get: Callable[[str, int, int], Any]) -> Iterator[tuple[int, int, Any]]:
+        starts = list(range(0, m, self.req_rows))
+        per_row = 4096 * 7
+
+        def fetch(i: int) -> Any:
+            return get(key, starts[i], min(self.req_rows, m - starts[i]))
+
+        futs = {i: self.pool.submit(fetch, i) for i in range(min(_H_AHEAD, len(starts)))}
+        try:
+            for i, r0 in enumerate(starts):
+                data = futs.pop(i).result()
+                if i + _H_AHEAD < len(starts):
+                    futs[i + _H_AHEAD] = self.pool.submit(fetch, i + _H_AHEAD)
+                rows = min(self.req_rows, m - r0)
+                self.bytes += rows * per_row
+                yield r0, rows, data
+        finally:
+            for f in futs.values():
+                f.cancel()
 
     def close(self) -> None:
         self.pool.shutdown(wait=False, cancel_futures=True)
@@ -714,12 +771,31 @@ class _ProviderH:
 
 
 def _provider_items(specs: dict[str, tuple[int, int]], weights: _Weights, a_seed: bytes, ph: _ProviderH,
-                    progress: Progress, stats: dict[str, float]) -> Iterator[Any]:
+                    progress: Progress, stats: dict[str, float], *, auto: bool = False) -> Iterator[Any]:
+    """One :class:`pgw.hemask.pks_backend.HintLinear` per linear from the provider's ``H``; a linear's blocks end
+    with its check's verdict (:class:`IntegrityError` when it fails: the store is then never renamed into place).
+
+    ``auto`` (the fused schedule's ``hint="auto"``): the first linear's ``H`` comes from the provider and the
+    second's from this machine's own int8 GEMM (when it has the exact AMX / VNNI kernels); both are timed, and
+    every further linear takes the source that is faster for its shape, by the running measurements. ``H`` is
+    the same matrix either way (it is a function of the public weights and the client's seed), so the store does
+    not depend on the choice; a locally computed ``H`` needs no check, a provider's always gets it. On RunPod
+    (2026-12-01) the provider's path alone was still running after 28 minutes next to an L40S, while this
+    machine's GEMM does the 7B's fused linears in minutes on a few AMX cores.
+
+    The pipeline (2026-12-01; ``PGW_PROVISION_HINT_PIPELINE=0`` runs the stages one after another as before): the
+    provider's blocks arrive decoded from the fetch threads; the check of a block (``U^T (H X)``) runs on a worker
+    thread while the caller turns the same block into stored hint rows (the key switch); and the next linear's
+    challenge, ``U^T W8`` and row norm are prepared while the current linear's blocks are processed. Every row of
+    ``H`` still goes through the same check with the same soundness, and the verdict of a linear is taken after
+    all of its blocks, before the caller finishes that linear's file."""
     from pgw.hemask.pks_backend import HintLinear, row_norm
     from pgw.provision.hintcheck import SOUNDNESS_BITS, LinearHCheck, decode_h56
 
-    for idx, (key, (m, n)) in enumerate(specs.items()):
-        _emit(progress, "hint", idx, len(specs), "linears", key)
+    items = list(specs.items())
+
+    def prepare(idx: int) -> tuple[LinearHCheck, float, float]:
+        key, (m, n) = items[idx]
         info = ph.info.get(key)
         if info is None or (int(info["m"]), int(info["n"])) != (m, n):
             raise IntegrityError(f"{key}: the provider's job does not match the pinned shapes")
@@ -729,26 +805,139 @@ def _provider_items(specs: dict[str, tuple[int, int]], weights: _Weights, a_seed
         t0 = time.perf_counter()
         ck = LinearHCheck(a_seed, key, m, n)
         ck.add_weights(0, w)
-        norm = row_norm(w)
-        del w
-        stats["verify_s"] += time.perf_counter() - t0
+        return ck, row_norm(w), time.perf_counter() - t0
 
-        def blocks(key: str = key, m: int = m, ck: LinearHCheck = ck) -> Iterator[tuple[int, np.ndarray]]:
-            for r0, data in ph.chunks(key, m):
-                rows = min(ph.rows, m - r0)
-                t1 = time.perf_counter()
-                h = decode_h56(data, rows)
-                ck.add_h(r0, h)
-                stats["verify_s"] += time.perf_counter() - t1
-                yield r0, h
-            t2 = time.perf_counter()
-            ok = ck.passed()
-            stats["verify_s"] += time.perf_counter() - t2
-            if not ok:
-                raise IntegrityError(f"provider hint operand for {key} failed the {SOUNDNESS_BITS}-bit check against "
-                                     "the pinned weights; nothing was stored (use hint='local' or retry)")
+    def failed(key: str) -> IntegrityError:
+        return IntegrityError(f"provider hint operand for {key} failed the {SOUNDNESS_BITS}-bit check against "
+                              "the pinned weights; nothing was stored (use hint='local' or retry)")
 
-        yield HintLinear(key, m, n, norm, blocks())
+    if not ph.pipeline:
+        for idx, (key, (m, _n)) in enumerate(items):
+            _emit(progress, "hint", idx, len(items), "linears", key)
+            ck, norm, dt = prepare(idx)
+            stats["verify_s"] += dt
+
+            def blocks(key: str = key, m: int = m, ck: LinearHCheck = ck) -> Iterator[tuple[int, np.ndarray]]:
+                for r0, data in ph.chunks(key, m):
+                    rows = min(ph.req_rows, m - r0)
+                    t1 = time.perf_counter()
+                    h = decode_h56(data, rows)
+                    ck.add_h(r0, h)
+                    stats["verify_s"] += time.perf_counter() - t1
+                    yield r0, h
+                t2 = time.perf_counter()
+                ok = ck.passed()
+                stats["verify_s"] += time.perf_counter() - t2
+                if not ok:
+                    raise failed(key)
+
+            yield HintLinear(key, m, n=_n, norm=norm, blocks=blocks())
+        return
+
+    # ``auto``: seconds per output row of each source, measured on the linears done so far (the local GEMM's per
+    # row and input column: its cost grows with the linear's width, the provider path's is mostly the row's bytes)
+    rate: dict[str, float | None] = {"provider": None, "local": None}
+    last = {"provider": 0, "local": 0}  # the linear each source was last timed on
+    local_ok = bool(auto) and len(items) > 1 and _local_gemm_fast()
+
+    def choose(idx: int) -> str:
+        if not local_ok or idx == 0:
+            return "provider"
+        if rate["local"] is None:
+            return "local"  # the second linear: this machine's own GEMM, timed
+        assert rate["provider"] is not None
+        m, n = items[idx][1]
+        best = "local" if rate["local"] * n < rate["provider"] else "provider"
+        other = "provider" if best == "local" else "local"
+        # the first timings include each source's warm-up (the provider's device self-check, this machine's kernel
+        # start-up) and a link or a shared machine changes: the source not in use is timed again on a short linear
+        # every few linears, so one unlucky sample never decides the whole build
+        if m <= _REPROBE_ROWS and idx - last[other] >= _REPROBE_EVERY:
+            return other
+        return best
+
+    def learn(path: str, idx: int, seconds: float) -> None:
+        m, n = items[idx][1]
+        new = seconds / max(1, m) / (n if path == "local" else 1)
+        old = rate[path]
+        # a faster sample replaces the estimate (the earlier one held a warm-up or a busy moment); a slower one
+        # moves it half way (one slow linear is not a slower source)
+        rate[path] = new if old is None else min(new, 0.5 * (old + new))
+        last[path] = idx
+        stats[f"{path}_linears"] = stats.get(f"{path}_linears", 0.0) + 1
+        stats[f"{path}_rows"] = stats.get(f"{path}_rows", 0.0) + m
+        if auto and idx == 1 and rate["provider"] is not None and rate["local"] is not None:
+            n0 = items[0][1][1]
+            log.info("pks-v3 hint: per row of H, the provider's (fetched and checked) took %.0f us and this "
+                     "machine's own GEMM %.0f us at %d inputs; each further linear takes the faster source",
+                     1e6 * rate["provider"], 1e6 * rate["local"] * n0, n0)
+
+    side = ThreadPoolExecutor(max_workers=2, thread_name_prefix="pgw-provision-check")
+    try:
+        nxt: Any = side.submit(prepare, 0) if items else None
+        for idx, (key, (m, _n)) in enumerate(items):
+            _emit(progress, "hint", idx, len(items), "linears", key)
+            path = choose(idx)
+            t_item = time.perf_counter()
+            if path == "local":
+                if nxt is not None:  # prepared for the provider's H before the timings said otherwise
+                    with contextlib.suppress(Exception):
+                        nxt.result()[0].wipe()
+                    nxt = None
+                w = weights.get(key)
+                if w.shape != (m, _n):
+                    raise ConfigError(f"{key}: weight shape {w.shape} != ({m}, {_n})")
+                item = _local_linear(key, w, a_seed)
+                del w
+                yield item
+                learn("local", idx, time.perf_counter() - t_item)
+                # the next linear, if the provider is expected to be the faster source for it
+                if idx + 1 < len(items) and choose(idx + 1) == "provider":
+                    nxt = side.submit(prepare, idx + 1)
+                continue
+            ck, norm, dt = nxt.result() if nxt is not None else prepare(idx)
+            stats["verify_s"] += dt
+            # the next linear's challenge and U^T W8, while this one's blocks are fetched and processed
+            nxt = side.submit(prepare, idx + 1) if idx + 1 < len(items) and (
+                not local_ok or (idx >= 1 and choose(idx + 1) == "provider")) else None
+
+            def blocks(key: str = key, m: int = m, ck: LinearHCheck = ck) -> Iterator[tuple[int, np.ndarray]]:
+                def check(r0: int, h: np.ndarray) -> float:
+                    t1 = time.perf_counter()
+                    ck.add_h(r0, h)
+                    return time.perf_counter() - t1
+
+                prev: Any = None
+                for r0, h in ph.blocks(key, m):
+                    if prev is not None:  # one block's check at a time (in row order), next to the key switch
+                        stats["verify_s"] += prev.result()
+                    prev = side.submit(check, r0, h)
+                    yield r0, h
+                if prev is not None:
+                    stats["verify_s"] += prev.result()
+                t2 = time.perf_counter()
+                ok = ck.passed()
+                stats["verify_s"] += time.perf_counter() - t2
+                if not ok:
+                    raise failed(key)
+
+            yield HintLinear(key, m, _n, norm, blocks())
+            learn("provider", idx, time.perf_counter() - t_item)
+    finally:
+        side.shutdown(wait=False, cancel_futures=True)
+
+
+def _local_gemm_fast() -> bool:
+    """Whether this machine's own ``H = W8 A`` uses the exact int8 GEMM kernels (AMX / AVX-512 VNNI through
+    oneDNN plus the native combine): only then is a local build a candidate next to the provider's ``H``."""
+    try:
+        from pgw.core.ringmm import cpu_int8_available
+        from pgw.hemask.fastmm import engine
+        from pgw.hemask.hint_gemm import _native
+
+        return bool(engine() == "cpu_int8" and _native() is not None and cpu_int8_available())
+    except Exception:
+        return False
 
 
 def _open_store(hint_root: Path, ffp: str, mac_key: bytes, keys: set[str]) -> Any:
@@ -853,7 +1042,8 @@ class _ArrayWeights:
 
 
 def ensure_provider_hint(hint_root: Path, fingerprint: str, specs: dict[str, tuple[int, int]], weights: Any,
-                         session: Any, *, mac_key: bytes, progress: Progress = None) -> dict[str, float]:
+                         session: Any, *, mac_key: bytes, progress: Progress = None, auto: bool = False,
+                         _seeds: tuple[bytes, bytes] | None = None) -> dict[str, float]:
     """A complete pks-v3 hint store for ``fingerprint`` under ``hint_root``, built from the provider's ``H`` when
     none exists (the background factory of the fused schedule: ``FactorySettings.he_hint_source = "provider"``).
 
@@ -898,23 +1088,30 @@ def ensure_provider_hint(hint_root: Path, fingerprint: str, specs: dict[str, tup
         if complete():  # a peer built it meanwhile
             return stats
         t0 = time.perf_counter()
-        a_seed, ks_seed = pks.upload_seed(str(fingerprint)), new_seed()
+        # ``_seeds``: fixed seeds for a comparison of two builds (tests, benchmarks); never in a real build
+        a_seed, ks_seed = _seeds if _seeds is not None else (pks.upload_seed(str(fingerprint)), new_seed())
         ph = _ProviderH(session, fingerprint, a_seed, False, list(specs))
+
+        def meta() -> dict[str, Any]:  # read when the store is finished: ``auto`` decides per linear
+            return {"source": "provider-verified+local" if stats.get("local_linears") else "provider-verified",
+                    "check": {"form": "h56", "challenge_cols": CHALLENGE_COLS, "soundness_bits": SOUNDNESS_BITS}}
+
         try:
             st = PKSHintStore.write(
                 hint_root, fingerprint, a_seed, ks_seed,
-                _provider_items(specs, cast(Any, _ArrayWeights(weights)), a_seed, ph, progress, stats),
-                mac_key=mac_key, extra_meta={"source": "provider-verified", "check": {
-                    "form": "h56", "challenge_cols": CHALLENGE_COLS, "soundness_bits": SOUNDNESS_BITS}})
+                _provider_items(specs, cast(Any, _ArrayWeights(weights)), a_seed, ph, progress, stats, auto=auto),
+                mac_key=mac_key, extra_meta=meta)
             st.close()
         finally:
             stats["h_bytes"] += ph.bytes
+            stats["fetch_s"] = ph.fetch_s  # summed over the fetch threads (they overlap the rest)
             ph.close()
         stats["built"] = 1.0
         stats["seconds"] = time.perf_counter() - t0
-        log.info("pks-v3 hint for %s from the provider's verified H: %d linears, %.2f GB of H, check %.1f s, "
-                 "%.1f s in total", fingerprint[:12], len(specs), stats["h_bytes"] / 1e9, stats["verify_s"],
-                 stats["seconds"])
+        log.info("pks-v3 hint for %s: %d linears in %.1f s (%d from the provider's verified H: %.2f GB, check "
+                 "%.1f s; %d computed on this machine)", fingerprint[:12], len(specs), stats["seconds"],
+                 int(stats.get("provider_linears", len(specs))), stats["h_bytes"] / 1e9, stats["verify_s"],
+                 int(stats.get("local_linears", 0)))
         return stats
     finally:
         os.close(fd)
