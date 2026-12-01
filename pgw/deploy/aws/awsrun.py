@@ -68,7 +68,8 @@ TAG = {"Key": "Project", "Value": "pgw-test"}
 OWNER_TAG = {"Key": "Owner", "Value": OWNER}
 TAGS = [TAG, OWNER_TAG]
 #: On-demand Linux prices in us-east-2, $/h (2026-12-01; README.md names the sources).
-PRICES = {"g6e.2xlarge": 2.2421, "g6e.xlarge": 1.861, "g5.2xlarge": 1.212, "g6.2xlarge": 0.9776, "c7i.8xlarge": 1.428,
+PRICES = {"m7i.8xlarge": 1.6128, "m8i.8xlarge": 1.6934, "r7i.8xlarge": 2.1168,
+          "g6e.2xlarge": 2.2421, "g6e.xlarge": 1.861, "g5.2xlarge": 1.212, "g6.2xlarge": 0.9776, "c7i.8xlarge": 1.428,
           "c7i.4xlarge": 0.714, "c7i.2xlarge": 0.357, "c8i.8xlarge": 1.4994, "c8i.4xlarge": 0.7497,
           "c8a.8xlarge": 1.7243}
 AMI_PARAMS = {
@@ -207,7 +208,8 @@ def cmd_bundle(args: argparse.Namespace) -> int:
         data = Path(args.file).read_bytes()
     else:
         data = build_bundle([Path(e) for e in args.extra])
-    if getattr(args, "replace", False):  # same object name, new content: queued update jobs that name it pick up the newer code
+    # same object name, new content: queued update jobs that name it pick up the newer code
+    if getattr(args, "replace", False):
         name = args.replace
     else:
         st["bundles"] += 1
@@ -837,8 +839,18 @@ def cmd_demo_up(args: argparse.Namespace) -> int:
             time.sleep(30)
     az = load_state()["roles"][g]["az"]
     try:
-        rc = cmd_launch(_launch_ns(role=c, type=args.client_type, az=az, ttl_min=args.ttl_min, ssh_pubkey=pub,
-                                   extra_groups=[door], budget_usd=args.budget_usd))
+        rc = 1
+        ctypes = args.client_type.split(",")
+        for _attempt in range(20):  # the GPU is the scarce part: keep it while a client type is found
+            for ctype in ctypes:
+                rc = cmd_launch(_launch_ns(role=c, type=ctype, az=az, ttl_min=args.ttl_min, ssh_pubkey=pub,
+                                           extra_groups=[door], budget_usd=args.budget_usd))
+                if rc == 0:
+                    args.client_type = ctype
+                    break
+            if rc == 0:
+                break
+            time.sleep(30)
     except BaseException:
         _terminate(ec2, load_state(), g)
         print("the client could not be launched; the GPU instance was terminated")
