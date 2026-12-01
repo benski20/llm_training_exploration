@@ -1293,6 +1293,10 @@ class ModelRuntime:
                 chain = spec.pop("drafter", None)
                 if chain is None and self.draft_model is not None:
                     chain = BuiltinDrafter(self.draft_model, target_vocab=tv)
+                if c.spec_draft_ahead and chain is not None:  # its steps run while the pass is in flight
+                    from pgw.engine.draft_ahead import AheadDrafter
+
+                    chain = AheadDrafter(chain, target_vocab=tv)
                 dhead = self._load_draft_head(lookup=False) if c.draft_head_path is not None else None
                 spec["drafter"] = LayeredDrafter(dhead, chain, lookup=int(c.spec_lookup),
                                                  lookup_min_n=1,  # the calibration ranks short matches low
@@ -1300,7 +1304,9 @@ class ModelRuntime:
                 spec["spec_tree"] = None
                 log.info("model %s: speculation engine (sources: %s; %d rows per pass)", self.name,
                          ", ".join(n for n, on in (("lookup", c.spec_lookup > 0), ("draft head", dhead is not None),
-                                                   ("draft model", chain is not None)) if on), c.spec_rows)
+                                                   ("draft model", chain is not None and not c.spec_draft_ahead),
+                                                   ("draft model, drafting during the pass",
+                                                    chain is not None and c.spec_draft_ahead)) if on), c.spec_rows)
         #: the pipelined drafter (``spec_pipeline_steps``), for its counters in the admin speed status
         self.spec_drafter = spec.get("drafter")
         self.generator = Generator(

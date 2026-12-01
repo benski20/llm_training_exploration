@@ -379,6 +379,12 @@ class SDKOptions:
             ``draft_engine`` / ``draft_pack_path``; ``spec_rows - 1`` draft steps per pass on this machine)
             [``PGW_ENGINE_DRAFT_MODEL``]. Default off: the head and the lookup cost about a millisecond per
             pass, the draft model tens of milliseconds.
+        engine_draft_ahead: With ``engine_draft_model``: run the draft model's steps while the pass's round trips
+            are in flight instead of between two passes (``pgw.engine.draft_ahead``) [``PGW_ENGINE_DRAFT_AHEAD``].
+            During a pass the draft model continues its own chain past the tokens being verified; when the pass's
+            tokens begin that chain, the next pass has the draft model's chain at no cost, otherwise the head and
+            the lookup draft that pass alone. Nothing of the draft model runs between two passes, so the time
+            between them does not depend on the text. Default off.
         spec_rows: Rows per verify pass with ``speculation`` (2-8; default 3: up to 2 drafts per pass).
         draft_head_path: Your own draft head file for ``speculation="draft_head"`` (default: the pinned head
             shipped for the model).
@@ -478,6 +484,7 @@ class SDKOptions:
     speculation: Literal["off", "lookup", "draft_head", "draft", "tree", "engine"] = "off"
     spec_rows: int = 3
     engine_draft_model: bool = False
+    engine_draft_ahead: bool = False
     draft_head_path: Path | None = None
     draft_pack_path: Path | None = None
     draft_engine: Literal["auto", "llamacpp", "torch"] = "auto"
@@ -543,6 +550,9 @@ class SDKOptions:
         edm = os.environ.get("PGW_ENGINE_DRAFT_MODEL", "").strip().lower()
         if edm:
             base["engine_draft_model"] = edm in ("1", "true", "yes", "on")
+        eda = os.environ.get("PGW_ENGINE_DRAFT_AHEAD", "").strip().lower()
+        if eda:
+            base["engine_draft_ahead"] = eda in ("1", "true", "yes", "on")
         sch = os.environ.get("PGW_SCHEDULE", "").strip()
         if sch:
             base["schedule"] = sch
@@ -638,6 +648,8 @@ class SDKOptions:
             raise ValueError("draft_head_path is used only with speculation='draft_head' or 'engine'")
         if self.engine_draft_model and self.speculation != "engine":
             raise ValueError("engine_draft_model is used only with speculation='engine'")
+        if self.engine_draft_ahead and not self.engine_draft_model:
+            raise ValueError("engine_draft_ahead needs engine_draft_model (with speculation='engine')")
         if self.speculation == "tree" and int(self.spec_rows) < 3:
             raise ValueError("speculation='tree' needs spec_rows >= 3 (a tree of at least 2 draft nodes)")
         if self.draft_engine not in ("auto", "llamacpp", "torch"):

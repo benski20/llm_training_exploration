@@ -243,7 +243,9 @@ def _read_spin_us() -> int:
     """Before blocking for a connection's next request, poll its socket this many microseconds
     (``PGW_SERVICE_LANE_READ_SPIN_US``, default 0 = block at once). A decode client's next trip comes a
     few milliseconds after the reply, and a blocking read then pays a scheduler wake-up (slow under gVisor);
-    spinning costs one core per busy lane connection. Nothing on the wire changes."""
+    spinning costs one core per busy lane connection. With it a request's body is polled the same way while
+    its bytes keep arriving (at most 250 us past the last one), so the end of a request that the link delivers
+    over a hundred microseconds or more does not wait for a wake-up either. Nothing on the wire changes."""
     raw = os.environ.get("PGW_SERVICE_LANE_READ_SPIN_US", "").strip()
     try:
         return min(100_000, max(0, int(raw))) if raw else 0

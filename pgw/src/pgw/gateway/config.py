@@ -46,7 +46,7 @@ SETUP_MODEL_OPTION_KEYS: frozenset[str] = frozenset({
     "fused2_local_qkv0",
     "batch_lm_head", "engine_pingpong", "max_concurrent_sessions", "draft_pack_path", "draft_device",
     "draft_backend", "spec_pipeline_steps", "head_mode", "draft_head_path", "spec_tree", "draft_gguf_path",
-    "spec_engine",
+    "spec_engine", "spec_draft_ahead",
     # public fused2 tables precomputed from the same pack (base fingerprint checked at load; the lane fingerprint
     # binds w8 / hmul to the service's): a deployment's cache of the derivation, not a check or privacy setting
     "fused2_weights_path",
@@ -332,6 +332,15 @@ class GatewayModelConfig(BaseModel):
         "Needs spec_rows, spec_strict_passes and a tree drafter: draft_pack_path without spec_lookup, or the draft "
         "head (draft_head_path). Works on the standard and the fused2 / variant schedules. None (default) = a chain",
     )
+    spec_draft_ahead: bool = Field(
+        False, description="With spec_engine and a draft model (draft_pack_path or draft_gguf_path): the draft "
+        "model's steps run while the pass's round trips are in flight instead of between two passes "
+        "(pgw.engine.draft_ahead). During a pass the draft model continues its own chain past the tokens being "
+        "verified (always spec_rows steps); when the pass's tokens begin that chain, the next pass has the draft "
+        "model's chain at no cost, otherwise that pass is drafted by the head and the lookup alone. No draft-model "
+        "step runs between two passes, hit or miss, so the gaps the provider sees do not depend on the text. "
+        "Outputs bit-identical to plain decoding",
+    )
     spec_engine: bool = Field(
         False, description="The speculation engine (pgw.engine.spec_engine): every draft source that is set "
         "(spec_lookup = the longest suffix matched, from 1 token up; draft_head_path, and a draft model: "
@@ -562,6 +571,11 @@ class GatewayModelConfig(BaseModel):
                                  "(and no spec_lookup)")
             if self.spec_pipeline_steps > self.spec_rows - 1:
                 raise ValueError(f"model {self.name!r}: spec_pipeline_steps must be at most spec_rows - 1")
+        if self.spec_draft_ahead and not (self.spec_engine and (self.draft_pack_path is not None
+                                                                or self.draft_gguf_path is not None)):
+            raise ValueError(f"model {self.name!r}: spec_draft_ahead needs spec_engine and a draft model "
+                             "(draft_pack_path or draft_gguf_path): without the engine's other sources a pass the "
+                             "draft model did not guess would carry no drafts")
         if self.spec_engine:
             if self.spec_rows is None or not self.spec_strict_passes:
                 raise ValueError(f"model {self.name!r}: spec_engine needs spec_rows and spec_strict_passes")

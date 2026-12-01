@@ -1179,6 +1179,8 @@ class Engine:
                 kw.update(draft_head_path=path)
             if o.engine_draft_model:
                 kw.update(self._draft_model_config(model))
+                if getattr(o, "engine_draft_ahead", False):  # its steps run while the round is in flight
+                    kw["spec_draft_ahead"] = True
         else:
             path = o.draft_head_path
             if path is None:

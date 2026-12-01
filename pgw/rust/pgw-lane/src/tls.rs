@@ -210,9 +210,24 @@ pub fn server_config(
     Ok(Arc::new(cfg))
 }
 
-/// One accepted TLS connection.
+/// Bytes of one batched `recv` of TLS records (a 1-row request of the widest 72B linear is ~120 KB).
+const TLS_RAW_BYTES: usize = 256 << 10;
+
+/// One accepted TLS connection, with batched reads: one `recv` takes everything the socket holds (up to
+/// [`TLS_RAW_BYTES`]) and the records are handed to rustls from memory, instead of rustls' own reads of
+/// at most 4-16 KiB each (a 30 KB request took 5 `recv` calls). The bytes rustls sees, their order and
+/// every check are unchanged; only ciphertext sits in `raw`.
 pub struct TlsIo {
-    pub(crate) s: rustls::StreamOwned<rustls::ServerConnection, TcpStream>,
+    conn: rustls::ServerConnection,
+    sock: TcpStream,
+    raw: Vec<u8>,
+    /// `raw[lo..hi]`: received, not yet given to rustls.
+    lo: usize,
+    hi: usize,
+}
+
+fn tls_err(e: rustls::Error) -> io::Error {
+    io::Error::new(ErrorKind::InvalidData, e)
 }
 
 impl TlsIo {
@@ -233,27 +248,27 @@ impl TlsIo {
         let mut conn = rustls::ServerConnection::new(cfg).map_err(|e| io::Error::other(e.to_string()))?;
         // the whole reply of a call is queued at once and flushed below (no 64 KiB cap)
         conn.set_buffer_limit(None);
-        let mut s = rustls::StreamOwned::new(conn, tcp);
+        let mut sock = tcp;
         let by = Instant::now() + budget;
-        while s.conn.is_handshaking() {
-            match s.conn.complete_io(&mut s.sock) {
+        while conn.is_handshaking() {
+            match conn.complete_io(&mut sock) {
                 Ok(_) => {}
                 Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) => {}
                 Err(e) => return Err(e),
             }
-            if s.conn.is_handshaking() && (Instant::now() >= by || stop()) {
+            if conn.is_handshaking() && (Instant::now() >= by || stop()) {
                 return Err(ErrorKind::TimedOut.into());
             }
         }
-        while s.conn.wants_write() {
-            s.conn.write_tls(&mut s.sock)?;
+        while conn.wants_write() {
+            conn.write_tls(&mut sock)?;
         }
-        Ok(TlsIo { s })
+        Ok(TlsIo { conn, sock, raw: vec![0u8; TLS_RAW_BYTES], lo: 0, hi: 0 })
     }
 
     /// SHA-256 of the verified client certificate (leaf), if the client presented one.
     pub fn peer_cert_digest(&self) -> Option<[u8; 32]> {
-        self.s.conn.peer_certificates().and_then(|c| c.first()).map(|d| cert_digest(d.as_ref()))
+        self.conn.peer_certificates().and_then(|c| c.first()).map(|d| cert_digest(d.as_ref()))
     }
 
     /// Header and body as one batch of TLS records, written with vectored socket writes.
@@ -261,14 +276,18 @@ impl TlsIo {
         let mut bufs = [IoSlice::new(hdr), IoSlice::new(body)];
         let mut slices: &mut [IoSlice<'_>] = &mut bufs;
         while !slices.is_empty() && slices.iter().any(|b| !b.is_empty()) {
-            let n = self.s.conn.writer().write_vectored(slices)?;
+            let n = self.conn.writer().write_vectored(slices)?;
             if n == 0 {
                 return Err(ErrorKind::WriteZero.into());
             }
             IoSlice::advance_slices(&mut slices, n);
         }
-        while self.s.conn.wants_write() {
-            match self.s.conn.write_tls(&mut self.s.sock) {
+        self.flush_tls()
+    }
+
+    fn flush_tls(&mut self) -> io::Result<()> {
+        while self.conn.wants_write() {
+            match self.conn.write_tls(&mut self.sock) {
                 Ok(_) => {}
                 Err(e) if e.kind() == ErrorKind::Interrupted => {}
                 Err(e) => return Err(e),
@@ -277,57 +296,120 @@ impl TlsIo {
         Ok(())
     }
 
+    /// Hand received records to rustls until decrypted bytes (or the peer's close) wait, or `raw` is
+    /// drained. True: something waits for the reader.
+    fn feed(&mut self) -> io::Result<bool> {
+        loop {
+            let st = self.conn.process_new_packets().map_err(tls_err)?;
+            if st.plaintext_bytes_to_read() > 0 || st.peer_has_closed() {
+                return Ok(true);
+            }
+            if self.lo >= self.hi {
+                return Ok(false);
+            }
+            let mut rd = &self.raw[self.lo..self.hi];
+            let n = self.conn.read_tls(&mut rd)?;
+            if n == 0 {
+                return Ok(false); // rustls takes no more until its plaintext is read (not reached: none waits)
+            }
+            self.lo += n;
+        }
+    }
+
+    /// One `recv` of everything the socket holds into `raw` (which must be drained). `dontwait`:
+    /// `MSG_DONTWAIT` (the socket stays in blocking mode), `WouldBlock` if nothing is there; else a
+    /// blocking `recv` bounded by the socket's read timeout. `Ok(0)`: end of stream.
+    fn pull(&mut self, dontwait: bool) -> io::Result<usize> {
+        use std::os::fd::AsRawFd;
+        debug_assert!(self.lo == self.hi);
+        self.lo = 0;
+        self.hi = 0;
+        let flags = if dontwait { libc::MSG_DONTWAIT } else { 0 };
+        // SAFETY: valid socket, writable buffer of `raw.len()` bytes.
+        let n = unsafe { libc::recv(self.sock.as_raw_fd(), self.raw.as_mut_ptr().cast(), self.raw.len(), flags) };
+        if n < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        self.hi = n as usize;
+        Ok(self.hi)
+    }
+
+    /// Plaintext into `buf` (at least one byte, or `Ok(0)` at a clean close). `dontwait`: only
+    /// non-blocking socket reads (`WouldBlock` when the socket has nothing more); else blocking reads
+    /// bounded by the socket's read timeout.
+    pub fn read_plain(&mut self, buf: &mut [u8], dontwait: bool) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        // as rustls' own stream: anything rustls has to send (e.g. a key update answer) goes first
+        self.flush_tls()?;
+        loop {
+            match self.conn.reader().read(buf) {
+                Ok(n) => return Ok(n),
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                Err(e) => return Err(e),
+            }
+            if self.lo < self.hi {
+                let mut rd = &self.raw[self.lo..self.hi];
+                let n = self.conn.read_tls(&mut rd)?;
+                self.lo += n;
+                self.conn.process_new_packets().map_err(tls_err)?;
+                continue;
+            }
+            if self.pull(dontwait)? == 0 {
+                // end of stream: rustls decides (Ok(0) after close_notify, else UnexpectedEof)
+                self.conn.read_tls(&mut &[][..])?;
+                self.conn.process_new_packets().map_err(tls_err)?;
+                return match self.conn.reader().read(buf) {
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => Err(ErrorKind::UnexpectedEof.into()),
+                    r => r,
+                };
+            }
+        }
+    }
+
     /// Pull TLS records with non-blocking socket reads until decrypted bytes are waiting, `spin`
-    /// passes or `stop()`; the socket is blocking again on return. Any error is left for the regular
-    /// read to surface (the TLS state keeps it).
+    /// passes or `stop()`. Any error is left for the regular read to surface (the TLS state keeps it).
     pub fn spin_for_data(&mut self, spin: Duration, stop: impl Fn() -> bool) {
         let t0 = Instant::now();
-        let ready = |s: &mut rustls::StreamOwned<rustls::ServerConnection, TcpStream>| match s.conn.process_new_packets() {
-            Ok(st) => st.plaintext_bytes_to_read() > 0 || st.peer_has_closed(),
-            Err(_) => true,
-        };
-        if ready(&mut self.s) || self.s.sock.set_nonblocking(true).is_err() {
-            return;
-        }
         let mut i: u32 = 0;
         loop {
-            match self.s.conn.read_tls(&mut self.s.sock) {
-                Ok(0) => break, // EOF: the regular read reports it
-                Ok(_) => {
-                    if ready(&mut self.s) {
-                        break;
-                    }
-                }
+            match self.feed() {
+                Ok(false) if self.lo >= self.hi => {}
+                _ => return, // data, a close or an error: the regular read reports it
+            }
+            match self.pull(true) {
+                Ok(0) => return, // EOF: the regular read reports it
+                Ok(_) => continue,
                 Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
-                Err(_) => break,
+                Err(_) => return,
             }
             i = i.wrapping_add(1);
             if i % 32 == 0 && (t0.elapsed() >= spin || stop()) {
-                break;
+                return;
             }
             std::hint::spin_loop();
         }
-        let _ = self.s.sock.set_nonblocking(false);
     }
 
     pub fn set_read_timeout(&self, d: Option<Duration>) -> io::Result<()> {
-        self.s.sock.set_read_timeout(d)
+        self.sock.set_read_timeout(d)
     }
 
     pub fn close(&mut self) {
-        self.s.conn.send_close_notify();
-        while self.s.conn.wants_write() {
-            if self.s.conn.write_tls(&mut self.s.sock).is_err() {
+        self.conn.send_close_notify();
+        while self.conn.wants_write() {
+            if self.conn.write_tls(&mut self.sock).is_err() {
                 break;
             }
         }
-        let _ = self.s.sock.shutdown(std::net::Shutdown::Both);
+        let _ = self.sock.shutdown(std::net::Shutdown::Both);
     }
 }
 
 impl Read for TlsIo {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.s.read(buf)
+        self.read_plain(buf, false)
     }
 }
 

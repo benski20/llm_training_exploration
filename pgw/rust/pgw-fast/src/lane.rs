@@ -480,6 +480,8 @@ mod chan {
         pub compute_us: u64,
         /// Sum of the spin budgets used, nanoseconds.
         pub spin_ns: u64,
+        /// Trips whose reply body was not read wholly while spinning (a blocking socket read inside the body).
+        pub body_blocked: u64,
     }
 
     /// Client end of a shm segment ([`pgw_lane::shm`]).
@@ -885,7 +887,7 @@ mod chan {
                 let conn = self.conn.as_mut().ok_or(LaneError::Closed)?;
                 conn.send(&hello, &[], &mut self.scratch)?;
                 let mut hdr = [0u8; REPLY_LEN];
-                self.read_hybrid(&mut hdr, None, deadline)?;
+                self.read_hybrid(&mut hdr, None, None, deadline)?;
                 let h = ReplyHeader::decode(&hdr).map_err(LaneError::Protocol)?;
                 if h.kind != KIND_HELLO_ACK {
                     return Err(LaneError::Protocol("expected a hello ack".into()));
@@ -928,7 +930,7 @@ mod chan {
                 let conn = self.conn.as_mut().ok_or(LaneError::Closed)?;
                 conn.send(&hdr, &ticket[..], &mut self.scratch)?;
                 let mut rb = [0u8; SVC_REPLY_LEN];
-                let _ = self.read_hybrid(&mut rb, None, deadline)?;
+                let _ = self.read_hybrid(&mut rb, None, None, deadline)?;
                 let r = SvcReply::parse(&rb).ok_or_else(|| LaneError::Protocol("not a lane open reply".into()))?;
                 if r.body_len != 0 {
                     return Err(LaneError::Protocol("lane open reply with a body".into()));
@@ -970,10 +972,15 @@ mod chan {
 
         /// Fill `buf`: non-blocking polls until `spin_until` (if any), then blocking reads; never past
         /// `deadline` by more than one read timeout.
+        ///
+        /// `extend = (grace, hard)`: while bytes keep arriving the spin goes on, `grace` past the last
+        /// byte and never past `hard` (a body that the link delivers over a longer time than the spin
+        /// left after its header: a blocking read inside it would pay a scheduler wake-up for its tail).
         fn read_hybrid(
             &mut self,
             buf: &mut [u8],
             spin_until: Option<Instant>,
+            extend: Option<(Duration, Instant)>,
             deadline: Instant,
         ) -> Result<bool, LaneError> {
             let mut pos = 0;
@@ -990,7 +997,15 @@ mod chan {
                     };
                     match got {
                         Ok(0) => return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into()),
-                        Ok(n) => pos += n,
+                        Ok(n) => {
+                            pos += n;
+                            if let Some((grace, hard)) = extend {
+                                let more = (Instant::now() + grace).min(hard);
+                                if more > until {
+                                    spin = Some(more);
+                                }
+                            }
+                        }
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                             if Instant::now() >= until {
                                 spin = None;
@@ -1107,7 +1122,7 @@ mod chan {
             let spin = self.spin_for(u32::from(h.linear), h.rows);
             let spin_until = if spin.is_zero() { None } else { Some(sent + spin) };
             let mut rh = [0u8; REPLY_LEN];
-            let blocked = self.read_hybrid(&mut rh, spin_until, deadline)?;
+            let blocked = self.read_hybrid(&mut rh, spin_until, None, deadline)?;
             let waited = sent.elapsed();
             let r = ReplyHeader::decode(&rh).map_err(LaneError::Protocol)?;
             if r.kind != KIND_TRIP_REPLY || r.request_id != h.request_id || r.linear != h.linear || r.rows != h.rows {
@@ -1119,8 +1134,10 @@ mod chan {
             if r.body_len as usize != out.len() {
                 return Err(LaneError::Protocol("reply body has the wrong length".into()));
             }
-            let spin_left = self.body_spin(spin_until);
-            self.read_hybrid(out, spin_left, deadline)?;
+            let (spin_left, extend) = self.body_spin(spin_until);
+            if self.read_hybrid(out, spin_left, extend, deadline)? {
+                self.stats.body_blocked += 1;
+            }
             self.set_nb(false)?;
             self.learn(u32::from(h.linear), h.rows, waited);
             self.account(spin, waited, start.elapsed(), blocked, 0, r.compute_us);
@@ -1128,15 +1145,19 @@ mod chan {
         }
 
         /// Spin deadline for a reply body whose header has arrived (the body follows in the same write):
-        /// what is left of the header's spin, and with the adaptive spin at least 50 us more.
-        fn body_spin(&self, spin_until: Option<Instant>) -> Option<Instant> {
+        /// what is left of the header's spin, and with the adaptive spin at least 50 us more, extended
+        /// while the body's bytes keep arriving (`read_hybrid`'s `extend`): a quarter of the cap (50 to
+        /// 250 us) past the last byte, at most the cap after the header. A link that delivers the body
+        /// over hundreds of microseconds (150 KB at 2 Gbit/s: 600 us) no longer ends the spin inside it.
+        fn body_spin(&self, spin_until: Option<Instant>) -> (Option<Instant>, Option<(Duration, Instant)>) {
             let now = Instant::now();
             let left = spin_until.filter(|t| now < *t);
             if self.spin_auto.is_zero() {
-                return left;
+                return (left, None);
             }
             let more = now + Duration::from_micros(50);
-            Some(left.map_or(more, |t| t.max(more)))
+            let grace = (self.spin_auto / 4).clamp(Duration::from_micros(50), Duration::from_micros(250));
+            (Some(left.map_or(more, |t| t.max(more))), Some((grace, now + self.spin_auto)))
         }
 
         /// One service-lane (A1) call: the same public fields (request id, linear, rows, ring, deadline,
@@ -1177,7 +1198,7 @@ mod chan {
             let spin = self.spin_for(u32::from(h.linear), h.rows);
             let spin_until = if spin.is_zero() { None } else { Some(sent + spin) };
             let mut rb = [0u8; SVC_REPLY_LEN];
-            let blocked = self.read_hybrid(&mut rb, spin_until, deadline)?;
+            let blocked = self.read_hybrid(&mut rb, spin_until, None, deadline)?;
             let waited = sent.elapsed();
             let r = SvcReply::parse(&rb).ok_or_else(|| LaneError::Protocol("not a lane reply".into()))?;
             if r.request_id != h.request_id {
@@ -1192,8 +1213,10 @@ mod chan {
             if r.body_len as usize != out.len() {
                 return Err(LaneError::Protocol("reply body has the wrong length".into()));
             }
-            let spin_left = self.body_spin(spin_until);
-            self.read_hybrid(out, spin_left, deadline)?;
+            let (spin_left, extend) = self.body_spin(spin_until);
+            if self.read_hybrid(out, spin_left, extend, deadline)? {
+                self.stats.body_blocked += 1;
+            }
             self.set_nb(false)?;
             self.learn(u32::from(h.linear), h.rows, waited);
             self.account(spin, waited, start.elapsed(), blocked, r.queue_us, r.compute_us);
@@ -1295,7 +1318,7 @@ mod chan {
             let spin = self.spin_for(key, total as u16);
             let spin_until = if spin.is_zero() { None } else { Some(sent + spin) };
             let mut rb = [0u8; SVC_REPLY_LEN];
-            let blocked = self.read_hybrid(&mut rb, spin_until, deadline)?;
+            let blocked = self.read_hybrid(&mut rb, spin_until, None, deadline)?;
             let waited = sent.elapsed();
             let r = SvcReply::parse(&rb).ok_or_else(|| LaneError::Protocol("not a lane reply".into()))?;
             if r.request_id != request_id {
@@ -1310,8 +1333,10 @@ mod chan {
             if r.body_len as usize != out.len() {
                 return Err(LaneError::Protocol("reply body has the wrong length".into()));
             }
-            let spin_left = self.body_spin(spin_until);
-            self.read_hybrid(out, spin_left, deadline)?;
+            let (spin_left, extend) = self.body_spin(spin_until);
+            if self.read_hybrid(out, spin_left, extend, deadline)? {
+                self.stats.body_blocked += 1;
+            }
             self.set_nb(false)?;
             self.learn(key, total as u16, waited);
             self.account(spin, waited, start.elapsed(), blocked, r.queue_us, r.compute_us);
@@ -1730,7 +1755,7 @@ mod chan {
 
         /// Counters of OK trips: `trips`, `spin_hits`, `blocked`, `wait_us` (request sent to reply header),
         /// `trip_us` (whole trip), `queue_us` / `compute_us` (as the service reported them), `spin_us`
-        /// (budgets): sums in microseconds.
+        /// (budgets): sums in microseconds; `body_blocked` (trips with a blocking read inside the reply body).
         fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyDict>> {
             let st = py.allow_threads(|| self.inner.lock().unwrap_or_else(|p| p.into_inner()).stats());
             let d = pyo3::types::PyDict::new(py);
@@ -1742,6 +1767,7 @@ mod chan {
             d.set_item("queue_us", st.queue_us)?;
             d.set_item("compute_us", st.compute_us)?;
             d.set_item("spin_us", st.spin_ns as f64 / 1e3)?;
+            d.set_item("body_blocked", st.body_blocked)?;
             Ok(d)
         }
     }

@@ -69,7 +69,8 @@ pub struct ServerConfig {
     /// Before blocking for the next request of a connection, poll the socket without blocking for
     /// this long (zero = block at once). A decode client sends its next trip a few milliseconds after
     /// the reply; a blocking read then pays a scheduler wake-up (slow under gVisor). Costs one core
-    /// per busy connection while it spins; changes nothing on the wire.
+    /// per busy connection while it spins; changes nothing on the wire. With a read spin the body of a
+    /// request is polled the same way while its bytes keep arriving (at most 250 us past the last one).
     pub read_spin: Duration,
     /// Opt-in: OK replies of a Unix-domain-socket connection are written straight from the executor's
     /// output buffer (CUDA graphs: the pinned `h_out`) with a non-blocking `writev` while the device
@@ -194,6 +195,26 @@ impl Read for Io {
         match self {
             Io::Uds(s) => s.read(buf),
             Io::Tls(s) => s.read(buf),
+        }
+    }
+}
+
+impl Io {
+    /// One read that never blocks (`WouldBlock` when nothing is there); the socket stays in blocking mode.
+    fn read_dontwait(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Io::Uds(s) => {
+                // SAFETY: a valid fd owned by `s`, a writable buffer of `buf.len()` bytes.
+                let n = unsafe {
+                    libc::recv(s.as_raw_fd(), buf.as_mut_ptr() as *mut libc::c_void, buf.len(), libc::MSG_DONTWAIT)
+                };
+                if n < 0 {
+                    Err(std::io::Error::last_os_error())
+                } else {
+                    Ok(n as usize)
+                }
+            }
+            Io::Tls(s) => s.read_plain(buf, true),
         }
     }
 }
@@ -331,6 +352,40 @@ fn read_until(
             }
             Err(_) => return Err(ReadErr::Io),
         }
+    }
+    Ok(())
+}
+
+/// How long a frame's body is polled for without blocking after its last byte arrived (with a read spin).
+const BODY_SPIN_GRACE: Duration = Duration::from_micros(250);
+
+/// [`read_full`] of a frame's body on a connection with a read spin: while the body's bytes keep
+/// arriving the socket is polled without blocking (at most `grace` past the last byte), so the end of a
+/// request that the link delivers over a hundred microseconds or more does not wait for a scheduler
+/// wake-up; then the regular blocking read (shutdown and stall checks) takes over. Same bytes.
+fn read_spinning(s: &mut Io, buf: &mut [u8], sh: &Shared, stall: Duration, grace: Duration) -> Result<(), ReadErr> {
+    let mut got = 0;
+    let mut last = Instant::now();
+    let mut i: u32 = 0;
+    while got < buf.len() {
+        match s.read_dontwait(&mut buf[got..]) {
+            Ok(0) => return Err(ReadErr::Closed),
+            Ok(n) => {
+                got += n;
+                last = Instant::now();
+            }
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {
+                i = i.wrapping_add(1);
+                if i % 32 == 0 && (last.elapsed() >= grace || sh.shutdown.load(Ordering::Relaxed)) {
+                    break;
+                }
+                std::hint::spin_loop();
+            }
+            Err(_) => return Err(ReadErr::Io),
+        }
+    }
+    if got < buf.len() {
+        return read_full(s, &mut buf[got..], sh, false, stall);
     }
     Ok(())
 }
@@ -578,7 +633,10 @@ struct SockFrames<'a> {
 
 impl Frames for SockFrames<'_> {
     fn body(&mut self, buf: &mut [u8], sh: &Shared, cfg: &ServerConfig) -> bool {
-        read_full(self.io, buf, sh, false, cfg.stall_timeout).is_ok()
+        if cfg.read_spin.is_zero() {
+            return read_full(self.io, buf, sh, false, cfg.stall_timeout).is_ok();
+        }
+        read_spinning(self.io, buf, sh, cfg.stall_timeout, cfg.read_spin.min(BODY_SPIN_GRACE)).is_ok()
     }
 
     fn reply(&mut self, h: &ReplyHeader, body: &[u8]) -> std::io::Result<()> {
