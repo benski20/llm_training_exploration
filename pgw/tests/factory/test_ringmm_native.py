@@ -284,6 +284,111 @@ def test_generator_native_matches_f64(check_field: str | None) -> None:
         assert all(torch.equal(x, y) for x, y in zip(a[key], b[key], strict=True)), key
 
 
+@pytest.mark.skipif("amx" not in ISAS, reason="no AMX on this CPU")
+def test_matmul_checks_equals_the_separate_kernels(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``RingKernel.matmul_checks``: the product is the plain product, and the sums give the same ``u W8`` as the
+    check kernels: ring vectors modulo 2^32, prime-field vectors (two exact limbs) modulo p. Odd shapes, more rows
+    of the weight than one 128-row partial sum covers, 1 and 4 threads."""
+    from pgw.core.freivalds import P31
+    from pgw.factory.kernels import prime_vecmat, ring_vecmat
+
+    g = torch.Generator().manual_seed(3)
+    assert not RingKernel(torch.zeros((2, 2), dtype=torch.int8), "cpu_native").supports_checks(RingParams(32, 8))
+    monkeypatch.setenv("PGW_FACTORY_FUSED_CHECKS", "1")
+    ring = RingParams(32, 8)
+    for b, m, n in [(3, 5, 7), (20, 333, 130), (17, 1500, 449)]:
+        w = torch.randint(-128, 128, (m, n), dtype=torch.int8, generator=g)
+        w[::3] = -128
+        w[1::5] = 127
+        r = torch.randint(0, 1 << 32, (b, n), dtype=torch.int64, generator=g)
+        u = torch.randint(0, 1 << 32, (3, m), dtype=torch.int64, generator=g)
+        u[0] = (1 << 32) - 1
+        up = torch.randint(0, P31, (2, m), dtype=torch.int64, generator=g)
+        up[0] = P31 - 1
+        limbs = np.concatenate([u.numpy().astype(np.uint32).view(np.int32),
+                                (up.numpy() & 0xFFFF).astype(np.int32), (up.numpy() >> 16).astype(np.int32)])
+        kern = RingKernel(w, "cpu_native")
+        assert kern.supports_checks(ring) and not kern.supports_checks(RING_K40_A12)
+        assert not RingKernel(w, "cpu_f64").supports_checks(ring)
+        for threads in (1, 4):
+            torch.set_num_threads(threads)
+            wr, sums = kern.matmul_checks(r, ring, limbs)
+            assert torch.equal(wr, kern.matmul(r, ring))
+            assert sums.dtype == np.int64 and sums.shape == (7, n)
+            assert np.array_equal(sums[:3] & 0xFFFFFFFF, ring_vecmat(u, w, ring).numpy())
+            got_p = np.mod(np.mod(sums[3:5], P31) + np.mod(sums[5:7], P31) * 65536, P31)
+            assert np.array_equal(got_p, prime_vecmat(up, w).numpy())
+            exact = up.numpy().astype(object) @ w.numpy().astype(object)  # the limbs' sums are exact integers
+            assert (sums[3:5].astype(object) + sums[5:7].astype(object) * 65536 == exact).all()
+    with pytest.raises(Exception, match="check rows"):
+        kern.matmul_checks(r, ring, np.zeros((17, m), dtype=np.int32))
+
+
+@pytest.mark.skipif("amx" not in ISAS, reason="no AMX on this CPU")
+@pytest.mark.parametrize("check_field", [None, "p31"])
+@pytest.mark.parametrize("self_check_rows", [8, -1, 0])
+def test_generator_fused_checks_identical(monkeypatch: pytest.MonkeyPatch, check_field: str | None,
+                                          self_check_rows: int) -> None:
+    """The check vectors computed in the product's pass give the same segment (every ``W r`` chunk and ``u W8``) as
+    the separate check kernels; the fused call is really used, once per linear."""
+    pack = FakePack(layers=2, seed=6)
+    seed = bytes(range(1, 33))
+    calls: list[int] = []
+    real = RingKernel.matmul_checks
+
+    def counted(self: RingKernel, r: torch.Tensor, params: RingParams, limbs: np.ndarray) -> object:
+        calls.append(int(limbs.shape[0]))
+        return real(self, r, params, limbs)
+
+    monkeypatch.setattr(RingKernel, "matmul_checks", counted)
+
+    def collect(fused: str, checks: int) -> list[torch.Tensor]:
+        monkeypatch.setenv("PGW_FACTORY_FUSED_CHECKS", fused)
+        gen = MaskGenerator(pack, K32, device="cpu", backend="cpu_native", check_field=check_field,
+                            self_check_rows=self_check_rows)
+        out: list[torch.Tensor] = []
+        for item in gen.generate(seed, 13, checks=checks, chunk_slots=5):
+            out.append(item.wr.clone())
+            out.append(item.uw.clone() if item.uw is not None else torch.zeros(0))
+        return out
+
+    for checks in ([1, 2] if check_field else [0, 2, 3]):
+        calls.clear()
+        a = collect("1", checks)
+        want_calls = 0 if (checks == 0 and self_check_rows == 0) else len(pack.linear_specs())
+        assert len(calls) == want_calls, (checks, calls)
+        b = collect("0", checks)
+        assert len(calls) == want_calls  # the separate path made none
+        assert len(a) == len(b) and all(torch.equal(x, y) for x, y in zip(a, b, strict=True)), checks
+
+
+@pytest.mark.skipif("amx" not in ISAS, reason="no AMX on this CPU")
+@pytest.mark.parametrize("check_field", [None, "p31"])
+@pytest.mark.parametrize("what", ["wr", "sums"])
+def test_generator_fused_self_check_still_catches_faults(monkeypatch: pytest.MonkeyPatch, check_field: str | None,
+                                                         what: str) -> None:
+    """A wrong product, or a wrong ``v W8`` / ``u W8`` from the fused pass, fails the output self-check exactly as
+    on the separate path (the check compares ``W r . v`` with ``r . (v W8)`` after the kernel returned)."""
+    from pgw.core import IntegrityError
+
+    real = RingKernel.matmul_checks
+
+    def faulty(self: RingKernel, r: torch.Tensor, params: RingParams, limbs: np.ndarray) -> object:
+        wr, sums = real(self, r, params, limbs)
+        if what == "wr":
+            wr[:, 1] ^= 1
+        else:
+            sums[-1, 0] += 1
+        return wr, sums
+
+    monkeypatch.setattr(RingKernel, "matmul_checks", faulty)
+    monkeypatch.setenv("PGW_FACTORY_FUSED_CHECKS", "1")
+    gen = MaskGenerator(FakePack(layers=1, seed=7), K32, device="cpu", backend="cpu_native", check_field=check_field,
+                        self_check_rows=-1)
+    with pytest.raises(IntegrityError):
+        list(gen.generate(bytes(range(32)), 9, checks=gen.checks_for(), chunk_slots=9))
+
+
 @pytest.mark.parametrize("check_field", [None, "p31"])
 def test_startup_check_native(check_field: str | None) -> None:
     gen = MaskGenerator(FakePack(layers=1, seed=8), K32, device="cpu", backend="cpu_native", check_field=check_field)

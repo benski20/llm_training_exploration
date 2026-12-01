@@ -93,30 +93,35 @@ pub(super) struct Blocking {
     pub(super) sc: usize,
 }
 
-/// The L2 data cache of this core in bytes (CPUID leaf 4; 1 MiB if it cannot be read).
-fn l2_bytes() -> usize {
-    static L2: OnceLock<usize> = OnceLock::new();
-    *L2.get_or_init(|| {
-        for sub in 0..8 {
-            #[allow(unused_unsafe)]
-            // SAFETY: CPUID leaf 4 exists on every CPU with AMX.
-            let c = unsafe { __cpuid_count(4, sub) };
-            let kind = c.eax & 0x1f;
-            if kind == 0 {
-                break;
-            }
-            let level = (c.eax >> 5) & 7;
-            if level == 2 && (kind == 1 || kind == 3) {
-                let (ways, parts, line, sets) = (((c.ebx >> 22) & 0x3ff) + 1, ((c.ebx >> 12) & 0x3ff) + 1,
-                                                 (c.ebx & 0xfff) + 1, c.ecx.wrapping_add(1));
-                let bytes = ways as usize * parts as usize * line as usize * sets as usize;
-                if bytes >= (64 << 10) {
-                    return bytes;
-                }
+/// The data cache of `level` (1 or 2) per hardware thread, in bytes: its size divided by the logical processors
+/// that share it (CPUID leaf 4), i.e. half of the core's cache with hyper-threading. `fallback` if it cannot be
+/// read.
+fn cache_bytes(level: u32, fallback: usize) -> usize {
+    for sub in 0..8 {
+        #[allow(unused_unsafe)]
+        // SAFETY: CPUID leaf 4 exists on every CPU with AMX.
+        let c = unsafe { __cpuid_count(4, sub) };
+        let kind = c.eax & 0x1f;
+        if kind == 0 {
+            break;
+        }
+        if (c.eax >> 5) & 7 == level && (kind == 1 || kind == 3) {
+            let (ways, parts, line, sets) = (((c.ebx >> 22) & 0x3ff) + 1, ((c.ebx >> 12) & 0x3ff) + 1,
+                                             (c.ebx & 0xfff) + 1, c.ecx.wrapping_add(1));
+            let bytes = ways as usize * parts as usize * line as usize * sets as usize;
+            let share = (((c.eax >> 14) & 0xfff) + 1) as usize;
+            if bytes >= (16 << 10) {
+                return (bytes / share.clamp(1, 2)).max(16 << 10);
             }
         }
-        1 << 20
-    })
+    }
+    fallback
+}
+
+/// `(L1d, L2)` bytes per hardware thread (cached).
+fn caches() -> (usize, usize) {
+    static C: OnceLock<(usize, usize)> = OnceLock::new();
+    *C.get_or_init(|| (cache_bytes(1, 32 << 10), cache_bytes(2, 1 << 20)))
 }
 
 fn env_usize(name: &str) -> Option<usize> {
@@ -127,11 +132,19 @@ impl Blocking {
     /// For `rows` rows of `r` (the whole call) and inner dimension `n`, from the L2 size. `PGW_RINGMM_AMX_KS`,
     /// `_SG`, `_JC` and `_SC` override the sizes (tuning only).
     fn pick(rows: usize, n: usize) -> Blocking {
-        let l2 = l2_bytes();
+        let (l1, l2) = caches();
         let nks = n.div_ceil(64).max(1);
-        // L1 (48 KiB): 4 `ks` KiB of byte planes per row block stay, 2 `ks` KiB of weight per group pass, 8 KiB of
-        // products. Shorter blocks pay the tile stores and the combine more often (measured: 8 x 1 is best)
-        let ks = env_usize("PGW_RINGMM_AMX_KS").unwrap_or(8).min(nks);
+        // L1: 4 `ks` KiB of byte planes per row block stay, 2 `ks` KiB of weight per group pass, so 6 `ks` KiB of
+        // the thread's L1 (half of a 48 KiB L1 when two hyper-threads share it): 8 steps on a core of its own, 4
+        // with a sibling. Shorter blocks pay the tile stores and the combine more often. Measured: 8 is 5% faster
+        // than 4 on a 4-vCPU Sapphire Rapids without hyper-threading; 4 is 25% faster than 8 at 12 threads and 8%
+        // at 24 on a 32-vCPU Granite Rapids (16 cores, two threads each).
+        let ks_l1 = match l1 / (6 << 10) {
+            0..=3 => 2,
+            4..=7 => 4,
+            _ => 8,
+        };
+        let ks = env_usize("PGW_RINGMM_AMX_KS").unwrap_or(ks_l1).min(nks);
         let sg = env_usize("PGW_RINGMM_AMX_SG").unwrap_or(1);
         // rows of r per pass over the weight: the byte planes of one block (`256 ks` bytes per row) in half of L2
         let sc_max = ((l2 / 2) / (ks * 256) / 16 * 16).max(16);
@@ -149,13 +162,35 @@ impl Blocking {
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run(r: &[i64], b: usize, n: usize, w: &[i8], m: usize, k: u32, out: &mut [i64], threads: usize)
                   -> Result<(), RingMmError> {
-    run_with(Blocking::pick(b, n), r, b, n, w, m, k, out, threads)
+    run_with(Blocking::pick(b, n), r, b, n, w, m, k, out, threads, None)
+}
+
+/// Check vectors multiplied with the weight during the product's own pass over it: `limbs` is `(cl, m)` int32
+/// (row-major), `sums` `(cl, n)` receives `sums[l][i] = sum_j limbs[l][j] w[j][i]` as int64. A row of `limbs`
+/// is either a ring vector read modulo `2^32` (then `sums` is right modulo `2^32`: the products and partial sums
+/// wrap in 32-bit lanes and are added sign-extended) or a limb with `|limb| <= 2^16` (then `sums` is the exact
+/// integer: every 32-bit partial sum covers at most 128 weight rows, `128 * 2^16 * 2^7 = 2^30`).
+pub(super) struct Checks<'a> {
+    pub(super) limbs: &'a [i32],
+    pub(super) cl: usize,
+    pub(super) sums: &'a mut [i64],
+}
+
+/// [`run`] that also computes [`Checks`] (`1 <= cl <= 16`; `b >= 1`).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_checks(r: &[i64], b: usize, n: usize, w: &[i8], m: usize, k: u32, out: &mut [i64],
+                         threads: usize, checks: Checks) -> Result<(), RingMmError> {
+    if checks.cl == 0 || checks.cl > 16 || checks.limbs.len() != checks.cl * m || checks.sums.len() != checks.cl * n
+        || b == 0 {
+        return Err(RingMmError(format!("ringmm checks: need 1..=16 limb rows of {m} and sums of {n}, b >= 1")));
+    }
+    run_with(Blocking::pick(b, n), r, b, n, w, m, k, out, threads, Some(checks))
 }
 
 /// [`run`] with the block sizes given (tests).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_with(blk: Blocking, r: &[i64], b: usize, n: usize, w: &[i8], m: usize, k: u32, out: &mut [i64],
-                       threads: usize) -> Result<(), RingMmError> {
+                       threads: usize, mut checks: Option<Checks>) -> Result<(), RingMmError> {
     if !available() {
         return Err(RingMmError("AMX is not available".into()));
     }
@@ -164,7 +199,8 @@ pub(super) fn run_with(blk: Blocking, r: &[i64], b: usize, n: usize, w: &[i8], m
     let mut t0 = 0;
     while t0 < b {
         let t1 = (t0 + blk.sc).min(b);
-        run_rows(&r[t0 * n..t1 * n], t1 - t0, n, w, m, k, &mut out[t0 * m..t1 * m], threads, blk);
+        // the check vectors ride on the first pass over the weight only
+        run_rows(&r[t0 * n..t1 * n], t1 - t0, n, w, m, k, &mut out[t0 * m..t1 * m], threads, blk, checks.take());
         t0 = t1;
     }
     Ok(())
@@ -329,9 +365,6 @@ unsafe fn combine(c: *const u8, acc: *mut u8) {
 #[target_feature(enable = "avx512f,avx512bw")]
 unsafe fn pack_w(w: &[i8], m: usize, n: usize, j0: usize, groups: usize, ks0: usize, steps: usize,
                  dst: &mut [Line]) {
-    /// Rows ahead whose segment is prefetched: the block's segments are short (`64 steps` bytes) and `n` bytes
-    /// apart, a pattern the hardware prefetchers do not follow.
-    const AHEAD: usize = 12;
     let k0 = ks0 * 64;
     assert!(dst.len() >= groups * steps * 2 * TL && k0 < n && w.len() == m * n);
     let kn = (n - k0).min(steps * 64);
@@ -376,6 +409,72 @@ unsafe fn pack_w(w: &[i8], m: usize, n: usize, j0: usize, groups: usize, ks0: us
     }
 }
 
+/// Rows ahead whose segment is prefetched by the block passes: a block's row segments are short (`64 steps`
+/// bytes) and `n` bytes apart, a pattern the hardware prefetchers do not follow.
+const AHEAD: usize = 12;
+
+/// The check vectors over one weight block (rows `j0..j1`, inner positions `k0 ..+ kn`), read from the weight
+/// itself (not from the packed tiles the product uses: its own addressing and its own loads), before the block is
+/// packed: `tot[l][k0 + i] += sum_j limbs[l][j] w[j][k0 + i]`. `win` (`cl` rows of `kw >= kn` rounded up to 16)
+/// holds the 32-bit partial sums of at most 128 rows.
+///
+/// # Safety
+/// AVX-512 F and BW; `j1 <= m`, `k0 + kn <= n`, `w` is `m * n`, `limbs` `cl * m`, `tot` `cl * n`, `win` `cl * kw`.
+#[allow(clippy::too_many_arguments)]
+#[target_feature(enable = "avx512f,avx512bw")]
+unsafe fn check_block(w: &[i8], m: usize, n: usize, j0: usize, j1: usize, k0: usize, kn: usize, limbs: &[i32],
+                      cl: usize, win: &mut [i32], kw: usize, tot: &mut [i64]) {
+    assert!(j1 <= m && k0 + kn <= n && w.len() == m * n && limbs.len() == cl * m && tot.len() == cl * n);
+    assert!(cl <= 16 && kn.div_ceil(16) * 16 <= kw && win.len() >= cl * kw);
+    let mut mult = [_mm512_setzero_si512(); 16];
+    let mut since = 0;
+    let mut tail = [0i8; 16];
+    for j in j0..j1 {
+        if j + AHEAD < m {
+            let p = w.as_ptr().wrapping_add((j + AHEAD) * n + k0);
+            let mut off = 0;
+            while off < kn + 63 {
+                _mm_prefetch::<_MM_HINT_T0>(p.wrapping_add(off.min(kn - 1)));
+                off += 64;
+            }
+        }
+        for (l, mu) in mult.iter_mut().enumerate().take(cl) {
+            *mu = _mm512_set1_epi32(limbs[l * m + j]);
+        }
+        let src = w[j * n + k0..j * n + k0 + kn].as_ptr();
+        let mut o = 0;
+        while o < kn {
+            // SAFETY: 16 bytes at `src + o` are inside the row segment, or the last `kn - o` are copied out.
+            let x = if o + 16 <= kn {
+                _mm512_cvtepi8_epi32(_mm_loadu_si128(src.add(o) as *const _))
+            } else {
+                tail = [0; 16];
+                std::ptr::copy_nonoverlapping(src.add(o), tail.as_mut_ptr(), kn - o);
+                _mm512_cvtepi8_epi32(_mm_loadu_si128(tail.as_ptr() as *const _))
+            };
+            for (l, mu) in mult.iter().enumerate().take(cl) {
+                // SAFETY: `o + 16 <= kw`: inside row `l` of `win` (asserted above).
+                let a = win.as_mut_ptr().add(l * kw + o) as *mut __m512i;
+                _mm512_storeu_si512(a, _mm512_add_epi32(_mm512_loadu_si512(a as *const _), _mm512_mullo_epi32(x, *mu)));
+            }
+            o += 16;
+        }
+        since += 1;
+        if since == 128 || j + 1 == j1 {
+            for l in 0..cl {
+                let (wrow, trow) = (&mut win[l * kw..l * kw + kn], &mut tot[l * n + k0..l * n + k0 + kn]);
+                for (t, v) in trow.iter_mut().zip(wrow.iter_mut()) {
+                    *t = t.wrapping_add(i64::from(*v));
+                    *v = 0;
+                }
+            }
+            since = 0;
+        }
+    }
+    mult.zeroize();
+    tail.zeroize();
+}
+
 struct OutPtr(*mut i64, usize);
 // SAFETY: each thread writes the columns of its own weight rows of every output row only (disjoint ranges).
 unsafe impl Send for OutPtr {}
@@ -397,7 +496,7 @@ fn wipe(lines: &mut [Line]) {
 
 #[allow(clippy::too_many_arguments)]
 fn run_rows(r: &[i64], b: usize, n: usize, w: &[i8], m: usize, k: u32, out: &mut [i64], threads: usize,
-            blk: Blocking) {
+            blk: Blocking, checks: Option<Checks>) {
     let mut rp = pack(r, b, n, threads);
     let nsb = b.div_ceil(16);
     let nks = n.div_ceil(64);
@@ -409,7 +508,8 @@ fn run_rows(r: &[i64], b: usize, n: usize, w: &[i8], m: usize, k: u32, out: &mut
     assert!(out.len() == b * m && w.len() == m * n);
     let op = OutPtr(out.as_mut_ptr(), out.len());
     let rps: &[Line] = &rp;
-    let body = |j0: usize, j1: usize| {
+    let (limbs, cl): (&[i32], usize) = checks.as_ref().map_or((&[], 0), |c| (c.limbs, c.cl));
+    let body = |j0: usize, j1: usize| -> Vec<i64> {
         let cfg = tile_cfg();
         // SAFETY: AMX is available and granted (`available()`); the configuration is a valid palette-1 one.
         unsafe { asm!("ldtilecfg [{c}]", c = in(reg) cfg.0.as_ptr(), options(nostack, readonly)) };
@@ -419,6 +519,9 @@ fn run_rows(r: &[i64], b: usize, n: usize, w: &[i8], m: usize, k: u32, out: &mut
         let mut acc = vec![ZERO_LINE; gmax * nsb * 32];
         let mut wp = vec![ZERO_LINE; gmax * ks * 2 * TL];
         let mut c = [ZERO_LINE; 8 * TL];
+        let kw = ks * 64;
+        let mut tot: Vec<i64> = vec![0; cl * n];
+        let mut win: Vec<i32> = vec![0; cl * kw];
         let mut jc0 = j0;
         while jc0 < j1 {
             let jcn = (gmax * 32).min(j1 - jc0);
@@ -427,8 +530,15 @@ fn run_rows(r: &[i64], b: usize, n: usize, w: &[i8], m: usize, k: u32, out: &mut
             let mut ks0 = 0;
             while ks0 < nks {
                 let steps = ks.min(nks - ks0);
-                // SAFETY: AMX implies AVX-512 F and BW here (`available()`).
-                unsafe { pack_w(w, m, n, jc0, ng, ks0, steps, &mut wp) };
+                // SAFETY: AMX implies AVX-512 F and BW here (`available()`); the block's rows end at `j1 <= m` and
+                // its positions inside `n`.
+                unsafe {
+                    if cl > 0 {
+                        let (k0, kn) = (ks0 * 64, (n - ks0 * 64).min(steps * 64));
+                        check_block(w, m, n, jc0, jc0 + jcn, k0, kn, limbs, cl, &mut win, kw, &mut tot);
+                    }
+                    pack_w(w, m, n, jc0, ng, ks0, steps, &mut wp);
+                }
                 let mut sb0 = 0;
                 while sb0 < nsb {
                     let sb1 = (sb0 + blk.sg).min(nsb);
@@ -471,19 +581,30 @@ fn run_rows(r: &[i64], b: usize, n: usize, w: &[i8], m: usize, k: u32, out: &mut
         }
         wipe(&mut acc);
         wipe(&mut c);
+        win.zeroize();
         // SAFETY: AMX available; releases this thread's tile state (the tiles hold partial products).
         unsafe { asm!("tilerelease", options(nostack, nomem)) };
+        tot
     };
-    if threads <= 1 {
-        body(0, m);
+    let mut parts: Vec<Vec<i64>> = if threads <= 1 {
+        vec![body(0, m)]
     } else {
         std::thread::scope(|s| {
             let body = &body;
-            for j0 in (0..m).step_by(per) {
-                let j1 = (j0 + per).min(m);
-                s.spawn(move || body(j0, j1));
+            let hs: Vec<_> = (0..m).step_by(per).map(|j0| s.spawn(move || body(j0, (j0 + per).min(m)))).collect();
+            hs.into_iter().map(|h| h.join().expect("ringmm thread")).collect()
+        })
+    };
+    if let Some(ch) = checks {
+        ch.sums.fill(0);
+        for part in parts.iter() {
+            for (o, v) in ch.sums.iter_mut().zip(part) {
+                *o = o.wrapping_add(*v);
             }
-        });
+        }
+    }
+    for part in parts.iter_mut() {
+        part.zeroize();
     }
     wipe(&mut rp);
 }

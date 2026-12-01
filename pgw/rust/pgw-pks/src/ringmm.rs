@@ -121,6 +121,24 @@ pub fn ringmm_wrap32(r: &[i64], b: usize, n: usize, w: &[i8], m: usize, k: u32, 
     ringmm_wrap32_isa(RmIsa::parse("auto").unwrap_or(RmIsa::Scalar), r, b, n, w, m, k, out, threads)
 }
 
+/// [`ringmm_wrap32`] that also multiplies check vectors with the weight in the same pass over it (AMX path only:
+/// `Ok(false)` and nothing computed on other CPUs, where the caller uses the separate check kernels). `limbs` is
+/// `(cl, m)` int32, `sums` `(cl, n)` int64 with `sums[l][i] = sum_j limbs[l][j] w[j][i]`: right modulo `2^32` for
+/// any row, the exact integer for rows with `|limb| <= 2^16` (see `amx::Checks`).
+#[allow(clippy::too_many_arguments)]
+pub fn ringmm_wrap32_checks(r: &[i64], b: usize, n: usize, w: &[i8], m: usize, k: u32, out: &mut [i64],
+                            limbs: &[i32], cl: usize, sums: &mut [i64], threads: usize)
+                            -> Result<bool, RingMmError> {
+    check(r, b, n, w, m, out, k)?;
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    if RmIsa::parse("auto") == Some(RmIsa::Amx) && b > 0 && m > 0 && n > 0 {
+        amx::run_checks(r, b, n, w, m, k, out, threads, amx::Checks { limbs, cl, sums })?;
+        return Ok(true);
+    }
+    let _ = (limbs, cl, sums, threads);
+    Ok(false)
+}
+
 /// The portable reference: a plain loop in wrapping `u32` arithmetic (an independent algorithm: no limbs).
 #[allow(clippy::too_many_arguments)]
 pub fn ringmm_wrap32_scalar(r: &[i64], b: usize, n: usize, w: &[i8], m: usize, k: u32, out: &mut [i64])
@@ -506,8 +524,23 @@ mod tests {
                                            (2, 5, 32, 1000), (100, 3, 96, 32)] {
                     for threads in [1, 2, 5] {
                         let mut out = vec![-1i64; b * m];
-                        amx::run_with(amx::Blocking { ks, sg, jc, sc }, &r, b, n, &w, m, k, &mut out, threads).unwrap();
+                        // check vectors in the same pass: a ring vector (mod 2^32) and a 16-bit limb (exact)
+                        let limbs: Vec<i32> = (0..2 * m).map(|i| if i < m { lcg(&mut s) as u32 as i32 }
+                                                              else { (lcg(&mut s) & 0xFFFF) as i32 }).collect();
+                        let mut sums = vec![-1i64; 2 * n];
+                        let checks = amx::Checks { limbs: &limbs, cl: 2, sums: &mut sums };
+                        amx::run_with(amx::Blocking { ks, sg, jc, sc }, &r, b, n, &w, m, k, &mut out, threads,
+                                      Some(checks)).unwrap();
                         assert_eq!(out, want, "b {b} n {n} m {m} k {k} blocking {ks} {sg} {jc} {sc} threads {threads}");
+                        for i in 0..n {
+                            let (mut s0, mut s1) = (0i64, 0i64);
+                            for j in 0..m {
+                                s0 += i64::from(limbs[j] as u32) * i64::from(w[j * n + i]);
+                                s1 += i64::from(limbs[m + j]) * i64::from(w[j * n + i]);
+                            }
+                            assert_eq!(sums[i] as u32, s0 as u32, "ring vector b {b} n {n} m {m} i {i}");
+                            assert_eq!(sums[n + i], s1, "limb b {b} n {n} m {m} i {i}");
+                        }
                     }
                 }
             }

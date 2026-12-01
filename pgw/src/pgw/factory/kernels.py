@@ -349,11 +349,19 @@ def describe_backend(backend: str) -> str:
 _GATE_SHAPE = (128, 8192, 4096)
 
 
+#: ``cpu_int8`` replaces the native kernel only if it is this much faster on the gate's product.
+_GATE_MARGIN = 1.25
+
+
 @functools.cache
 def _native_beats_int8() -> bool:
     """True if the native kernel computes a factory-shaped K32 product (:data:`_GATE_SHAPE`) faster than the
     ``cpu_int8`` digit GEMM path does (interleaved, best of several; cached per process). Both are exact, so this
-    only picks the faster one (``cpu_int8`` must win by 10%). Measured: an exact ``torch._int_mm`` without AMX
+    only picks the faster one, and ``cpu_int8`` must win clearly (:data:`_GATE_MARGIN`): with AMX on both sides the
+    two are within noise of each other at 12 threads on a 32-vCPU Granite Rapids (three starts chose differently
+    with a 10% margin), but the native kernel keeps scaling with threads and with 256 rows per pass where
+    ``torch._int_mm`` falls off (1563 against 1316 GMAC/s at 24 threads; 1148 against 659 at 256 rows).
+    Measured: an exact ``torch._int_mm`` without AMX
     (oneDNN AVX-VNNI) is 1.3-1.7x slower than the native kernel; with AMX on both sides the native kernel is 2-3x
     faster (4-vCPU Sapphire Rapids, 7B and 32B shapes, 1 and 4 threads)."""
     import time
@@ -372,9 +380,9 @@ def _native_beats_int8() -> bool:
 
     once(nat), once(i8)
     t_nat = t_i8 = float("inf")
-    for _ in range(4):
+    for _ in range(5):
         t_nat, t_i8 = min(t_nat, once(nat)), min(t_i8, once(i8))
-    faster = t_nat < 1.1 * t_i8  # near-ties go to the native kernel (noise on a shared CPU)
+    faster = t_nat < _GATE_MARGIN * t_i8
     gmac = rows * m * n / 1e9
     log.info("plain-mask K32 product (%d rows, %d x %d weight, %d threads): native (%s) %.1f ms = %.0f GMAC/s, "
              "cpu_int8 %.1f ms = %.0f GMAC/s: using %s", rows, m, n, _vecmat_threads(), describe_backend("cpu_native"),
@@ -489,6 +497,53 @@ class RingKernel:
         return torch.from_numpy(out)
 
     __call__ = matmul
+
+    #: Most check rows one :meth:`matmul_checks` call takes.
+    MAX_CHECK_ROWS = 16
+
+    def supports_checks(self, params: RingParams) -> bool:
+        """True if :meth:`matmul_checks` is available and switched on: the native kernel's AMX path (``K <= 32``)
+        and ``PGW_FACTORY_FUSED_CHECKS=1``. Off by default: it trades two memory-bound reads of the weight for
+        about 0.2 ns of arithmetic per weight byte, which on a 4-vCPU Sapphire Rapids is no gain (0.8-1.3x at 32B
+        shapes); it should pay where many threads share the memory bandwidth (not yet measured)."""
+        import os
+
+        if self.backend != "cpu_native" or params.k > 32:
+            return False
+        if os.environ.get("PGW_FACTORY_FUSED_CHECKS", "0").strip().lower() not in ("1", "true", "yes", "on"):
+            return False
+        nat = _native_ringmm()
+        return nat is not None and hasattr(nat, "ringmm_wrap32_checks") and str(nat.ringmm_isa("auto")) == "amx"
+
+    def matmul_checks(self, r: torch.Tensor, params: RingParams, limbs: np.ndarray) -> tuple[torch.Tensor, np.ndarray]:
+        """:meth:`matmul` and, in the same pass over the weight, ``sums = limbs @ W8`` for the int32 ``(cl, m)``
+        check rows ``limbs`` (``cl <=`` :attr:`MAX_CHECK_ROWS`): int64 ``(cl, n)``, right modulo ``2^32`` for any
+        row and the exact integer for rows with ``|limb| <= 2^16``.
+
+        The factory's check vectors (``u W8`` of a segment, ``v W8`` of the private self-check) cost one more read
+        of the whole weight each when computed alone, and that read is bound by memory bandwidth (measured: 10
+        GB/s on one thread, 14-20 on four); here they are computed from the weight block the product is about to
+        use, while it is in cache. The check rows are read from the weight with their own addressing and
+        arithmetic, not from the product's packed tiles. Needs :meth:`supports_checks`.
+        """
+        if not self.supports_checks(params):
+            raise BackendUnavailableError("matmul_checks needs the native kernel's AMX path and K <= 32")
+        if r.ndim != 2 or r.shape[1] != self.in_features or r.dtype != torch.int64 or r.shape[0] == 0:
+            raise ShapeError(f"r must be a non-empty int64 (B, {self.in_features}), got {r.dtype} {tuple(r.shape)}")
+        if limbs.dtype != np.int32 or limbs.ndim != 2 or limbs.shape[1] != self.out_features \
+                or not 1 <= limbs.shape[0] <= self.MAX_CHECK_ROWS:
+            raise ShapeError(f"check rows must be int32 (1..{self.MAX_CHECK_ROWS}, {self.out_features}), got "
+                             f"{limbs.dtype} {limbs.shape}")
+        nat = _native_ringmm()
+        assert nat is not None and self._w is not None
+        x = r if r.device.type == "cpu" and r.is_contiguous() else r.to("cpu").contiguous()
+        try:
+            out, sums = nat.ringmm_wrap32_checks(x.numpy(), self._w.numpy(), params.k, np.ascontiguousarray(limbs),
+                                                 _vecmat_threads())
+        finally:
+            if x is not r:
+                x.zero_()
+        return torch.from_numpy(out), sums
 
     @property
     def supports_planes(self) -> bool:
