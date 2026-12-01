@@ -1,0 +1,11 @@
+chat     lookup                 R=2: 1.090 tokens/pass, 0.545 per row, draft 0.07 ms/pass
+chat     lookup                 R=3: 1.123 tokens/pass, 0.374 per row, draft 0.07 ms/pass
+chat     lookup                 R=4: 1.134 tokens/pass, 0.283 per row, draft 0.07 ms/pass
+chat     lookup                 R=6: 1.150 tokens/pass, 0.192 per row, draft 0.07 ms/pass
+chat     lookup                 R=8: 1.154 tokens/pass, 0.144 per row, draft 0.07 ms/pass
+chat     draft                  R=2: 1.785 tokens/pass, 0.893 per row, draft 15.03 ms/pass
+chat     draft                  R=3: 2.430 tokens/pass, 0.810 per row, draft 28.40 ms/pass
+chat     draft                  R=4: 2.903 tokens/pass, 0.726 per row, draft 87.64 ms/pass
+chat     draft                  R=6: 3.624 tokens/pass, 0.604 per row, draft 60.21 ms/pass
+chat     draft                  R=8: 4.061 tokens/pass, 0.508 per row, draft 82.13 ms/pass
+chat     tree                   R=3: 1.892 tokens/pass, 0.631 per row, draft 27.72 ms/pass

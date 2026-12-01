@@ -13,12 +13,15 @@ acceptance is highest:
   features below the root;
 * **the local draft model**, when one is enabled (any chain :class:`~pgw.engine.generate.Drafter`: the builtin
   draft model or a :class:`~pgw.engine.draft_source.SourceDrafter` over llama.cpp): its greedy chain of R - 1
-  tokens, offered along the chain's own path.
+  tokens, offered along the chain's own path with the draft's softmax probability of each token, and at each
+  chain position the draft's runner-up token as a sibling (the head and the lookup continue below it).
 
 Each source's score is mapped to an estimated acceptance probability by a small public table
-(:class:`Calibration`: per head-probability bin, per lookup match length, per draft-model chain depth; measured
-by ``benchmarks/spec_engine_bench.py`` on public prompts). A token proposed by several sources at one node gets
-``1 - prod(1 - p_source)``; a node's candidates are scaled to sum to at most 1.
+(:class:`Calibration`: per head-probability bin, per lookup match length, per draft-model probability bin;
+measured by ``benchmarks/spec_engine_bench.py`` on public prompts). A token proposed by several sources at one
+node gets ``1 - prod(1 - p_source)``; then, most likely first, each candidate keeps its estimate up to the
+probability the ones before it left over (one token is accepted per node). Where the draft model reports its
+probabilities, a token outside its two choices is first capped at what the model's two estimates leave over.
 
 The tree is grown greedily, as in the published dynamic-tree methods (EAGLE-2, Sequoia, OPT-Tree): the frontier
 candidate with the highest path probability (the product of the estimates along its path) becomes the next node,
@@ -72,13 +75,17 @@ class Calibration:
             equal bins over [0, 1].
         lookup: Acceptance of the lookup candidate after a match of ``n`` tokens (index ``n - 1``; longer
             matches use the last entry).
-        model: Acceptance of the draft model's chain token at chain depth ``d`` given the chain so far was
-            accepted (index ``d - 1``; deeper tokens use the last entry).
+        model: Acceptance of the draft model's chain token whose softmax probability under the draft falls in
+            bin ``i`` of ``len(model)`` equal bins over [0, 1].
+        model_alt: The same for the draft model's runner-up token.
+        model_flat: Acceptance of a chain token of a draft that reports no probabilities.
     """
 
-    head: tuple[float, ...] = (0.03, 0.12, 0.22, 0.32, 0.42, 0.52, 0.62, 0.72, 0.82, 0.93)
-    lookup: tuple[float, ...] = (0.05, 0.25, 0.45, 0.6, 0.7, 0.75, 0.8, 0.85)
-    model: tuple[float, ...] = (0.75,)
+    head: tuple[float, ...] = (0.04, 0.11, 0.22, 0.27, 0.41, 0.41, 0.46, 0.61, 0.71, 0.90)
+    lookup: tuple[float, ...] = (0.20, 0.45, 0.70, 0.82, 0.86, 0.90, 0.94, 0.98)
+    model: tuple[float, ...] = (0.15, 0.30, 0.32, 0.45, 0.49, 0.65, 0.73, 0.84, 0.92, 0.99)
+    model_alt: tuple[float, ...] = (0.02, 0.14, 0.21, 0.40, 0.45, 0.45, 0.45, 0.45, 0.45, 0.45)
+    model_flat: float = 0.75
 
     def head_p(self, prob: float) -> float:
         n = len(self.head)
@@ -87,14 +94,23 @@ class Calibration:
     def lookup_p(self, n: int) -> float:
         return float(self.lookup[min(len(self.lookup), max(1, int(n))) - 1])
 
-    def model_p(self, depth: int) -> float:
-        return float(self.model[min(len(self.model), max(1, int(depth))) - 1])
+    def model_p(self, prob: float | None) -> float:
+        if prob is None:
+            return float(self.model_flat)
+        n = len(self.model)
+        return float(self.model[min(n - 1, max(0, int(prob * n)))])
+
+    def model_alt_p(self, prob: float) -> float:
+        n = len(self.model_alt)
+        return float(self.model_alt[min(n - 1, max(0, int(prob * n)))])
 
 
-#: Measured on Qwen2.5-0.5B-Instruct with its shipped head (``benchmarks/spec_engine_bench.py --calibrate``,
-#: public prompts: open chat, document extraction, code editing; see
-#: ``benchmarks/results/spec-engine-20261201/README.md``). The draft-model entry is the measured acceptance of the
-#: 0.5B draft against the saved exact answers of the 1.5B and 3B targets.
+#: Measured with ``benchmarks/spec_engine_bench.py --calibrate`` (``benchmarks/results/spec-engine-20261201/``):
+#: the head and the lookup on Qwen2.5-0.5B-Instruct with its shipped head (the calibration prompts: open chat,
+#: document extraction, code editing; lookup lengths 5 to 7 had under 30 samples and are interpolated; on the
+#: saved chat answers of Qwen2.5-1.5B-Instruct long matches are right less often, 0.61 to 0.77 from 4 tokens up,
+#: which the draft model's cap covers where one runs); the draft model (the 0.5B q8_0 draft on llama.cpp) on
+#: those 1.5B answers (bins with under 30 samples smoothed).
 DEFAULT_CALIBRATION = Calibration()
 
 
@@ -148,6 +164,7 @@ class _Grow:
     job: DraftJob
     chain: list[int]
     toks: list[int]
+    scores: list[tuple[float, int, float]] | None = None  # the chain's confidence per position
     par: list[int] = field(default_factory=lambda: [-1])
     prob: list[float] = field(default_factory=lambda: [1.0])
     cpos: list[int] = field(default_factory=lambda: [0])  # chain tokens on the node's path, -1 off the chain
@@ -173,7 +190,8 @@ def grow_tree(cands: Any, k: int) -> tuple[list[int], list[int], list[float]]:
     estimated acceptance of each candidate child of ``node``, whose path from the root is ``path``). Returns
     ``(tokens, parents, path probabilities)`` per draft node, in the order of growth (node 0 is the root).
     The reference form of :class:`LayeredDrafter`'s loop, used by the replay benchmark and the tests."""
-    toks, par, prob, paths = [-1], [-1], [1.0], [[]]
+    toks, par, prob = [-1], [-1], [1.0]
+    paths: list[list[int]] = [[]]
     heap: list[tuple[float, int, int, int]] = []
     seq = 0
     for i in range(k):
@@ -198,15 +216,22 @@ def expected_tokens(probs: Sequence[float]) -> float:
 
 
 def _merge(parts: Sequence[tuple[int, float]]) -> list[tuple[int, float]]:
-    """Candidates of one node from all sources: ``1 - prod(1 - p)`` per token, scaled to sum to at most 1."""
+    """Candidates of one node from all sources: ``1 - prod(1 - p)`` per token (sources that agree), then, most
+    likely first, each keeps its estimate up to the probability the candidates before it left over. Exactly one
+    token is accepted at a node, so a confident source's token keeps its estimate and a token another source
+    proposes against it gets what remains, not its own unconditional estimate."""
     miss: dict[int, float] = {}
     for tok, p in parts:
         if tok >= 0 and p > 0:
             miss[tok] = miss.get(tok, 1.0) * (1.0 - min(float(p), 0.999))
-    out = [(t, 1.0 - q) for t, q in miss.items()]
-    total = sum(p for _, p in out)
-    if total > 1.0:
-        out = [(t, p / total) for t, p in out]
+    left = 1.0
+    out: list[tuple[int, float]] = []
+    for t, q in sorted(miss.items(), key=lambda kv: kv[1]):
+        p = min(1.0 - q, left)
+        if p <= 0.0:
+            break
+        out.append((t, p))
+        left -= p
     return out
 
 
@@ -249,6 +274,10 @@ class LayeredDrafter:
         #: (a node proposed by several counts for each).
         self.stats: dict[str, float] = {"calls": 0.0, "ms": 0.0, "steps": 0.0, "nodes": 0.0, "expected": 0.0,
                                         "chain_ms": 0.0}
+        #: Benchmarks only (``None`` in production): per evaluated node ``(job, path, [(source, token, score)])``
+        #: with the sources' raw scores (head: softmax probability; lookup: match length; model: chain depth).
+        self.trace: list[tuple[DraftJob, list[int], list[tuple[str, int, float]]]] | None = None
+        self._scores: list[list[tuple[float, int, float]] | None] = []  # the last chains' confidence
 
     # ---- Drafter protocol ---------------------------------------------------------------------------------
     def open(self, prompt: Sequence[int], max_len: int) -> Any:
@@ -292,15 +321,24 @@ class LayeredDrafter:
     def _chains(self, live: Sequence[DraftJob]) -> list[list[int]]:
         """The draft model's chain per job: exactly ``k`` model steps each, whatever the text."""
         if self.chain is None:
+            self._scores = [None for _ in live]
             return [[] for _ in live]
         subs = [DraftJob(j.state["chain"] if isinstance(j.state, dict) else None, j.context, j.k,
-                         None if j.sampler is None else j.sampler.fork(), j.generated) for j in live]
-        self.chain.propose(subs)
+                         None if j.sampler is None else j.sampler.fork(), j.generated, scores=[]) for j in live]
+        scored = getattr(self.chain, "propose_scored", None)
+        if callable(scored):  # a draft source that reports its confidence
+            for s in subs:
+                s.scores = None
+            scored(subs)
+        else:
+            self.chain.propose(subs)  # the builtin drafter fills ``scores`` when asked ([])
         out: list[list[int]] = []
+        self._scores = []
         for s in subs:
             toks = [int(t) for t in s.out][: s.k]
             cut = next((i for i, t in enumerate(toks) if not self._ok(t)), len(toks))
             out.append(toks[:cut])
+            self._scores.append(s.scores if s.scores is not None and len(s.scores) >= cut and cut else None)
         return out
 
     def _grow(self, live: Sequence[DraftJob], chains: Sequence[list[int]]) -> None:
@@ -308,8 +346,8 @@ class LayeredDrafter:
         k = max(j.k for j in live)
         hidden = int(head.w_out.shape[0]) if head is not None else 0
         grows: list[_Grow] = []
-        for job, chain in zip(live, chains, strict=True):
-            g = _Grow(job, chain, [int(job.context[-1])])
+        for job, chain, sc in zip(live, chains, self._scores, strict=True):
+            g = _Grow(job, chain, [int(job.context[-1])], sc)
             if head is not None:
                 f = job.feature
                 g.feat[0] = torch.zeros(hidden) if f is None else f.reshape(-1).to(torch.float32)
@@ -331,6 +369,7 @@ class LayeredDrafter:
             self.stats["steps"] += 1
             for r, (g, ok) in enumerate(zip(act, real, strict=True)):
                 parts: list[tuple[int, float]] = []
+                raw: list[tuple[str, int, float]] = []
                 if index is not None:
                     if step:  # one vector pass per evaluation (a filler evaluation: the same pass, dropped)
                         m = index.child(g.arr, g.look[g.par[step]] if ok else g.look[0], g.toks[step] if ok else 0)
@@ -341,14 +380,29 @@ class LayeredDrafter:
                     n, tok = index.best(g.arr, m)
                     if n and self._ok(tok):
                         parts.append((tok, self.cal.lookup_p(n)))
+                        raw.append(("lookup", tok, float(n)))
                 if lv is not None:
-                    parts.extend(self._head_cands(g, step if ok else 0, lv[r], real=ok))
+                    for tok, pr in self._head_cands(g, step if ok else 0, lv[r], real=ok):
+                        parts.append((tok, self.cal.head_p(pr)))
+                        raw.append(("head", tok, pr))
                     g.after[step] = fp[r]
                 if not ok:
                     continue
                 d = g.cpos[step]
                 if 0 <= d < len(g.chain):
-                    parts.append((g.chain[d], self.cal.model_p(d + 1)))
+                    pm, alt, pa = g.scores[d] if g.scores is not None else (None, -1, 0.0)
+                    if pm is not None:
+                        # the draft model saw this position: a token outside its two choices can be accepted
+                        # at most as often as the model leaves room for
+                        rest = max(0.0, 1.0 - self.cal.model_p(pm) - self.cal.model_alt_p(pa))
+                        parts = [(t, q if t in (g.chain[d], alt) else min(q, rest)) for t, q in parts]
+                    parts.append((g.chain[d], self.cal.model_p(pm)))
+                    raw.append(("model", g.chain[d], -1.0 if pm is None else pm))
+                    if self._ok(alt) and alt != g.chain[d]:
+                        parts.append((alt, self.cal.model_alt_p(pa)))
+                        raw.append(("model_alt", alt, pa))
+                if self.trace is not None:
+                    self.trace.append((g.job, g.path(step), raw))
                 for tok, p in _merge(parts):
                     on = d + 1 if 0 <= d < len(g.chain) and tok == g.chain[d] else -1
                     heapq.heappush(g.heap, (-g.prob[step] * p, g.seq, step, tok, on))
@@ -372,7 +426,7 @@ class LayeredDrafter:
             self.stats["expected"] += sum(g.prob[1:])
 
     def _head_cands(self, g: _Grow, node: int, lv: torch.Tensor, *, real: bool) -> list[tuple[int, float]]:
-        """The head's candidates after ``node``: its ``head_top`` most likely tokens with calibrated
+        """The head's candidates after ``node``: its ``head_top`` most likely tokens with their softmax
         probabilities; for a sampled request the coupled draw (the request's own noise at that position) takes
         the head's first place. The same work for a filler evaluation (``real`` False: nothing is kept)."""
         head = self.head
@@ -389,8 +443,8 @@ class LayeredDrafter:
                 g.adv[node] = fk
         if not real:
             return []
-        out = [(int(t), self.cal.head_p(float(p))) for t, p in zip(ids, ps, strict=True) if self._ok(int(t))]
+        out = [(int(t), float(p)) for t, p in zip(ids, ps, strict=True) if self._ok(int(t))]
         if pick >= 0 and self._ok(pick) and out:
             best = max(p for _, p in out)
-            out = [(pick, best)] + [(t, p) for t, p in out if t != pick][: self.head_top - 1]
+            out = [(pick, best), *[(t, p) for t, p in out if t != pick][:self.head_top - 1]]
         return out

@@ -1,0 +1,239 @@
+{
+ "args": {
+  "target_pack": null,
+  "head": null,
+  "model": "qwen2.5-0.5b-instruct",
+  "dump": "benchmarks/results/kaggle/run28_spec_accept/tokens_q3.json",
+  "draft_gguf": "/tmp/claude-0/-home-user-llm-training-exploration/ccb74ae1-1118-5730-a172-4d0053661708/scratchpad/gguf/qwen2.5-0.5b-instruct-q8_0.gguf",
+  "draft_pack": null,
+  "max_tokens": 96,
+  "prompts": 0,
+  "rs": "2,3,4,6,8",
+  "calibrate": false,
+  "calibrate_dump": null,
+  "check": 0,
+  "check_tokens": 32,
+  "capture": null,
+  "threads": 4,
+  "modes": null,
+  "json": "benchmarks/results/spec-engine-20261201/qwen3b_answers_replay.json"
+ },
+ "results": {
+  "chat|lookup|2": {
+   "tokens": 2365,
+   "passes": 2226,
+   "tokens_per_pass": 1.062,
+   "tokens_per_row": 0.531,
+   "tokens_per_mask": 0.531,
+   "draft_ms_per_pass": 0.067,
+   "draft_ms_p95": 0.088
+  },
+  "chat|lookup|3": {
+   "tokens": 2365,
+   "passes": 2183,
+   "tokens_per_pass": 1.083,
+   "tokens_per_row": 0.361,
+   "tokens_per_mask": 0.361,
+   "draft_ms_per_pass": 0.067,
+   "draft_ms_p95": 0.088
+  },
+  "chat|lookup|4": {
+   "tokens": 2365,
+   "passes": 2169,
+   "tokens_per_pass": 1.09,
+   "tokens_per_row": 0.273,
+   "tokens_per_mask": 0.273,
+   "draft_ms_per_pass": 0.067,
+   "draft_ms_p95": 0.087
+  },
+  "chat|lookup|6": {
+   "tokens": 2365,
+   "passes": 2150,
+   "tokens_per_pass": 1.1,
+   "tokens_per_row": 0.183,
+   "tokens_per_mask": 0.183,
+   "draft_ms_per_pass": 0.067,
+   "draft_ms_p95": 0.087
+  },
+  "chat|lookup|8": {
+   "tokens": 2365,
+   "passes": 2146,
+   "tokens_per_pass": 1.102,
+   "tokens_per_row": 0.138,
+   "tokens_per_mask": 0.138,
+   "draft_ms_per_pass": 0.067,
+   "draft_ms_p95": 0.087
+  },
+  "chat|draft|2": {
+   "tokens": 2365,
+   "passes": 1351,
+   "tokens_per_pass": 1.751,
+   "tokens_per_row": 0.875,
+   "tokens_per_mask": 0.875,
+   "draft_ms_per_pass": 13.768,
+   "draft_ms_p95": 14.61
+  },
+  "chat|draft|3": {
+   "tokens": 2365,
+   "passes": 1025,
+   "tokens_per_pass": 2.307,
+   "tokens_per_row": 0.769,
+   "tokens_per_mask": 0.769,
+   "draft_ms_per_pass": 25.703,
+   "draft_ms_p95": 28.079
+  },
+  "chat|draft|4": {
+   "tokens": 2365,
+   "passes": 854,
+   "tokens_per_pass": 2.769,
+   "tokens_per_row": 0.692,
+   "tokens_per_mask": 0.692,
+   "draft_ms_per_pass": 36.566,
+   "draft_ms_p95": 41.902
+  },
+  "chat|draft|6": {
+   "tokens": 2365,
+   "passes": 728,
+   "tokens_per_pass": 3.249,
+   "tokens_per_row": 0.541,
+   "tokens_per_mask": 0.541,
+   "draft_ms_per_pass": 58.095,
+   "draft_ms_p95": 61.753
+  },
+  "chat|draft|8": {
+   "tokens": 2365,
+   "passes": 649,
+   "tokens_per_pass": 3.644,
+   "tokens_per_row": 0.456,
+   "tokens_per_mask": 0.456,
+   "draft_ms_per_pass": 81.91,
+   "draft_ms_p95": 103.738
+  },
+  "chat|tree|3": {
+   "tokens": 2365,
+   "passes": 1279,
+   "tokens_per_pass": 1.849,
+   "tokens_per_row": 0.616,
+   "tokens_per_mask": 0.616,
+   "draft_ms_per_pass": 26.005,
+   "draft_ms_p95": 26.812
+  },
+  "chat|tree|4": {
+   "tokens": 2365,
+   "passes": 976,
+   "tokens_per_pass": 2.423,
+   "tokens_per_row": 0.606,
+   "tokens_per_mask": 0.606,
+   "draft_ms_per_pass": 41.344,
+   "draft_ms_p95": 44.572
+  },
+  "chat|tree|6": {
+   "tokens": 2365,
+   "passes": 807,
+   "tokens_per_pass": 2.931,
+   "tokens_per_row": 0.488,
+   "tokens_per_mask": 0.488,
+   "draft_ms_per_pass": 57.61,
+   "draft_ms_p95": 62.465
+  },
+  "chat|tree|8": {
+   "tokens": 2365,
+   "passes": 716,
+   "tokens_per_pass": 3.303,
+   "tokens_per_row": 0.413,
+   "tokens_per_mask": 0.413,
+   "draft_ms_per_pass": 150.915,
+   "draft_ms_p95": 99.433
+  },
+  "chat|engine|2": {
+   "tokens": 2365,
+   "passes": 1356,
+   "tokens_per_pass": 1.744,
+   "tokens_per_row": 0.872,
+   "tokens_per_mask": 0.872,
+   "draft_ms_per_pass": 14.929,
+   "draft_ms_p95": 16.31
+  },
+  "chat|engine|3": {
+   "tokens": 2365,
+   "passes": 1028,
+   "tokens_per_pass": 2.301,
+   "tokens_per_row": 0.767,
+   "tokens_per_mask": 0.767,
+   "draft_ms_per_pass": 27.17,
+   "draft_ms_p95": 31.196
+  },
+  "chat|engine|4": {
+   "tokens": 2365,
+   "passes": 862,
+   "tokens_per_pass": 2.744,
+   "tokens_per_row": 0.686,
+   "tokens_per_mask": 0.686,
+   "draft_ms_per_pass": 38.783,
+   "draft_ms_p95": 41.534
+  },
+  "chat|engine|6": {
+   "tokens": 2365,
+   "passes": 717,
+   "tokens_per_pass": 3.298,
+   "tokens_per_row": 0.55,
+   "tokens_per_mask": 0.55,
+   "draft_ms_per_pass": 61.233,
+   "draft_ms_p95": 73.074
+  },
+  "chat|engine|8": {
+   "tokens": 2365,
+   "passes": 650,
+   "tokens_per_pass": 3.638,
+   "tokens_per_row": 0.455,
+   "tokens_per_mask": 0.455,
+   "draft_ms_per_pass": 87.039,
+   "draft_ms_p95": 99.223
+  },
+  "chat|engine (lookup only)|2": {
+   "tokens": 2365,
+   "passes": 2159,
+   "tokens_per_pass": 1.095,
+   "tokens_per_row": 0.548,
+   "tokens_per_mask": 0.548,
+   "draft_ms_per_pass": 0.065,
+   "draft_ms_p95": 0.084
+  },
+  "chat|engine (lookup only)|3": {
+   "tokens": 2365,
+   "passes": 2098,
+   "tokens_per_pass": 1.127,
+   "tokens_per_row": 0.376,
+   "tokens_per_mask": 0.376,
+   "draft_ms_per_pass": 0.082,
+   "draft_ms_p95": 0.103
+  },
+  "chat|engine (lookup only)|4": {
+   "tokens": 2365,
+   "passes": 2075,
+   "tokens_per_pass": 1.14,
+   "tokens_per_row": 0.285,
+   "tokens_per_mask": 0.285,
+   "draft_ms_per_pass": 0.098,
+   "draft_ms_p95": 0.123
+  },
+  "chat|engine (lookup only)|6": {
+   "tokens": 2365,
+   "passes": 2054,
+   "tokens_per_pass": 1.151,
+   "tokens_per_row": 0.192,
+   "tokens_per_mask": 0.192,
+   "draft_ms_per_pass": 0.128,
+   "draft_ms_p95": 0.156
+  },
+  "chat|engine (lookup only)|8": {
+   "tokens": 2365,
+   "passes": 2048,
+   "tokens_per_pass": 1.155,
+   "tokens_per_row": 0.144,
+   "tokens_per_mask": 0.144,
+   "draft_ms_per_pass": 0.158,
+   "draft_ms_p95": 0.189
+  }
+ }
+}

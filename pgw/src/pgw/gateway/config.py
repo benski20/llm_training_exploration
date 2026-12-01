@@ -334,8 +334,9 @@ class GatewayModelConfig(BaseModel):
     )
     spec_engine: bool = Field(
         False, description="The speculation engine (pgw.engine.spec_engine): every draft source that is set "
-        "(spec_lookup = the longest suffix matched, from 1 token up; draft_head_path, and a draft model: draft_pack_path or "
-        "draft_gguf_path) proposes candidates per tree node, ranked by estimated acceptance, and each pass verifies "
+        "(spec_lookup = the longest suffix matched, from 1 token up; draft_head_path, and a draft model: "
+        "draft_pack_path or draft_gguf_path) proposes candidates per tree node, ranked by estimated acceptance, "
+        "and each pass verifies "
         "the dynamic token tree of spec_rows - 1 nodes with the highest estimated acceptance. The tree shape "
         "follows the text and stays on the gateway: tree attention is computed here, the provider gets spec_rows "
         "rows per pass as for a chain, and the gateway's work per pass depends on spec_rows only. Needs spec_rows "

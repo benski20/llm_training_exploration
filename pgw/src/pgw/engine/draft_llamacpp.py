@@ -265,6 +265,36 @@ class LlamaCppDrafter:
             out.append(tok)
         return out
 
+    @staticmethod
+    def _top2(lg: np.ndarray[Any, np.dtype[np.float32]]) -> tuple[int, float, int, float]:
+        """``(top token, its softmax probability, runner-up, its probability)``; the same work for any logits."""
+        a, b = (int(i) for i in np.argpartition(lg, -2)[-2:])
+        if lg[a] < lg[b]:
+            a, b = b, a
+        top = float(lg[a])
+        z = float(np.exp(lg - top, dtype=np.float64).sum())
+        return a, 1.0 / z, b, float(np.exp(float(lg[b]) - top)) / z
+
+    def propose_scored(self, context_ids: Sequence[int], k: int) -> tuple[list[int], list[tuple[float, int, float]]]:
+        """:meth:`propose` with the draft's confidence: per chain token ``(its probability, the runner-up token,
+        the runner-up's probability)``. The same ``k`` decode steps; one softmax per step more."""
+        if k <= 0:
+            return [], []
+        ctx = list(context_ids)
+        row = self._sync(ctx, reserve=k)
+        out: list[int] = []
+        scores: list[tuple[float, int, float]] = []
+        tok, p, alt, q = self._top2(self._logits(row))
+        out.append(tok)
+        scores.append((p, alt, q))
+        while len(out) < k:
+            self._decode([tok], len(self._ids))
+            self._ids.append(tok)
+            tok, p, alt, q = self._top2(self._logits(0))
+            out.append(tok)
+            scores.append((p, alt, q))
+        return out, scores
+
     def propose_tree(self, context_ids: Sequence[int], width: int, depth: int) -> list[tuple[int, int]]:
         """A ``width``-branch draft tree: the top-``width`` first tokens, each extended greedily to ``depth``.
 

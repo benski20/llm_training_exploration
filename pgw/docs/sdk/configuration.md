@@ -39,8 +39,9 @@ behaviour of the OpenAI client it replaces.
 | `lane` | `"auto"` | our fast connection for the per-token round trips when the service offers it (`"stream"`, `"off"`) |
 | `model_fingerprints` | `{}` | extra or replacement fingerprint pins `{model: fingerprint}`. The library pins every supported model itself and refuses a service that serves anything else; set this only for a custom model build you checked yourself |
 | `usage_reports` | `True` | after each request, send the service a record without content (model, token counts, latency, status, whether every check passed) for your organisation's console. The service sees the same counts and timing in the masked traffic anyway. Requests that fail before reaching the service (for example no masks yet, or a prompt beyond the context) are not reported; they are counted in `client.status()["local_errors"]` only |
-| `speculation` | `PGW_SPECULATION`, else `"off"`; with a `mask_box`, `"draft"` with `spec_rows=4` ([Mask box](mask-box.md#speed-speculation-is-on-and-masks-are-made-ahead-of-time); not for `qwen2.5-0.5b-instruct`, the draft itself; off with a log line when no draft model can be had) | strict speculative decoding: each round of round trips verifies `spec_rows` rows, so one round can yield up to `spec_rows` tokens. Answers are bit-identical; the service sees the same number of rounds and rows whatever the drafts (after the answer, your process runs the remaining rounds on random data, and the next request of the same `user` waits for them). `"draft_head"` drafts with a small trained head that ships with the library for `qwen2.5-0.5b-instruct` and `qwen2.5-7b-instruct` (checked against its pinned SHA-256; it runs on your CPU only and is never sent anywhere) plus prompt lookup: about 1.5-1.9 tokens per round on open chat and code. `"lookup"` drafts from the prompt and the conversation only (no model; about 2x tokens per round on a code edit, little on open chat). `"draft"` drafts with a local draft model of the same tokenizer (Qwen2.5-0.5B-Instruct for every Qwen2.5 target, the `-fast` variants included; plaintext on your CPU, never sent anywhere; its pack is derived once from the pinned public checkpoint and checked against the release pin, else start-up fails with a clear error). `"tree"`: the same draft model proposing a fixed public token tree of `spec_rows - 1` nodes (its top-2 at the first position, then greedy chains; needs `spec_rows` >= 3), verified in one round with tree attention computed on your side. Costs `spec_rows` masks per token and `spec_rows` times the per-round traffic. When to enable it: [below](#speculative-decoding-when-to-enable-it) |
-| `spec_rows` | 3 (4 when a mask box turned speculation on) | rows per round with `speculation` (2 to 8) |
+| `speculation` | `PGW_SPECULATION`, else `"off"`; with a `mask_box`, `"draft"` with `spec_rows=4` ([Mask box](mask-box.md#speed-speculation-is-on-and-masks-are-made-ahead-of-time); not for `qwen2.5-0.5b-instruct`, the draft itself; off with a log line when no draft model can be had) | strict speculative decoding: each round of round trips verifies `spec_rows` rows, so one round can yield up to `spec_rows` tokens. Answers are bit-identical; the service sees the same number of rounds and rows whatever the drafts (after the answer, your process runs the remaining rounds on random data, and the next request of the same `user` waits for them). `"draft_head"` drafts with a small trained head that ships with the library for `qwen2.5-0.5b-instruct` and `qwen2.5-7b-instruct` (checked against its pinned SHA-256; it runs on your CPU only and is never sent anywhere) plus prompt lookup: about 1.5-1.9 tokens per round on open chat and code. `"lookup"` drafts from the prompt and the conversation only (no model; about 2x tokens per round on a code edit, little on open chat). `"draft"` drafts with a local draft model of the same tokenizer (Qwen2.5-0.5B-Instruct for every Qwen2.5 target, the `-fast` variants included; plaintext on your CPU, never sent anywhere; its pack is derived once from the pinned public checkpoint and checked against the release pin, else start-up fails with a clear error). `"tree"`: the same draft model proposing a fixed public token tree of `spec_rows - 1` nodes (its top-2 at the first position, then greedy chains; needs `spec_rows` >= 3), verified in one round with tree attention computed on your side. `"engine"` (**recommended**, [below](#the-speculation-engine)): prompt lookup, the draft head and (with `engine_draft_model`) the local draft model each propose candidates, and every round verifies the token tree of `spec_rows - 1` nodes with the highest estimated acceptance: a chain through a quoted span, a wide first level where the next token is open. The tree's shape stays in your process (tree attention is computed there); the service gets `spec_rows` rows per round as in every other mode. Costs `spec_rows` masks per token and `spec_rows` times the per-round traffic. When to enable it: [below](#speculative-decoding-when-to-enable-it) |
+| `spec_rows` | 3 (4 when a mask box turned speculation on) | rows per round with `speculation` (2 to 8). Public: the service sees it. Choose it once per deployment ([Choosing `spec_rows`](#choosing-spec_rows)) |
+| `engine_draft_model` | `PGW_ENGINE_DRAFT_MODEL`, else off | with `speculation="engine"`: also run the local draft model (found as for `"draft"`: `draft_engine`, `draft_pack_path`). It adds `spec_rows - 1` draft steps to your CPU work per round (about 13 ms each for the 0.5B GGUF on 4 shared vCPUs; the head and the lookup together take about 1 ms per row) |
 | `draft_head_path` | the shipped head | your own draft-head file for `speculation="draft_head"` (`benchmarks/feature_head_distill.py` trains one) |
 | `draft_engine` | `"auto"` | how `"draft"` / `"tree"` run the draft model: `"auto"` = the pinned Qwen2.5-0.5B-Instruct q8_0 GGUF on llama.cpp when `llama-cpp-python` is installed (`pip install "pgw-sdk[llamacpp]"`) and the file is under `PGW_GGUF_DIR`, cached, or fetched from `Qwen/Qwen2.5-0.5B-Instruct-GGUF` (checked against its pinned SHA-256), else the pgw draft pack with a warning in the log naming why; `"llamacpp"` = the GGUF only (start-up fails when it is unavailable); `"torch"` = the pgw pack only. Same answers either way |
 | `draft_pack_path` | the pinned 0.5B pack | your own draft-model pack (a pgw pack of the target's tokenizer) for `speculation="draft"` / `"tree"` |
@@ -166,6 +167,7 @@ together with conversation prefix reuse (the choices share the prompt among them
 | `PGW_MASK_AUTOSCALE` | `1` | `mask_autoscale`: `0` keeps the mask factory at its configured size ([Onboarding](onboarding.md#kept-healthy-while-it-runs)) |
 | `PGW_MASK_ASSIST` | `off` | `mask_assist`: `auto` lets a factory that cannot keep up switch to provider-assisted `pks-v3` masks when the link measured by `pgw setup` is fast enough |
 | `PGW_SPECULATION` | `off` (`draft` with a mask box) | `speculation` |
+| `PGW_ENGINE_DRAFT_MODEL` | off | `engine_draft_model` |
 | `PGW_SCHEDULE` | `standard` | `schedule` |
 | `PGW_ROUTING` | `off` | `routing` |
 | `PGW_SDK_LINK_RTT_MS` | unset | `schedule="auto"`: use this round-trip time (ms) instead of measuring the link (tests, or a link you know) |
@@ -258,7 +260,7 @@ held-out prompts the heads were not trained on: open chat from UltraChat, code f
 | `qwen2.5-7b-instruct`, `draft_head`, `spec_rows` 2 / 3 (end to end on one 4-vCPU T4 machine: service, your process and its mask factory together; earlier head of the same size, 5 prompts) | 1.53 / 1.69 | 1.59 / 1.81 | -27 / -62 %: on that machine every extra row costs the T4 (no int8 tensor-core GEMV) and the factory shares the 4 CPUs; it measures tokens per round, not a deployment |
 | a code edit (the answer copies the prompt), 0.5B, `spec_rows` 3: `draft_head` / `lookup` | 2.16 / 1.98 | | +81 % / +58 % |
 
-Enable `speculation="draft_head"` when:
+Enable `speculation="engine"` (or `"draft_head"`, the same head as a plain chain) when:
 
 - one conversation at a time matters more than throughput (an interactive chat, an agent waiting on each answer);
 - the mask stock keeps up with `spec_rows` times the tokens: each round takes `spec_rows` masks whatever is accepted,
@@ -274,6 +276,104 @@ every round) and 3 at 0.5B. Use `"lookup"` only when answers mostly copy the pro
 retrieval); on open chat it is slower than off. Speculation stays off by default: it multiplies mask use and
 per-round traffic by `spec_rows`, which makes it a loss when the mask factory or the link is the bottleneck, and it
 orders requests of one `user` behind each other.
+
+### The speculation engine
+
+`speculation="engine"` is the recommended mode. It uses every draft source your process has and spends the
+`spec_rows - 1` draft rows of a round where they are most likely to be accepted:
+
+- **prompt lookup**: the longest run of 1 to 8 tokens at the end of the text so far that occurs earlier in the
+  prompt or the conversation, and the token that followed it;
+- **the draft head** on the model's own last hidden state (the head shipped for the model, or `draft_head_path`):
+  its four most likely next tokens with their probabilities;
+- **the local draft model**, with `engine_draft_model=True`: its chain of `spec_rows - 1` tokens with its
+  probability for each, and its second choice at each step.
+
+Each source's score is turned into an estimated acceptance probability by a small fixed table (measured on public
+prompts, `pgw.engine.spec_engine.DEFAULT_CALIBRATION`). The round's rows then form a token tree grown one node at
+a time: the candidate whose path is most likely to be accepted becomes the next node, and its own candidates join
+the pool (the greedy expansion of the published dynamic-tree methods). Where one continuation is likely (a quoted
+span, a copied line of code) the tree is a chain; where the next token is open it is wide at the first level.
+
+Measured on 2026-12-01 (`benchmarks/spec_engine_bench.py`, greedy decoding, results and method in
+`benchmarks/results/spec-engine-20261201/README.md`). Tokens per round, by `spec_rows` 2 / 3 / 4 / 6 / 8:
+
+| text | `lookup` | `draft_head` | `engine` |
+|---|---|---|---|
+| `qwen2.5-0.5b-instruct`, open chat | 1.06 / 1.08 / 1.09 / 1.10 / 1.10 | 1.43 / 1.62 / 1.71 / 1.75 / 1.77 | 1.43 / 1.64 / 1.74 / 1.91 / 1.99 |
+| `qwen2.5-0.5b-instruct`, document extraction with quoted spans | 1.72 / 2.21 / 2.66 / 3.27 / 3.73 | 1.82 / 2.41 / 2.98 / 3.70 / 4.34 | 1.83 / 2.52 / 3.12 / 4.06 / 5.03 |
+| `qwen2.5-0.5b-instruct`, code editing | 1.52 / 1.84 / 2.04 / 2.35 / 2.49 | 1.72 / 2.25 / 2.57 / 3.09 / 3.39 | 1.78 / 2.40 / 2.87 / 3.54 / 3.96 |
+
+These are replays of the model's exact answers to 8 prompts of each kind (96 answer tokens each) with the shipped
+0.5B head and no draft model; the real client loop on the same answers gave the same counts and bit-identical
+tokens. Tokens per row and per mask are these numbers divided by `spec_rows`. The engine was never below
+`draft_head` at equal `spec_rows`.
+
+With the draft model, on the saved exact chat answers of the 3B model (24 answers, 3,000 tokens; no head exists for
+3B, so the engine ran on lookup and the 0.5B draft): `draft` 1.75 / 2.31 / 2.77 / 3.25 / 3.64, `tree` (from
+`spec_rows` 3) 1.85 / 2.42 / 2.93 / 3.30, `engine` with `engine_draft_model=True` 1.74 / 2.30 / 2.74 / 3.30 / 3.64.
+On open chat a draft model this well aligned leaves a tree nothing to add: the engine equals the chain within 1 %.
+
+Not measured: 7B. The 7B model does not run on the benchmark machine and the repository holds no saved 7B answers
+with their hidden states. The 7B head has the same held-out chat acceptance as the 0.5B head (0.47) and a higher
+one on code (0.64 against 0.56), so the 0.5B rows above are the estimate for 7B without a draft model (about 2
+tokens per round on open chat at `spec_rows` 8), and the 3B row is the estimate with one (3 or more from
+`spec_rows` 6).
+
+What your process spends per round, single-threaded, at 7B shapes (the shipped 7B head, a 1,024-token context,
+`benchmarks/spec_engine_cpu_bench.py`): 1.2 / 2.4 / 3.6 / 5.8 / 8.1 ms at `spec_rows` 2 / 3 / 4 / 6 / 8, the same as
+`draft_head`. The draft model adds about 13 ms per draft row (0.5B q8_0 GGUF on llama.cpp, 4 shared vCPUs): 37 ms at
+`spec_rows` 4, 82 ms at 8, in series with the round. That is why `engine_draft_model` is off by default.
+
+What the service sees is what it sees in every strict mode: `spec_rows` rows per round, one round per generated
+token, the same bytes. The tree's shape follows your text, so it stays private: tree attention is computed in your
+process, a node the engine cannot fill is an ordinary masked filler row, and the work your process does per round
+is fixed by `spec_rows` (`spec_rows - 1` head rows, lookup updates and draft-model steps on every round, the
+rounds after the answer included; attention does the same copies for a chain as for a star). The tests compare the
+service's metered round trips, rows and bytes for the same request under `"engine"` and `"lookup"`
+(`tests/sdk/test_speculation.py`) and the row counts per layer for a chain, a star, a mixed tree and filler rows
+only (`tests/engine/test_spec_engine.py`). Remaining timing differences are of the kind every strict mode has
+(attention grows with the context; a row deeper in the tree attends to a few positions more than a shallow one).
+
+Not available with `kv_cache="int8"` (no tree attention there) or on model variants (their heads are trained on the
+base models; use `"draft"` or `"lookup"`).
+
+### Choosing `spec_rows`
+
+`spec_rows` is public: it is the number of rows of every round. So it must not follow your text. Choose it once per
+deployment from public inputs, and leave it fixed: the library never changes it during a request, between requests,
+or from the acceptance it observes (that rate is private). `pgw.sdk.spec_policy` holds the small cost model:
+
+```
+round time(R)  = fixed + round trips x (trip + (R - 1) x row_trip) + (R - 1) x draft_row
+tokens/s(R)    = min( tokens per round(R) / round time(R),  tokens per round(R) x mask slots per second / R )
+```
+
+Its inputs are the acceptance table above (`PUBLIC_TAUS`, measured on public prompts; you can pass a table of your
+own measured the same way), the round trips per round of the model and schedule, and rates you measure on your
+deployment: the time of one round trip, what one more row adds to it, your process's drafting time per row, and
+your mask factory's slots per second.
+
+```python
+from pgw.sdk.spec_policy import PassCosts, choose_spec_rows, public_taus
+
+costs = PassCosts(trips=113, trip_ms=0.45, row_trip_ms=0.06, draft_row_ms=1.15, fixed_ms=8, mask_slots_per_s=30)
+choice = choose_spec_rows(public_taus("engine", {"chat": 0.5, "extract": 0.25, "code": 0.25}), costs)
+client = pgw.OpenAI(speculation="engine", spec_rows=choice.rows)
+```
+
+`python -m pgw.sdk.spec_policy --trips 113 --trip-ms 0.45 --row-trip-ms 0.06 --draft-row-ms 1.15 --fixed-ms 8
+--mask-slots-per-s 30` prints the table. With these example inputs (they are not measurements of a deployment)
+the policy picks `spec_rows=2` for open chat: every row past the second costs more round time than its tokens
+return, and at 30 mask slots per second the masks cap `spec_rows=3` below `spec_rows=2`. Without the mask limit,
+a mix with extraction and code gives 3. Larger values pay only where rows are cheap (a fast service, a
+mask box that keeps up) and the text is copy-heavy.
+
+32B: the engine needs a draft head trained for that model (`benchmarks/feature_head_distill.py`; none exists yet),
+or it runs on lookup and the draft model only. A head row reads the head's weights once (11 MB at 7B, about 10 MB
+per step at 32B by the size of the hidden state), so the head's cost per row stays near a millisecond; the draft
+model's cost does not change with the target, but each extra row costs more provider work at 32B, which the
+`row_trip` input above carries.
 
 ## Cache directory
 

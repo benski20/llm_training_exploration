@@ -1,0 +1,48 @@
+{
+ "model": "qwen2.5-0.5b-instruct",
+ "threads": 1,
+ "context": 1024,
+ "results": {
+  "engine|2": {
+   "median_ms": 0.781,
+   "p95_ms": 0.826
+  },
+  "engine|3": {
+   "median_ms": 1.425,
+   "p95_ms": 1.495
+  },
+  "engine|4": {
+   "median_ms": 2.082,
+   "p95_ms": 2.147
+  },
+  "engine|6": {
+   "median_ms": 3.385,
+   "p95_ms": 3.506
+  },
+  "engine|8": {
+   "median_ms": 4.684,
+   "p95_ms": 4.873
+  },
+  "draft_head|2": {
+   "median_ms": 0.852,
+   "p95_ms": 0.909
+  },
+  "draft_head|3": {
+   "median_ms": 1.564,
+   "p95_ms": 1.616
+  },
+  "draft_head|4": {
+   "median_ms": 2.242,
+   "p95_ms": 2.32
+  },
+  "draft_head|6": {
+   "median_ms": 3.611,
+   "p95_ms": 3.676
+  },
+  "draft_head|8": {
+   "median_ms": 4.963,
+   "p95_ms": 5.032
+  }
+ },
+ "kernel": "native_int8"
+}

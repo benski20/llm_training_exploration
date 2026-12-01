@@ -873,8 +873,9 @@ class Engine:
             h.ring = self._pick_ring(entry)
         apply_native_env(self.options.native)
         session = await self._route(h, session, prov.fingerprint)
-        if self._spec_mode(h.name) in ("draft", "tree") or (
-                self._spec_mode(h.name) == "engine" and self.options.engine_draft_model):  # the draft pack, off the loop
+        mode = self._spec_mode(h.name)
+        if mode in ("draft", "tree") or (mode == "engine" and self.options.engine_draft_model):
+            # the draft pack, off the loop
             try:
                 await asyncio.to_thread(self._draft_model_config, h.name)
             except ConfigError as exc:

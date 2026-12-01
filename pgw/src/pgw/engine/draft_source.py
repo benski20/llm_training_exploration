@@ -127,6 +127,27 @@ class SourceDrafter:
             job.out = out
             self.stats["proposed"] += sum(1 for t in out if t >= 0)
 
+    def propose_scored(self, jobs: Sequence[DraftJob]) -> None:
+        """Chains with the source's confidence (``DraftJob.scores``), for the speculation engine: the same calls
+        as :meth:`propose` for a source without ``propose_scored`` (``scores`` then stays ``None``)."""
+        fn = getattr(self.source, "propose_scored", None)
+        if not callable(fn):
+            self.propose(jobs)
+            return
+        for job in jobs:
+            self.stats["calls"] += 1
+            try:
+                raw, scores = fn(list(job.context), int(job.k))
+                out = self._clean(raw, int(job.k))
+                job.scores = [(float(p), int(a), float(q)) for p, a, q in scores][: len(out)]
+            except Exception:
+                self.stats["failed"] += 1
+                log.warning("draft source %s failed; filler rows this pass", type(self.source).__name__,
+                            exc_info=True)
+                out, job.scores = [], None
+            job.out = out
+            self.stats["proposed"] += sum(1 for t in out if t >= 0)
+
     def _clean(self, raw: Sequence[int], want: int) -> list[int]:
         out: list[int] = []
         tv = self.target_vocab
@@ -213,6 +234,10 @@ class LlamaCppDraftSource:
 
     def propose(self, context_ids: Sequence[int], k: int) -> list[int]:
         return [int(t) for t in self.drafter.propose(self._ids(context_ids), int(k))]
+
+    def propose_scored(self, context_ids: Sequence[int], k: int) -> tuple[list[int], list[tuple[float, int, float]]]:
+        toks, scores = self.drafter.propose_scored(self._ids(context_ids), int(k))
+        return [int(t) for t in toks], scores
 
     def propose_tree(self, context_ids: Sequence[int], nodes: Sequence[tuple[int, int]]) -> list[int]:
         key = tuple((int(p), int(r)) for p, r in nodes)

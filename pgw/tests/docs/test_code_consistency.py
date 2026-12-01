@@ -143,6 +143,7 @@ _NON_FIELD_ENV = {
     "PGW_WRITER_THREADS",  # segment writer threads read by pgw.maskstore.segment_io
 
     "PGW_SPECULATION",  # SDKOptions.speculation (read in SDKOptions.from_env)
+    "PGW_ENGINE_DRAFT_MODEL",  # SDKOptions.engine_draft_model (read in SDKOptions.from_env)
     "PGW_SCHEDULE",  # SDKOptions.schedule (read in SDKOptions.from_env)
     "PGW_ROUTING",  # SDKOptions.routing (read in SDKOptions.from_env; pgw.sdk.directory)
     "PGW_PLACEMENT_TOKEN",  # placement pods' environment (deploy/runpod/placement.py, pod_boot.placement_steps)

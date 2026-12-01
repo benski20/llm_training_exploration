@@ -309,6 +309,10 @@ class DraftJob:
     #: the ``k`` draft nodes in ``out`` (node 0 is the pending token, draft node ``i`` is ``out[i - 1]``; a
     #: parent comes before its children). A private shape: it never leaves the gateway.
     parents: list[int] | None = None
+    #: Set to ``[]`` by the speculation engine to ask a chain drafter for its confidence; the drafter then
+    #: appends, per token of ``out``, ``(the token's softmax probability, the most likely other token, that
+    #: token's probability)``. ``None`` (default): not wanted (one softmax per draft step less).
+    scores: list[tuple[float, int, float]] | None = None
     #: Drafters with ``uses_features``: the target's final hidden state (after the final norm) at the row that
     #: produced the pending token (the last accepted node of the previous pass; the prompt's last row after
     #: the prefill). Plaintext on the gateway, which computes the residual stream between round trips.
@@ -515,6 +519,7 @@ class BuiltinDrafter:
             for (p, kind), lg in zip(kinds, outs, strict=True):
                 job = p["job"]
                 tok = self._pick(job, lg)  # one draw (or argmax) per step and job, used or not
+                score = self._score(lg, tok) if job.scores is not None else None  # every step, used or not
                 if kind == "dummy":
                     job.state.cache.truncate(p["base"])
                     continue
@@ -524,8 +529,22 @@ class BuiltinDrafter:
                     p["stopped"] = True
                     continue
                 job.out.append(tok)
+                if score is not None and job.scores is not None:
+                    job.scores.append(score)
                 if len(job.out) >= job.k:
                     p["stopped"] = True
+
+    def _score(self, lg: torch.Tensor, tok: int) -> tuple[float, int, float]:
+        """``(probability of tok, the most likely other token, its probability)`` under the draft's logits."""
+        tv = self.target_vocab
+        row = lg.reshape(-1).to(torch.float32)
+        if tv is not None and row.numel() > tv:
+            row = row[:tv]
+        probs = torch.softmax(row, dim=0)
+        top = torch.topk(probs, 2)
+        ids = [int(i) for i in top.indices]
+        alt = ids[1] if ids[0] == int(tok) else ids[0]
+        return (float(probs[int(tok)]) if 0 <= int(tok) < int(probs.numel()) else 0.0, alt, float(probs[alt]))
 
     #: Tree mode is supported (``DraftJob.tree``; needs the draft model, no prompt lookup).
     supports_tree = True

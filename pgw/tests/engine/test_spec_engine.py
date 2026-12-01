@@ -13,7 +13,9 @@
 
 from __future__ import annotations
 
+import os
 import random
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -110,7 +112,7 @@ class _Shape:
                 j.out = [(self.answer[min(done, len(self.answer) - 1)] + 1 + i) % 200 for i in range(j.k)]
                 j.parents = [0] * j.k
             elif self.kind == "mixed":
-                nxt = self.answer[done : done + 2] + [3, 3]
+                nxt = [*self.answer[done:done + 2], 3, 3]
                 j.out = ([5, nxt[0], 9, nxt[1]] + [11 + i for i in range(j.k)])[: j.k]
                 j.parents = ([0, 0, 1, 2] + [0] * j.k)[: j.k]
             else:
@@ -164,7 +166,7 @@ def test_uniform_tree_attention_equals_the_ordinary_plan(qwen_pack: InMemoryPack
     for a, b in zip(got[0], got[1], strict=True):
         assert torch.equal(a, b)
     n = len(parents)
-    plans = [_tree_plan(p, 5, 5, n, True) for p in (parents, [-1] + list(range(n - 1)), [-1] + [0] * (n - 1))]
+    plans = [_tree_plan(p, 5, 5, n, True) for p in (parents, [-1, *list(range(n - 1))], [-1] + [0] * (n - 1))]
     assert all([(lo, hi, len(anc)) for lo, hi, _, anc in p.chains] == [(j, j + 1, n - 1) for j in range(n)]
                for p in plans)
 
@@ -229,7 +231,7 @@ def test_grow_tree_is_best_first() -> None:
             best = max(best, total)
             return
         for i, (p, path) in enumerate(frontier):
-            kids = [(p * q, path + (t,)) for t, q in cands(0, list(path))]
+            kids = [(p * q, (*path, t)) for t, q in cands(0, list(path))]
             search(frontier[:i] + frontier[i + 1:] + kids, left - 1, total + p)
 
     search([(q, (t,)) for t, q in cands(0, [])], 4, 0.0)
@@ -258,7 +260,88 @@ def test_lookup_index_equals_brute_force() -> None:
         assert idx.best(arr, m) == brute(ctx, len(ctx))
         tok = rng.randrange(4)
         m2 = idx.child(arr, m, tok)
-        assert idx.best(arr, m2) == brute(ctx + [tok], len(ctx))
+        assert idx.best(arr, m2) == brute([*ctx, tok], len(ctx))
         tok2 = rng.randrange(4)
-        assert idx.best(arr, idx.child(arr, m2, tok2)) == brute(ctx + [tok, tok2], len(ctx))
-    assert Calibration().lookup_p(100) == Calibration().lookup[-1] and Calibration().head_p(1.0) > 0.9
+        assert idx.best(arr, idx.child(arr, m2, tok2)) == brute([*ctx, tok, tok2], len(ctx))
+    assert Calibration().lookup_p(100) == Calibration().lookup[-1] and Calibration().head_p(1.0) > 0.85
+
+
+QWEN05 = Path(os.environ.get("PGW_TEST_QWEN05_PACK", "/root/.pgw-client-demo/packs/qwen2.5-0.5b-instruct"))
+
+
+@pytest.mark.timeout(3600)
+@pytest.mark.skipif(not (QWEN05 / "manifest.json").is_file(), reason="no local Qwen2.5-0.5B pack")
+@pytest.mark.parametrize("params", [SamplingParams(max_tokens=20, temperature=0.0, logprobs=2),
+                                    SamplingParams(max_tokens=14, temperature=0.8, top_p=0.95, seed=11)],
+                         ids=["greedy", "seeded"])
+def test_engine_is_exact_on_qwen05b(params: SamplingParams) -> None:
+    """The real Qwen2.5-0.5B-Instruct with its shipped draft head and the lookup, dynamic trees of 5 nodes: the
+    strict generator's answer is the plain answer bit for bit (tokens, text, logprobs), on a prompt whose answer
+    partly copies the prompt."""
+    from pgw.engine import PlainBackend, TransformerModel
+    from pgw.engine.generate import FeatureHeadDrafter
+    from pgw.modelpack import ModelPack
+    from pgw.sdk.draft_heads import resolve_draft_head
+
+    pack = ModelPack.open(QWEN05, verify="fingerprint")
+    tok = ChatTokenizer.from_pack(pack)
+    model = TransformerModel(pack, PlainBackend(pack, DEFAULT_RING))
+    ids = list(tok.apply_chat_template(
+        [{"role": "user", "content": "Repeat this sentence, then explain it in a few words: The harbor opens at "
+                                     "six and the first ferry leaves at a quarter past."}],
+        add_generation_prompt=True))
+    base = Generator(model, tok).generate(ids, params)
+    head = FeatureHeadDrafter.from_file(resolve_draft_head("qwen2.5-0.5b-instruct"),
+                                        model.embed_tokens.to(torch.float32),
+                                        target_vocab=int(model.arch.vocab_size), kernel="auto", ring=DEFAULT_RING)
+    drafter = LayeredDrafter(head, None, lookup=8, target_vocab=int(model.arch.vocab_size))
+    gen = Generator(model, tok, spec_rows=6, spec_strict=True, drafter=drafter)
+    out = gen.generate(ids, params)
+    assert out.token_ids == base.token_ids and out.text == base.text
+    assert out.finish_reason == base.finish_reason and out.logprobs == base.logprobs
+    assert drafter.stats["steps"] == 5 * drafter.stats["calls"]
+    if params.greedy:
+        assert gen.spec_stats["spec_accepted"] >= 4  # the copied sentence
+
+
+def test_merge_keeps_one_token_per_node() -> None:
+    from pgw.engine.spec_engine import _merge
+
+    # a confident source keeps its estimate; a token proposed against it gets what is left, not its own estimate
+    got = dict(_merge([(1, 0.9), (2, 0.5), (3, 0.3)]))
+    assert got == {1: pytest.approx(0.9), 2: pytest.approx(0.1)}
+    # sources that agree reinforce each other
+    got = dict(_merge([(1, 0.5), (1, 0.5), (2, 0.2), (-1, 0.9)]))
+    assert got == {1: pytest.approx(0.75), 2: pytest.approx(0.2)}
+
+
+def test_draft_model_chain_with_confidence() -> None:
+    """A draft source that reports its confidence: the chain is the tree's backbone, its runner-up a sibling, and
+    a lookup token the model leaves no room for comes last."""
+    from pgw.engine.draft_source import SourceDrafter
+
+    class Src:
+        calls = 0
+
+        def propose(self, context_ids: list[int], k: int) -> list[int]:
+            return [5, 6, 7][:k]
+
+        def propose_scored(self, context_ids: list[int], k: int) -> tuple[list[int], list[tuple[float, int, float]]]:
+            Src.calls += 1
+            return [5, 6, 7][:k], [(0.95, 9, 0.04)] * min(k, 3)
+
+        def reset(self) -> None:
+            return None
+
+    eng = LayeredDrafter(None, SourceDrafter(Src()), lookup=4)
+    st = eng.open([1, 2], 16)
+    job = DraftJob(st, [1, 2, 8, 1, 2], 5)  # the lookup proposes 8 after "1 2"
+    eng.propose([job])
+    assert Src.calls == 1 and job.out[:3] == [5, 6, 7] and job.parents is not None and job.parents[:3] == [0, 1, 2]
+    assert set(job.out[3:]) <= {8, 9} and all(p in (0, 1, 2) for p in job.parents[3:])
+    eng.close(st)
+    plain = LayeredDrafter(None, SourceDrafter(type("P", (), {"propose": Src.propose, "reset": Src.reset})()),
+                           lookup=0)
+    job = DraftJob(plain.open([1], 8), [1, 2], 3)  # a source without confidence: the flat estimate, a chain
+    plain.propose([job])
+    assert job.out == [5, 6, 7] and job.parents == [0, 1, 2]

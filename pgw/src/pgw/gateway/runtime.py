@@ -1293,13 +1293,13 @@ class ModelRuntime:
                 chain = spec.pop("drafter", None)
                 if chain is None and self.draft_model is not None:
                     chain = BuiltinDrafter(self.draft_model, target_vocab=tv)
-                head = self._load_draft_head(lookup=False) if c.draft_head_path is not None else None
-                spec["drafter"] = LayeredDrafter(head, chain, lookup=int(c.spec_lookup),
+                dhead = self._load_draft_head(lookup=False) if c.draft_head_path is not None else None
+                spec["drafter"] = LayeredDrafter(dhead, chain, lookup=int(c.spec_lookup),
                                                  lookup_min_n=1,  # the calibration ranks short matches low
                                                  target_vocab=tv)
                 spec["spec_tree"] = None
                 log.info("model %s: speculation engine (sources: %s; %d rows per pass)", self.name,
-                         ", ".join(n for n, on in (("lookup", c.spec_lookup > 0), ("draft head", head is not None),
+                         ", ".join(n for n, on in (("lookup", c.spec_lookup > 0), ("draft head", dhead is not None),
                                                    ("draft model", chain is not None)) if on), c.spec_rows)
         #: the pipelined drafter (``spec_pipeline_steps``), for its counters in the admin speed status
         self.spec_drafter = spec.get("drafter")
@@ -2012,7 +2012,8 @@ class ModelRuntime:
 
     def _speculation_status(self) -> dict[str, Any]:
         """Speculative decoding in effect (public configuration only): ``mode`` is ``"off"``, ``"lookup"``
-        (prompt lookup), ``"draft_head"``, ``"draft_model"`` or ``"engine"`` (the speculation engine); ``strict`` when every pass sends a fixed row count."""
+        (prompt lookup), ``"draft_head"``, ``"draft_model"`` or ``"engine"`` (the speculation engine); ``strict``
+        when every pass sends a fixed row count."""
         c = self.config
         if not c.speculates:
             return {"mode": "off"}
