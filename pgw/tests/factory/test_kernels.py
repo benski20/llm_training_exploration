@@ -124,7 +124,7 @@ def test_ring_vecmat_edge_cases() -> None:
 
 
 def test_resolve_backend_and_device() -> None:
-    assert resolve_backend(CPU, "auto") in ("cpu_int8", "cpu_f64")
+    assert resolve_backend(CPU, "auto") in ("cpu_int8", "cpu_native", "cpu_f64")
     assert resolve_backend(CPU, "cpu_f32") == "cpu_f32"
     with pytest.raises(ConfigError):
         resolve_backend(CPU, "tpu")
@@ -211,3 +211,55 @@ def test_auto_backend_avoids_slow_cpu_int8(monkeypatch: pytest.MonkeyPatch) -> N
     finally:
         monkeypatch.setattr(torch, "_int_mm", real)
         ringmm._cpu_int8_timing_ok.cache_clear()
+
+
+def test_cpu_int8_gate_accepts_a_wide_win(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+    """Many threads make the small timing probe mostly call overhead (a 32-vCPU AMX Xeon measured int8 only 1.6x
+    faster than float64 on it): int8 GEMMs are still 'fast' when they win 2x at a model's inner dimension, and the
+    log says which probe decided and what the verdict is used for."""
+    import logging
+    import sys
+    import time
+
+    ringmm = sys.modules["pgw.core.ringmm"]
+    real = torch._int_mm
+    small = ringmm._TIMING_PROBES[0]
+    wide = ringmm._TIMING_PROBES[-1]
+    assert wide[2] >= 4096 and small != wide
+
+    def overhead(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+        if tuple(a.shape) == (small[0], small[2]):
+            time.sleep(0.003)  # a fixed cost that hides int8's speed on the small product only
+        return real(a, b)
+
+    if not cpu_int8_available():
+        pytest.skip("CPU torch._int_mm is not available here")
+    monkeypatch.setattr(ringmm, "_TIMING_PROBES", (small, wide))
+    ringmm._cpu_int8_timing_ok.cache_clear()
+    honest = ringmm._cpu_int8_timing_ok()
+    ringmm._cpu_int8_timing_ok.cache_clear()
+    monkeypatch.setattr(torch, "_int_mm", overhead)
+    try:
+        with caplog.at_level(logging.INFO, logger="pgw.core.ringmm"):
+            got = ringmm._cpu_int8_timing_ok()
+        lines = [rec.getMessage() for rec in caplog.records if "CPU int8 GEMM" in rec.getMessage()]
+        assert len(lines) == 2 and "not 2x faster at this size" in lines[0]
+        assert f"{small[0]} rows x ({small[1]} x {small[2]})" in lines[0]
+        assert f"{wide[0]} rows x ({wide[1]} x {wide[2]})" in lines[1]
+        if honest:  # an AMX / VNNI host: the wide probe rescues the verdict
+            assert got is True and "int8 GEMMs are used where no native kernel is" in lines[1]
+        else:  # int8 really is slow here: both probes say so and the last line names the fallback
+            assert got is False and "float64 GEMMs are used where no native kernel is" in lines[1]
+    finally:
+        monkeypatch.setattr(torch, "_int_mm", real)
+        ringmm._cpu_int8_timing_ok.cache_clear()
+
+
+def test_describe_backend() -> None:
+    assert "torch._int_mm" in kernels.describe_backend("cpu_int8")
+    assert "float" in kernels.describe_backend("cpu_f64")
+    nat = kernels.describe_backend("cpu_native")
+    if kernels._native_ringmm() is None:
+        assert "not available" in nat
+    else:
+        assert "isa " in nat

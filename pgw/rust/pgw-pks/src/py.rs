@@ -497,7 +497,8 @@ fn vecmat_p31<'py>(py: Python<'py>, u: PyReadonlyArray2<'py, u64>, w: PyReadonly
 
 /// ``ringmm_wrap32(r, w, k, threads, isa)``: plain masks ``r @ w.T mod 2^k`` as int64 ``(b, m)`` in ``[0, 2^k)`` for
 /// ``r`` ``(b, n)`` int64 (read mod 2^32) and the int8 weight ``w`` ``(m, n)``, ``1 <= k <= 32`` (``crate::ringmm``:
-/// two int16 limbs, AVX2 ``vpmaddwd`` / AVX-VNNI / AVX-512 VNNI ``vpdpwssd``, wrapping 32-bit lanes).
+/// AMX-INT8 tiles over the byte planes of ``r``, or two int16 limbs with AVX2 ``vpmaddwd`` / AVX-VNNI / AVX-512 VNNI
+/// ``vpdpwssd``; wrapping 32-bit lanes either way).
 #[pyfunction]
 #[pyo3(signature = (r, w, k, threads = 1, isa = "auto"))]
 fn ringmm_wrap32<'py>(py: Python<'py>, r: PyReadonlyArray2<'py, i64>, w: PyReadonlyArray2<'py, i8>, k: u32,
@@ -508,7 +509,7 @@ fn ringmm_wrap32<'py>(py: Python<'py>, r: PyReadonlyArray2<'py, i64>, w: PyReado
         return Err(verr(format!("r is ({b}, {n}) but w is ({m}, {wn})")));
     }
     let isa = crate::ringmm::RmIsa::parse(isa)
-        .ok_or_else(|| verr(format!("unknown isa {isa:?} (auto, avx512vnni, avxvnni, avx2, scalar)")))?;
+        .ok_or_else(|| verr(format!("unknown isa {isa:?} (auto, amx, avx512vnni, avxvnni, avx2, scalar)")))?;
     let rs = r.as_slice().map_err(|_| verr("r must be C-contiguous"))?;
     let ws = w.as_slice().map_err(|_| verr("w must be C-contiguous"))?;
     let mut out = vec![0i64; b * m];
@@ -518,13 +519,13 @@ fn ringmm_wrap32<'py>(py: Python<'py>, r: PyReadonlyArray2<'py, i64>, w: PyReado
 }
 
 /// ``ringmm_isa(name)``: the ISA :func:`ringmm_wrap32` runs with for ``name`` (``auto`` honours ``PGW_RINGMM_ISA``),
-/// capped at the CPU's: ``avx512vnni``, ``avxvnni``, ``avx2`` or ``scalar``.
+/// capped at the CPU's: ``amx``, ``avx512vnni``, ``avxvnni``, ``avx2`` or ``scalar``.
 #[pyfunction]
 #[pyo3(signature = (name = "auto"))]
 fn ringmm_isa(name: &str) -> PyResult<&'static str> {
     crate::ringmm::RmIsa::parse(name)
         .map(|i| i.name())
-        .ok_or_else(|| verr(format!("unknown isa {name:?} (auto, avx512vnni, avxvnni, avx2, scalar)")))
+        .ok_or_else(|| verr(format!("unknown isa {name:?} (auto, amx, avx512vnni, avxvnni, avx2, scalar)")))
 }
 
 /// ``check_rows32(r, wr, cu, cw, mask, threads)``: the factory's every-row self-check for ``K <= 32``, uint8
