@@ -1030,7 +1030,7 @@ mod chan {
             if roots.is_empty() {
                 return Err(LaneError::Protocol("CA bundle holds no certificate".into()));
             }
-            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let provider = Arc::new(pgw_lane::tls::crypto_provider());
             let builder = rustls::ClientConfig::builder_with_provider(provider)
                 .with_protocol_versions(&[&rustls::version::TLS13])
                 .map_err(|e| LaneError::Protocol(format!("TLS config: {e}")))?
@@ -2288,6 +2288,14 @@ fn rid_of(b: &[u8]) -> PyResult<[u8; 16]> {
     b.try_into().map_err(|_| PyValueError::new_err("request_id must be 16 bytes"))
 }
 
+/// The cryptography of lane TLS sessions configured from now on in this process: `"aws-lc"` or `"ring"`
+/// (`pgw_lane::tls::crypto_provider`; `PGW_LANE_TLS_CRYPTO=ring` selects ring).
+#[cfg(unix)]
+#[pyfunction]
+fn lane_tls_crypto() -> &'static str {
+    pgw_lane::tls::crypto_name()
+}
+
 /// `pgw.wire.lane.pack_request` (golden-vector tests).
 #[pyfunction]
 fn lane_pack_request<'py>(
@@ -2365,6 +2373,8 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<TripChannel>()?;
     #[cfg(unix)]
     m.add_function(wrap_pyfunction!(lane_map_service_status, m)?)?;
+    #[cfg(unix)]
+    m.add_function(wrap_pyfunction!(lane_tls_crypto, m)?)?;
     m.add_function(wrap_pyfunction!(lane_pack_request, m)?)?;
     m.add_function(wrap_pyfunction!(lane_unpack_request, m)?)?;
     m.add_function(wrap_pyfunction!(lane_pack_reply, m)?)?;

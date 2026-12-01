@@ -156,6 +156,32 @@ Not done: `mask_scheme="auto"` still resolves to `pks-v3` on the fused schedule 
 `deploy/aws/sdk_bench.py` reads the standard client's `channel_stats()` and still shows zeros for a fused model:
 it has to read `status()["fused2"]` (not changed here: `deploy/` is another engineer's today).
 
+## 7. After the fused work: the lane's bytes at 32B on the standard schedule
+
+A 32B token moves 29.8 MB over 257 trips; of the 70.4 ms of lane per token about 26 ms are round trips and about
+44 ms the bytes. The path test now takes `--model 32b` (`benchmarks/lane_token_bench.py`: 257 trips, mean 42.9 KB
+up and 74.8 KB down, a 221 KB `gate_up` reply).
+
+On loopback here at 32B sizes (one run at load 2, stub 150 us): the same bytes as a plain TCP exchange cost 31 us
+per trip and the lane 64 us more (16.5 ms per token); a later run at load 4 gave 28 and 50 us.
+
+### 7.1 The lane's TLS records on AWS-LC instead of `ring`
+
+`pgw_lane::tls::crypto_provider` (both ends): rustls with AWS-LC's record protection, the same three TLS 1.3 suites
+and the same key-exchange groups in the same order (no post-quantum hybrid), certificate checks unchanged;
+`PGW_LANE_TLS_CRYPTO=ring` keeps `ring`, and a peer on either interoperates with a peer on the other
+(`tests/service/test_lane_tls.py::test_tls_crypto_providers_interoperate`, all four pairings, with a required
+client certificate, a wrong CA refused, a 221 KB reply). `pgw_fast.lane_tls_crypto()` names the provider in use.
+
+Measured (`cargo test -p pgw-lane --release record_aead -- --ignored --nocapture`, one core, 16 KB records,
+AES-256-GCM seal): **`ring` 9.9 GB/s, AWS-LC 14.6 GB/s.** A 32B trip's 118 KB are sealed once and opened once:
+23.8 -> 16.2 us per trip, **about 2 ms per 32B token** on this machine and 0.6 ms at 7B. This is less than the
+6-10 ms first estimated: `ring` already runs VAES on AVX2, and most of the 50-64 us the lane adds to a plain
+exchange is not the cipher but rustls's two copies of every record on the reading side and the lane's own work. On
+a provider without AVX-512 (the g6e's EPYC) both libraries run the AVX2 code, so the gain there is smaller still.
+The path test before and after could not be measured here: the machine was at load 6-7 (twelve runs scattered
+between 100 and 415 us of "lane beyond plain"). **Not measured on AWS.**
+
 ## 6. Files
 
 * `src/pgw/factory/fused2_gen.py`, `src/pgw/gateway/runtime.py` (`_fused2_status`), `src/pgw/sdk/engine.py`
