@@ -105,8 +105,12 @@ major version is 0, minor versions may change interfaces, and such changes are l
   or on other machines of your network.
 * **New: `pgw sdk hold-idle [--install]`**: a small root helper that keeps the CPUs out of their deep idle states
   for every process of the machine.
-* **New: an AWS launch template** for the customer side (`deploy/aws/customer`): one stack, four choices. Not yet
-  launched for real.
+* **New: an AWS launch template** for the customer side (`deploy/aws/customer`). Version 2 is a managed private
+  endpoint in your own account ([Managed private endpoint](managed-endpoint.md)): one input (the API key, kept in
+  your Secrets Manager), the server chosen from the model with fallback types, placed by zone ID, behind an
+  internal load balancer, replaced when it fails, updated after your approval or on a schedule. **Changed** from
+  version 1: `Size`, `ApiKeySecretName`, `ApiKeyStore`, `MaskWorkers` and the mask box are gone; the outputs are
+  `EndpointUrl`, `TryIt`, `AccessTokenSecret`, `Logs`, `Servers`, `Model`. Not yet launched for real.
 * The provider applies the matching settings itself (`PGW_SERVICE_LATENCY_PROFILE`, default `auto`).
 * New environment variables: `PGW_PROFILE`, `PGW_IDLE_HOLD`, `PGW_PIN`.
 ## Unreleased: more rows per round for less of your CPU

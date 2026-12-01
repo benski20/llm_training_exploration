@@ -1,166 +1,417 @@
-# PGW on AWS: launch the gateway in your VPC
+# PGW on AWS: a managed private endpoint in your own account
 
-One stack gives you an OpenAI-compatible endpoint inside your own network. Your prompts and answers stay on
-your instance; our GPUs only ever see masked data.
+One stack gives you an OpenAI-compatible endpoint inside your own AWS account and network. The stack chooses the
+server, puts it in the right zone, replaces it when it fails and updates it. Your prompts and answers stay on
+that server; our GPUs only ever see masked data, and we get no role, login or data access in your account.
 
-> This template has not been launched for real yet. It passes `cfn-lint` and the offline tests in
-> `tests/deploy/test_aws_customer_template.py`; treat a first launch as a test.
+> This template (version 2) has not been launched for real yet. It passes `cfn-lint` and the offline tests in
+> `tests/deploy/test_aws_customer_template.py`; treat a first launch as a test. The customer page is
+> [docs/sdk/managed-endpoint.md](../../../docs/sdk/managed-endpoint.md).
 
-1. **Store your API key.** In AWS Secrets Manager, create a secret whose value is the key (`pgw_live_...`), for
-   example named `pgw/api-key`.
-2. **Launch the stack** in the region of your key. Choose your VPC, a subnet in the availability zone we name for
-   that region, a size, and the name of the secret:
+1. **Open the link** from your PGW console (it fills in everything that is not secret):
 
-   `https://console.aws.amazon.com/cloudformation/home?region=REGION#/stacks/quickcreate?templateURL=TEMPLATE_URL&stackName=pgw-gateway&param_ApiKeySecretName=pgw/api-key`
+   `https://console.aws.amazon.com/cloudformation/home?region=REGION#/stacks/quickcreate?templateURL=TEMPLATE_URL&stackName=pgw-ep-endpoint&param_ServiceZoneId=ZONE_ID`
 
-3. **Use it.** When the stack is complete (about 20 to 40 minutes), its *Outputs* tab shows the endpoint and the
-   expected speed. Point any OpenAI client at it:
-
-   ```python
-   from openai import OpenAI
-   client = OpenAI(base_url="http://10.0.1.23:8000/v1", api_key="unused")
-   print(client.chat.completions.create(model="qwen2.5-7b-instruct", messages=[{"role": "user", "content": "Hello"}]).choices[0].message.content)
-   ```
+2. **Paste your API key** into the one empty field, tick the box that allows the stack to create its own roles,
+   and create the stack.
+3. **Use it.** When the stack is complete, its *Outputs* tab shows `EndpointUrl`: paste it as your OpenAI
+   client's `base_url`. `TryIt` is a ready `curl` line.
 
 That is all. Everything below is reference.
 
 ## Reference
 
+### Status: what is tested and what is not
+
+| part | status on 2026-12-01 |
+|---|---|
+| the template | `cfn-lint` 1.61.0 clean; never launched |
+| `bootstrap.sh` (the server's start-up script) | shell syntax and a run with every system command replaced by a stub (the tests); never run on a server |
+| the script path it copies (`pgw sdk hold-idle --install`, `pgw setup`, `pgw sdk serve` as a systemd service) | run live by the test kit (`../jobs/demo.sh`, `../TEST-IN-THE-MORNING.md`), as root, from a source bundle |
+| the `pgw-sdk` package on the public Python package index | **not there** when checked on 2026-12-01 (`pip index versions pgw-sdk`: no matching distribution). Until it is published, a launch needs `PackageUrl` and `PackageSha256` |
+| load balancer, Auto Scaling group, replacement, rolling update, scheduled refresh, CloudWatch agent | not launched |
+| PrivateLink (`ProviderServiceName`) | design only: our side does not exist |
+| `endpoint.Dockerfile` | not built, not run, not linted (no Docker daemon on the build machine) |
+| Terraform module | not written: Terraform is not installed here, so it could not be validated. `deploy/customer-cloud/aws` is an older Terraform template for a different topology |
+
 ### The launch link
 
-`TEMPLATE_URL` is the HTTPS address of `pgw-customer.yaml` in an S3 bucket (CloudFormation only reads templates
-from S3): `https://BUCKET.s3.REGION.amazonaws.com/pgw-customer.yaml`. `REGION` is the region of your key. Any
-parameter can be pre-filled with `&param_NAME=VALUE`. From the command line:
+`TEMPLATE_URL` is the HTTPS address of `pgw-customer.yaml` in an S3 bucket (CloudFormation reads templates only
+from S3): `https://BUCKET.s3.REGION.amazonaws.com/pgw-customer.yaml`. `REGION` is the region of the key. Give the
+stack a name that starts with `pgw-ep-`. These parameters are not secret and can be pre-filled with
+`&param_NAME=VALUE`:
+
+| parameter | pre-fill with |
+|---|---|
+| `ServiceZoneId` | the availability zone ID of the service's GPUs, for example `use2-az2` (always) |
+| `Model` | the model chosen in the console (`default` when it is the key's own model) |
+| `ProviderCidr` | the service's public address as `a.b.c.d/32` |
+| `ProviderPortFrom`, `ProviderPortTo` | only when the service does not use 8443 and 8444 |
+| `PackageVersion`, `PackageUrl`, `PackageSha256` | the current client release, the address of its wheel and the wheel's SHA-256 |
+
+**Never pre-fill `ApiKey`.** A link is stored in browser histories and proxies. The key is typed into the form.
+
+From the command line (the key from a file that only you can read, so that it is not in your shell history):
 
 ```bash
-aws cloudformation deploy --stack-name pgw-gateway --template-file pgw-customer.yaml --capabilities CAPABILITY_IAM \
-  --parameter-overrides VpcId=vpc-... SubnetId=subnet-... Size=Medium ApiKeySecretName=pgw/api-key
+aws cloudformation create-stack --stack-name pgw-ep-endpoint --template-url TEMPLATE_URL \
+  --capabilities CAPABILITY_IAM --parameters file://parameters.json
+# parameters.json (mode 0600): [{"ParameterKey": "ApiKey", "ParameterValue": "..."},
+#                               {"ParameterKey": "ServiceZoneId", "ParameterValue": "use2-az2"}]
 ```
-
-The stack creates an IAM role, so the console asks you to acknowledge that (`CAPABILITY_IAM`).
 
 ### What it creates
 
-- One gateway instance (Amazon Linux 2023, an Intel type with AMX) with an encrypted disk and IMDSv2 only.
-- A security group: the gateway's port from private addresses only; outbound to the PGW service and HTTPS.
-- An IAM role that may read that one secret and nothing else of yours (plus AWS Systems Manager access, so you can
-  open a shell on the instance without SSH keys or an inbound port).
-- On the instance: the `pgw-sdk` package in `/opt/pgw`, `pgw setup` (machine and connection check, the model's
-  public data, the first masks), the root helper that keeps the CPUs awake between messages, turns the
-  network card's interrupt coalescing off and sets socket busy polling (`pgw sdk hold-idle --install`), and the gateway as a systemd service (`pgw-gateway`, user `pgw`). The service
-  reads the API key from your secret at each start and keeps it in memory (`/run`) only.
-- The stack finishes when the gateway answers on its port, and fails with the reason if it does not.
+- **The API key as a secret** in AWS Secrets Manager (`ApiKey` is a `NoEcho` parameter: CloudFormation shows it
+  as `****`). The servers read it through their role at each service start and keep it in memory (`/run`) only.
+  It is not in the start-up script, a tag, a log or an output. Anyone in your account who may read that secret
+  can read the key; that is your account's own access control.
+- **An access token** (`RequireToken=yes`, the default): a random secret the stack makes. Every request must
+  carry it; an OpenAI client sends it as its `api_key`. Your applications read it from Secrets Manager.
+- **An Auto Scaling group** of `Servers` servers (default 1, at most `MaxServers`, default 2) in the service's
+  zone, with a list of five instance types in order of preference, so that one type being out of capacity in
+  the zone does not stop the launch.
+- **An internal Network Load Balancer** with one stable private DNS name. It checks `GET /healthz` on each
+  server; a server that stops answering is replaced.
+- **Security groups**: the load balancer takes the endpoint's port from private addresses only (or
+  `AllowedCidr`); the servers take connections from the load balancer only. No SSH. No rule admits the internet.
+- **A role for the servers** that may read those two secrets, write to the stack's own log group and put
+  metrics into the stack's own namespace. Nothing else, unless you set `EnableSessionManager=yes`.
+- **A log group** `/pgw/STACK` in your CloudWatch Logs.
+- **A small VPC with one subnet**, only when you give no `VpcId`; or **one subnet** in your VPC, only when you
+  give `NewSubnetCidr`.
+- With `UpdatePolicy=automatic`: a schedule (EventBridge Scheduler) and a role that may do one thing, start a
+  refresh of this one group.
+- Nothing for PGW: no role, no user, no key, no network path into your account.
+
+### The server and its disk
+
+One table in the template (`Mappings: Models`) sets the server and the disk from the model:
+
+| model | servers tried, in this order | disk | where the numbers come from |
+|---|---|---|---|
+| `default`, `qwen2.5-7b-instruct` | c8i.8xlarge, c7i.8xlarge, m8i.8xlarge, m7i.8xlarge, r7i.8xlarge (all 32 vCPUs with AMX; 64 GB, m 128 GB, r 256 GB) | 150 GiB gp3, 750 MB/s, 6000 IOPS | measured 2026-12-01 on c8i.8xlarge with this disk: 19 to 21 tokens/s (`../TEST-IN-THE-MORNING.md`) |
+| `qwen2.5-14b-instruct` (preview) | the same | the same | an estimate between the other two; not measured |
+| `qwen2.5-32b-instruct` (preview) | the same | the same | measured 2026-12-01 on c8i.8xlarge with the kit's default disk, the same (`research/plans/overnight-2026-12-01/RULES-32B.md`: 5.17 tokens/s) |
+
+The 14B and 32B are previews (`docs/sdk/models.md`, "Planned"): the server sets `PGW_SDK_PREVIEW_MODELS` for
+them. Single instance types ran out of capacity in a zone on 2026-12-01, which is why there is a list.
+
+What fills the disk:
+
+| | 7B | 32B | source |
+|---|---|---|---|
+| system and the Python environment | about 10 GB (1.3 GB of it the environment) | the same | `docs/sdk/quickstart.md` |
+| the model's public data | 11 GB download, 13 GB cache | 33 GB measured, 45 GB in the sizing table | `docs/sdk/models.md`, `docs/sdk/scaling.md` (column "cache GB"), `src/pgw/sdk/sizing.py` |
+| the mask stock | target 2048 slots x 6.2 MB = 13 GB | 2048 x 19.3 MB = 40 GB, held to about 16 GB by memory on a 64 GB server | `sizing.py`: four typical requests per stream, at most half of the free disk, and the stock, the model files and 4 GB of working memory together under 85 % of the memory (a 40 GB stock at 32B cost a third of the speed; 16 GB did not) |
+| total | about 36 GB | about 71 GB | |
+
+150 GiB is the volume the measurements used and leaves the stock rule ("at most half of the free disk") room.
+The 750 MB/s matter as much as the size: the mask factory writes every slot once and, by default, zero-fills it
+after use, so the volume carries up to three times the mask rate (`docs/sdk/scaling.md`, "Mask stock").
+
+### Placement
+
+Speed depends on the server being in the same availability zone as our GPUs: at 7B every token is 113 round
+trips (257 at 32B). Zone *names* (`us-east-2b`) are shuffled per account; zone *IDs* (`use2-az2`) are not, so the
+link carries the zone ID and the stack does the rest:
+
+- no `VpcId`: the stack creates a VPC (`NewVpcCidr`, default 10.77.0.0/24) with one subnet in that zone. Good
+  for a trial; your applications need a route into it (peering or a transit gateway) to use the endpoint.
+- `VpcId` and `SubnetId`: your subnet. It must be in that zone: find it with
+  `aws ec2 describe-subnets --filters Name=vpc-id,Values=vpc-... --query 'Subnets[].[SubnetId,AvailabilityZoneId]'`.
+  The stack cannot check this; the server logs a warning when its zone differs, and `pgw setup` reports the
+  speed it expects.
+- `VpcId` and `NewSubnetCidr`: the stack creates a subnet in that zone from a free range of your VPC. It uses
+  your VPC's main route table.
+
+Everything is in one zone, because the service is: if that zone fails, the endpoint is down. No placement
+group is used or needed.
+
+### Outbound connections
+
+The servers open connections; nothing connects to them except the load balancer.
+
+| destination | port | why |
+|---|---|---|
+| the PGW service (`ProviderCidr`) | TCP 8443 to 8444 | the masked computation and the model's public data, which the service streams and the server verifies against the fingerprint pinned in the client |
+| `pypi.org`, `files.pythonhosted.org`, `download.pytorch.org` | 443 | the client release and its dependencies (the CPU build of PyTorch), at server start only |
+| `PackageUrl`'s host, when set | 443 | the release's wheel |
+| Amazon Linux package repositories (`cdn.amazonlinux.com` and the region's S3) | 443 | Python 3.12, `ethtool`, the CloudWatch agent |
+| this region's Secrets Manager, CloudWatch Logs, CloudWatch and CloudFormation endpoints | 443 | the key, logs, metrics, the "ready" signal |
+| `huggingface.co` | 443 | only if you turn on draft-model speculation; not used by default |
+
+The security group allows 8443 to 8444 to `ProviderCidr` and 443 to anywhere, because security groups cannot
+filter by host name. To restrict 443 to the hosts above, route the subnet through your own egress firewall or
+proxy, or use VPC interface endpoints for the AWS services.
+
+**Public address.** With the service reached at its public address (the only path that exists today), a
+server needs a way out. `PublicIp=auto` gives the servers no public address in your own subnet (its routes
+decide: your firewall, a transit gateway, a NAT gateway) and one, for outbound connections only, in the VPC the
+stack creates. Avoid a NAT gateway on the path to the PGW service: it bills each gigabyte it processes and adds
+a hop to every round trip (see "Private connectivity").
+
+### Self-healing: why a Network Load Balancer
+
+The simplest robust option that also gives one stable address:
+
+- The address is needed anyway: a replaced server has a new private IP. An internal load balancer's DNS name is
+  the one thing that stays.
+- A Network Load Balancer passes TCP through, so streamed answers are not buffered and there is no HTTP idle
+  timeout to tune; it can still check health over HTTP. An Application Load Balancer would add request parsing
+  and a 60-second idle timeout by default for no gain here.
+- The Auto Scaling group uses the load balancer's check (`HealthCheckType: ELB`): `GET /healthz` every 30 s,
+  10 s timeout, five failures (2.5 minutes) before a server counts as failed. The check is deliberately slow to
+  fail: the server answers it from the same process that generates, and how quickly it answers under full load
+  has not been measured.
+- `/healthz` says that the service process is up and its model was prepared. It does not prove that the PGW
+  service is reachable: a provider outage must not make the group replace healthy servers in a loop. A crashed
+  process is restarted by systemd in 15 s, before the load balancer notices.
+- A new server takes many minutes (packages, 11 to 33 GB of model data, the first masks). The group ignores
+  the health check for `Grace` seconds (30, 45 and 60 minutes for 7B, 14B and 32B: estimates). Too short and
+  servers are replaced before they are ready; this is the first thing to watch in a real launch.
+
+With one server, a failure means no endpoint until the replacement is ready.
+
+### Updates
+
+How the software gets onto a server, today and here:
+
+- **The test kit** (`../jobs/setup.sh`) copies a source bundle of the checkout from a private bucket (its
+  SHA-256 is printed when it is uploaded but not checked on the server), installs every dependency with
+  `pip --require-hashes` from a lock file, and builds the native extensions with a Rust toolchain whose
+  installer is checked by SHA-256. That is a developer path, not a release.
+- **This template** installs the `pgw-sdk` wheel of `PackageVersion`, from the package index or from
+  `PackageUrl`, and installs it only when its SHA-256 equals `PackageSha256`. Its dependencies come from the
+  package index and are not hash-checked: there is no hash-locked requirements file for the client library yet.
+- **There is no signature.** No client release is signed today, and the server verifies none. (The provider's
+  container image has a build provenance attestation in its workflow; the wheels do not.) The hook is marked in
+  `bootstrap.sh` (`RELEASE SIGNATURE HOOK`), between the hash check and the install. What a signed release
+  needs: a signing identity bound to the release workflow, a signature published next to each wheel, the
+  verification step at the hook with the expected identity as a template parameter, a hash-locked dependency
+  list in the release, and reproducible builds so that you can rebuild the wheel from source and compare.
+
+`UpdatePolicy`:
+
+- `approve` (default): servers change only when you change the stack. To take a new release you set
+  `PackageVersion` (and `PackageUrl`, `PackageSha256`); CloudFormation then replaces the servers one at a time.
+- `automatic`: in addition, on `UpdateSchedule` (default Sundays 03:00 UTC) every server is replaced by a fresh
+  one: the newest Amazon Linux image, the pinned release installed again. It does **not** move you to a newer
+  PGW release by itself: without signed releases there is nothing a server could safely follow. When signed
+  releases exist, `automatic` will mean "follow the signed release channel".
+
+What a replacement does to requests:
+
+- `MaxServers` above `Servers` (the default, 2 and 1): the new server starts first, the stack waits until it
+  answers, then the old one is taken out. The endpoint stays up. The old server gets `DrainSeconds` (300) to
+  finish the answers it is streaming; an answer still running after that is cut, and the client sees a closed
+  connection. The new server starts with an empty mask stock and no cached conversations, so the first
+  answers after a switch are slower.
+- `MaxServers=1`: the old server is stopped first. The endpoint is down until the new one is ready, and
+  answers in flight get `DrainSeconds`, then are cut.
+- Rotating the API key: update the stack with the new `ApiKey`, then replace the servers
+  (`aws autoscaling start-instance-refresh --auto-scaling-group-name <output Servers>`).
+
+To verify at the first launch: that a scheduled refresh with "start before stop" works when `Servers` equals
+`MaxServers`, and the name of the scheduler's target (`aws-sdk:autoscaling:startInstanceRefresh`).
+
+### Least privilege
+
+- The servers' role: `secretsmanager:GetSecretValue` on the stack's two secrets; `logs:CreateLogStream`,
+  `logs:PutLogEvents`, `logs:DescribeLogStreams` on the stack's log group; `cloudwatch:PutMetricData` in the
+  namespace `PGW/STACK`. The "ready" signal to CloudFormation needs no permission.
+- No inbound SSH, no key pair. Session Manager is off: with `EnableSessionManager=yes` the role also gets AWS's
+  `AmazonSSMManagedInstanceCore` policy, and *your* administrators can open a shell. We cannot.
+- Instance metadata: IMDSv2 only, hop limit 1. Disks are encrypted.
+- **We get no role in your account.** A later, optional "vendor lifecycle role" is described in
+  [docs/sdk/managed-endpoint.md](../../../docs/sdk/managed-endpoint.md#what-we-can-and-cannot-see); it is not in
+  this template.
+
+### Private connectivity to the PGW service (design; not built)
+
+Today the servers reach the service at its public address. Both sides are AWS addresses in one zone; the
+traffic is TLS and the data in it is masked.
+
+The PrivateLink path, as designed:
+
+- Our side: an *endpoint service* on a Network Load Balancer in front of the provider's ports 8443 and 8444, in
+  the provider's zone, with your account allowed as a principal. Not built.
+- Your side: an *interface endpoint* in the servers' subnet. This template creates it when `ProviderServiceName`
+  is given (with a security group that admits only the servers), and nothing else: the client has no setting
+  yet for "reach the service at this other name". With a private DNS name on our endpoint service
+  (`ProviderPrivateDns=true`) the service's usual name would resolve to the endpoint inside your VPC and the
+  client would need no change. Not built, not tested.
+
+What must be measured before PrivateLink is recommended:
+
+- **Latency.** PrivateLink adds a load balancer hop to every round trip. Measured without it, same zone: about
+  0.10 to 0.12 ms per round trip, and about 52 ms per token at 7B (19 tokens/s) over 113 round trips. By
+  arithmetic, not measurement: every extra 0.1 ms per round trip is 11 ms per token at 7B (19 tokens/s become
+  about 16) and 26 ms per token at 32B. The real figure of the hop is unknown.
+- **Cost of the bytes.** The protocol moves about 10 MB per token at 7B, so charges per gigabyte dominate. We
+  give no figures here; all of these are to verify on AWS's public price pages and on a real bill:
+  - public addresses in one zone and region: the "Data Transfer" section of
+    <https://aws.amazon.com/ec2/pricing/on-demand/> (traffic between public or Elastic IP addresses in a region
+    is priced per gigabyte in each direction, also inside one zone), and the public IPv4 address charge on
+    <https://aws.amazon.com/vpc/pricing/>;
+  - PrivateLink: an hourly charge per endpoint and zone and a charge per gigabyte processed,
+    <https://aws.amazon.com/privatelink/pricing/>; on our side the Network Load Balancer's hourly and capacity
+    charges, <https://aws.amazon.com/elasticloadbalancing/pricing/>;
+  - a NAT gateway on the path: its charge per gigabyte processed, <https://aws.amazon.com/vpc/pricing/>;
+  - private addresses in one zone (VPC peering, or a subnet of our VPC shared with your account): the same
+    "Data Transfer" section describes same-zone traffic over private addresses; whether that holds across a
+    peering connection in the same zone ID is to verify. This path has no load balancer hop, which makes it
+    the one to measure first; it needs non-overlapping address ranges and a route on each side.
+- To measure live, for each path: round trip time, tokens per second at 7B and 32B, and one day's bill.
+
+The load balancer in front of *your* endpoint (this template's) is not on that path: it carries only your
+applications' requests and answers, a few kilobytes per answer.
 
 ### Parameters
 
-The four you choose:
-
-| parameter | meaning |
-|---|---|
-| `VpcId` | the VPC your applications run in |
-| `SubnetId` | a subnet of it in the availability zone we name for your region, with a route to the internet |
-| `Size` | `Small` (c7i.4xlarge, 16 vCPUs: trying it out), `Medium` (c7i.8xlarge, 32 vCPUs: the measured configuration, default), `Large` (c7i.12xlarge, 48 vCPUs: several answers at once) |
-| `ApiKeySecretName` | the name of the secret that holds the API key; the key itself never appears in the template, the stack's parameters or the instance's start-up script |
-
-Advanced (defaults are right for most installations):
-
 | parameter | default | meaning |
 |---|---|---|
-| `Model` | `qwen2.5-7b-instruct` | the model the gateway serves |
-| `AllowedCidr` | empty | who may call the gateway's port. Empty: private addresses only (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16). Set your VPC's CIDR to admit nothing but your VPC |
-| `GatewayPort` | 8000 | the OpenAI-compatible port |
-| `ApiKeyStore` | `SecretsManager` | `SsmParameter`: `ApiKeySecretName` names an SSM Parameter Store SecureString instead |
-| `ProviderCidr` | 0.0.0.0/0 | the address range of the PGW service; set it to narrow the outbound rule |
-| `ProviderPortFrom`, `ProviderPortTo` | 8443, 8444 | the service's ports (the address in your key's Quickstart page shows the first) |
-| `MaskWorkers` | 0 | 1 adds a mask box (below) |
-| `MaskWorkerInstanceType` | c7i.8xlarge | its instance type |
-| `DiskGiB` | 200 | disk per instance (model data about 13 GB at 7B; mask stock up to about 100 GB) |
-| `PackageSpec` | `pgw-sdk` | the pip requirement installed; pin a version for repeatable launches |
-| `ImageId` | Amazon Linux 2023 | the machine image |
+| `ApiKey` | none, required | your PGW API key; `NoEcho`; stored in Secrets Manager |
+| `ServiceZoneId` | none; the link fills it | zone ID of the PGW service (`use2-az2` style) |
+| `Model` | `default` | `default` (the key's model, sized as 7B), `qwen2.5-7b-instruct`, `qwen2.5-14b-instruct`, `qwen2.5-32b-instruct` |
+| `ProviderCidr` | 0.0.0.0/0 | the service's address range; narrows the outbound rule |
+| `ProviderPortFrom`, `ProviderPortTo` | 8443, 8444 | the service's ports |
+| `PackageVersion` | 0.1.0 | the client release; changing it is how you approve an update |
+| `PackageUrl` | empty | https address of the release's wheel; empty: the package index |
+| `PackageSha256` | empty | the wheel's SHA-256; required with `PackageUrl` |
+| `ProviderServiceName`, `ProviderPrivateDns` | empty, false | design only (PrivateLink) |
+| `VpcId` | empty | your VPC; empty: the stack creates one |
+| `SubnetId` | empty | your subnet in the service's zone |
+| `NewSubnetCidr` | empty | a free range of your VPC for a subnet the stack creates in that zone |
+| `NewVpcCidr` | 10.77.0.0/24 | the range of the VPC the stack creates |
+| `AllowedCidr` | empty | who may call the endpoint; empty: private addresses only |
+| `PublicIp` | auto | `auto`, `no`, `yes`: a public address for outbound connections |
+| `CertificateArn` | empty | an ACM certificate: TLS on port 443 at the load balancer |
+| `Servers` | 1 | servers running |
+| `MaxServers` | 2 | most servers at once; above `Servers` for updates without an interruption |
+| `UpdatePolicy` | approve | `approve` or `automatic` |
+| `UpdateSchedule` | Sundays 03:00 UTC | when `automatic` replaces the servers |
+| `DrainSeconds` | 300 | time a server being replaced has to finish its answers |
+| `RequireToken` | yes | every request must carry the access token |
+| `EnableSessionManager` | no | `yes`: your administrators can open a shell |
+| `EndpointPort` | 8000 | the servers' port (and the load balancer's, without a certificate) |
+| `LogRetentionDays` | 30 | how long logs are kept |
+| `ImageId` | newest Amazon Linux 2023 at each server start | the machine image |
 
-Outputs: `Endpoint` (the base URL), `Result` (what `pgw setup` reported: the expected speed and anything to fix),
-`Model`.
+Outputs: `EndpointUrl` (paste as `base_url`), `TryIt` (a `curl` line; it reads the token from Secrets Manager
+when it runs and contains no secret), `AccessTokenSecret`, `Logs` (the log group: stream `<instance>/bootstrap`
+is the start-up, `<instance>/endpoint` the service), `Servers` (the Auto Scaling group), `Model`.
 
-### The right zone
+Without a certificate the endpoint is plain HTTP inside your network; the access token then travels in clear
+inside your VPC. Set `CertificateArn` to have TLS.
 
-Speed depends on the gateway being in the same availability zone as our GPUs: every token is about a hundred
-round trips. Zone *names* (`us-east-1a`) are shuffled per account; zone *IDs* (`use1-az4`) are not, so we name the
-zone by ID. Find a subnet's zone ID in the VPC console (the *Availability Zone ID* column) or with
-`aws ec2 describe-subnets --query 'Subnets[].[SubnetId,AvailabilityZoneId]'`. If the instance ends up elsewhere,
-the stack still completes and the `Result` output carries one warning with the fix.
+### Files
 
-### What it costs to run
+| file | what |
+|---|---|
+| `pgw-customer.yaml` | the template |
+| `bootstrap.sh` | the server's start-up script. The template carries a verbatim copy; after editing it run `python deploy/aws/customer/embed_bootstrap.py` |
+| `runinstances_test.sh` | a test-kit job that runs `bootstrap.sh` on a server started with plain `RunInstances` and checks the result |
+| `launch-policy.json` | the extra permissions a user needs to launch the stack |
+| `endpoint.Dockerfile` | the same service as a container, for Kubernetes. Not built or run |
 
-To verify against the current AWS price list for your region; on-demand, us-east-1, at the time of writing:
+### Test plan with the limited test user
 
-| size | instance | about per hour | about per month |
-|---|---|---|---|
-| Small | c7i.4xlarge | $0.71 | $520 |
-| Medium | c7i.8xlarge | $1.43 | $1,040 |
-| Large | c7i.12xlarge | $2.14 | $1,560 |
+The test user can run, terminate, describe and tag instances, manage security groups and use `pgw-test-*`
+buckets. It cannot create stacks, Auto Scaling groups, load balancers, roles or secrets. So the test has two
+parts.
 
-Plus the disk (200 GiB gp3: about $16 a month), the secret (about $0.40 a month) and data transfer, which can be
-the largest item: read the next section before production traffic. The instance runs all the time; the masks are
-made on its CPUs whether or not requests arrive, up to a full stock, then it idles.
+**Part 1, possible now: the instance part, with plain `RunInstances`.** The test kit starts servers with
+`RunInstances` and runs job scripts on them; `runinstances_test.sh` runs the same `bootstrap.sh` the template
+carries. The key reaches the server through the kit's own channel (the onboarding flow's key file on the
+server, or a peer object in the private bucket), never through user data or a `--var`.
 
-### Networking between your account and ours, and what the bytes cost
+```bash
+cd pgw                                         # commit first: the kit bundles the checkout as git sees it
+A="python3 deploy/aws/awsrun.py"
+$A demo-up --allow-cidr $(curl -s https://checkip.amazonaws.com)/32      # provider + client, key on the client
+$A status                                      # the client's role name: demo-cXXXX
+$A job demo-cXXXX deploy/aws/jobs/sh.sh --var 'CMD=systemctl stop pgw-serve pgw-chat pgw-door'
+$A job demo-cXXXX deploy/aws/customer/runinstances_test.sh \
+    --var KEY_FILE=/var/lib/pgw-demo/key --var MODEL=qwen2.5-7b-instruct
+$A wait demo-cXXXX --timeout 40                # then: $A log demo-cXXXX <job number>
+$A demo-down
+```
 
-Our protocol moves about 10 MB per token between the gateway and our GPUs (masked data, both directions
-together). At 100 tokens per GB, per-gigabyte charges matter more than anything else here. All figures below are
-AWS list prices as we understand them and are things to verify for your region and account before you rely on
-them:
+Without the kit's platform (a provider started with `jobs/provider.sh --var PEER=peer-NN`, a client started
+with `$A launch c1 ...` and `jobs/setup.sh`): `--var PEER=peer-NN` instead of `KEY_FILE`.
 
-| path | how | per-GB charge to verify | at 10 MB per token |
-|---|---|---|---|
-| public addresses, same region (the default of this template) | the gateway has a public address or an internet gateway route and reaches our public endpoint | in-region traffic over public or Elastic IP addresses is commonly billed at $0.01 per GB in each direction | about $100 per million tokens |
-| through a NAT gateway | a private subnet whose default route is a NAT gateway | the NAT gateway's data-processing charge (about $0.045 per GB) on top of the above | about $450 per million tokens more: avoid this path |
-| VPC peering, or a subnet we share with your account | a peering connection between your VPC and ours, or a subnet of our VPC shared through AWS Resource Access Manager; traffic stays on private addresses | AWS documents traffic that stays within one availability zone as free of data-transfer charges, including over a peering connection; across zones it is $0.01 per GB in each direction | nothing in the same zone, if that holds for your account |
-| PrivateLink | an interface endpoint in your VPC to an endpoint service of ours | an hourly charge per endpoint and zone plus about $0.01 per GB processed | about $100 per million tokens plus the hourly charge |
+The job prints PASS or FAIL for: the script ends with READY; the service is active, enabled and runs as user
+`pgw`; the root helper runs; `/healthz` answers; a request without the token gets 401; a chat answer comes back
+with the token; the key and the token are in no log, unit, settings file or process list; the key in memory is
+readable by `pgw` only; the service comes back after `kill -9`. It also shows what `pgw setup` said (the
+expected speed).
 
-What follows from this, to be confirmed with a real bill:
+What part 1 does not cover: Amazon Linux 2023 (the kit's servers are Ubuntu 24.04), installing the wheel from
+the index or a URL (the kit installs from its source bundle: `PGW_PREINSTALLED=1`), reading the key from
+Secrets Manager, the CloudWatch agent, the signal to CloudFormation, and everything outside the server.
 
-- Do not put the gateway behind a NAT gateway. If the subnet must be private, ask us for peering or a shared
-  subnet.
-- For production volume, VPC peering or a shared subnet in the same zone is the path to ask for: it is the only
-  one above without a per-gigabyte charge, and it is also the shortest network path. Peering needs
-  non-overlapping address ranges and a route on each side; a shared subnet puts your gateway into our VPC's
-  address space, so your applications then reach it over your own peering or transit.
-- PrivateLink is the simplest to operate across accounts (no routes, no address planning) but carries the
-  per-gigabyte charge, and it adds a network hop whose latency we have not measured.
-- With peering or a shared subnet, set `ProviderCidr` to our private range.
+**Part 2, needs more permissions: a real stack.** The owner attaches `launch-policy.json` to the test user
+(replace `REGION` and `ACCOUNT_ID`; stack names must start with `pgw-ep-`). It allows, by name prefix where
+the service supports it:
 
-None of these paths has been set up with this template yet.
+```json
+{"Version": "2012-10-17", "Statement": [
+  {"Sid": "StacksNamedPgwEp", "Effect": "Allow",
+   "Action": ["cloudformation:CreateStack", "cloudformation:UpdateStack", "cloudformation:DeleteStack", "cloudformation:Describe*", "cloudformation:GetTemplate", "cloudformation:*ChangeSet", "cloudformation:SignalResource"],
+   "Resource": "arn:aws:cloudformation:REGION:ACCOUNT_ID:stack/pgw-ep-*/*"},
+  {"Sid": "RolesOfThoseStacks", "Effect": "Allow",
+   "Action": ["iam:CreateRole", "iam:DeleteRole", "iam:GetRole", "iam:TagRole", "iam:PutRolePolicy", "iam:DeleteRolePolicy", "iam:GetRolePolicy", "iam:CreateInstanceProfile", "iam:DeleteInstanceProfile", "iam:GetInstanceProfile", "iam:AddRoleToInstanceProfile", "iam:RemoveRoleFromInstanceProfile"],
+   "Resource": ["arn:aws:iam::ACCOUNT_ID:role/pgw-ep-*", "arn:aws:iam::ACCOUNT_ID:instance-profile/pgw-ep-*"]},
+  {"Sid": "PassThoseRolesToServersAndTheScheduler", "Effect": "Allow", "Action": "iam:PassRole",
+   "Resource": "arn:aws:iam::ACCOUNT_ID:role/pgw-ep-*",
+   "Condition": {"StringEquals": {"iam:PassedToService": ["ec2.amazonaws.com", "scheduler.amazonaws.com"]}}},
+  {"Sid": "SecretsOfThoseStacks", "Effect": "Allow",
+   "Action": ["secretsmanager:CreateSecret", "secretsmanager:DeleteSecret", "secretsmanager:DescribeSecret", "secretsmanager:PutSecretValue", "secretsmanager:UpdateSecret", "secretsmanager:TagResource", "secretsmanager:GetSecretValue"],
+   "Resource": "arn:aws:secretsmanager:REGION:ACCOUNT_ID:secret:pgw-ep-*"}
+]}
+```
 
-### What is automatic on the instance
+That is an excerpt; **the complete policy is `launch-policy.json`** (also: the Session Manager policy
+attachment limited to that one AWS policy, the two service-linked roles, the log group `/pgw/pgw-ep-*`, Auto
+Scaling groups named `pgw-ep-*`, load balancers, target groups and listeners named `pgw-ep-*`, schedules named
+`pgw-ep-*`, launch templates and the small network limited to one region, reading the template from
+`pgw-test-*` buckets, and the name of the newest machine image). EC2 has no name prefix to scope launch
+templates, VPCs and subnets by, so that statement is limited by region only. The policy has not been
+exercised: expect to add an action or two from the first "not authorized" message.
 
-`pgw setup` measures the connection and, when it is a same-data-centre link, the gateway applies the matching
-machine settings by itself at every start: the mask factory keeps to its own CPU cores so that decoding has free
-ones, the connection polls for replies instead of sleeping, and the CPUs are kept out of their deep idle states.
-The root helper also turns the network card's interrupt coalescing off and sets socket busy polling to 50 us
-(measured together at Qwen2.5-32B only; they cost kernel CPU time while a socket waits and more interrupts under
-bulk traffic; `sudo /opt/pgw/bin/pgw sdk hold-idle --uninstall` removes the helper and puts the previous values
-back when no client still holds them, `sudo /opt/pgw/bin/pgw sdk net-restore` puts them back at once;
-`pgw status --verbose` says whether they are in effect and which processes hold them).
-`pgw status` on the instance shows the speed, the masks ready and anything to fix; `pgw status --verbose` shows
-every detail. See `docs/sdk/onboarding.md`.
+Then, with a wheel of the client in a `pgw-test-*` bucket (the release is not on the package index) and a
+presigned HTTPS link to it:
 
-### The mask box (`MaskWorkers=1`)
+1. Upload `pgw-customer.yaml` to a `pgw-test-*` bucket and create the stack `pgw-ep-test1` as above with
+   `ApiKey`, `ServiceZoneId` (the provider's zone ID), `PackageUrl`, `PackageSha256`, and `ProviderCidr`.
+2. Watch `/pgw/pgw-ep-test1` in CloudWatch Logs (`<instance>/bootstrap`). The stack is complete when the server
+   signals that the endpoint answers; note the minutes (the health-check grace period must be longer).
+3. From an instance in the VPC: the `TryIt` output; a request without the token must get 401.
+4. Check the secret hygiene: `aws ec2 describe-launch-template-versions` (decode the user data), the stack's
+   parameters, outputs and events, the instance's tags and the log group must not contain the key or the token.
+5. Self-healing: terminate the server; the group must start another, and the endpoint must answer again at the
+   same address. Note the minutes without an endpoint.
+6. Update without interruption: change `PackageVersion` (or `DrainSeconds`, which also makes a new launch
+   template version) while a client sends requests in a loop; count failed requests.
+7. `UpdatePolicy=automatic` with `UpdateSchedule=rate(1 hour)`: the refresh must start and finish.
+8. Capacity fallback cannot be forced; `aws autoscaling describe-scaling-activities` shows which type was used.
+9. Delete the stack; verify that no instance, load balancer, secret or log group named `pgw-ep-test1` remains
+   (Secrets Manager may keep a deleted secret for a recovery window; to verify).
 
-For many answers at once, a second instance can make masks for the gateway: an auto-scaling group of one
-instance (it is replaced if it fails) running `pgw maskbox serve --source plain`, which makes masks from the
-model's public weights on its own CPUs and needs no API key. It publishes a pairing string as an SSM SecureString
-parameter (`/pgw/STACK/mask-box-pairing`) that only the gateway's role may read; the gateway reads it at start and
-falls back to its own mask factory when the box cannot deliver. The gateway pairs with one box, so the group is
-limited to one instance; size it with `MaskWorkerInstanceType`. Open points: a replaced box gets a new identity,
-so the gateway service must be restarted to pair again (`systemctl restart pgw-gateway`), and the box's speed on
-CPUs has not been measured.
+### The container path (Kubernetes)
 
-### Operating it
+There was no container image or Helm chart for `pgw sdk serve` in the repository: the charts under
+`deploy/helm` are for other components (`pgw-gateway`, `pgw-factory`, `pgw-service`). `endpoint.Dockerfile` is
+a first image for it, **not built or run**: the wheel checked by SHA-256, a non-root user, the API key as a
+mounted file, `pgw setup` then `pgw sdk serve`. Follow-up, not done: a Helm chart (a StatefulSet with a volume
+for `/var/lib/pgw`, a Secret volume for the key, a Service, a node selector for the service's zone and for
+AMX-capable nodes, CPU and memory requests of a whole 32-vCPU node), the root helper as a DaemonSet on those
+nodes, and a measurement of the speed in a pod.
 
-- Shell: AWS Systems Manager, *Session Manager*, then `sudo -u pgw env PGW_STATE_DIR=/var/lib/pgw/state
-  PGW_CACHE_DIR=/var/lib/pgw/cache /opt/pgw/bin/pgw status`.
-- Logs: `/var/log/pgw-bootstrap.log` (start-up), `journalctl -u pgw-gateway` (the service).
-- Rotating the API key: update the secret, then `systemctl restart pgw-gateway`.
-- The port is plain HTTP inside your network. For TLS put an internal load balancer in front; for a bearer token
-  add `--token-file` to the service's command.
-- A cluster placement group is not used and not needed for the measured speed.
+### What is automatic on a server
+
+`pgw setup` measures the connection and, on a same-zone link, the service applies the matching machine
+settings by itself at every start. The root helper (`pgw sdk hold-idle --install`) keeps the CPUs out of their
+deep idle states, turns the network card's interrupt coalescing off and sets socket busy polling. See
+`docs/sdk/onboarding.md`.
