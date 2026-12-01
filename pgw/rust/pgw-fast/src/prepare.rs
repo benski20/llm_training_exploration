@@ -556,6 +556,47 @@ pub mod pool {
     /// Live [`Warm`] guards (process-wide).
     static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 
+    /// A warm window ([`prewarm`]): until this many nanoseconds after [`epoch`], the first
+    /// [`WARM_WORKERS`] workers of the global pool keep polling for a job instead of sleeping.
+    static WARM_UNTIL_NS: AtomicU64 = AtomicU64::new(0);
+    static WARM_WORKERS: AtomicUsize = AtomicUsize::new(0);
+    /// Workers polling for a job right now (they see a new job without a wake-up).
+    static POLLING: AtomicUsize = AtomicUsize::new(0);
+
+    fn epoch() -> Instant {
+        static T0: OnceLock<Instant> = OnceLock::new();
+        *T0.get_or_init(Instant::now)
+    }
+
+    fn now_ns() -> u64 {
+        epoch().elapsed().as_nanos() as u64
+    }
+
+    /// Keep `workers` workers of the global pool polling for the next `us` microseconds (waking them if
+    /// they sleep): a caller that knows a split job is coming (the decode driver, before the lane call
+    /// whose reply it will finish over several cores) pays the wake-up inside its wait instead of at the
+    /// job, and the workers poll only around such jobs, not for a whole decode. Timing only.
+    pub fn prewarm(us: u64, workers: usize) {
+        if us == 0 || workers == 0 {
+            return;
+        }
+        let pool = global();
+        let k = workers.min(pool.workers);
+        if k == 0 {
+            return;
+        }
+        WARM_WORKERS.store(k, Ordering::Release);
+        WARM_UNTIL_NS.store(now_ns() + us.min(1_000_000) * 1000, Ordering::Release);
+        if POLLING.load(Ordering::Acquire) < k {
+            let _slot = pool.shared.slot.lock().unwrap_or_else(|e| e.into_inner());
+            pool.shared.cv.notify_all();
+        }
+    }
+
+    fn in_warm_window(index: usize) -> bool {
+        index < WARM_WORKERS.load(Ordering::Acquire) && now_ns() < WARM_UNTIL_NS.load(Ordering::Acquire)
+    }
+
     /// Keeps the pool's workers polling while alive (see [`active_spin`]; a no-op when it is off).
     pub struct Warm(bool);
 
@@ -685,7 +726,7 @@ pub mod pool {
         workers: usize,
     }
 
-    fn worker(shared: Arc<Shared>, cpu: Option<usize>) {
+    fn worker(shared: Arc<Shared>, cpu: Option<usize>, index: usize) {
         if let Some(c) = cpu {
             pin_to(c);
         }
@@ -694,21 +735,28 @@ pub mod pool {
         let warm = active_spin();
         loop {
             let t0 = Instant::now();
+            POLLING.fetch_add(1, Ordering::AcqRel);
             loop {
                 if shared.generation.load(Ordering::Acquire) != seen {
                     break;
                 }
                 let el = t0.elapsed();
-                if el >= spin && (warm.is_zero() || el >= warm || ACTIVE.load(Ordering::Acquire) == 0) {
+                if el >= spin
+                    && (warm.is_zero() || el >= warm || ACTIVE.load(Ordering::Acquire) == 0)
+                    && !in_warm_window(index)
+                {
                     break;
                 }
                 std::hint::spin_loop();
             }
+            // (before the slot's lock: a submitter that still counts this worker as polling has bumped the
+            // generation already, which the check under the lock below sees)
+            POLLING.fetch_sub(1, Ordering::AcqRel);
             let job = {
                 let mut slot = shared.slot.lock().unwrap_or_else(|e| e.into_inner());
                 let mut rewarm = false;
                 while shared.generation.load(Ordering::Acquire) == seen {
-                    if !warm.is_zero() && ACTIVE.load(Ordering::Acquire) > 0 {
+                    if (!warm.is_zero() && ACTIVE.load(Ordering::Acquire) > 0) || in_warm_window(index) {
                         rewarm = true; // a warm window is open (or just opened): poll again
                         break;
                     }
@@ -737,7 +785,7 @@ pub mod pool {
                 let s = Arc::clone(&shared);
                 let cpu = if cpus.is_empty() { None } else { Some(cpus[i % cpus.len()]) };
                 let ok =
-                    std::thread::Builder::new().name(format!("pgw-prep-{i}")).spawn(move || worker(s, cpu)).is_ok();
+                    std::thread::Builder::new().name(format!("pgw-prep-{i}")).spawn(move || worker(s, cpu, i)).is_ok();
                 started += usize::from(ok);
             }
             Pool { shared, busy: Mutex::new(()), workers: started }
@@ -782,7 +830,12 @@ pub mod pool {
                 *slot = Some(Arc::clone(&job));
                 self.shared.generation.fetch_add(1, Ordering::AcqRel);
             }
-            self.shared.cv.notify_all();
+            // workers that are polling see the new generation by themselves; sleepers are woken only when
+            // the polling ones do not cover the job's other tasks (a wake-up of every sleeper per job costs
+            // the submitter a system call and the cores a burst of threads with nothing to take)
+            if POLLING.load(Ordering::Acquire) < n - 1 {
+                self.shared.cv.notify_all();
+            }
             job.work();
             while job.done.load(Ordering::Acquire) < n {
                 std::hint::spin_loop();

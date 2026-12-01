@@ -218,6 +218,8 @@ _NON_FIELD_ENV = {
     # the client's time between round trips (timing only; pgw.engine.decode_native and rust/pgw-fast)
     "PGW_DECODE_LEASE_AHEAD", "PGW_TRIP_R_NEXT", "PGW_TRIP_R_WAIT", "PGW_TRIP_R_SPIN_US", "PGW_TRIP_R_CPUS",
     "PGW_TRIP_WAIT_PREFETCH_WIDE", "PGW_TRIP_QUANT512", "PGW_ATTN_MIN_WORK", "PGW_NOISE_DEFER_SAMPLED",
+    "PGW_TRIP_SPLIT", "PGW_TRIP_SPLIT_MIN_ELEMS", "PGW_TRIP_SPLIT_WARM_US",  # the trip split (decode_native, decode.rs)
+    "PGW_TRIP_PRIME_ONE_PASS",  # the prime check accumulated while unmasking (rust/pgw-fast/src/tripnative.rs)
     "PGW_DECODE_PROFILE",  # the decode path's lap timer, printed at exit (pgw.engine.decode_profile)
     "PGW_DRAFT_THREADS",  # the llama.cpp draft model's threads and CPUs (pgw.engine.draft_llamacpp)
     "PGW_DRAFT_CPUS",

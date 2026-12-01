@@ -165,3 +165,55 @@ Found and left: `rust/pgw-fast/src/writer.rs` `thread_count` asks for the CPU co
 mask factory (the same 40-50 us). The first decode pass of a request builds one lease per linear on the decode
 thread (257 at 32B); preparing them during the prompt pass is not done. Splitting the wide kernels over idle cores
 (`PGW_TRIP_SPLIT=2` with `PGW_POOL_ACTIVE_SPIN_US`) remains unmeasured on a machine with idle cores.
+
+## 7. Third round: the whole client share split, the finish in one pass, the split by width
+
+Live on a c7i.8xlarge the head of section 6 gave a client share of 49.8 ms per token at 32B, about 32 ms inside
+the driver's native phases and 17 ms outside them. This round adds the instrument that splits all of it and two
+changes to the finish. Same machine and bench as above; nothing here ran on AWS.
+
+**The lap timer** (`PGW_DECODE_PROFILE=1`, `pgw.engine.decode_profile`; `decode_cpu_bench.py --laps`): marks at the
+borders of the decode path charge the time since the previous mark to their label, so the parts add up to the
+wall time. One JSON line at exit (`PGW_DECODE_PROFILE {...}`): per decode pass the wall time, the lane, and every
+part of the client; prompt passes apart; the native phase counters; the lane channel's own split of a trip (send,
+work inside the wait, wait, reply body).
+
+    PGW_BENCH_VOCAB=65536 PYTHONPATH=src python benchmarks/decode_cpu_bench.py --preset 32b --layers 2 --local off \
+        --masked-head --float-ops native --lane-proc --native-env --prime --wnorm-frac 0.3 --tokens 48 --repeat 2 \
+        --prompt-len 24 --service-delay-ms 0.2 --window 8 --window-ahead --chunked --laps --workdir /dev/shm/pgw-dec
+
+(drop `PGW_BENCH_VOCAB` for the real 152064 vocabulary on a machine with 32 GB or more; this one cannot hold it.)
+Full 32B widths, 2 layers, 65536 vocabulary, per decode pass, client 3.42 ms (before the finish changes below):
+
+| part | ms per pass | grows with |
+|---|---|---|
+| between passes (sampling, tokenizer, scheduler) | 0.63 | vocabulary |
+| the model's own work of a pass (embedding, final norm, logits) | 0.51 | vocabulary, hidden size |
+| head trip: prepare (a new lease every token, built on the decode thread) | 0.42 | vocabulary |
+| head trip: outside its lane call (the finish of the vocabulary-wide row) | 0.13 | vocabulary |
+| driver Python before a native call (leases, draws) | 0.41 | layers |
+| driver Python after a native call | 0.28, of which noise statistics 0.15 | layers |
+| around lane calls (cache hints, the pad's job) | 0.03 | layers |
+| native call, not accounted for | 0.07 | layers |
+| native work (prepare, finish, float) | 0.95 | layers |
+
+Scaled to 64 layers and the real vocabulary on this machine the parts outside the native work come to about
+14 ms per token (noise statistics about 4: 0.3 ms per sampled trip at full width; renewals and draws about 3; the
+per-token parts about 3.5). The process-wide prepare / finish counters also count the prompt pass: a "derive_r"
+of 40 us per layer on a 40-token chat prompt is that pass's pads (derived in its prepare), not the decode's.
+
+**The finish** (2ed5327): the prime check's output half is accumulated in the pass that unmasks
+(`PGW_TRIP_PRIME_ONE_PASS=0`: two passes), the kernel wipes `W r` with one fill, and a finish asked to split
+really splits. Finish per layer at 32B widths: 166-179 us -> 145 (the fill) -> 114 (one pass).
+
+**The split** (65c8793): `PGW_TRIP_SPLIT` not set = automatic (2 column ranges for the wide kernels and the SiLU
+gate when the decode may run on 6-15 CPUs, 3 from 16, none below 6); the pool's workers are woken as such a
+trip's request leaves. Exact (tests); **not measured where it matters**: forced to 2 on this machine it gave
+gate_up finish 82 -> 71 us and SiLU 55 -> 39 us in one round and was slower in the other, and the down prepare
+did not gain. Before / after on a client with idle cores: the 32B command of section 6 with `PGW_TRIP_SPLIT=0`
+against unset (and `=3`), reading `decode_native_phases_us_per_trip`.
+
+**The factory beside the decode**: the decode bench pinned to 2 CPUs, alone and with the factory's product kernel
+(`factory_kernel_bench.py --shapes 32b --threads 2`) looping on the other 2: native work per trip 127 alone
+against 116 and 103 beside it (the scatter of this machine is larger than any effect). Two factory threads here
+show no memory-bandwidth cost; twelve on the c7i are not reproduced here.

@@ -405,6 +405,13 @@ client = OpenAI(
   `PGW_NOISE_DEFER_SAMPLED` (the statistics of a sampled trip that closes no window of the outbound-noise monitor,
   and so cannot raise an alarm, run right after the driver call instead of before the trip leaves: the same
   payloads leave, the trip is not held for a call of its own; a trip that closes a window is held as before).
+  `PGW_TRIP_PRIME_ONE_PASS` (the prime check of a reply is accumulated in the pass that unmasks it, one pass over
+  the reply and its mask instead of two; the outputs are zeroed again unless the check passes).
+  `PGW_TRIP_SPLIT` (not set: automatic) splits the wide kernels of a one-row trip (the prepare of the MLP's down
+  input, the finish of its gate_up output, the SiLU gate) over column ranges on the native pool: 2 ranges when the
+  decode may run on 6 to 15 CPUs, 3 from 16, none below 6; `0` turns it off, a number forces it. The pool's
+  workers are woken as such a trip's request leaves and poll for `PGW_TRIP_SPLIT_WARM_US` (default 2500), so
+  they do not poll between such trips. Not yet measured on a client with idle cores.
   `PGW_DECODE_PROFILE=1` (off by default) times the whole decode path with a lap timer and prints one JSON line
   (`PGW_DECODE_PROFILE {...}`) to stderr at exit: per decode pass the wall time, the lane and every part of the
   client share (`pgw.engine.decode_profile`). Measurements:

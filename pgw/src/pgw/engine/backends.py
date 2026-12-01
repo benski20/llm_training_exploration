@@ -1081,6 +1081,9 @@ class MaskedBackend(LinearBackend):
         #: ``PGW_TRIP_SPLIT_MIN_ELEMS`` (default 8192) rows x features. Fixed partition, exact merges: the
         #: bytes do not depend on the core count (``tests/native/test_trip_split.py``).
         self.trip_split = max(0, _env_int_default("PGW_TRIP_SPLIT", 0))
+        #: ``PGW_TRIP_SPLIT`` not set: the native decode driver decides by the linear's width and the CPUs the
+        #: decode may run on (:func:`pgw.engine.decode_native.auto_trip_split`); the per-trip path stays unsplit.
+        self.trip_split_auto = not os.environ.get("PGW_TRIP_SPLIT", "").strip()
         self.trip_split_min_elems = max(1, _env_int_default("PGW_TRIP_SPLIT_MIN_ELEMS", 8192))
         #: Deferred checks still pending above this many are all joined at the next prepare.
         self.max_pending_checks = 256

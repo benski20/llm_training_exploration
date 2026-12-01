@@ -304,10 +304,11 @@ impl WrBuf {
                 }
             }
             if self.wipe {
-                for i in 0..b - a {
-                    // SAFETY: as above; no reference into the range is alive.
-                    unsafe { std::ptr::write_volatile(p.add(i), 0) };
-                }
+                // SAFETY: as above; no reference into the range is alive. One fill, kept by the optimiser as
+                // in [`wipe`] (the address escapes): a volatile write per word cost a cycle per word.
+                unsafe { std::ptr::write_bytes(p, 0, b - a) };
+                std::hint::black_box(p);
+                std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
             }
         } else {
             let p = unsafe { self.ptr.cast::<u32>().add(a) };
@@ -318,10 +319,10 @@ impl WrBuf {
                 }
             }
             if self.wipe {
-                for i in 0..b - a {
-                    // SAFETY: as above.
-                    unsafe { std::ptr::write_volatile(p.add(i), 0) };
-                }
+                // SAFETY: as above.
+                unsafe { std::ptr::write_bytes(p, 0, b - a) };
+                std::hint::black_box(p);
+                std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
             }
         }
     }
@@ -384,6 +385,27 @@ pub struct Group<'a> {
     pub bound: u64,
     /// Output features.
     pub m: usize,
+    /// The prime-field check's output half (the `"p31"` format), accumulated in the same pass that
+    /// unmasks: see [`PrimeHalf`]. `None`: no prime check here.
+    pub prime: Option<PrimeHalf<'a>>,
+}
+
+/// The prime-field (`F_p`, `p = 2^31 - 1`) output half of a group whose rows are checked with the `"p31"`
+/// format (`K` in {8, 16, 24, 32}; never together with [`Group::checks`]): `u (c, m)` over `F_p` and the
+/// prepare-time input half `rhs (rows, c)`. The kernel accumulates `u_i . yq_t` on the centered values it
+/// unmasks anyway (the same reduced lazy sums as [`crate::prime::output_half`], merged exactly over column
+/// ranges) and the core compares them with `rhs` after the pass: the outputs are written before the
+/// verdict exists and zeroed again unless it is OK, exactly as for the ring check, so no unmasked value
+/// leaves the call before its check has passed. Statuses as the two-pass form: all-zero `u` first (nothing
+/// written), the range before the verdict, then the number of failing rows.
+#[derive(Clone, Copy)]
+pub struct PrimeHalf<'a> {
+    /// `(c, m)` words below `p`.
+    pub u: &'a [u32],
+    /// `(rows, c)`: `uw_i . xq_t mod p` from the prepare.
+    pub rhs: &'a [u64],
+    /// Check vectors.
+    pub c: usize,
 }
 
 /// Column block size (elements) for the cache-blocked passes.
@@ -415,6 +437,9 @@ pub(crate) struct Partial<W> {
     rhs: Vec<W>,
     ymin: i64,
     ymax: i64,
+    /// Reduced lazy sums of the prime output half over this worker's columns (`rows x c`; empty without).
+    pacc: Vec<u64>,
+    pacc_u: Vec<u64>,
 }
 
 #[inline(always)]
@@ -456,6 +481,11 @@ fn work<W: Word, const NB: usize>(
     let mut wbuf = vec![W::default(); BLOCK];
     let mut ubuf = vec![W::default(); BLOCK * c];
     let (mut ymin, mut ymax) = (i64::MAX, i64::MIN);
+    // the prime output half on the centered values of this pass (K <= 32: they fit an i32)
+    let pc = g.prime.map_or(0, |ph| ph.c);
+    let mut pacc = vec![0u64; nrows * pc];
+    let mut pacc_u = vec![0u64; nrows * pc];
+    let mut qbuf = vec![0i32; if pc > 0 { BLOCK } else { 0 }];
 
     let mut b0 = ja;
     while b0 < jb {
@@ -481,8 +511,8 @@ fn work<W: Word, const NB: usize>(
             // SAFETY: row gt, columns [b0, b1) lie in the allocation and are written by this worker only.
             let o = unsafe { std::slice::from_raw_parts_mut(out.0.add(gt * m + b0).cast::<MaybeUninit<f32>>(), len) };
             let (mut lo, mut hi) = (i64::MAX, i64::MIN);
-            match g.bias {
-                Some(bias) => {
+            match (g.bias, pc > 0) {
+                (Some(bias), false) => {
                     let bias = &bias[b0..b1];
                     for j in 0..len {
                         let yq = yb[j].wsub(wb[j]).sext(shift);
@@ -491,7 +521,7 @@ fn work<W: Word, const NB: usize>(
                         o[j].write(((yq as f64 * sxt) * scale[j] as f64 + bias[j] as f64) as f32);
                     }
                 }
-                None => {
+                (None, false) => {
                     for j in 0..len {
                         let yq = yb[j].wsub(wb[j]).sext(shift);
                         lo = lo.min(yq);
@@ -499,9 +529,40 @@ fn work<W: Word, const NB: usize>(
                         o[j].write(((yq as f64 * sxt) * scale[j] as f64) as f32);
                     }
                 }
+                // the same arithmetic, and the centered values kept for the prime dot below
+                (Some(bias), true) => {
+                    let bias = &bias[b0..b1];
+                    let qb = &mut qbuf[..len];
+                    for j in 0..len {
+                        let yq = yb[j].wsub(wb[j]).sext(shift);
+                        lo = lo.min(yq);
+                        hi = hi.max(yq);
+                        qb[j] = yq as i32;
+                        o[j].write(((yq as f64 * sxt) * scale[j] as f64 + bias[j] as f64) as f32);
+                    }
+                }
+                (None, true) => {
+                    let qb = &mut qbuf[..len];
+                    for j in 0..len {
+                        let yq = yb[j].wsub(wb[j]).sext(shift);
+                        lo = lo.min(yq);
+                        hi = hi.max(yq);
+                        qb[j] = yq as i32;
+                        o[j].write(((yq as f64 * sxt) * scale[j] as f64) as f32);
+                    }
+                }
             }
             ymin = ymin.min(lo);
             ymax = ymax.max(hi);
+            if let Some(ph) = g.prime {
+                let qb = &qbuf[..len];
+                for i in 0..pc {
+                    let (a, au) = crate::prime::dot_lazy(&ph.u[i * m + b0..i * m + b1], qb);
+                    let x = gt * pc + i;
+                    pacc[x] = crate::prime::reduce(crate::prime::reduce(pacc[x]) + crate::prime::reduce(a));
+                    pacc_u[x] = crate::prime::reduce(crate::prime::reduce(pacc_u[x]) + crate::prime::reduce(au));
+                }
+            }
             for i in 0..c {
                 let us = match (u_direct, g.checks) {
                     (true, Some(ck)) => ck.u.words::<W>(i * m + b0, i * m + b1).unwrap_or(&[]),
@@ -548,7 +609,8 @@ fn work<W: Word, const NB: usize>(
     wipe(&mut ybuf);
     wipe(&mut wbuf);
     wipe(&mut ubuf);
-    Partial { lhs, rhs, ymin, ymax }
+    wipe(&mut qbuf);
+    Partial { lhs, rhs, ymin, ymax, pacc, pacc_u }
 }
 
 /// Same as [`work`], compiled for AVX2 (vpmulld for the 32-bit dot products, wider f64 lanes).
@@ -625,6 +687,9 @@ pub enum Exec {
     /// The persistent prepare pool ([`crate::prepare::pool::global`]): `1` keeps the call on the
     /// calling thread, `0` uses as many pool workers as the work warrants.
     Pool(usize),
+    /// The persistent pool with exactly this many column ranges whatever the amount of work (the trip
+    /// split of a one-row trip at wide models: `PGW_TRIP_SPLIT`), at most the pool's threads.
+    PoolExact(usize),
 }
 
 fn run_group<W: Word, const NB: usize>(g: &Group<'_>, threads: usize) -> Finished {
@@ -673,6 +738,17 @@ pub(crate) fn run_group_core<W: Word, const NB: usize>(
             return (STATUS_U_ZERO, 0);
         }
     }
+    if let Some(ph) = g.prime {
+        assert!(g.checks.is_none() && matches!(g.k, 8 | 16 | 24 | 32), "the prime check stands alone, K <= 32");
+        assert!(ph.c >= 1 && ph.u.len() == ph.c * m && ph.rhs.len() == nrows * ph.c && m <= crate::prime::MAX_LEN,
+                "bad prime check shapes");
+        if ph.u.iter().fold(0u32, |a, &v| a | v) == 0 {
+            for p in &g.parts {
+                p.wr.wipe_all();
+            }
+            return (STATUS_U_ZERO, 0); // verifies nothing: nothing is unmasked
+        }
+    }
     let ptr = out;
     let work_units = nrows * (m * (c + 2) + n * c);
     let cap_cols = m.div_ceil(64).max(1);
@@ -697,10 +773,16 @@ pub(crate) fn run_group_core<W: Word, const NB: usize>(
                 })
             }
         }
-        Exec::Pool(threads) => {
+        Exec::Pool(_) | Exec::PoolExact(_) => {
             let pool = crate::prepare::pool::global();
-            let max_t = if threads == 0 { pool.workers() + 1 } else { threads };
-            let t = (work_units / WORK_PER_THREAD).clamp(1, max_t.max(1)).min(cap_cols);
+            let t = match exec {
+                Exec::PoolExact(n) => n.clamp(1, pool.workers() + 1).min(cap_cols),
+                Exec::Pool(threads) => {
+                    let max_t = if threads == 0 { pool.workers() + 1 } else { threads };
+                    (work_units / WORK_PER_THREAD).clamp(1, max_t.max(1)).min(cap_cols)
+                }
+                Exec::Scoped(_) => 1,
+            };
             if t == 1 {
                 vec![work_dispatch::<W, NB>(g, &rows, ptr, 0, m, 0, n)]
             } else {
@@ -757,15 +839,46 @@ pub(crate) fn run_group_core<W: Word, const NB: usize>(
             status = STATUS_FREIVALDS;
         }
     }
+    let mut prime_bad = 0usize;
+    if let Some(ph) = g.prime {
+        // merge the workers' reduced sums (each below p: exact for any partition) and compare every row
+        let pc = ph.c;
+        let mut acc = vec![0u64; nrows * pc];
+        let mut acc_u = vec![0u64; nrows * pc];
+        for pt in &parts {
+            for (a, b) in acc.iter_mut().zip(&pt.pacc) {
+                *a += *b;
+            }
+            for (a, b) in acc_u.iter_mut().zip(&pt.pacc_u) {
+                *a += *b;
+            }
+        }
+        for tr in 0..nrows {
+            let row_bad = (0..pc).fold(false, |a, i| {
+                let x = tr * pc + i;
+                a | (crate::prime::finish_dot_pub(acc[x], acc_u[x]) != crate::prime::reduce(ph.rhs[x]))
+            });
+            prime_bad += usize::from(row_bad);
+        }
+        wipe(&mut acc);
+        wipe(&mut acc_u);
+    }
     for pt in parts.iter_mut() {
         ymin = ymin.min(pt.ymin);
         ymax = ymax.max(pt.ymax);
         wipe(&mut pt.lhs);
         wipe(&mut pt.rhs);
+        wipe(&mut pt.pacc);
+        wipe(&mut pt.pacc_u);
     }
     let bound = g.bound.min(i64::MAX as u64) as i64;
     if status == STATUS_OK && nrows * m > 0 && (ymax > bound || ymin < -bound) {
         status = STATUS_RANGE;
+    }
+    if g.prime.is_some() && status == STATUS_OK && prime_bad > 0 {
+        // (as the two-pass form: a value out of range is reported before the verdict)
+        status = STATUS_FREIVALDS;
+        bad_rows = prime_bad;
     }
     if status != STATUS_OK {
         // SAFETY: every element was written by a worker; zero them again (fail closed).
@@ -836,6 +949,7 @@ pub fn finish(p: &Chunk<'_>, threads: usize) -> Finished {
         k: p.k,
         bound: p.bound,
         m: p.m,
+        prime: None,
     };
     finish_group_run(&g, threads)
 }
@@ -1252,7 +1366,7 @@ fn finish_group<'py>(
         kparts.push(Part { y_hat, wr: wrb, x_hat, sx: sx_s });
     }
     let total: usize = kparts.iter().map(|p| p.sx.len()).sum();
-    let g = Group { parts: kparts, checks, scale: sc_s, bias: bias_s, k, bound, m };
+    let g = Group { parts: kparts, checks, scale: sc_s, bias: bias_s, k, bound, m, prime: None };
     let (out, status, bad) = py.allow_threads(|| finish_group_run(&g, threads));
     drop(g);
     drop(wrs);

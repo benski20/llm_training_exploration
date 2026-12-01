@@ -24,7 +24,7 @@
 use crate::attn::{auto_threads, auto_threads_work, rope_attend, Dims};
 use crate::finish::{wipe, RoRing, Src};
 use crate::lane::{LaneError, RequestHeader, TripChannel};
-use crate::layer::{add_rows, rms_rows, silu_rows};
+use crate::layer::{add_rows, rms_rows, silu_rows_split};
 use crate::noise::DupHistory;
 use crate::tripnative::{CoreErr, DupIn, FinishErr, FinishMode, PrepIo, TripLease, TripTicket};
 use numpy::{PyArray1, PyArray2, PyArray4, PyArrayMethods, PyUntypedArrayMethods};
@@ -129,6 +129,8 @@ struct Pass {
     held: Option<Held>,
     /// Tree attention plan of the pass ([`DecodeDriver::set_tree`]); `None`: a causal chain.
     tree: Option<TreePlan>,
+    /// Column ranges of the SiLU gate after the current trip (the gate_up linear's finish split; 0: one).
+    silu_split: usize,
 }
 
 /// The token-tree plan of a pass (`pgw.engine.model._Tree`: a function of the parent array only). The
@@ -342,7 +344,7 @@ impl DecodeDriver {
             }
             2 => {
                 let inter = cfg.inter;
-                silu_rows(&p.y[..t * 2 * inter], &mut p.x[..t * inter], inter);
+                silu_rows_split(&p.y[..t * 2 * inter], &mut p.x[..t * inter], inter, p.silu_split);
             }
             _ => {
                 add_rows(&p.h2[..t * hidden], &p.y[..t * hidden], &mut p.h[..t * hidden]);
@@ -411,6 +413,16 @@ fn r_next_enabled() -> bool {
 /// Timing only.
 fn r_in_wait() -> bool {
     !matches!(std::env::var("PGW_TRIP_R_WAIT").ok().as_deref().map(str::trim), Some("0" | "false" | "no" | "off"))
+}
+
+/// `PGW_TRIP_SPLIT_WARM_US` (read once; default 2500): how long the pool's workers of a split trip keep
+/// polling from the moment its request leaves (the provider's time for the trip, the reply, and the split
+/// work after it must fit; a longer wait only costs the wake-up the split would have paid anyway).
+fn split_warm_us() -> u64 {
+    static US: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *US.get_or_init(|| {
+        std::env::var("PGW_TRIP_SPLIT_WARM_US").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(2500)
+    })
 }
 
 /// `PGW_TRIP_WAIT_PREFETCH_WIDE` (read once; default on, with `PGW_LANE_WAIT_PREFETCH`): a trip's wait also
@@ -628,6 +640,13 @@ fn run_loop<T: crate::attn::Kv>(
                 }
             }
         }
+        // a split finish of this trip, or a split prepare of the next one, follows the reply: the pool's
+        // workers for it are woken now and poll through the wait (and the work after it), so the split
+        // costs no wake-up at the job and nothing between such trips (`pool::prewarm`; timing only)
+        let warm = lin.split_f.max(trips.get(pos + 1 - base).map_or(0, |nx| nx.lin.split_p));
+        if warm >= 2 {
+            crate::prepare::pool::prewarm(split_warm_us(), warm - 1);
+        }
         let tl = Instant::now();
         let res = lane.ch.trip_raw(&hdr, &p.payload, &mut p.reply, lane.timeout);
         st.lane_call_ns += ns(tl.elapsed());
@@ -713,7 +732,9 @@ fn run_loop<T: crate::attn::Kv>(
                 return Outcome::FinishErr("internal error in a finish worker (outputs zeroed)".into());
             }
         }
+        p.silu_split = split_f;
         DecodeDriver::after_trip(cfg, p, pos, &mut kv, cos, sin);
+        p.silu_split = 0;
         p.pos = pos + 1;
         let te = Instant::now();
         phase_add(8 + pos % 4, ns(te - tf));
