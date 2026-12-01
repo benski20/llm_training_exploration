@@ -1,0 +1,176 @@
+{
+ "stages": {
+  "spec_off": {
+   "stock_wait_s": 29.0,
+   "spec_rows": 1,
+   "stock_before": 352,
+   "chat": {
+    "runs": [
+     {
+      "ms_per_token": 83.7,
+      "ms_per_pass": 83.7,
+      "device_ms_per_pass": 15.5,
+      "provider_queue_ms_per_pass": 0.01,
+      "lane_ms_per_pass": 45.14,
+      "client_ms_per_pass": 23.05,
+      "lane_trips_per_pass": 193.0,
+      "lane_blocked_frac": 0.12,
+      "lane_striped_up_frac": 0.0,
+      "lane_striped_down_frac": 0.0,
+      "tokens_per_pass": 1.0,
+      "draft_ms_per_token": 0.0,
+      "stock_before": 760,
+      "stock_after": 752,
+      "mask_yield": {
+       "enabled": true,
+       "stock_low_slots": 208,
+       "paused_s": 33.8,
+       "slowed_s": 10.9,
+       "slots_during_requests": 631.8,
+       "slots_made": 635.0,
+       "pauses": 8.0,
+       "full_overrides": 0.0
+      },
+      "ttft_ms": 1828.9,
+      "decode_tok_s": 11.95,
+      "decode_ms_per_token_p50": 83.89,
+      "trips_per_token": 193.0,
+      "rows_per_trip": 1.0,
+      "provider_compute_us": 80.3,
+      "lane_trip_us": 314.3,
+      "lane_wait_beyond_compute_us": 117.3,
+      "bit_identical_to_off": true,
+      "client_cpu_ms_per_token": 356.62,
+      "factory_cpu_ms_per_token": 0.0,
+      "box_cores_busy": 5.42,
+      "wall_s": 51.97
+     }
+    ],
+    "summary": {
+     "ms_per_token": 83.7,
+     "ms_per_pass": 83.7,
+     "device_ms_per_pass": 15.5,
+     "provider_queue_ms_per_pass": 0.01,
+     "lane_ms_per_pass": 45.14,
+     "client_ms_per_pass": 23.05,
+     "lane_trips_per_pass": 193.0,
+     "lane_blocked_frac": 0.12,
+     "lane_striped_up_frac": 0.0,
+     "lane_striped_down_frac": 0.0,
+     "tokens_per_pass": 1.0,
+     "draft_ms_per_token": 0.0,
+     "stock_before": 760,
+     "stock_after": 752,
+     "ttft_ms": 1828.9,
+     "decode_tok_s": 11.95,
+     "decode_ms_per_token_p50": 83.89,
+     "trips_per_token": 193.0,
+     "rows_per_trip": 1.0,
+     "provider_compute_us": 80.3,
+     "lane_trip_us": 314.3,
+     "lane_wait_beyond_compute_us": 117.3,
+     "client_cpu_ms_per_token": 356.62,
+     "factory_cpu_ms_per_token": 0.0,
+     "box_cores_busy": 5.42,
+     "wall_s": 51.97
+    },
+    "bit_identical_to_off": true,
+    "answer_sha256": "dbe296cdd4818baf",
+    "decode_native_phases_us_per_trip": {
+     "qkv": {
+      "trips": 28752,
+      "prepare_us": 18.8,
+      "finish_us": 15.8,
+      "float_us": 152.0
+     },
+     "o": {
+      "trips": 28752,
+      "prepare_us": 23.1,
+      "finish_us": 6.8,
+      "float_us": 2.6
+     },
+     "gate_up": {
+      "trips": 28752,
+      "prepare_us": 18.5,
+      "finish_us": 25.2,
+      "float_us": 10.2
+     },
+     "down": {
+      "trips": 28752,
+      "prepare_us": 52.6,
+      "finish_us": 6.7,
+      "float_us": 2.6
+     },
+     "finish_split_us_per_layer": {
+      "prime_check": 3.4,
+      "unmask_rescale": 60.3
+     },
+     "prepare_split_us_per_layer": {
+      "scan_and_rows": 9.0,
+      "derive_r": 3.9,
+      "quantize_mask_pack": 85.8,
+      "fingerprints": 1.8
+     }
+    }
+   },
+   "spec_stats": null,
+   "stock_after": 752,
+   "mask_yield": {
+    "enabled": true,
+    "mode": "idle",
+    "threads": null,
+    "paused_s": 55.7,
+    "slowed_s": 35.6,
+    "pauses": 15,
+    "slots_during_requests": 1791.2,
+    "slots_slowed": 1758.3,
+    "slots_made": 2158.5,
+    "stock_low_slots": 208,
+    "stock_low_at": 1796151847.9790819,
+    "consumption_slots_per_s": 10.84,
+    "full_overrides": 0,
+    "requests": 4,
+    "stock": 752,
+    "need": 0,
+    "reserve": 648,
+    "lead_s": 5.6,
+    "full_slots_per_s": 48.51
+   },
+   "stage_s": 109.6
+  }
+ },
+ "errors": [],
+ "notes": [
+  "qwen2.5-14b-instruct: measurement-only preview (PGW_SDK_PREVIEW_MODELS); the provider's pack is verified against the baked pin"
+ ],
+ "model": "qwen2.5-14b-instruct",
+ "host_cpus": 32,
+ "args": {
+  "model": "qwen2.5-14b-instruct",
+  "spec": "off",
+  "spec_rows": 3,
+  "draft_head": null,
+  "tokens": 600,
+  "prompts": "chat",
+  "runs": 1,
+  "conc": "1",
+  "conc_tokens": 64,
+  "mask_store_gb": 12.0,
+  "max_fill_slots": 250,
+  "fill_timeout": 1800.0,
+  "mask_workers": 0,
+  "mask_threads": 0,
+  "admission": "overcommit",
+  "mask_scheme": "plain",
+  "preview": true,
+  "prefix_turns": 4,
+  "prefix_tokens": 16,
+  "cache": "/workspace/pgw-client14",
+  "out": "/opt/pgw-jobs/job-014-result/sdk-14b-long-on",
+  "stages": "spec",
+  "smoke": false,
+  "pack": null
+ },
+ "started": 1796151792.6373086,
+ "finished": 1796151952.8575416
+}
