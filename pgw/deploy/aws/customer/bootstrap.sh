@@ -19,6 +19,10 @@
 #   PGW_LOG_GROUP / PGW_METRIC_NAMESPACE   CloudWatch log group and metric namespace (empty: local logs only)
 #   PGW_CFN_STACK / PGW_CFN_RESOURCE       signal this stack resource when the endpoint answers (or fails)
 set -Euo pipefail
+# whatever the caller's umask: /opt/pgw and the settings below must be readable by the service user (a caller with
+# umask 077 left the venv root-only and `pgw setup` as user pgw failed with "Permission denied"); every file that
+# holds a secret is created with its own mode by pgw-fetch-key
+umask 022
 [ -r /etc/pgw/endpoint.conf ] && . /etc/pgw/endpoint.conf
 : "${PGW_KEY_SOURCE:?PGW_KEY_SOURCE is required}" "${PGW_MODEL:=default}" "${PGW_PORT:=8000}" "${PGW_HOME:=/var/lib/pgw}"
 : "${PGW_TOKEN_SOURCE:=}" "${PGW_PREVIEW_MODELS:=}" "${PGW_PACKAGE_VERSION:=0.1.0}" "${PGW_PACKAGE_URL:=}"

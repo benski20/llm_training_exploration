@@ -1,0 +1,1 @@
+{"id": "chatcmpl-2022e7352ef84e80b28b0fd3", "object": "chat.completion", "created": 1796155406, "model": "qwen2.5-7b-instruct", "choices": [{"index": 0, "message": {"role": "assistant", "content": "Hello, nice to meet you."}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 35, "completion_tokens": 8, "total_tokens": 43}, "system_fingerprint": "f44352906cd8"}

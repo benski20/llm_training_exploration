@@ -1,0 +1,234 @@
+
+Installed:
+  annobin-docs-12.69-1.amzn2023.0.1.noarch                                      
+  annobin-plugin-gcc-12.69-1.amzn2023.0.1.x86_64                                
+  cmake-3.22.2-1.amzn2023.0.6.x86_64                                            
+  cmake-data-3.22.2-1.amzn2023.0.6.noarch                                       
+  cmake-filesystem-3.22.2-1.amzn2023.0.6.x86_64                                 
+  cmake-rpm-macros-3.22.2-1.amzn2023.0.6.noarch                                 
+  cpp-11.5.0-5.amzn2023.0.5.x86_64                                              
+  emacs-filesystem-1:28.2-3.amzn2023.0.13.noarch                                
+  gc-8.0.4-5.amzn2023.0.2.x86_64                                                
+  gcc-11.5.0-5.amzn2023.0.5.x86_64                                              
+  gcc-c++-11.5.0-5.amzn2023.0.5.x86_64                                          
+  gcc-plugin-annobin-11.5.0-5.amzn2023.0.5.x86_64                               
+  glibc-devel-2.34-231.amzn2023.0.6.x86_64                                      
+  glibc-headers-x86-2.34-231.amzn2023.0.6.noarch                                
+  guile22-2.2.7-2.amzn2023.0.3.x86_64                                           
+  jsoncpp-1.9.4-3.amzn2023.0.2.x86_64                                           
+  kernel6.18-headers-1:6.18.62-127.181.amzn2023.x86_64                          
+  libdatrie-0.2.13-1.amzn2023.0.2.x86_64                                        
+  libmpc-1.2.1-2.amzn2023.0.2.x86_64                                            
+  libstdc++-devel-11.5.0-5.amzn2023.0.5.x86_64                                  
+  libthai-0.1.28-6.amzn2023.0.2.x86_64                                          
+  libtool-ltdl-2.4.7-1.amzn2023.0.3.x86_64                                      
+  libxcrypt-devel-4.4.33-7.amzn2023.x86_64                                      
+  make-1:4.3-5.amzn2023.0.2.x86_64                                              
+  mpdecimal-2.5.1-3.amzn2023.0.3.x86_64                                         
+  perl-4:5.32.1-477.amzn2023.0.11.x86_64                                        
+  perl-Algorithm-Diff-1.2010-2.amzn2023.0.2.noarch                              
+  perl-Archive-Tar-3.04-522.amzn2023.0.4.noarch                                 
+  perl-Archive-Zip-1.68-4.amzn2023.0.2.noarch                                   
+  perl-Attribute-Handlers-1.01-477.amzn2023.0.11.noarch                         
+  perl-AutoSplit-5.74-477.amzn2023.0.11.noarch                                  
+  perl-Benchmark-1.23-477.amzn2023.0.11.noarch                                  
+  perl-CPAN-2.38-521.amzn2023.0.1.noarch                                        
+  perl-CPAN-DistnameInfo-0.12-21.amzn2023.0.2.noarch                            
+  perl-CPAN-Meta-2.150013-1.amzn2023.0.1.noarch                                 
+  perl-CPAN-Meta-Requirements-2.145-1.amzn2023.0.1.noarch                       
+  perl-CPAN-Meta-YAML-0.020-522.amzn2023.0.1.noarch                             
+  perl-Compress-Bzip2-2.28-3.amzn2023.0.3.x86_64                                
+  perl-Compress-Raw-Bzip2-2.217-1.amzn2023.0.3.x86_64                           
+  perl-Compress-Raw-Lzma-2.221-1.amzn2023.0.2.x86_64                            
+  perl-Compress-Raw-Zlib-2.221-1.amzn2023.0.3.x86_64                            
+  perl-Config-Extensions-0.03-477.amzn2023.0.11.noarch                          
+  perl-Config-Perl-V-0.39-1.amzn2023.0.1.noarch                                 
+  perl-DBM_Filter-0.06-477.amzn2023.0.11.noarch                                 
+  perl-DB_File-1.860-1.amzn2023.0.3.x86_64                                      
+  perl-Data-OptList-0.110-15.amzn2023.0.2.noarch                                
+  perl-Data-Section-0.200007-12.amzn2023.0.2.noarch                             
+  perl-Devel-PPPort-3.73-522.amzn2023.0.2.x86_64                                
+  perl-Devel-Peek-1.28-477.amzn2023.0.11.x86_64                                 
+  perl-Devel-SelfStubber-1.06-477.amzn2023.0.11.noarch                          
+  perl-Devel-Size-0.86-1.amzn2023.0.2.x86_64                                    
+  perl-Digest-SHA-1:6.04-522.amzn2023.0.3.x86_64                                
+  perl-Digest-SHA1-2.13-32.amzn2023.0.3.x86_64                                  
+  perl-DirHandle-1.05-477.amzn2023.0.11.noarch                                  
+  perl-Dumpvalue-2.27-477.amzn2023.0.11.noarch                                  
+  perl-Encode-Locale-1.05-19.amzn2023.0.2.noarch                                
+  perl-Encode-devel-4:3.21-520.amzn2023.0.2.x86_64                              
+  perl-English-1.11-477.amzn2023.0.11.noarch                                    
+  perl-Env-1.04-458.amzn2023.0.2.noarch                                         
+  perl-ExtUtils-CBuilder-1:0.280236-2.amzn2023.0.3.noarch                       
+  perl-ExtUtils-Command-2:7.62-1.amzn2023.0.2.noarch                            
+  perl-ExtUtils-Constant-0.25-477.amzn2023.0.11.noarch                          
+  perl-ExtUtils-Embed-1.35-477.amzn2023.0.11.noarch                             
+  perl-ExtUtils-Install-2.22-521.amzn2023.0.1.noarch                            
+  perl-ExtUtils-MM-Utils-2:7.62-1.amzn2023.0.2.noarch                           
+  perl-ExtUtils-MakeMaker-2:7.62-1.amzn2023.0.2.noarch                          
+  perl-ExtUtils-Manifest-1:1.75-521.amzn2023.0.1.noarch                         
+  perl-ExtUtils-Miniperl-1.09-477.amzn2023.0.11.noarch                          
+  perl-ExtUtils-ParseXS-1:3.61-2.amzn2023.0.1.noarch                            
+  perl-File-Compare-1.100.600-477.amzn2023.0.11.noarch                          
+  perl-File-Copy-2.34-477.amzn2023.0.11.noarch                                  
+  perl-File-DosGlob-1.12-477.amzn2023.0.11.x86_64                               
+  perl-File-Fetch-1.08-4.amzn2023.0.1.noarch                                    
+  perl-File-Find-1.37-477.amzn2023.0.11.noarch                                  
+  perl-File-HomeDir-1.006-2.amzn2023.0.2.noarch                                 
+  perl-File-Which-1.27-15.amzn2023.0.1.noarch                                   
+  perl-FileCache-1.10-477.amzn2023.0.11.noarch                                  
+  perl-Filter-2:1.65-2.amzn2023.0.3.x86_64                                      
+  perl-Filter-Simple-0.96-458.amzn2023.0.2.noarch                               
+  perl-FindBin-1.51-477.amzn2023.0.11.noarch                                    
+  perl-GDBM_File-1.18-477.amzn2023.0.11.x86_64                                  
+  perl-Hash-Util-0.23-477.amzn2023.0.11.x86_64                                  
+  perl-Hash-Util-FieldHash-1.20-477.amzn2023.0.11.x86_64                        
+  perl-I18N-Collate-1.02-477.amzn2023.0.11.noarch                               
+  perl-I18N-LangTags-0.44-477.amzn2023.0.11.noarch                              
+  perl-I18N-Langinfo-0.19-477.amzn2023.0.11.x86_64                              
+  perl-IO-Compress-2.217-1.amzn2023.0.2.noarch                                  
+  perl-IO-Compress-Lzma-2.101-2.amzn2023.0.2.noarch                             
+  perl-IO-Zlib-1:1.11-2.amzn2023.0.2.noarch                                     
+  perl-IPC-Cmd-2:1.04-459.amzn2023.0.2.noarch                                   
+  perl-IPC-SysV-2.09-2.amzn2023.0.3.x86_64                                      
+  perl-IPC-System-Simple-1.30-4.amzn2023.0.2.noarch                             
+  perl-Importer-0.026-2.amzn2023.0.2.noarch                                     
+  perl-JSON-PP-1:4.06-2.amzn2023.0.2.noarch                                     
+  perl-Locale-Maketext-1.29-459.amzn2023.0.2.noarch                             
+  perl-Locale-Maketext-Simple-1:0.21-477.amzn2023.0.11.noarch                   
+  perl-MIME-Charset-1.012.2-13.amzn2023.0.2.noarch                              
+  perl-MRO-Compat-0.13-13.amzn2023.0.2.noarch                                   
+  perl-Math-BigInt-1:1.9998.39-2.amzn2023.0.2.noarch                            
+  perl-Math-BigInt-FastCalc-0.501.400-3.amzn2023.0.2.x86_64                     
+  perl-Math-BigRat-0.2624-500.amzn2023.0.2.noarch                               
+  perl-Math-Complex-1.59-477.amzn2023.0.11.noarch                               
+  perl-Memoize-1.03-477.amzn2023.0.11.noarch                                    
+  perl-Module-Build-2:0.42.31-7.amzn2023.0.2.noarch                             
+  perl-Module-CoreList-1:5.20211020-1.amzn2023.0.2.noarch                       
+  perl-Module-CoreList-tools-1:5.20211020-1.amzn2023.0.2.noarch                 
+  perl-Module-Load-1:0.36-2.amzn2023.0.2.noarch                                 
+  perl-Module-Load-Conditional-0.74-2.amzn2023.0.2.noarch                       
+  perl-Module-Loaded-1:0.08-477.amzn2023.0.11.noarch                            
+  perl-Module-Metadata-1.000037-458.amzn2023.0.2.noarch                         
+  perl-Module-Pluggable-2:5.2-16.amzn2023.0.2.noarch                            
+  perl-Module-Runtime-0.016-11.amzn2023.0.2.noarch                              
+  perl-Module-Signature-0.87-3.amzn2023.0.2.noarch                              
+  perl-NDBM_File-1.15-477.amzn2023.0.11.x86_64                                  
+  perl-NEXT-0.67-477.amzn2023.0.11.noarch                                       
+  perl-Net-1.02-477.amzn2023.0.11.noarch                                        
+  perl-Net-Ping-2.74-3.amzn2023.0.2.noarch                                      
+  perl-ODBM_File-1.16-477.amzn2023.0.11.x86_64                                  
+  perl-Object-HashBase-0.009-5.amzn2023.0.2.noarch                              
+  perl-Opcode-1.48-477.amzn2023.0.11.x86_64                                     
+  perl-Package-Generator-1.106-21.amzn2023.0.2.noarch                           
+  perl-Params-Check-1:0.38-459.amzn2023.0.2.noarch                              
+  perl-Params-Util-1.102-3.amzn2023.0.3.x86_64                                  
+  perl-Perl-OSType-1.010-459.amzn2023.0.2.noarch                                
+  perl-PerlIO-via-QuotedPrint-0.09-2.amzn2023.0.2.noarch                        
+  perl-Pod-Checker-4:1.74-2.amzn2023.0.2.noarch                                 
+  perl-Pod-Functions-1.13-477.amzn2023.0.11.noarch                              
+  perl-Pod-Html-1.25-477.amzn2023.0.11.noarch                                   
+  perl-Safe-2.41-477.amzn2023.0.11.noarch                                       
+  perl-Search-Dict-1.07-477.amzn2023.0.11.noarch                                
+  perl-SelfLoader-1.26-477.amzn2023.0.11.noarch                                 
+  perl-Software-License-0.103014-10.amzn2023.0.2.noarch                         
+  perl-Sub-Exporter-0.987-25.amzn2023.0.2.noarch                                
+  perl-Sub-Install-0.928-26.amzn2023.0.2.noarch                                 
+  perl-Sys-Hostname-1.23-477.amzn2023.0.11.x86_64                               
+  perl-Sys-Syslog-0.36-459.amzn2023.0.3.x86_64                                  
+  perl-Term-Complete-1.403-477.amzn2023.0.11.noarch                             
+  perl-Term-ReadLine-1.17-477.amzn2023.0.11.noarch                              
+  perl-Term-Size-Any-0.002-33.amzn2023.0.2.noarch                               
+  perl-Term-Size-Perl-0.031-10.amzn2023.0.2.x86_64                              
+  perl-Term-Table-0.015-6.amzn2023.0.2.noarch                                   
+  perl-TermReadKey-2.38-9.amzn2023.0.3.x86_64                                   
+  perl-Test-1.31-477.amzn2023.0.11.noarch                                       
+  perl-Test-Harness-1:3.42-459.amzn2023.0.2.noarch                              
+  perl-Test-Simple-3:1.302219-2.amzn2023.0.1.noarch                             
+  perl-Text-Abbrev-1.02-477.amzn2023.0.11.noarch                                
+  perl-Text-Balanced-2.04-2.amzn2023.0.2.noarch                                 
+  perl-Text-Diff-1.45-11.amzn2023.0.2.noarch                                    
+  perl-Text-Glob-0.11-13.amzn2023.0.2.noarch                                    
+  perl-Text-Template-1.59-3.amzn2023.0.2.noarch                                 
+  perl-Thread-3.05-477.amzn2023.0.11.noarch                                     
+  perl-Thread-Queue-3.14-458.amzn2023.0.2.noarch                                
+  perl-Thread-Semaphore-2.13-477.amzn2023.0.11.noarch                           
+  perl-Tie-4.6-477.amzn2023.0.11.noarch                                         
+  perl-Tie-File-1.06-477.amzn2023.0.11.noarch                                   
+  perl-Tie-Memoize-1.1-477.amzn2023.0.11.noarch                                 
+  perl-Tie-RefHash-1.40-2.amzn2023.0.2.noarch                                   
+  perl-Time-1.03-477.amzn2023.0.11.noarch                                       
+  perl-Time-Piece-1.3401-477.amzn2023.0.11.x86_64                               
+  perl-Unicode-Collate-1.29-2.amzn2023.0.3.x86_64                               
+  perl-Unicode-LineBreak-2019.001-9.amzn2023.0.4.x86_64                         
+  perl-Unicode-UCD-0.75-477.amzn2023.0.11.noarch                                
+  perl-User-pwent-1.03-477.amzn2023.0.11.noarch                                 
+  perl-autodie-2.37-522.amzn2023.0.1.noarch                                     
+  perl-autouse-1.11-477.amzn2023.0.11.noarch                                    
+  perl-bignum-0.67-522.amzn2023.0.1.noarch                                      
+  perl-blib-1.07-477.amzn2023.0.11.noarch                                       
+  perl-debugger-1.56-477.amzn2023.0.11.noarch                                   
+  perl-deprecate-0.04-477.amzn2023.0.11.noarch                                  
+  perl-devel-4:5.32.1-477.amzn2023.0.11.x86_64                                  
+  perl-diagnostics-1.37-477.amzn2023.0.11.noarch                                
+  perl-doc-5.32.1-477.amzn2023.0.11.noarch                                      
+  perl-encoding-4:3.00-520.amzn2023.0.2.x86_64                                  
+  perl-encoding-warnings-0.13-477.amzn2023.0.11.noarch                          
+  perl-experimental-0.036-3.amzn2023.0.1.noarch                                 
+  perl-fields-2.27-477.amzn2023.0.11.noarch                                     
+  perl-filetest-1.03-477.amzn2023.0.11.noarch                                   
+  perl-inc-latest-2:0.500-18.amzn2023.0.2.noarch                                
+  perl-less-0.03-477.amzn2023.0.11.noarch                                       
+  perl-lib-0.65-477.amzn2023.0.11.x86_64                                        
+  perl-libnetcfg-4:5.32.1-477.amzn2023.0.11.noarch                              
+  perl-local-lib-2.000024-11.amzn2023.0.2.noarch                                
+  perl-locale-1.09-477.amzn2023.0.11.noarch                                     
+  perl-macros-4:5.32.1-477.amzn2023.0.11.noarch                                 
+  perl-meta-notation-5.32.1-477.amzn2023.0.11.noarch                            
+  perl-open-1.12-477.amzn2023.0.11.noarch                                       
+  perl-perlfaq-5.20210520-1.amzn2023.0.2.noarch                                 
+  perl-ph-5.32.1-477.amzn2023.0.11.x86_64                                       
+  perl-sigtrap-1.09-477.amzn2023.0.11.noarch                                    
+  perl-sort-2.04-477.amzn2023.0.11.noarch                                       
+  perl-threads-1:2.25-458.amzn2023.0.4.x86_64                                   
+  perl-threads-shared-1.61-458.amzn2023.0.3.x86_64                              
+  perl-utils-5.32.1-477.amzn2023.0.11.noarch                                    
+  perl-version-7:0.99.29-1.amzn2023.0.3.x86_64                                  
+  perl-vmsish-1.04-477.amzn2023.0.11.noarch                                     
+  python3-pyparsing-2.4.7-6.amzn2023.0.2.noarch                                 
+  python3.12-3.12.16-2.amzn2023.0.1.x86_64                                      
+  python3.12-devel-3.12.16-2.amzn2023.0.1.x86_64                                
+  python3.12-libs-3.12.16-2.amzn2023.0.1.x86_64                                 
+  python3.12-pip-23.2.1-4.amzn2023.0.12.noarch                                  
+  python3.12-pip-wheel-23.2.1-4.amzn2023.0.12.noarch                            
+  python3.12-setuptools-68.2.2-4.amzn2023.0.3.noarch                            
+  rhash-1.4.0-3.amzn2023.0.2.x86_64                                             
+  sombok-2.4.0-14.amzn2023.0.2.x86_64                                           
+  systemtap-sdt-devel-5.4-1.amzn2023.0.2.x86_64                                 
+  systemtap-sdt-dtrace-5.4-1.amzn2023.0.2.x86_64                                
+
+/tmp/rustup-init: OK
+
+  1.89.0-x86_64-unknown-linux-gnu installed - rustc 1.89.0 (29483883e 2025-08-04)
+
+
+Rust is installed now. Great!
+
+To get started you need Cargo's bin directory (/opt/cargo/bin) in your PATH
+environment variable. This has not been done automatically.
+
+To configure your current shell, you need to source
+the corresponding env file under /opt/cargo.
+
+This is usually done by running one of the following (note the leading DOT):
+. "/opt/cargo/env"            # For sh/bash/zsh/ash/dash/pdksh
+source "/opt/cargo/env.fish"  # For fish
+source $"/opt/cargo/env.nu"  # For nushell
+  Created wheel for pgw-sdk: filename=pgw_sdk-0.1.0-cp311-abi3-linux_x86_64.whl size=23352930 sha256=23ee8758f6facf6026916e7cbc5df4f4187c02811a60540dff02d477f6b33f2f
+  Stored in directory: /root/.cache/pip/wheels/3c/df/86/ac7d2f44c9bcddfb467fc30afec6f95b10ba9d3502ce3219a1
+Successfully built pgw-sdk
+ok:   pgw_fast needs glibc up to 2.34 (limit 2.34)
+ok:   pgw_ntt needs glibc up to 2.34 (limit 2.34)
+ok:   pgw_pks needs glibc up to 2.34 (limit 2.34)
+built on: Amazon Linux 2023.12.20261127
+ldd (GNU libc) 2.34

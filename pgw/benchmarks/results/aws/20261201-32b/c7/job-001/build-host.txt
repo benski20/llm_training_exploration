@@ -1,0 +1,2 @@
+built on: Amazon Linux 2023.12.20261127
+ldd (GNU libc) 2.34

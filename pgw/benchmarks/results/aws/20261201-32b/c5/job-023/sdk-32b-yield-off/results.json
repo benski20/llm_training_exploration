@@ -1,0 +1,235 @@
+{
+ "stages": {
+  "setup": {
+   "warmup_s": 357.5,
+   "first_answer_s": 375.8,
+   "first_ttft_s": 17.33,
+   "cpu": {
+    "client_cpu_ms_per_token": 239590.2,
+    "factory_cpu_ms_per_token": -10.0,
+    "box_cores_busy": 0.95,
+    "wall_s": 376.11
+   },
+   "lane": "open",
+   "native": {
+    "trip_engine": true,
+    "trip_native": true,
+    "decode_native": true,
+    "prime_check": true
+   },
+   "masked_head": true,
+   "scheme": null
+  },
+  "spec_off": {
+   "stock_wait_s": 40.0,
+   "spec_rows": 1,
+   "stock_before": 456,
+   "chat": {
+    "runs": [
+     {
+      "ms_per_token": 129.97,
+      "ms_per_pass": 129.97,
+      "device_ms_per_pass": 41.02,
+      "provider_queue_ms_per_pass": 1.61,
+      "lane_ms_per_pass": 53.46,
+      "client_ms_per_pass": 33.88,
+      "lane_trips_per_pass": 257.0,
+      "lane_blocked_frac": 0.013,
+      "lane_striped_up_frac": 0.0,
+      "lane_striped_down_frac": 0.0,
+      "tokens_per_pass": 1.0,
+      "draft_ms_per_token": 0.0,
+      "stock_before": 376,
+      "stock_after": 520,
+      "mask_yield": {
+       "enabled": false
+      },
+      "ttft_ms": 2652.6,
+      "decode_tok_s": 7.69,
+      "decode_ms_per_token_p50": 127.31,
+      "trips_per_token": 257.0,
+      "rows_per_trip": 1.0,
+      "provider_compute_us": 159.6,
+      "lane_trip_us": 373.9,
+      "lane_wait_beyond_compute_us": 83.8,
+      "bit_identical_to_off": true,
+      "client_cpu_ms_per_token": 478.6,
+      "factory_cpu_ms_per_token": -0.16,
+      "box_cores_busy": 8.43,
+      "wall_s": 10.85
+     },
+     {
+      "ms_per_token": 130.5,
+      "ms_per_pass": 130.5,
+      "device_ms_per_pass": 40.82,
+      "provider_queue_ms_per_pass": 0.42,
+      "lane_ms_per_pass": 51.09,
+      "client_ms_per_pass": 38.17,
+      "lane_trips_per_pass": 257.0,
+      "lane_blocked_frac": 0.008,
+      "lane_striped_up_frac": 0.0,
+      "lane_striped_down_frac": 0.0,
+      "tokens_per_pass": 1.0,
+      "draft_ms_per_token": 0.0,
+      "stock_before": 520,
+      "stock_after": 536,
+      "mask_yield": {
+       "enabled": false
+      },
+      "ttft_ms": 2882.4,
+      "decode_tok_s": 7.66,
+      "decode_ms_per_token_p50": 124.07,
+      "trips_per_token": 257.0,
+      "rows_per_trip": 1.0,
+      "provider_compute_us": 158.8,
+      "lane_trip_us": 359.3,
+      "lane_wait_beyond_compute_us": 73.7,
+      "bit_identical_to_off": true,
+      "client_cpu_ms_per_token": 478.0,
+      "factory_cpu_ms_per_token": -0.16,
+      "box_cores_busy": 10.01,
+      "wall_s": 11.16
+     },
+     {
+      "ms_per_token": 133.54,
+      "ms_per_pass": 133.54,
+      "device_ms_per_pass": 40.87,
+      "provider_queue_ms_per_pass": 0.04,
+      "lane_ms_per_pass": 53.39,
+      "client_ms_per_pass": 39.24,
+      "lane_trips_per_pass": 257.0,
+      "lane_blocked_frac": 0.007,
+      "lane_striped_up_frac": 0.0,
+      "lane_striped_down_frac": 0.0,
+      "tokens_per_pass": 1.0,
+      "draft_ms_per_token": 0.0,
+      "stock_before": 536,
+      "stock_after": 552,
+      "mask_yield": {
+       "enabled": false
+      },
+      "ttft_ms": 2955.7,
+      "decode_tok_s": 7.49,
+      "decode_ms_per_token_p50": 129.13,
+      "trips_per_token": 257.0,
+      "rows_per_trip": 1.0,
+      "provider_compute_us": 159.0,
+      "lane_trip_us": 366.9,
+      "lane_wait_beyond_compute_us": 79.0,
+      "bit_identical_to_off": true,
+      "client_cpu_ms_per_token": 488.31,
+      "factory_cpu_ms_per_token": 0.0,
+      "box_cores_busy": 9.91,
+      "wall_s": 11.37
+     }
+    ],
+    "summary": {
+     "ms_per_token": 130.5,
+     "ms_per_pass": 130.5,
+     "device_ms_per_pass": 40.87,
+     "provider_queue_ms_per_pass": 0.42,
+     "lane_ms_per_pass": 53.39,
+     "client_ms_per_pass": 38.17,
+     "lane_trips_per_pass": 257.0,
+     "lane_blocked_frac": 0.008,
+     "lane_striped_up_frac": 0.0,
+     "lane_striped_down_frac": 0.0,
+     "tokens_per_pass": 1.0,
+     "draft_ms_per_token": 0.0,
+     "stock_before": 520,
+     "stock_after": 536,
+     "ttft_ms": 2882.4,
+     "decode_tok_s": 7.66,
+     "decode_ms_per_token_p50": 127.31,
+     "trips_per_token": 257.0,
+     "rows_per_trip": 1.0,
+     "provider_compute_us": 159.0,
+     "lane_trip_us": 366.9,
+     "lane_wait_beyond_compute_us": 79.0,
+     "client_cpu_ms_per_token": 478.6,
+     "factory_cpu_ms_per_token": -0.16,
+     "box_cores_busy": 9.91,
+     "wall_s": 11.16
+    },
+    "bit_identical_to_off": true,
+    "answer_sha256": "5bda856edc15c572",
+    "decode_native_phases_us_per_trip": {
+     "qkv": {
+      "trips": 12096,
+      "prepare_us": 24.6,
+      "finish_us": 14.4,
+      "float_us": 62.6
+     },
+     "o": {
+      "trips": 12096,
+      "prepare_us": 24.8,
+      "finish_us": 9.1,
+      "float_us": 3.0
+     },
+     "gate_up": {
+      "trips": 12096,
+      "prepare_us": 23.3,
+      "finish_us": 57.9,
+      "float_us": 26.6
+     },
+     "down": {
+      "trips": 12096,
+      "prepare_us": 111.3,
+      "finish_us": 9.4,
+      "float_us": 3.2
+     },
+     "finish_split_us_per_layer": {
+      "prime_check": 42.8,
+      "unmask_rescale": 115.9
+     },
+     "prepare_split_us_per_layer": {
+      "scan_and_rows": 17.7,
+      "derive_r": 28.0,
+      "quantize_mask_pack": 161.2,
+      "fingerprints": 2.7
+     }
+    }
+   },
+   "spec_stats": null,
+   "stock_after": 552,
+   "mask_yield": {
+    "enabled": false
+   },
+   "stage_s": 52.1
+  }
+ },
+ "errors": [],
+ "notes": [
+  "qwen2.5-32b-instruct: measurement-only preview (PGW_SDK_PREVIEW_MODELS); the provider's pack is verified against the baked pin"
+ ],
+ "model": "qwen2.5-32b-instruct",
+ "host_cpus": 32,
+ "args": {
+  "model": "qwen2.5-32b-instruct",
+  "spec": "off",
+  "spec_rows": 3,
+  "draft_head": null,
+  "tokens": 64,
+  "prompts": "chat",
+  "runs": 3,
+  "conc": "1",
+  "conc_tokens": 64,
+  "mask_store_gb": 16.0,
+  "max_fill_slots": 450,
+  "fill_timeout": 1800.0,
+  "mask_workers": 0,
+  "mask_threads": 0,
+  "admission": "entitled",
+  "mask_scheme": "plain",
+  "preview": true,
+  "prefix_turns": 4,
+  "prefix_tokens": 16,
+  "cache": "/workspace/pgw-client",
+  "out": "/opt/pgw-jobs/job-023-result/sdk-32b-yield-off",
+  "stages": "setup,spec",
+  "smoke": false,
+  "pack": null
+ },
+ "started": 1796153355.6579883,
+ "finished": 1796153835.0221655
+}
