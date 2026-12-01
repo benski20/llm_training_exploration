@@ -1,0 +1,24 @@
+py-spy> Sampling process 500 times a second for 20 seconds. Press Control-C to exit.
+
+py-spy> 1.00s behind in sampling, results may be inaccurate. Try reducing the sampling rate
+py-spy> 1.00s behind in sampling, results may be inaccurate. Try reducing the sampling rate
+py-spy> 1.00s behind in sampling, results may be inaccurate. Try reducing the sampling rate
+py-spy> 1.60s behind in sampling, results may be inaccurate. Try reducing the sampling rate
+py-spy> 2.21s behind in sampling, results may be inaccurate. Try reducing the sampling rate
+py-spy> 2.86s behind in sampling, results may be inaccurate. Try reducing the sampling rate
+py-spy> 3.52s behind in sampling, results may be inaccurate. Try reducing the sampling rate
+py-spy> 4.17s behind in sampling, results may be inaccurate. Try reducing the sampling rate
+py-spy> 5.11s behind in sampling, results may be inaccurate. Try reducing the sampling rate
+py-spy> 5.79s behind in sampling, results may be inaccurate. Try reducing the sampling rate
+py-spy> 6.42s behind in sampling, results may be inaccurate. Try reducing the sampling rate
+py-spy> 7.11s behind in sampling, results may be inaccurate. Try reducing the sampling rate
+py-spy> 7.83s behind in sampling, results may be inaccurate. Try reducing the sampling rate
+py-spy> 8.53s behind in sampling, results may be inaccurate. Try reducing the sampling rate
+py-spy> 9.21s behind in sampling, results may be inaccurate. Try reducing the sampling rate
+py-spy> 9.92s behind in sampling, results may be inaccurate. Try reducing the sampling rate
+py-spy> 10.65s behind in sampling, results may be inaccurate. Try reducing the sampling rate
+py-spy> 11.40s behind in sampling, results may be inaccurate. Try reducing the sampling rate
+py-spy> 12.16s behind in sampling, results may be inaccurate. Try reducing the sampling rate
+py-spy> 12.90s behind in sampling, results may be inaccurate. Try reducing the sampling rate
+py-spy> Wrote raw flamegraph data to '/opt/pgw-jobs/job-009-result/profile-c8i-ebs/pyspy.raw'. Samples: 11183 Errors: 5
+py-spy> You can use the flamegraph.pl script from https://github.com/brendangregg/flamegraph to generate a SVG

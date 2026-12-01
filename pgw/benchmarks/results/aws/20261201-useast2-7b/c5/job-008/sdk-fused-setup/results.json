@@ -1,0 +1,55 @@
+{
+ "stages": {
+  "setup": {
+   "warmup_s": 135.2,
+   "first_answer_s": 841.4,
+   "first_ttft_s": 705.55,
+   "cpu": {
+    "client_cpu_ms_per_token": 955992.61,
+    "factory_cpu_ms_per_token": 0.0,
+    "box_cores_busy": 3.55,
+    "wall_s": 842.53
+   },
+   "lane": "open",
+   "native": {
+    "trip_engine": false,
+    "trip_native": false,
+    "decode_native": false,
+    "prime_check": false
+   },
+   "masked_head": false,
+   "scheme": null
+  }
+ },
+ "errors": [],
+ "model": "qwen2.5-7b-instruct-fast",
+ "host_cpus": 32,
+ "args": {
+  "model": "qwen2.5-7b-instruct-fast",
+  "spec": "off",
+  "spec_rows": 3,
+  "draft_head": null,
+  "tokens": 64,
+  "prompts": "chat,edit",
+  "runs": 3,
+  "conc": "1",
+  "conc_tokens": 64,
+  "mask_store_gb": 20.0,
+  "max_fill_slots": 3000,
+  "fill_timeout": 1800.0,
+  "mask_workers": 0,
+  "mask_threads": 0,
+  "admission": "entitled",
+  "mask_scheme": null,
+  "preview": false,
+  "prefix_turns": 4,
+  "prefix_tokens": 16,
+  "cache": "/workspace/pgw-client",
+  "out": "/opt/pgw-jobs/job-008-result/sdk-fused-setup",
+  "stages": "setup",
+  "smoke": false,
+  "pack": null
+ },
+ "started": 1796114075.406049,
+ "finished": 1796114919.585561
+}

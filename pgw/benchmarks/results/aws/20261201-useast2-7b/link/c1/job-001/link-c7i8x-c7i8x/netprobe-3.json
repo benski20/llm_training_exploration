@@ -1,0 +1,48 @@
+{
+ "host": "172.31.26.48",
+ "port": 8445,
+ "bulk_mb": 2000,
+ "down_mbit": 4960.6,
+ "up_mbit": 4961.1,
+ "down4_mbit": 11796.9,
+ "up4_mbit": 11748.9,
+ "exchanges": {
+  "rtt_64B": {
+   "up_bytes": 64,
+   "down_bytes": 64,
+   "n": 1800,
+   "p50_ms": 0.51,
+   "p90_ms": 0.605,
+   "mean_ms": 0.488,
+   "min_ms": 0.109
+  },
+  "mean_trip_7b": {
+   "up_bytes": 29000,
+   "down_bytes": 55000,
+   "n": 1800,
+   "p50_ms": 0.553,
+   "p90_ms": 0.711,
+   "mean_ms": 0.555,
+   "min_ms": 0.25
+  },
+  "down_7b": {
+   "up_bytes": 74000,
+   "down_bytes": 14500,
+   "n": 1800,
+   "p50_ms": 0.577,
+   "p90_ms": 0.841,
+   "mean_ms": 0.59,
+   "min_ms": 0.225
+  },
+  "gate_up_7b": {
+   "up_bytes": 14500,
+   "down_bytes": 148000,
+   "n": 1800,
+   "p50_ms": 0.551,
+   "p90_ms": 0.778,
+   "mean_ms": 0.567,
+   "min_ms": 0.166
+  }
+ },
+ "token_ms_7b": 62.7
+}

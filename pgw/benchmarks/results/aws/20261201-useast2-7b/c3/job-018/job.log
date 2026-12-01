@@ -1,0 +1,158 @@
+decode_cpu_bench rc 1
+    return self._loop.run_until_complete(task)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.12/asyncio/base_events.py", line 687, in run_until_complete
+    return future.result()
+           ^^^^^^^^^^^^^^^
+  File "/opt/pgw-src/bundle-03/benchmarks/decode_cpu_bench.py", line 128, in run
+    pack = ModelPack.open(build_pack(work, args.preset, args.layers))
+                          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/pgw-src/bundle-03/benchmarks/decode_cpu_bench.py", line 86, in build_pack
+    pack_checkpoint(ck, pk, name=f"synthetic-{preset}", overwrite=True, plain_dtype="bfloat16")
+  File "/opt/pgw-src/current/src/pgw/modelpack/packer.py", line 649, in pack_checkpoint
+    return _write_atomic(
+           ^^^^^^^^^^^^^^
+  File "/opt/pgw-src/current/src/pgw/modelpack/packer.py", line 513, in _write_atomic
+    m = fn(ad.tmp)
+        ^^^^^^^^^^
+  File "/opt/pgw-src/current/src/pgw/modelpack/packer.py", line 652, in <lambda>
+    lambda tmp: _write_pack(
+                ^^^^^^^^^^^^
+  File "/opt/pgw-src/current/src/pgw/modelpack/packer.py", line 400, in _write_pack
+    digest = w.write(tname, t)
+             ^^^^^^^^^^^^^^^^^
+  File "/opt/pgw-src/current/src/pgw/modelpack/st_io.py", line 203, in write
+    self._f.write(data)
+OSError: [Errno 28] No space left on device
+py-spy rc 0
+errors: []
+spec_off                 chat  tok/s  15.46 (15.46-15.46) tok/pass 1.00 ms/pass 64.7 device 13.3 lane 22.9 client 28.5 queue -0.0 dev_us/trip 117 trip_us 320 trips/pass 113 draft_ms/tok 0.0 ttft 1004 stock 2656->3168 identical True
+samples 483
+
+== thread (2622525): pgw-sdk-gc: 109 samples (23 % of all)
+ leaf:
+  100.0 %  0x75f02b298e31 (libc.so.6)
+ inclusive:
+  100.0 %  Thread._bootstrap (threading.py:1030)
+  100.0 %  Thread._bootstrap_inner (threading.py:1073)
+  100.0 %  0x75f02b29cb64 (libc.so.6)
+  100.0 %  PyThread_acquire_lock_timed (python3.12)
+  100.0 %  Thread.run (threading.py:1010)
+  100.0 %  0x75f02b329e8c (libc.so.6)
+  100.0 %  Engine._start_gc.<locals>.loop (pgw/sdk/engine.py:594)
+  100.0 %  0x75f02b298e31 (libc.so.6)
+  100.0 %  0x75f02b2a437e (libc.so.6)
+  100.0 %  Event.wait (threading.py:655)
+  100.0 %  Condition.wait (threading.py:359)
+
+== thread (2622523): pgw-sdk-loop: 104 samples (22 % of all)
+ leaf:
+   94.2 %  epoll_wait (libc.so.6)
+    1.0 %  PurePath.__str__ (pathlib.py:437)
+    1.0 %  0x75f02b298e31 (libc.so.6)
+    1.0 %  Engine._write_status (pgw/sdk/engine.py:2402)
+    1.0 %  0x75f02b3a1640 (libc.so.6)
+    1.0 %  fstatat64 (libc.so.6)
+    1.0 %  fsync (libc.so.6)
+ inclusive:
+  100.0 %  Engine._ensure_loop.<locals>.run (pgw/sdk/engine.py:378)
+  100.0 %  BaseEventLoop.run_forever (asyncio/base_events.py:641)
+  100.0 %  0x75f02b329e8c (libc.so.6)
+  100.0 %  Thread._bootstrap (threading.py:1030)
+  100.0 %  Thread._bootstrap_inner (threading.py:1073)
+  100.0 %  0x75f02b29cb64 (libc.so.6)
+  100.0 %  Thread.run (threading.py:1010)
+   95.2 %  BaseEventLoop._run_once (asyncio/base_events.py:1949)
+   95.2 %  EpollSelector.select (selectors.py:468)
+   94.2 %  epoll_wait (libc.so.6)
+    4.8 %  Engine._supply_loop (pgw/sdk/engine.py:1269)
+    4.8 %  0x75f02aba1d44 (_asyncio.cpython-312-x86_64-linux-gnu.so)
+    4.8 %  Engine._supply_tick (pgw/sdk/engine.py:1330)
+    4.8 %  Engine._write_status_soon (pgw/sdk/engine.py:2384)
+    4.8 %  0x75f02aba3150 (_asyncio.cpython-312-x86_64-linux-gnu.so)
+    4.8 %  Handle._run (asyncio/events.py:88)
+    4.8 %  BaseEventLoop._run_once (asyncio/base_events.py:1987)
+    2.9 %  Engine._write_status (pgw/sdk/engine.py:2408)
+    1.9 %  Path.is_dir (pathlib.py:877)
+    1.9 %  Path.stat (pathlib.py:842)
+    1.0 %  FactoryProcess.state (pgw/sdk/factory.py:873)
+    1.0 %  PurePath.__str__ (pathlib.py:437)
+    1.0 %  PurePath.__fspath__ (pathlib.py:448)
+    1.0 %  read_factory_state (pgw/sdk/factory.py:933)
+    1.0 %  Engine._write_status (pgw/sdk/engine.py:2399)
+    1.0 %  ModelHandle.public (pgw/sdk/engine.py:293)
+    1.0 %  check_stock_state (pgw/sdk/factory.py:995)
+    1.0 %  0x75f02b298e31 (libc.so.6)
+    1.0 %  pthread_cond_timedwait (libc.so.6)
+    1.0 %  Engine._write_status (pgw/sdk/engine.py:2402)
+    1.0 %  0x75f02b3a1640 (libc.so.6)
+    1.0 %  JSONEncoder.encode (json/encoder.py:203)
+    1.0 %  dumps (json/__init__.py:238)
+    1.0 %  fstatat64 (libc.so.6)
+    1.0 %  atomic_write_text (pgw/core/fileio.py:47)
+    1.0 %  Path.mkdir (pathlib.py:1322)
+
+== thread (2622524): asyncio_0: 87 samples (18 % of all)
+ leaf:
+   95.4 %  0x75f02b298e31 (libc.so.6)
+    1.1 %  Future.set_result (concurrent/futures/_base.py:547)
+    1.1 %  0x75f02b39b062 (libc.so.6)
+    1.1 %  PurePath.__str__ (pathlib.py:441)
+    1.1 %  PurePath._parse_path (pathlib.py:404)
+ inclusive:
+  100.0 %  Thread._bootstrap (threading.py:1030)
+  100.0 %  Thread._bootstrap_inner (threading.py:1073)
+  100.0 %  0x75f02b29cb64 (libc.so.6)
+  100.0 %  Thread.run (threading.py:1010)
+  100.0 %  0x75f02b329e8c (libc.so.6)
+   95.4 %  0x75f02b2a5078 (libc.so.6)
+   95.4 %  _worker (concurrent/futures/thread.py:89)
+   95.4 %  PyThread_acquire_lock_timed (python3.12)
+   95.4 %  0x75f02b298e31 (libc.so.6)
+   95.4 %  0x75f0297b7e11 (_queue.cpython-312-x86_64-linux-gnu.so)
+    4.6 %  _worker (concurrent/futures/thread.py:92)
+    3.4 %  FactoryProcess.state (pgw/sdk/factory.py:873)
+    3.4 %  _WorkItem.run (concurrent/futures/thread.py:58)
+    2.3 %  read_factory_state (pgw/sdk/factory.py:929)
+    2.3 %  read_watch (pgw/sdk/factory.py:942)
+    2.3 %  PurePath.__fspath__ (pathlib.py:448)
+    1.1 %  Future.set_result (concurrent/futures/_base.py:547)
+disk nvme0n1 over the ~21 s sample: read 98 MB, written 3970 MB, busy 2063 ms
+some avg10=0.02 avg60=0.02 avg300=0.00 total=30275787
+full avg10=0.02 avg60=0.02 avg300=0.00 total=29724069
+MemFree:        23778692 kB
+MemAvailable:   44059272 kB
+Cached:         34947560 kB
+Dirty:            545688 kB
+Writeback:             0 kB
+WritebackTmp:          0 kB
+2622523 root      20   0 9920440   4.6g   2.2g S   0.2   7.5   0:01.40 python
+2622524 root      20   0 9920440   4.6g   2.2g S   0.2   7.5   0:07.47 python
+2622526 root      20   0 9920440   4.6g   2.2g S   0.2   7.5   0:02.86 python
+2622527 root      20   0 9920440   4.6g   2.2g S   0.2   7.5   0:02.86 python
+2622528 root      20   0 9920440   4.6g   2.2g S   0.2   7.5   0:02.86 python
+2622530 root      20   0 9920440   4.6g   2.2g S   0.2   7.5   0:02.86 python
+2622531 root      20   0 9920440   4.6g   2.2g S   0.2   7.5   0:02.86 python
+2622533 root      20   0 9920440   4.6g   2.2g S   0.2   7.5   0:02.86 python
+2622534 root      20   0 9920440   4.6g   2.2g S   0.2   7.5   0:02.86 python
+2622535 root      20   0 9920440   4.6g   2.2g S   0.2   7.5   0:02.86 python
+2622536 root      20   0 9920440   4.6g   2.2g S   0.2   7.5   0:02.86 python
+2622537 root      20   0 9920440   4.6g   2.2g S   0.2   7.5   0:02.86 python
+2622538 root      20   0 9920440   4.6g   2.2g S   0.2   7.5   0:02.86 python
+2622539 root      20   0 9920440   4.6g   2.2g S   0.2   7.5   0:02.86 python
+2622540 root      20   0 9920440   4.6g   2.2g S   0.2   7.5   0:02.86 python
+2622542 root      20   0 9920440   4.6g   2.2g S   0.2   7.5   0:00.01 pgw-pre+
+2622543 root      20   0 9920440   4.6g   2.2g S   0.2   7.5   0:00.01 pgw-pre+
+2622546 root      20   0 9920440   4.6g   2.2g S   0.2   7.5   0:00.01 pgw-pre+
+2622547 root      20   0 9920440   4.6g   2.2g S   0.2   7.5   0:00.01 pgw-pre+
+2622552 root      20   0 9920440   4.6g   2.2g S   0.2   7.5   0:00.52 python
+2622554 root      20   0 9920440   4.6g   2.2g S   0.2   7.5   0:00.53 python
+2622556 root      20   0 9920440   4.6g   2.2g S   0.2   7.5   0:00.52 python
+2622557 root      20   0 9920440   4.6g   2.2g S   0.2   7.5   0:00.52 python
+2622559 root      20   0 9920440   4.6g   2.2g S   0.2   7.5   0:00.52 python
+2622561 root      20   0 9920440   4.6g   2.2g S   0.2   7.5   0:00.52 python
+2622562 root      20   0 9920440   4.6g   2.2g S   0.2   7.5   0:00.51 python
+2622565 root      20   0 9920440   4.6g   2.2g S   0.2   7.5   0:00.03 pgw-pre+
+2622567 root      20   0 9920440   4.6g   2.2g S   0.2   7.5   0:00.03 pgw-pre+
+2622568 root      20   0 9920440   4.6g   2.2g S   0.2   7.5   0:00.03 pgw-pre+
+2622569 root      20   0 9920440   4.6g   2.2g S   0.2   7.5   0:00.03 pgw-pre+

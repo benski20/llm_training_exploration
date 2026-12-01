@@ -1,0 +1,36 @@
+Writing model shards:   0%|          | 0/1 [00:00<?, ?it/s]Writing model shards: 100%|██████████| 1/1 [00:04<00:00,  4.76s/it]Writing model shards: 100%|██████████| 1/1 [00:04<00:00,  4.76s/it]
+Traceback (most recent call last):
+  File "/opt/pgw-src/bundle-03/benchmarks/decode_cpu_bench.py", line 608, in <module>
+    main()
+  File "/opt/pgw-src/bundle-03/benchmarks/decode_cpu_bench.py", line 601, in main
+    res = asyncio.run(run(args))
+          ^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.12/asyncio/runners.py", line 194, in run
+    return runner.run(main)
+           ^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.12/asyncio/runners.py", line 118, in run
+    return self._loop.run_until_complete(task)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.12/asyncio/base_events.py", line 687, in run_until_complete
+    return future.result()
+           ^^^^^^^^^^^^^^^
+  File "/opt/pgw-src/bundle-03/benchmarks/decode_cpu_bench.py", line 128, in run
+    pack = ModelPack.open(build_pack(work, args.preset, args.layers))
+                          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/pgw-src/bundle-03/benchmarks/decode_cpu_bench.py", line 86, in build_pack
+    pack_checkpoint(ck, pk, name=f"synthetic-{preset}", overwrite=True, plain_dtype="bfloat16")
+  File "/opt/pgw-src/current/src/pgw/modelpack/packer.py", line 649, in pack_checkpoint
+    return _write_atomic(
+           ^^^^^^^^^^^^^^
+  File "/opt/pgw-src/current/src/pgw/modelpack/packer.py", line 513, in _write_atomic
+    m = fn(ad.tmp)
+        ^^^^^^^^^^
+  File "/opt/pgw-src/current/src/pgw/modelpack/packer.py", line 652, in <lambda>
+    lambda tmp: _write_pack(
+                ^^^^^^^^^^^^
+  File "/opt/pgw-src/current/src/pgw/modelpack/packer.py", line 400, in _write_pack
+    digest = w.write(tname, t)
+             ^^^^^^^^^^^^^^^^^
+  File "/opt/pgw-src/current/src/pgw/modelpack/st_io.py", line 203, in write
+    self._f.write(data)
+OSError: [Errno 28] No space left on device

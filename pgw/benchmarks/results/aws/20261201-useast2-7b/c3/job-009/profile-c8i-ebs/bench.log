@@ -1,0 +1,3 @@
+[06:42:05] stage spec off
+[06:43:39] spec off chat: {'ms_per_token': 61.6, 'ms_per_pass': 61.6, 'device_ms_per_pass': 13.35, 'provider_queue_ms_per_pass': -0.0, 'lane_ms_per_pass': 21.93, 'client_ms_per_pass': 26.31, 'lane_trips_per_pass': 113.0, 'lane_blocked_frac': 0.043, 'tokens_per_pass': 1.0, 'draft_ms_per_token': 0.0, 'stock_before': 3264, 'stock_after': 3232, 'ttft_ms': 928.6, 'decode_tok_s': 16.23, 'decode_ms_per_token_p50': 60.28, 'trips_per_token': 113.0, 'rows_per_trip': 1.0, 'provider_compute_us': 118.1, 'lane_trip_us': 312.2, 'lane_wait_beyond_compute_us': 141.3, 'client_cpu_ms_per_token': 72.04, 'factory_cpu_ms_per_token': 0.0, 'box_cores_busy': 5.65, 'wall_s': 31.67}
+[06:43:39] results in /opt/pgw-jobs/job-009-result/profile-c8i-ebs/sdk/results.json

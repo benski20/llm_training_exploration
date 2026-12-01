@@ -1,0 +1,23 @@
+ "rtt_p90_ms": 0.654,
+ "rtt_p99_ms": 0.776,
+ "rtt_min_ms": 0.254,
+ "per_token_floor_ms_at_26_trips": 14.6
+}
+100 packets transmitted, 100 received, 0% packet loss, time 5049ms
+rtt min/avg/max/mdev = 0.253/0.385/0.508/0.032 ms
+netprobe-1.json {'down_mbit': 4963.8, 'up_mbit': 4964.1, 'down4_mbit': 12183.6, 'up4_mbit': 12226.4, 'token_ms_7b': 28.4} {'rtt_64B': (0.122, 0.316), 'mean_trip_7b': (0.26, 0.334), 'down_7b': (0.453, 0.653), 'gate_up_7b': (0.338, 0.449)}
+netprobe-2.json {'down_mbit': 4964.6, 'up_mbit': 4964.6, 'down4_mbit': 11346.6, 'up4_mbit': 11351.0, 'token_ms_7b': 27.8} {'rtt_64B': (0.196, 0.461), 'mean_trip_7b': (0.207, 0.375), 'down_7b': (0.305, 0.387), 'gate_up_7b': (0.338, 0.48)}
+iperf3-down-P1.json 4.96 Gbit/s, retransmits 0
+iperf3-down-P4.json 12.41 Gbit/s, retransmits 756
+iperf3-up-P1.json 4.96 Gbit/s, retransmits 0
+iperf3-up-P4.json 12.41 Gbit/s, retransmits 0
+[05:41:33] stage setup
+[05:42:34] setup 60s: {"state": "provisioning", "progress": "weights: 6389.5 / 6525.3 MB", "error": null}
+[05:42:55] stage spec off
+[05:44:20] spec off chat: {'ms_per_token': 74.9, 'ms_per_pass': 74.9, 'device_ms_per_pass': 13.69, 'provider_queue_ms_per_pass': -0.04, 'lane_ms_per_pass': 34.12, 'client_ms_per_pass': 27.06, 'lane_trips_per_pass': 113.0, 'lane_blocked_frac': 0.467, 'tokens_per_pass': 1.0, 'draft_ms_per_token': 0.0, 'stock_before': 904, 'stock_after': 1048, 'ttft_ms': 1638.4, 'decode_tok_s': 13.35, 'decode_ms_per_token_p50': 73.88, 'trips_per_token': 113.0, 'rows_per_trip': 1.0, 'provider_compute_us': 121.1, 'lane_trip_us': 423.3, 'lane_wait_beyond_compute_us': 252.9, 'client_cpu_ms_per_token': 91.69, 'factory_cpu_ms_per_token': 0.0, 'box_cores_busy': 13.3, 'wall_s': 6.45}
+[05:45:01] spec off edit: {'ms_per_token': 76.75, 'ms_per_pass': 76.75, 'device_ms_per_pass': 13.56, 'provider_queue_ms_per_pass': 0.01, 'lane_ms_per_pass': 33.0, 'client_ms_per_pass': 30.15, 'lane_trips_per_pass': 113.0, 'lane_blocked_frac': 0.454, 'tokens_per_pass': 1.0, 'draft_ms_per_token': 0.0, 'stock_before': 839, 'stock_after': 817, 'ttft_ms': 3408.3, 'decode_tok_s': 13.03, 'decode_ms_per_token_p50': 74.14, 'trips_per_token': 113.0, 'rows_per_trip': 1.0, 'provider_compute_us': 120.0, 'lane_trip_us': 412.4, 'lane_wait_beyond_compute_us': 241.9, 'client_cpu_ms_per_token': 149.18, 'factory_cpu_ms_per_token': 0.0, 'box_cores_busy': 14.82, 'wall_s': 8.25}
+[05:45:02] results in /opt/pgw-jobs/job-013-result/sdk-untuned/results.json
+errors: []
+setup {"warmup_s": 68.9, "first_answer_s": 80.8, "first_ttft_s": 11.33, "cpu": {"client_cpu_ms_per_token": 105512.61, "factory_cpu_ms_per_token": 0.0, "box_cores_busy": 2.91, "wall_s": 82.39}, "lane": "open", "native": {"trip_engine": true, "trip_native": true, "decode_native": true, "prime_check": true}, "masked_head": true, "scheme": null}
+spec_off                 chat  tok/s  13.35 (13.04-13.67) tok/pass 1.00 ms/pass 74.9 device 13.7 lane 34.1 client 27.1 queue -0.0 dev_us/trip 121 trip_us 423 trips/pass 113 draft_ms/tok 0.0 ttft 1638 stock 968->742 identical True
+spec_off                 edit  tok/s  13.03 (12.31-13.44) tok/pass 1.00 ms/pass 76.8 device 13.6 lane 33.0 client 30.1 queue 0.0 dev_us/trip 120 trip_us 412 trips/pass 113 draft_ms/tok 0.0 ttft 3408 stock 968->742 identical True

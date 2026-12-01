@@ -1,0 +1,240 @@
+Writing model shards:   0%|          | 0/1 [00:00<?, ?it/s]Writing model shards: 100%|██████████| 1/1 [00:04<00:00,  4.50s/it]Writing model shards: 100%|██████████| 1/1 [00:04<00:00,  4.50s/it]
+mask inventory low: 3d1df98edcae K32A12C27 has 644 slots (< 4096)
+factory: 644 slots in 17.9s
+{
+  "preset": "7b",
+  "layers": 28,
+  "full_layers": 28,
+  "ring": "K32A12C27",
+  "local": "attention",
+  "masked_head": true,
+  "float_ops": "torch",
+  "wnorm_frac": 0.0,
+  "trip_fast": true,
+  "noise_monitor": true,
+  "trip_engine": true,
+  "deferred_check": true,
+  "float_threads": 1,
+  "local_kinds": [
+    "o",
+    "qkv"
+  ],
+  "tokens": 32,
+  "temperature": 0.0,
+  "logprobs": 0,
+  "best": {
+    "wall_ms_per_token": 136.376,
+    "cpu_ms_per_token": 295.384,
+    "backend_ms_per_token": 99.238,
+    "round_trips_per_token": 57.0
+  },
+  "median": {
+    "wall_ms_per_token": 136.58,
+    "cpu_ms_per_token": 295.775,
+    "backend_ms_per_token": 99.404,
+    "round_trips_per_token": 57.0
+  },
+  "head_and_sample_ms": 1.086,
+  "extrapolated_full_model": {
+    "cpu_ms_per_token": 295.77,
+    "wall_ms_per_token": 136.58,
+    "backend_ms_per_token": 99.4
+  },
+  "outputs_repeat_identical": true,
+  "prompt_len": 8,
+  "rows": 3,
+  "spec_mode": "chain",
+  "lane_ms_per_token": 4.516,
+  "client_ms_per_token": 132.098,
+  "lane_trips_per_token": 56.88,
+  "minor_faults_per_token": 40.2,
+  "thread_cpu_ms_per_token": {
+    "pgw-prep": 151.25,
+    "python": 141.77,
+    "pgw-trip-r": 2.29
+  },
+  "prefill_ms": 299.88,
+  "prefill_breakdown_ms": {
+    "driver_leases": {
+      "wall": 13.734,
+      "calls": 57.0
+    },
+    "forward_total": {
+      "wall": 300.304,
+      "calls": 1.0
+    },
+    "lease.check_vectors": {
+      "wall": 20.004,
+      "calls": 57.0
+    },
+    "lease.new_lease": {
+      "wall": 12.746,
+      "calls": 57.0
+    },
+    "lease.post": {
+      "wall": 0.065,
+      "calls": 29.0
+    },
+    "lease.settle": {
+      "wall": 0.037,
+      "calls": 27.0
+    },
+    "lease.store_trip_lease": {
+      "wall": 13.241,
+      "calls": 57.0
+    },
+    "local_linears": {
+      "wall": 91.335,
+      "calls": 56.0
+    },
+    "sample": {
+      "wall": 0.2,
+      "calls": 1.0
+    },
+    "stub_service": {
+      "wall": 9.957,
+      "calls": 28.0
+    },
+    "trip_finish.gate_up": {
+      "wall": 14.138,
+      "calls": 28.0
+    },
+    "trip_prepare.down": {
+      "wall": 97.434,
+      "calls": 28.0
+    },
+    "trip_prepare.gate_up": {
+      "wall": 54.266,
+      "calls": 28.0
+    },
+    "trip_prepare.lm_head": {
+      "wall": 1.544,
+      "calls": 1.0
+    }
+  },
+  "breakdown_ms_per_token": {
+    "driver_leases": {
+      "wall": 7.666,
+      "thread_cpu": 7.237,
+      "calls_per_token": 57.0
+    },
+    "forward_total": {
+      "wall": 135.526,
+      "thread_cpu": 134.374,
+      "calls_per_token": 1.0
+    },
+    "lease.ahead_take": {
+      "wall": 0.196,
+      "thread_cpu": 0.197,
+      "calls_per_token": 21.75
+    },
+    "lease.check_vectors": {
+      "wall": 0.983,
+      "thread_cpu": 0.917,
+      "calls_per_token": 25.62
+    },
+    "lease.new_lease": {
+      "wall": 4.795,
+      "thread_cpu": 4.797,
+      "calls_per_token": 25.38
+    },
+    "lease.post": {
+      "wall": 0.392,
+      "thread_cpu": 0.393,
+      "calls_per_token": 23.66
+    },
+    "lease.settle": {
+      "wall": 0.761,
+      "thread_cpu": 0.763,
+      "calls_per_token": 15.09
+    },
+    "lease.store_trip_lease": {
+      "wall": 6.121,
+      "thread_cpu": 6.119,
+      "calls_per_token": 25.5
+    },
+    "lease.window_ensure": {
+      "wall": 0.913,
+      "thread_cpu": 0.493,
+      "calls_per_token": 27.34
+    },
+    "lease.window_trip_lease": {
+      "wall": 7.193,
+      "thread_cpu": 6.765,
+      "calls_per_token": 25.5
+    },
+    "local_linears": {
+      "wall": 43.535,
+      "thread_cpu": 43.456,
+      "calls_per_token": 56.0
+    },
+    "sample": {
+      "wall": 0.476,
+      "thread_cpu": 0.458,
+      "calls_per_token": 2.94
+    },
+    "stub_service": {
+      "wall": 0.804,
+      "thread_cpu": 0.773,
+      "calls_per_token": 1.84
+    },
+    "trip_finish.gate_up": {
+      "wall": 0.462,
+      "thread_cpu": 0.461,
+      "calls_per_token": 0.88
+    },
+    "trip_finish.lm_head": {
+      "wall": 0.821,
+      "thread_cpu": 0.814,
+      "calls_per_token": 0.97
+    },
+    "trip_prepare.down": {
+      "wall": 39.837,
+      "thread_cpu": 39.344,
+      "calls_per_token": 28.0
+    },
+    "trip_prepare.gate_up": {
+      "wall": 15.245,
+      "thread_cpu": 14.895,
+      "calls_per_token": 28.0
+    },
+    "trip_prepare.lm_head": {
+      "wall": 0.932,
+      "thread_cpu": 0.93,
+      "calls_per_token": 1.0
+    }
+  },
+  "first_tokens": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+  ],
+  "lane": {
+    "trips": 7460,
+    "fallbacks": {
+      "ineligible:items": 16
+    },
+    "channels": {
+      "trips": 7460,
+      "spin_hits": 7394,
+      "blocked": 66,
+      "wait_us": 141039.097,
+      "trip_us": 615976.858,
+      "queue_us": 0,
+      "compute_us": 27978,
+      "spin_us": 373000.0,
+      "body_blocked": 1612,
+      "striped_up": 0,
+      "striped_down": 0,
+      "transports": {
+        "uds": 1
+      }
+    }
+  },
+  "decode_native": true
+}

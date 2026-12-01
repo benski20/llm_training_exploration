@@ -1,0 +1,138 @@
+rows 1 rc 0
+      "calls_per_token": 28.0
+    },
+    "trip_prepare.gate_up": {
+      "wall": 8.203,
+      "thread_cpu": 8.128,
+      "calls_per_token": 28.0
+    },
+    "trip_prepare.lm_head": {
+      "wall": 0.39,
+      "thread_cpu": 0.344,
+      "calls_per_token": 1.0
+    }
+  },
+  "first_tokens": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+  ],
+  "lane": {
+    "trips": 7476,
+    "fallbacks": {},
+    "channels": {
+      "trips": 7476,
+      "spin_hits": 7326,
+      "blocked": 150,
+      "wait_us": 222457.145,
+      "trip_us": 490556.543,
+      "queue_us": 0,
+      "compute_us": 22452,
+      "spin_us": 373800.0,
+      "body_blocked": 2332,
+      "striped_up": 0,
+      "striped_down": 0,
+      "transports": {
+        "uds": 1
+      }
+    }
+  },
+  "decode_native": true
+}
+rows 2 rc 0
+    "trip_prepare.gate_up": {
+      "wall": 12.176,
+      "thread_cpu": 11.873,
+      "calls_per_token": 28.0
+    },
+    "trip_prepare.lm_head": {
+      "wall": 0.771,
+      "thread_cpu": 0.77,
+      "calls_per_token": 1.0
+    }
+  },
+  "first_tokens": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+  ],
+  "lane": {
+    "trips": 7464,
+    "fallbacks": {
+      "ineligible:items": 12
+    },
+    "channels": {
+      "trips": 7464,
+      "spin_hits": 7374,
+      "blocked": 90,
+      "wait_us": 146097.627,
+      "trip_us": 511685.54,
+      "queue_us": 0,
+      "compute_us": 22099,
+      "spin_us": 373200.0,
+      "body_blocked": 663,
+      "striped_up": 0,
+      "striped_down": 0,
+      "transports": {
+        "uds": 1
+      }
+    }
+  },
+  "decode_native": true
+}
+rows 3 rc 0
+    "trip_prepare.gate_up": {
+      "wall": 15.245,
+      "thread_cpu": 14.895,
+      "calls_per_token": 28.0
+    },
+    "trip_prepare.lm_head": {
+      "wall": 0.932,
+      "thread_cpu": 0.93,
+      "calls_per_token": 1.0
+    }
+  },
+  "first_tokens": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+  ],
+  "lane": {
+    "trips": 7460,
+    "fallbacks": {
+      "ineligible:items": 16
+    },
+    "channels": {
+      "trips": 7460,
+      "spin_hits": 7394,
+      "blocked": 66,
+      "wait_us": 141039.097,
+      "trip_us": 615976.858,
+      "queue_us": 0,
+      "compute_us": 27978,
+      "spin_us": 373000.0,
+      "body_blocked": 1612,
+      "striped_up": 0,
+      "striped_down": 0,
+      "transports": {
+        "uds": 1
+      }
+    }
+  },
+  "decode_native": true
+}

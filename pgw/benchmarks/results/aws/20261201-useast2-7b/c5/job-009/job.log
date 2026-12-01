@@ -1,0 +1,44 @@
+[08:48:40] stage spec off
+[08:57:12] stock 336 has not grown for 180 s (store full?); going on below the 873 target
+[09:04:55] spec off chat: {'ms_per_token': 73.62, 'ms_per_pass': 73.62, 'device_ms_per_pass': 0.0, 'provider_queue_ms_per_pass': 0.0, 'lane_ms_per_pass': 0.0, 'client_ms_per_pass': 73.62, 'lane_trips_per_pass': 0.0, 'lane_blocked_frac': 0.0, 'tokens_per_pass': 1.0, 'draft_ms_per_token': 0.0, 'stock_before': 136, 'stock_after': 144, 'ttft_ms': 3750.6, 'decode_tok_s': 13.58, 'decode_ms_per_token_p50': 71.2, 'trips_per_token': 0.0, 'rows_per_trip': 3087.0, 'provider_compute_us': 0.0, 'lane_trip_us': 0.0, 'lane_wait_beyond_compute_us': 0.0, 'client_cpu_ms_per_token': 187.55, 'factory_cpu_ms_per_token': 0.0, 'box_cores_busy': 4.54, 'wall_s': 8.27}
+Traceback (most recent call last):
+  File "/opt/pgw-src/bundle-07/src/pgw/sdk/client.py", line 271, in __next__
+    item = self._q.get(timeout=self._timeout_s)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.12/queue.py", line 180, in get
+    self.not_empty.wait(remaining)
+  File "/usr/lib/python3.12/threading.py", line 359, in wait
+    gotit = waiter.acquire(True, timeout)
+            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+KeyboardInterrupt
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "/opt/pgw-src/bundle-07/deploy/aws/sdk_bench.py", line 641, in <module>
+    sys.exit(main())
+             ^^^^^^
+  File "/opt/pgw-src/bundle-07/deploy/aws/sdk_bench.py", line 605, in main
+    stage_spec(args, m, refs, rows)
+  File "/opt/pgw-src/bundle-07/deploy/aws/sdk_bench.py", line 241, in stage_spec
+    _spec_body(args, mode, refs, c, rows)
+  File "/opt/pgw-src/bundle-07/deploy/aws/sdk_bench.py", line 274, in _spec_body
+    _stream(c, args.model, msgs, 1)  # prompt-only trips of this prompt
+    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/pgw-src/bundle-07/deploy/aws/sdk_bench.py", line 151, in _stream
+    for ch in c.chat.completions.create(model=model, messages=messages, stream=True, temperature=0,
+  File "/opt/pgw-src/bundle-07/src/pgw/sdk/client.py", line 278, in __next__
+    self.close()
+  File "/opt/pgw-src/bundle-07/src/pgw/sdk/client.py", line 291, in close
+    self._finalizer()
+  File "/usr/lib/python3.12/weakref.py", line 590, in __call__
+    return info.func(*info.args, **(info.kwargs or {}))
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/pgw-src/bundle-07/src/pgw/sdk/client.py", line 224, in _cancel
+    fut.cancel()
+  File "/usr/lib/python3.12/concurrent/futures/_base.py", line 364, in cancel
+    def cancel(self):
+
+KeyboardInterrupt
+bench rc 124 (124: stopped at the 1200 s limit)
+errors: []

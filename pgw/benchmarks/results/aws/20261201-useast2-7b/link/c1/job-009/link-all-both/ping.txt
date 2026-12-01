@@ -1,0 +1,5 @@
+PING 172.31.26.48 (172.31.26.48) 56(84) bytes of data.
+
+--- 172.31.26.48 ping statistics ---
+200 packets transmitted, 200 received, 0% packet loss, time 4303ms
+rtt min/avg/max/mdev = 0.148/0.171/0.272/0.013 ms

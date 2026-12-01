@@ -1,0 +1,9 @@
+memory.used [MiB], memory.total [MiB]
+32217 MiB, 46068 MiB
+               total        used        free      shared  buff/cache   available
+Mem:              30           2           2           0          26          28
+{"ts": "2026-12-01T09:46:57.090Z", "level": "INFO", "logger": "pgw.service.registry", "msg": "memory plan: qwen2.5-32b-instruct fits on cuda:0 (NVIDIA L40S, 44.44 GiB: planned peak 34.45 GiB = weights 29.79 + other resident 0.79 + serving 3.87; already allocated 0.00)"}
+  warn_once(FP_FUSION_DEFAULT_WARNING)
+{"ts": "2026-12-01T09:48:44.318Z", "level": "WARNING", "logger": "pgw.service.lane", "msg": "TCP lane: net.ipv4.tcp_slow_start_after_idle=1 here; over a WAN the first replies after an idle gap take 2-4 extra round trips. Set it to 0 for this service's network namespace (docs/sdk/wan.md)"}
+{"ts": "2026-12-01T09:49:18.671Z", "level": "INFO", "logger": "pgw.service.app", "msg": "compute service ready: 2 model(s), devices=['cuda:0'], startup 190.81s"}
+[pgw-runpod 09:49:20] provider ready at https://172.31.27.46:8443 (CA sha256 6a6a9b2a61fde021...)

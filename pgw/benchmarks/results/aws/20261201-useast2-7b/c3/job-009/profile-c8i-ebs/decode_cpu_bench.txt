@@ -1,0 +1,24 @@
+Traceback (most recent call last):
+  File "/opt/pgw-src/bundle-02/benchmarks/decode_cpu_bench.py", line 608, in <module>
+    main()
+  File "/opt/pgw-src/bundle-02/benchmarks/decode_cpu_bench.py", line 601, in main
+    res = asyncio.run(run(args))
+          ^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.12/asyncio/runners.py", line 194, in run
+    return runner.run(main)
+           ^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.12/asyncio/runners.py", line 118, in run
+    return self._loop.run_until_complete(task)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.12/asyncio/base_events.py", line 687, in run_until_complete
+    return future.result()
+           ^^^^^^^^^^^^^^^
+  File "/opt/pgw-src/bundle-02/benchmarks/decode_cpu_bench.py", line 128, in run
+    pack = ModelPack.open(build_pack(work, args.preset, args.layers))
+                          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/pgw-src/bundle-02/benchmarks/decode_cpu_bench.py", line 70, in build_pack
+    from tests.conftest import _save_byte_tokenizer  # type: ignore[import-not-found]
+    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/pgw-src/bundle-02/tests/conftest.py", line 31, in <module>
+    import pytest
+ModuleNotFoundError: No module named 'pytest'
