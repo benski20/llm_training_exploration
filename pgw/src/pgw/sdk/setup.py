@@ -27,6 +27,7 @@ link test moves zero-filled probe bodies, and the stock is made by the same fact
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import json
 import math
 import os
@@ -167,6 +168,25 @@ def _throughput(probe: Any, seconds: float) -> tuple[float | None, float | None]
     return down, up
 
 
+def awake_rtt_ms(host: str, port: int, *, n: int = 20) -> float | None:
+    """The round trip as the running client will see it under the same-zone profile: this process keeps the CPUs
+    out of their deep idle states (as the client does while it runs) and measures the handshake again. ``None``
+    when the idle states cannot be held here (not root and no ``pgw sdk hold-idle`` helper), are turned off
+    (``PGW_IDLE_HOLD=0``), or nothing answered: the first measurement then stands."""
+    from pgw.core import latency
+    from pgw.sdk import profile
+    from pgw.sdk.netcheck import _rtts
+
+    if os.environ.get(profile.ENV_IDLE, "").strip() == "0":
+        return None
+    st = latency.hold_idle_states()
+    if st.state not in ("held", "helper"):
+        return None
+    time.sleep(0.05)
+    rtts = _rtts(host, port, n, 0.005, 3.0)
+    return min(rtts) if rtts else None
+
+
 def measure_link(key: Any, *, seconds: float = 2.0) -> tuple[Any, str]:
     """``(LinkInfo, "host:port")`` for the provider ``key`` names: the round-trip time from TCP handshakes (the
     least of 10), the throughput from a short bounded probe when the provider serves it. The key only names the
@@ -198,7 +218,7 @@ def run_setup(model: str, *, api_key: str | None = None, options: Any = None, sa
               stock_slots: int | None = None, stock_timeout_s: float | None = None, link_seconds: float = 2.0,
               link: Any = None, machine: Any = None, provisioner: Any = None, enroll_transport: Any = None,
               detail: Callable[[str], None] | None = None, split: Any = None, idle: Any = None,
-              zone_id: str | None = None) -> dict[str, Any]:
+              zone_id: str | None = None, awake_rtt: Callable[[], float | None] | None = None) -> dict[str, Any]:
     """Run the setup of ``model`` (see the module docstring); returns the record that was saved, plus ``"lines"``.
 
     Args:
@@ -208,6 +228,8 @@ def run_setup(model: str, *, api_key: str | None = None, options: Any = None, sa
             checks (``--verbose``). progress: Receives the progress of the long steps.
         split / idle / zone_id: the machine's thread split, idle-state status and zone ID, measured elsewhere
             (tests).
+        awake_rtt: Measures the round trip again with the CPUs kept awake (default: :func:`awake_rtt_ms` when
+            this function measured the link itself; with ``link`` given, only when passed).
         allow_assist: Allow provider-assisted ``pks-v3`` masks (default: ``options.mask_assist == "auto"``).
         streams: Answers generated at once that the mask supply should carry.
         stock_slots: Initial stock (default: one typical request). link / machine: measured elsewhere (tests).
@@ -260,6 +282,9 @@ def run_setup(model: str, *, api_key: str | None = None, options: Any = None, sa
         link, where = measure_link(key, seconds=link_seconds)
         if zone_id is None:
             zone_id = aws_zone_id()
+        if awake_rtt is None:
+            host, _, port = where.rpartition(":")
+            awake_rtt = lambda: awake_rtt_ms(host, int(port))  # noqa: E731
     if link.measured:
         step(2, f"link to {where}: round trip {link.rtt_ms:.2f} ms, download {link.down:.0f} Mbit/s, upload "
                 f"{link.up:.0f} Mbit/s")
@@ -269,6 +294,16 @@ def run_setup(model: str, *, api_key: str | None = None, options: Any = None, sa
     near, place = profile.placement(link.rtt_ms)
     choice = profile.choose_profile(link.rtt_ms, link.down_mbit, link.up_mbit, mach.cpus,
                                     os.environ.get(profile.ENV_PROFILE, "auto"))
+    # Under the same-zone profile the client keeps the CPUs awake while it runs, which shortens every round trip
+    # (0.4 ms -> 0.1 ms measured). The first measurement above was taken with sleeping CPUs, so the speed printed
+    # at the end would be far too low (10.6 tokens/s printed, 18 measured): measure again as the client will run.
+    first_rtt = link.rtt_ms
+    if choice.same_zone and awake_rtt is not None:
+        again = awake_rtt()
+        if again is not None and 0 < again < link.rtt_ms:
+            link = dataclasses.replace(link, rtt_ms=float(again))
+            check(f"round trip with the CPUs kept awake, as the client runs: {link.rtt_ms:.2f} ms (first "
+                  f"measurement {first_rtt:.2f} ms); the expected speed uses it")
     zone = f" (this machine: zone {zone_id})" if zone_id else ""
     far_fix = ("run this machine in the same region and availability zone as the service (zone IDs such as "
                "use1-az4 are the same for every account; zone names are not)")
@@ -314,7 +349,7 @@ def run_setup(model: str, *, api_key: str | None = None, options: Any = None, sa
     budget: dict[str, Any] = {} if sp is None else {
         "threads_budget": sp.factory_threads, "cpus_for": lambda t: profile.cpus_needed(t, smt)}
     plan = sizing.plan_masks(shape, mach2, link, rows=rows, tau=tau, streams=streams, allow_assist=assist,
-                             scheme=opts.mask_scheme, fused=fused, head=head, **budget)
+                             scheme=opts.mask_scheme, fused=fused, head=head, same_zone=choice.same_zone, **budget)
     workers = opts.mask_workers if opts.mask_workers is not None else plan.workers
     threads = opts.mask_threads if opts.mask_threads is not None else plan.threads
     target = opts.mask_target_slots if opts.mask_target_slots is not None else plan.target_slots
@@ -328,7 +363,7 @@ def run_setup(model: str, *, api_key: str | None = None, options: Any = None, sa
     need_now = plan.demand_slots_per_s
     spec_plan = plan if spec != "off" else sizing.plan_masks(
         shape, mach2, link, rows=4, tau=sizing.TAU_ESTIMATE["draft"], streams=streams, scheme="plain", fused=fused,
-        head=head, **budget)
+        head=head, same_zone=choice.same_zone, **budget)
     need_spec = spec_plan.demand_slots_per_s
     local = float(plan.alternatives.get("plain", 0.0))
     want_threads = max(1, math.ceil(need_spec / max(sizing.plain_slots_per_s(shape, "amx", 1, head), 1e-9)))
@@ -395,7 +430,8 @@ def run_setup(model: str, *, api_key: str | None = None, options: Any = None, sa
         "schedule": "fused" if fused else "standard", "masked_head": head,
         "machine": {"cpus": mach.cpus, "kernel": mach.kernel, "mem_bytes": mach.mem_bytes,
                     "disk_free_bytes": mach2.disk_free_bytes},
-        "link": {"rtt_ms": link.rtt_ms, "down_mbit": link.down_mbit, "up_mbit": link.up_mbit},
+        "link": {"rtt_ms": link.rtt_ms, "first_rtt_ms": first_rtt, "down_mbit": link.down_mbit,
+                 "up_mbit": link.up_mbit},
         "plan": {**plan.as_dict(), "workers": workers, "threads": threads, "target_slots": target},
         "stock_slots": made, "first_use": note,
         "answer_slots": 256 + 256 * rows + 16,

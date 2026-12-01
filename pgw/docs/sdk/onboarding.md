@@ -26,10 +26,10 @@ speed to expect:
 
 ```text
 Machine: 32 CPUs, 64 GB memory.
-Connection: 0.12 ms to the service, same data centre. The fastest settings are on.
+Connection: 0.11 ms to the service, same data centre. The fastest settings are on.
 Model: qwen2.5-7b-instruct downloaded and verified.
-Masks: ready, enough for about 8 answers; more are made in the background.
-Ready. Expect about 17 tokens per second.
+Masks: ready, enough for about 1 answer; more are made in the background.
+Ready. Expect about 19 tokens per second.
 ```
 
 If something is off it says so in one sentence with the fix. `pgw status` shows three lines at any time
@@ -132,7 +132,15 @@ filled (from [WAN](wan.md#location-who-can-get-20-toks); estimates of the networ
 
 Your users can be anywhere. Only the process that imports `pgw` must be next to the GPUs. `pgw setup` measures
 your link and prints the speed to expect on it. That figure also counts your server's own work per token (about
-11 ms at 7B), so in the same data centre it prints about 17 tokens/s where the table says 20.7.
+11 ms at 7B), so on a link of a few milliseconds it prints less than the table.
+
+In the same data centre, where the same-zone profile applies, the figure comes from what was measured on AWS
+instead of the network model (per 7B token: our GPU 8.5 ms, the network and the connection 22 to 26 ms over 113
+round trips, your server 18 ms), and `pgw setup` measures the round trip a second time with the CPUs kept awake,
+as the client keeps them while it runs: a 32-CPU server in our zone prints about 18 to 20 tokens/s and measured
+17 to 19 through `pgw sdk serve` and PGW Chat on 2026-12-01. (Before this second measurement the same machine
+printed 10.6.) When the CPUs cannot be kept awake (not root and no `pgw sdk hold-idle` helper) the first round
+trip stands and the figure is lower, as the answers then are.
 
 ## What `pgw setup` does
 

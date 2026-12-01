@@ -20,6 +20,14 @@ credential ever reaches an instance.
     python deploy/aws/awsrun.py terminate c1 | terminate-all
     python deploy/aws/awsrun.py cleanup                   # empty and delete the bucket, delete the security group
 
+The test kit (TEST-IN-THE-MORNING.md): a provider with the platform and a same-zone client set up as a customer's,
+PGW Chat and the OpenAI-compatible endpoint behind one TLS port with an access token:
+
+    python deploy/aws/awsrun.py demo-up [--allow-cidr a.b.c.d/32]   # launch, wait, print how to reach it
+    python deploy/aws/awsrun.py demo-open --allow-cidr a.b.c.d/32   # open the client's TLS port to one address
+    python deploy/aws/awsrun.py demo-status                         # up?, minutes left, cost, a 20-token speed test
+    python deploy/aws/awsrun.py demo-down                           # terminate and delete everything, verify
+
 Safety: every instance is tagged ``Project=pgw-test`` and ``Owner=$PGW_AWS_OWNER`` (default ``client-eng``; each
 owner has its own state file, bucket, security group and limits), launched with
 ``InstanceInitiatedShutdownBehavior=terminate`` and a ``shutdown -h +TTL`` in its user data (TTL at most 150 min),
@@ -300,7 +308,8 @@ def cmd_launch(args: argparse.Namespace) -> int:
         ImageId=ami, InstanceType=args.type, MinCount=1, MaxCount=1,
         UserData=user_data(murl, args.ttl_min, getattr(args, "ssh_pubkey", "") or ""),
         InstanceInitiatedShutdownBehavior="terminate",
-        NetworkInterfaces=[{"DeviceIndex": 0, "SubnetId": subnet["SubnetId"], "Groups": [st["sg"]],
+        NetworkInterfaces=[{"DeviceIndex": 0, "SubnetId": subnet["SubnetId"],
+                            "Groups": [st["sg"], *(getattr(args, "extra_groups", None) or [])],
                             "AssociatePublicIpAddress": True}],  # outbound only: the group admits members only
         BlockDeviceMappings=[{"DeviceName": image["RootDeviceName"], "Ebs": {
             "VolumeSize": args.disk_gb, "VolumeType": "gp3", "Iops": 6000, "Throughput": args.disk_mbps,
@@ -492,11 +501,15 @@ def cmd_terminate(args: argparse.Namespace) -> int:
 def cmd_terminate_all(args: argparse.Namespace) -> int:
     ec2, _, _ = clients()
     _terminate(ec2, load_state(), None)
-    for _ in range(40):
+    left: list[dict[str, Any]] = []
+    for n in range(int(getattr(args, "wait_min", 7) * 6)):  # a GPU instance can take ten minutes to shut down
         left = [i for i in tagged_instances(ec2)]
         if not left:
             print("verified: zero tagged instances remain")
             return 0
+        if n % 6 == 5:
+            print(f"  waiting for {len(left)} instance(s) to finish shutting down (not billed any more) ...",
+                  flush=True)
         time.sleep(10)
     print(f"WARNING: {len(left)} tagged instance(s) not terminated yet: "
           + ", ".join(i["State"]["Name"] for i in left))
@@ -529,12 +542,14 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
                 if attempt == 11:
                     print(f"placement group not deleted: {type(e).__name__}")
                 time.sleep(10)
-    if st.get("sg"):
+    for key in ("sg_client", "sg"):
+        if not st.get(key):
+            continue
         for attempt in range(12):
             try:
-                ec2.delete_security_group(GroupId=st["sg"])
+                ec2.delete_security_group(GroupId=st[key])
                 print("security group deleted")
-                st["sg"] = None
+                st[key] = None
                 break
             except Exception as e:
                 if attempt == 11:
@@ -575,7 +590,7 @@ def cmd_peer_rm(args: argparse.Namespace) -> int:
 
 def _launch_ns(**kw: Any) -> argparse.Namespace:
     base = dict(ttl_min=MAX_TTL_MIN, max_usd=8.0, budget_usd=60.0, disk_gb=150, disk_mbps=750, ami=None,
-                placement=False, dry_run=False, ssh_pubkey="")
+                placement=False, dry_run=False, ssh_pubkey="", extra_groups=[])
     return argparse.Namespace(**{**base, **kw})
 
 
@@ -583,73 +598,426 @@ def _job_ns(role: str, script: str, **var: str) -> argparse.Namespace:
     return argparse.Namespace(role=role, script=str(HERE / "jobs" / script), var=[f"{k}={v}" for k, v in var.items()])
 
 
-def cmd_demo_up(args: argparse.Namespace) -> int:
-    """A provider and a same-zone client running PGW Chat and the OpenAI-compatible example endpoint, for a person
-    to try over SSH port forwarding. Everything self-terminates after --ttl-min (at most 150)."""
-    pub = Path(args.ssh_pubkey).expanduser().read_text().strip()
-    if "/" not in args.allow_cidr or args.allow_cidr.endswith("/0"):
-        raise SystemExit("--allow-cidr: your own address as a.b.c.d/32 (never 0.0.0.0/0)")
-    cmd_init(argparse.Namespace(placement_group=False))
-    ec2, _, _ = clients()
-    st = load_state()
+# ------------------------------------------------------------------------------------------- the test kit
+#: The provider settings of the kit: the platform (sign-up link, console) and the best lane settings measured on
+#: 2026-12-01 (benchmarks/results/aws). The client gets no tuning variable: `pgw setup` chooses its profile.
+KIT_SERVICE_ENV = {"PGW_PLATFORM_ENABLED": "1", "PGW_SERVICE_LANE_PREFETCH": "1", "PGW_SERVICE_LANE_ZERO_COPY": "1",
+                   "PGW_SERVICE_LANE_READ_SPIN_US": "1000"}
+KIT_PORT = 443
+KIT_MAX_TTL_MIN = 150
+
+
+def check_cidr(text: str) -> str:
+    """``--allow-cidr``: one IPv4 address (``a.b.c.d`` or ``a.b.c.d/32``) or a small range (prefix 24 to 32),
+    normalised to CIDR form. Anything wider, private or malformed is refused."""
+    import ipaddress
+
+    raw = text.strip()
     try:
-        ec2.authorize_security_group_ingress(GroupId=st["sg"], IpPermissions=[
-            {"IpProtocol": "tcp", "FromPort": 22, "ToPort": 22, "IpRanges": [{"CidrIp": args.allow_cidr}]}])
-    except Exception as e:
-        if "Duplicate" not in str(e):
-            raise
+        net = ipaddress.ip_network(raw if "/" in raw else raw + "/32", strict=False)
+    except ValueError:
+        raise SystemExit(f"--allow-cidr: {text!r} is not an address like 203.0.113.7/32") from None
+    if net.version != 4 or net.prefixlen < 24:
+        raise SystemExit("--allow-cidr: give your own IPv4 address as a.b.c.d/32 (at most a /24; never 0.0.0.0/0)")
+    if net.is_private or net.is_loopback or net.is_link_local or net.is_multicast or net.is_unspecified:
+        raise SystemExit("--allow-cidr: that is not a public address; use the one https://checkip.amazonaws.com shows")
+    return str(net)
+
+
+def kit_cost_per_hour(types: list[str]) -> float:
+    return round(sum(PRICES[t] for t in types), 2)
+
+
+def kit_minutes_left(launches: list[dict[str, Any]], roles: list[str], now: float) -> dict[str, float]:
+    """Minutes until each of ``roles`` terminates itself (its watchdog; 0 when past or ended)."""
+    out = {}
+    for L in launches:
+        if L["role"] in roles:
+            out[L["role"]] = 0.0 if L.get("ended") else max(0.0, round((L["stop_at"] - 120 - now) / 60, 1))
+    return out
+
+
+def access_file() -> Path:
+    """Where the kit writes how to reach it (the token included): next to the state file, never in the repository."""
+    return Path(os.environ.get("PGW_AWS_DEMO_FILE") or STATE_FILE.with_name(f"demo-{OWNER}.txt"))
+
+
+def access_text(demo: dict[str, Any], *, show_token: bool = True) -> str:
+    """What the operator needs to use a ready kit. ``show_token=False`` leaves the token out (logs)."""
+    acc = demo.get("access") or {}
+    ip, port, model = acc.get("public_ip", "?"), demo.get("port", KIT_PORT), demo.get("model", "")
+    base = f"https://{ip}" + ("" if port == 443 else f":{port}")
+    tok = acc.get("token", "") if show_token else "<token: see the file below>"
+    fp = acc.get("cert_sha256", "")
+    fp_colon = ":".join(fp[i:i + 2] for i in range(0, len(fp), 2)).upper()
+    opened = demo.get("allow") or []
+    lines = [
+        "PGW test kit",
+        f"  opened to: {', '.join(opened) if opened else 'nobody yet: python deploy/aws/awsrun.py demo-open --allow-cidr <your address>/32'}",  # noqa: E501
+        "",
+        "PGW Chat (your browser warns about the self-signed certificate once: compare its SHA-256 fingerprint,",
+        "then continue):",
+        f"  {base}/#token={tok}",
+        f"  certificate SHA-256: {fp_colon}",
+        "",
+        "OpenAI-compatible endpoint:",
+        f"  curl -k {base}/v1/chat/completions -H 'Authorization: Bearer {tok}' -H 'Content-Type: application/json' \\",
+        f"    -d '{{\"model\": \"{model}\", \"max_tokens\": 32, "
+        "\"messages\": [{\"role\": \"user\", \"content\": \"Say hello in five words.\"}]}'",
+        "",
+        "  # Python (pip install openai httpx)",
+        "  import httpx; from openai import OpenAI",
+        f"  client = OpenAI(base_url=\"{base}/v1\", api_key=\"{tok}\", http_client=httpx.Client(verify=False))",
+        f"  r = client.chat.completions.create(model=\"{model}\",",
+        "                                     messages=[{\"role\": \"user\", \"content\": \"Hello\"}])",
+        "  print(r.choices[0].message.content)",
+        "",
+        "  python deploy/aws/awsrun.py demo-status    # is it up, minutes left, cost, a 20-token speed test",
+        "  python deploy/aws/awsrun.py demo-down      # terminate everything",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def write_access_file(demo: dict[str, Any]) -> Path:
+    p = access_file()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(access_text(demo))
+    os.chmod(p, 0o600)
+    return p
+
+
+def _client_sg(ec2: Any, st: dict[str, Any]) -> str:
+    """The client instance's own security group (no rule until ``--allow-cidr`` / ``demo-open`` adds one), so a
+    rule for the operator's address never opens anything on the provider instance."""
+    if not st.get("sg_client"):
+        sg = ec2.create_security_group(GroupName="pgw-test-door-" + secrets.token_hex(4), VpcId=st["vpc"],
+                                       Description="pgw test kit: TLS port of the client, for listed addresses only",
+                                       TagSpecifications=[{"ResourceType": "security-group", "Tags": TAGS}])["GroupId"]
+        st["sg_client"] = sg
+        save_state(st)
+    return str(st["sg_client"])
+
+
+def _open_door(ec2: Any, st: dict[str, Any], cidr: str, ports: list[int]) -> None:
+    for port in ports:
+        try:
+            ec2.authorize_security_group_ingress(GroupId=st["sg_client"], IpPermissions=[
+                {"IpProtocol": "tcp", "FromPort": port, "ToPort": port,
+                 "IpRanges": [{"CidrIp": cidr, "Description": "pgw test kit operator"}]}])
+        except Exception as e:
+            if "Duplicate" not in str(e):
+                raise
+    demo = st.setdefault("demo", {})
+    if cidr not in demo.setdefault("allow", []):
+        demo["allow"].append(cidr)
+    save_state(st)
+
+
+def _job_status(s3: Any, st: dict[str, Any], role: str, n: int) -> dict[str, Any] | None:
+    s = _obj(s3, st["bucket"], f"{role}/job-{n:03d}.status")
+    return json.loads(s) if s else None
+
+
+def _fetch_access(s3: Any, st: dict[str, Any]) -> dict[str, Any] | None:
+    demo = st.get("demo") or {}
+    raw = _obj(s3, st["bucket"], f"shared/{demo.get('peer_access')}") if demo.get("peer_access") else None
+    if raw is None:
+        return None
+    demo["access"] = json.loads(raw)
+    save_state(st)
+    return dict(demo["access"])
+
+
+def _print_onboarding(dest: Path) -> None:
+    """The onboarding steps of the client's demo job (results fetched to ``dest``): pass / fail and seconds."""
+    for res in sorted(dest.glob("job-*/onboarding/results.json")):
+        data = json.loads(res.read_text())
+        tm = data.get("timings") or {}
+        print("onboarding flow on the client instance (sign-up link -> key -> pgw setup -> first answer -> status):")
+        for name, c in (data.get("checks") or {}).items():
+            step = name.split("_", 1)[0] + "_"  # timings are keyed by the step number ("4_pgw_setup_s")
+            t = tm.get(f"{name}_s", next((v for k, v in tm.items() if step[0].isdigit() and k.startswith(step)), None))
+            print(f"  {'PASS' if c.get('ok') else 'FAIL'} {name}"
+                  + (f" ({t:.1f} s)" if isinstance(t, (int, float)) else "")
+                  + (f": {c.get('detail')}" if c.get("detail") else ""))
+        for title, key in (("pgw setup printed:", "setup_lines"), ("pgw status printed:", "status_lines")):
+            if data.get(key):
+                print(f"  {title}")
+                for ln in data[key]:
+                    print(f"    | {ln}")
+    for sp in sorted(dest.glob("job-*/speed.json")):
+        d = json.loads(sp.read_text())
+        for kind, label in (("api", "OpenAI endpoint"), ("chat", "PGW Chat")):
+            rates = [r.get("streaming_tokens_per_s") for r in d.get(kind) or [] if r.get("ok")]
+            if rates:
+                print(f"speed, 64-token answers through the {label}: {', '.join(str(r) for r in rates)} tokens/s")
+
+
+def cmd_demo_up(args: argparse.Namespace) -> int:
+    """The test kit (TEST-IN-THE-MORNING.md): a provider with the platform and a same-zone client set up as a
+    customer's (sign-up link, key, ``pgw setup``), serving PGW Chat and the OpenAI-compatible endpoint behind one
+    TLS port with an access token. Everything terminates itself after --ttl-min."""
+    t0 = time.time()
+    cidr = check_cidr(args.allow_cidr) if args.allow_cidr else None
+    if not 20 <= args.ttl_min <= KIT_MAX_TTL_MIN:
+        raise SystemExit(f"--ttl-min must be 20..{KIT_MAX_TTL_MIN}")
+    pub = Path(args.ssh_pubkey).expanduser().read_text().strip() if args.ssh_pubkey else ""
+    if pub and not cidr:
+        raise SystemExit("--ssh-pubkey needs --allow-cidr (port 22 is opened for that address only)")
+    ec2, _, _ = clients()
+    if any(tag_of(i, "PgwRole").startswith("demo-") for i in tagged_instances(ec2)):
+        raise SystemExit("a test kit of this owner is already up: demo-status, or demo-down first")
+    cmd_init(argparse.Namespace(placement_group=False))
+    st = load_state()
+    door = _client_sg(ec2, st)
+    st["demo"] = {"port": args.port, "model": args.model, "t0": t0, "allow": []}
+    save_state(st)
+    if cidr:
+        _open_door(ec2, st, cidr, [args.port, *([22] if pub else [])])
     cmd_bundle(argparse.Namespace(file=None, extra=[]))
     st = load_state()
     bundle = f"bundle-{st['bundles']:02d}"
     tag = secrets.token_hex(2)
     g, c = f"demo-g{tag}", f"demo-c{tag}"
-    rc = 3
-    for gtype in ("g6e.2xlarge", "g6e.xlarge"):  # the same L40S; the smaller one when the larger has no capacity
-        rc = cmd_launch(_launch_ns(role=g, type=gtype, az=args.az, ttl_min=args.ttl_min, disk_gb=220))
-        if rc == 0:
-            break
-    if rc != 0:
-        raise SystemExit("no GPU capacity in the zones given: try again later (nothing is running)")
+    zones = args.az or ",".join(sorted(z["ZoneName"] for z in ec2.describe_availability_zones(
+        Filters=[{"Name": "state", "Values": ["available"]}])["AvailabilityZones"]))
+    rc, give_up = 3, time.time() + args.capacity_wait_min * 60
+    while rc != 0:
+        for gtype in args.gpu_type.split(","):
+            rc = cmd_launch(_launch_ns(role=g, type=gtype, az=zones, ttl_min=args.ttl_min, disk_gb=220,
+                                       budget_usd=args.budget_usd))
+            if rc == 0:
+                break
+        if rc != 0 and time.time() > give_up:
+            raise SystemExit("no GPU capacity in the zones tried: try again later, or name another region's zones "
+                             "(nothing is running)")
+        if rc != 0:
+            print(f"  no GPU capacity yet; trying again for {(give_up - time.time()) / 60:.0f} more min", flush=True)
+            time.sleep(30)
     az = load_state()["roles"][g]["az"]
-    if cmd_launch(_launch_ns(role=c, type=args.client_type, az=az, ttl_min=args.ttl_min, ssh_pubkey=pub)) != 0:
+    try:
+        rc = cmd_launch(_launch_ns(role=c, type=args.client_type, az=az, ttl_min=args.ttl_min, ssh_pubkey=pub,
+                                   extra_groups=[door], budget_usd=args.budget_usd))
+    except BaseException:
+        _terminate(ec2, load_state(), g)
+        print("the client could not be launched; the GPU instance was terminated")
+        raise
+    if rc != 0:
         _terminate(ec2, load_state(), g)
         raise SystemExit("the client could not be launched; the GPU instance was terminated")
-    peer = f"peer-{31 + load_state()['bundles'] % 10:02d}"
-    cmd_peer_rm(argparse.Namespace(name=peer))
-    for ns in (_job_ns(g, "setup.sh", BUNDLE=bundle, ROLE="gpu"), _job_ns(g, "tune.sh", WHAT="cstate"),
-               _job_ns(g, "provider.sh", MODEL=args.model, PEER=peer,
-                       SERVICE_ENV='{"PGW_SERVICE_LANE_READ_SPIN_US": "1000"}'),
-               _job_ns(c, "setup.sh", BUNDLE=bundle, ROLE="cpu"), _job_ns(c, "tune.sh", WHAT="cstate"),
-               _job_ns(c, "demo.sh", PEER=peer, MODEL=args.model)):
+    k = load_state()["bundles"] % 10
+    peer, signup, access = f"peer-{31 + k:02d}", f"peer-{21 + k:02d}", f"peer-{11 + k:02d}"
+    for name in (peer, signup, access):
+        cmd_peer_rm(argparse.Namespace(name=name))
+    plan = [(_job_ns(g, "setup.sh", BUNDLE=bundle, ROLE="gpu"), "provider: software installed"),
+            (_job_ns(g, "tune.sh", WHAT="cstate"), "provider: CPU idle states held"),
+            (_job_ns(g, "provider.sh", MODEL=args.model, PEER=peer, SIGNUP=signup,
+                     SERVICE_ENV=json.dumps(KIT_SERVICE_ENV)), "provider: model packed, service and platform up"),
+            (_job_ns(c, "setup.sh", BUNDLE=bundle, ROLE="cpu"), "client: package installed"),
+            (_job_ns(c, "demo.sh", SIGNUP=signup, ACCESS=access, MODEL=args.model, PORT=str(args.port)),
+             "client: onboarding flow passed, PGW Chat and the OpenAI endpoint serving")]
+    for ns, _ in plan:
         cmd_job(ns)
-    print(f"\ndemo starting: about 12 min until it answers (setup, model pack, first masks). Then:\n"
-          f"  python deploy/aws/awsrun.py demo-status      # prints the ssh command once the client is ready\n"
-          f"  python deploy/aws/awsrun.py demo-down        # terminate both instances, delete bucket and group\n"
-          f"Both instances terminate themselves {args.ttl_min} min from now whatever happens.")
+    st = load_state()
+    jobs, seen = [], {}  # both roles are new: their job numbers start at 1
+    for ns, label in plan:
+        seen[ns.role] = seen.get(ns.role, 0) + 1
+        jobs.append([ns.role, seen[ns.role], label])
+    st["demo"].update(g=g, c=c, peer_access=access, gpu_type=st["roles"][g]["type"], client_type=args.client_type,
+                      jobs=jobs)
+    save_state(st)
+    cost = kit_cost_per_hour([st["roles"][g]["type"], args.client_type])
+    print(f"\ntest kit starting in {az}: about 25 minutes until it answers (software, model, sign-up, first masks).\n"
+          f"It costs about ${cost:.2f} an hour and terminates itself {args.ttl_min} minutes from now whatever happens.")
+    if args.no_wait:
+        print("  python deploy/aws/awsrun.py demo-status    # progress; prints how to reach it once it is ready\n"
+              "  python deploy/aws/awsrun.py demo-down      # terminate everything")
+        return 0
+    return _demo_wait(args, t0)
+
+
+def _demo_wait(args: argparse.Namespace, t0: float) -> int:
+    _, s3, _ = clients()
+    st = load_state()
+    demo = st["demo"]
+    queues: dict[str, list[list[Any]]] = {}
+    for j in demo["jobs"]:
+        queues.setdefault(j[0], []).append(j)
+    deadline = time.time() + args.timeout_min * 60
+    while any(queues.values()) and time.time() < deadline:
+        progressed = False
+        for role, q in queues.items():  # the two instances work in parallel: each one's next job
+            if not q:
+                continue
+            _, n, label = q[0]
+            s = _job_status(s3, st, role, n)
+            if s is None:
+                continue
+            if s["rc"] != 0:
+                print(f"  FAILED: {label} (rc {s['rc']}). Look at:  python deploy/aws/awsrun.py log {role} {n} "
+                      "--tail 60\n  The instances stay up until their watchdogs fire; stop paying now with:  "
+                      "python deploy/aws/awsrun.py demo-down")
+                if role == demo["c"]:
+                    _demo_results(s3, st, role, n)
+                return 1
+            print(f"  [{(time.time() - t0) / 60:4.1f} min] {label}", flush=True)
+            q.pop(0)
+            progressed = True
+        if not progressed:
+            time.sleep(10)
+    if any(queues.values()):
+        waiting = next(q[0][2] for q in queues.values() if q)
+        print(f"not ready after {args.timeout_min} min; still waiting for: {waiting} (demo-wait continues)")
+        return 1
+    return _demo_ready(args, t0)
+
+
+def _demo_results(s3: Any, st: dict[str, Any], role: str, n: int) -> Path | None:
+    dest = STATE_FILE.with_name(f"demo-{OWNER}-results")
+    try:
+        cmd_fetch(argparse.Namespace(role=role, n=n, dest=str(dest)))
+    except Exception as e:
+        print(f"results not fetched ({type(e).__name__})")
+        return None
+    _print_onboarding(dest)
+    return dest
+
+
+def _demo_ready(args: argparse.Namespace, t0: float) -> int:
+    ec2, s3, _ = clients()
+    st = load_state()
+    demo = st["demo"]
+    acc = _fetch_access(s3, st)
+    if not acc:
+        print("the client finished but published no access file: python deploy/aws/awsrun.py log " + demo["c"])
+        return 1
+    inst = ec2.describe_instances(InstanceIds=[st["roles"][demo["c"]]["instance"]])["Reservations"][0]["Instances"][0]
+    acc["public_ip"] = inst.get("PublicIpAddress") or acc.get("public_ip")
+    demo["access"], demo["ready_s"] = acc, round(time.time() - t0)
+    save_state(st)
+    _demo_results(s3, st, demo["c"], demo["jobs"][-1][1])
+    path = write_access_file(demo)
+    print(f"\nREADY after {demo['ready_s'] / 60:.1f} minutes.\n")
+    print(access_text(demo, show_token=not args.hide_token))
+    print(f"(this text, with the token, is in {path}, readable by you only)")
+    return 0
+
+
+def cmd_demo_wait(args: argparse.Namespace) -> int:
+    demo = load_state().get("demo") or {}
+    if not demo.get("jobs"):
+        raise SystemExit("no test kit: run demo-up")
+    return _demo_wait(args, float(demo["t0"]))
+
+
+def cmd_demo_open(args: argparse.Namespace) -> int:
+    cidr = check_cidr(args.allow_cidr)
+    ec2, _, _ = clients()
+    st = load_state()
+    if not st.get("sg_client") or not st.get("demo"):
+        raise SystemExit("no test kit: run demo-up")
+    _open_door(ec2, st, cidr, [st["demo"].get("port", KIT_PORT)])
+    print(f"opened: TCP {st['demo'].get('port', KIT_PORT)} of the client instance for {cidr} (and nothing else)")
+    if st["demo"].get("access"):
+        print(f"how to reach it: {write_access_file(st['demo'])}")
     return 0
 
 
 def cmd_demo_status(args: argparse.Namespace) -> int:
     ec2, s3, _ = clients()
     st = load_state()
-    role = next((r for r in reversed(list(st["roles"])) if r.startswith("demo-c")), None)
-    if role is None:
-        raise SystemExit("no demo client: run demo-up")
-    inst = ec2.describe_instances(InstanceIds=[st["roles"][role]["instance"]])["Reservations"][0]["Instances"][0]
-    n = st["roles"][role]["jobs"]
-    done = _obj(s3, st["bucket"], f"{role}/job-{n:03d}.status")
-    print(f"client {inst['State']['Name']}, public address {inst.get('PublicIpAddress', '-')}; demo job "
-          + (json.dumps(json.loads(done)) if done else f"not finished yet (awsrun.py log {role})"))
-    if done and json.loads(done)["rc"] == 0:
-        print(f"\n  ssh -L 8765:127.0.0.1:8765 -L 8000:127.0.0.1:8000 ubuntu@{inst.get('PublicIpAddress')}\n"
-              "  cat ~/pgw-demo.txt    # on the instance: the PGW Chat link (open it in your own browser, through the\n"
-              "                        # tunnel) and a curl line for http://127.0.0.1:8000/v1/chat/completions")
-    return 0
+    demo = st.get("demo") or {}
+    if not demo.get("c"):
+        raise SystemExit("no test kit: run demo-up")
+    now = time.time()
+    live = {tag_of(i, "PgwRole"): i for i in tagged_instances(ec2)}
+    roles = [demo["g"], demo["c"]]
+    left = kit_minutes_left(st["launches"], roles, now)
+    types = []
+    for role, what in ((demo["g"], "provider"), (demo["c"], "client")):
+        i = live.get(role)
+        state = i["State"]["Name"] if i else "gone"
+        if i and state in ("pending", "running"):
+            types.append(i["InstanceType"])
+        print(f"{what:9s} {st['roles'][role]['type']:12s} {state:10s} "
+              + (f"terminates itself in {left.get(role, 0):.0f} min" if state == "running" else ""))
+    print(f"cost while up: about ${kit_cost_per_hour(types):.2f} an hour; spent so far about ${spent(st):.2f}")
+    for role, n, label in demo.get("jobs", []):
+        s = _job_status(s3, st, role, n)
+        print(f"  {'done  ' if s and s['rc'] == 0 else 'FAILED' if s else '...   '} {label}"
+              + (f" (rc {s['rc']}: awsrun.py log {role} {n})" if s and s["rc"] else ""))
+    c = live.get(demo["c"])
+    if not c or c["State"]["Name"] != "running":
+        print("the client instance is not running: nothing to reach (demo-down cleans up)")
+        return 1
+    acc = demo.get("access") or _fetch_access(s3, st)
+    if not acc:
+        print("not ready yet (the client has not published its access file)")
+        return 1
+    if c.get("PublicIpAddress") and acc.get("public_ip") != c["PublicIpAddress"]:
+        acc["public_ip"] = c["PublicIpAddress"]
+        save_state(st)
+    path = write_access_file(demo)
+    port = demo.get("port", KIT_PORT)
+    base = f"https://{acc['public_ip']}" + ("" if port == 443 else f":{port}")
+    print(f"PGW Chat:        {base}/#token=<token>      OpenAI endpoint: {base}/v1      (token and examples: {path})")
+    print(f"opened to: {', '.join(demo.get('allow') or []) or 'nobody (demo-open --allow-cidr <your address>/32)'}")
+    sys.path.insert(0, str(HERE))
+    import demo_check
+
+    h = demo_check.health(base, acc.get("cert_sha256"), timeout=6.0)
+    if h.get("ok"):
+        print(f"from here: the TLS port answers with the kit's certificate; OpenAI endpoint "
+              f"{'up' if h.get('api') else 'DOWN'}, PGW Chat {'up' if h.get('chat') else 'DOWN'}")
+        try:
+            r = demo_check.api_speed(base, acc["token"], acc.get("cert_sha256"), demo["model"], 20)
+        except Exception as e:
+            r = {"ok": False, "error": type(e).__name__}
+        print("speed test from here, 20 tokens through the OpenAI endpoint: "
+              + (f"{r['streaming_tokens_per_s']} tokens/s while streaming, first token after {r['first_token_s']} s"
+                 if r.get("ok") else f"failed ({r.get('error') or r.get('status')})"))
+        return 0 if r.get("ok") and h.get("api") and h.get("chat") else 1
+    print(f"from here the port does not answer ({h.get('error')}): not opened to this machine's address. "
+          "Checking on the instance instead ...")
+    cmd_job(_job_ns(demo["c"], "demo_status.sh", MODEL=demo["model"], PORT=str(port)))
+    st = load_state()
+    n = st["roles"][demo["c"]]["jobs"]
+    end = time.time() + 180
+    s = None
+    while time.time() < end and s is None:
+        time.sleep(5)
+        s = _job_status(s3, st, demo["c"], n)
+    log = (_obj(s3, st["bucket"], f"{demo['c']}/job-{n:03d}.log") or b"").decode(errors="replace")
+    print("\n".join("  " + ln for ln in log.splitlines()[-12:]))
+    if s is None:
+        print("  (the check did not finish in 3 minutes)")
+    return 0 if s and s["rc"] == 0 else 1
 
 
 def cmd_demo_down(args: argparse.Namespace) -> int:
     rc = cmd_terminate_all(args)
-    return rc or cmd_cleanup(args)
+    if rc:
+        return rc
+    cmd_cleanup(args)
+    ec2, _, _ = clients()
+    st = load_state()
+    flt = [{"Name": f"tag:{t['Key']}", "Values": [t["Value"]]} for t in TAGS]
+    left_i, left_sg, left_vol = [], [], []
+    for _ in range(12):  # volumes of terminated instances disappear a few seconds later
+        left_i = tagged_instances(ec2)
+        left_sg = [g["GroupId"] for g in ec2.describe_security_groups(Filters=flt)["SecurityGroups"]]
+        left_vol = [v["VolumeId"] for v in ec2.describe_volumes(Filters=flt)["Volumes"]]
+        if not (left_i or left_sg or left_vol):
+            break
+        time.sleep(10)
+    st.pop("demo", None)  # the access token goes with the kit
+    save_state(st)
+    access_file().unlink(missing_ok=True)
+    print(f"verified: {len(left_i)} instance(s), {len(left_sg)} security group(s), {len(left_vol)} volume(s) with "
+          f"Owner={OWNER} remain; bucket {'deleted' if not st.get('bucket') else 'NOT deleted'}")
+    return 0 if not (left_i or left_sg or left_vol or st.get("bucket")) else 1
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -712,16 +1080,36 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("role")
     p.set_defaults(fn=cmd_terminate)
     sub.add_parser("terminate-all").set_defaults(fn=cmd_terminate_all)
-    p = sub.add_parser("demo-up", help="provider + same-zone client with PGW Chat and an OpenAI-compatible endpoint")
-    p.add_argument("--ssh-pubkey", required=True, help="your OpenSSH public key file (to log in to the client)")
-    p.add_argument("--allow-cidr", required=True, help="your own address, a.b.c.d/32: the only source allowed on 22")
-    p.add_argument("--az", default="us-east-2b,us-east-2a,us-east-2c")
+    p = sub.add_parser("demo-up", help="the test kit: provider + same-zone client with PGW Chat and an "
+                       "OpenAI-compatible endpoint behind one TLS port (TEST-IN-THE-MORNING.md)")
+    p.add_argument("--allow-cidr", default="", help="your own address, a.b.c.d/32: the only source that may reach "
+                   "the client's TLS port (default: nobody; add it later with demo-open)")
+    p.add_argument("--ssh-pubkey", default="", help="optional: your OpenSSH public key file; opens port 22 of the "
+                   "client for --allow-cidr (user ubuntu)")
+    p.add_argument("--az", default="", help="zones to try for the GPU, in order (default: every zone of the region)")
+    p.add_argument("--gpu-type", default="g6e.xlarge", help="GPU instance types to try, in order (comma list)")
     p.add_argument("--client-type", default="c8i.8xlarge")
     p.add_argument("--model", default="qwen2.5-7b-instruct")
-    p.add_argument("--ttl-min", type=int, default=MAX_TTL_MIN)
+    p.add_argument("--ttl-min", type=int, default=120, help="both instances terminate themselves after this")
+    p.add_argument("--port", type=int, default=KIT_PORT, help="the client's TLS port")
+    p.add_argument("--budget-usd", type=float, default=30.0, help="refuse when this owner's total would pass it")
+    p.add_argument("--capacity-wait-min", type=float, default=15.0,
+                   help="keep trying this long when no zone has a GPU instance free")
+    p.add_argument("--no-wait", action="store_true", help="return after launching (demo-wait / demo-status follow)")
+    p.add_argument("--timeout-min", type=float, default=75.0)
+    p.add_argument("--hide-token", action="store_true", help="do not print the access token (it is in the file)")
     p.set_defaults(fn=cmd_demo_up)
+    p = sub.add_parser("demo-wait", help="wait for a kit started with --no-wait; prints how to reach it")
+    p.add_argument("--timeout-min", type=float, default=75.0)
+    p.add_argument("--hide-token", action="store_true")
+    p.set_defaults(fn=cmd_demo_wait)
+    p = sub.add_parser("demo-open", help="open the client's TLS port to one more address")
+    p.add_argument("--allow-cidr", required=True)
+    p.set_defaults(fn=cmd_demo_open)
     sub.add_parser("demo-status").set_defaults(fn=cmd_demo_status)
-    sub.add_parser("demo-down").set_defaults(fn=cmd_demo_down)
+    p = sub.add_parser("demo-down", help="terminate the kit's instances, delete its bucket and groups, verify")
+    p.add_argument("--wait-min", type=float, default=20.0, help="how long to wait for the instances to be gone")
+    p.set_defaults(fn=cmd_demo_down)
     sub.add_parser("cleanup").set_defaults(fn=cmd_cleanup)
     sub.add_parser("retag").set_defaults(fn=cmd_retag)
     p = sub.add_parser("peer-rm")

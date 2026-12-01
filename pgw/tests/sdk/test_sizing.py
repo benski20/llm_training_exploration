@@ -153,3 +153,22 @@ def test_supply_tracker_and_scale_steps() -> None:
     assert z.scale_step("pks-v3", 8, 1, 8) is None
     assert z.assist_ok(S7, _machine(4, "avx2"), SAME_DC) and not z.assist_ok(S7, _machine(4, "avx2"), LinkInfo(0.2))
     assert not z.assist_ok(S7, _machine(4, "amx"), LinkInfo(0.2, 100, 100))
+
+
+def test_same_zone_speed_matches_what_aws_measured() -> None:
+    """The same-zone figure is calibrated on the AWS split of 2026-12-01 (device 8.5 ms, network and lane 22-26 ms,
+    client 18 ms per 7B token: 19-21 tokens/s in the benchmarks, 17-19 through the served endpoints): a same-zone
+    c8i shows 18 to 20 at the round trips it measures with its CPUs awake, never more than was measured."""
+    for rtt in (0.08, 0.10, 0.12):
+        assert 18.0 <= z.same_zone_tok_s(S7, rtt) <= 20.0, rtt
+    at = z.same_zone_tok_s(S7, 0.10)
+    assert 1e3 / at == pytest.approx(8.5 + 113 * (0.10 + z.SAME_ZONE_LANE_MS_PER_TRIP) + 18.0, rel=1e-6)
+    assert 22.0 <= 113 * (0.10 + z.SAME_ZONE_LANE_MS_PER_TRIP) <= 26.0
+    # sleeping CPUs (0.38 ms measured before the hold) cost a third of the speed; more rows and 32B are slower
+    assert 11.0 < z.same_zone_tok_s(S7, 0.38) < 13.0
+    assert z.same_zone_tok_s(S7, 0.10, rows=4) < at / 2 and z.same_zone_tok_s(S32, 0.10) < at / 2
+    assert z.tok_s(S7, LinkInfo(0.10, 5000, 5000), same_zone=True) == at
+    assert z.tok_s(S7, LinkInfo(0.10, 5000, 5000)) != at  # the network model stays what it was elsewhere
+    p = z.plan_masks(S7, _machine(32, "amx"), LinkInfo(0.10, 4000, 4900), threads_budget=12, same_zone=True)
+    assert p.link_tok_s == pytest.approx(at, abs=0.01) and p.sustained_tok_s == p.link_tok_s and p.keeps_up
+    assert (p.workers, p.threads) == (1, 12)

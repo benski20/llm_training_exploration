@@ -85,8 +85,10 @@ def _browser(link: str, org: str, model: str, out: Path, res: Results) -> str | 
         ok = "/keys" in page.url and "Save this access token now" in page.content()
         token = page.inner_text("#access-token").strip() if ok else ""
         res.secrets.add(token)
+        res.timing("1_sign_up_in_browser_s", time.perf_counter() - t0)
         res.check("1_sign_up_in_browser", ok and bool(re.fullmatch(r"pgwa-[A-Za-z0-9_-]+", token)),
                   page.url.split("?", 1)[0])
+        t1 = time.perf_counter()
         page.click("text=Create an API key")
         page.wait_for_url(re.compile(r".*/keys/new"), timeout=60_000)
         page.fill("#key-name", "backend")
@@ -94,6 +96,8 @@ def _browser(link: str, org: str, model: str, out: Path, res: Results) -> str | 
             page.click("button[type=submit].btn-primary")
         key = page.inner_text("#new-key").strip()
         res.secrets.add(key)
+        res.timing("2_api_key_created_s", time.perf_counter() - t1)
+        t2 = time.perf_counter()
         res.check("2_api_key_created", bool(re.fullmatch(r"pgw_\S+", key)),
                   f"{time.perf_counter() - t0:.1f} s from the link to the key")
         page.goto(f"{base}/quickstart")
@@ -103,6 +107,7 @@ def _browser(link: str, org: str, model: str, out: Path, res: Results) -> str | 
             page.wait_for_url(re.compile(r".*/quickstart\?model=.*"), timeout=60_000)
         three = page.inner_text("#qs-three") if page.locator("#qs-three").count() else ""
         region = page.inner_text("#qs-region") if page.locator("#qs-region").count() else ""
+        res.timing("3_quickstart_s", time.perf_counter() - t2)
         res.check("3_quickstart_shows_model_region_three_commands",
                   served and three.strip().splitlines()[-1:] == [f"pgw setup --model {model}"]
                   and len(three.strip().splitlines()) == 3 and region.startswith("Region:"),
@@ -185,16 +190,28 @@ def main(argv: list[str] | None = None) -> int:
         outputs += [r.stdout, r.stderr]
         steps = [ln for ln in r.stdout.splitlines() if re.match(r"\[\d/6\] ", ln)]
         (out / "setup.txt").write_text(res.secrets.redact(r.stdout + "\n--- stderr ---\n" + r.stderr[-20000:]))
+        res.timing("4_pgw_setup_s", time.perf_counter() - t0)
         res.check("4_pgw_setup", r.returncode == 0 and len(steps) == 6 and "from pgw import OpenAI" in r.stdout,
                   f"exit {r.returncode}, {len(steps)}/6 steps, {time.perf_counter() - t0:.0f} s"
                   + ("" if r.returncode == 0 else f": {res.secrets.redact(r.stderr.strip()[-300:])}"))
         for ln in steps:
             say("    " + res.secrets.redact(ln))
         res.data["setup_steps"] = [res.secrets.redact(x) for x in steps]
+        # what a customer sees without --verbose: the same command again (every step picks up what exists)
+        tq = time.perf_counter()
+        q = _run([sys.executable, "-m", "pgw.cli", "setup", "--model", args.model, "--api-key-file", str(key_file),
+                  *pins, *dirs], env, args.setup_timeout)
+        outputs += [q.stdout, q.stderr]
+        res.timing("4b_pgw_setup_again_s", time.perf_counter() - tq)
+        res.data["setup_lines"] = [res.secrets.redact(x) for x in q.stdout.splitlines()]
+        (out / "setup-plain.txt").write_text(res.secrets.redact(q.stdout))
+        res.check("4b_pgw_setup_again_plain_output", q.returncode == 0, f"exit {q.returncode}, "
+                  f"{time.perf_counter() - tq:.0f} s, {len(q.stdout.splitlines())} lines")
     except subprocess.TimeoutExpired:
         res.check("4_pgw_setup", False, f"no result within {args.setup_timeout:.0f} s")
 
     # 5. the first call, as the printed snippet makes it (the key in the environment of that process only)
+    t5 = time.perf_counter()
     try:
         cenv = {**env, "PGW_API_KEY": key, "ONBOARDING_CACHE": str(work / "cache"),
                 "ONBOARDING_STATE": str(work / "state"), "ONBOARDING_PINS": ",".join(args.pin)}
@@ -204,6 +221,7 @@ def main(argv: list[str] | None = None) -> int:
         ok = (c.returncode == 0 and ans.get("model") == args.model and isinstance(ans.get("content"), str)
               and int(ans.get("completion_tokens") or 0) > 0 and int(ans.get("verified_requests") or 0) >= 1)
         rate = (ans["completion_tokens"] / ans["seconds"]) if ok and ans.get("seconds") else None
+        res.timing("5_chat_call_s", time.perf_counter() - t5)
         res.check("5_chat_call_answers", ok,
                   (f"{ans.get('completion_tokens')} tokens in {ans.get('seconds')} s (first call, start-up included"
                    f": {rate:.1f} tokens/s), every result verified" if ok else
@@ -215,7 +233,12 @@ def main(argv: list[str] | None = None) -> int:
         res.check("5_chat_call_answers", False, type(exc).__name__)
 
     # 6. the status view
+    t6 = time.perf_counter()
     try:
+        p3 = _run([sys.executable, "-m", "pgw.cli", "status", *dirs], env, 120)
+        outputs += [p3.stdout, p3.stderr]
+        res.data["status_lines"] = [res.secrets.redact(x) for x in p3.stdout.splitlines()]
+        res.timing("6_pgw_status_s", time.perf_counter() - t6)
         s = _run([sys.executable, "-m", "pgw.cli", "status", "--verbose", *dirs], env, 120)
         j = _run([sys.executable, "-m", "pgw.cli", "status", "--json", *dirs], env, 120)
         outputs += [s.stdout, s.stderr, j.stdout, j.stderr]

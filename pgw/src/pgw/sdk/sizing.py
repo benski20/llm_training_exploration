@@ -46,8 +46,8 @@ from pathlib import Path
 from typing import Any
 
 __all__ = ["REF_7B", "LinkInfo", "MachineInfo", "MaskPlan", "ModelShape", "SupplyTracker", "detect_machine",
-           "pass_ms", "pks_slots_per_s", "plain_slots_per_s", "plan_masks", "scale_step", "shape_from_pack",
-           "supply_warning", "tok_s"]
+           "pass_ms", "pks_slots_per_s", "plain_slots_per_s", "plan_masks", "same_zone_tok_s", "scale_step",
+           "shape_from_pack", "supply_warning", "tok_s"]
 
 MB = 1e6
 #: H100 time per MB of int8 weights read by a trip (``benchmarks/scaling_model.py``, the measured 7B calibration).
@@ -55,6 +55,15 @@ DEVICE_MS_PER_MB = 0.186 / 233.0
 #: Client (gateway) work per pass and row at 7B, measured (``scaling_model.GW_7B_MS_PER_TOKEN``); scaled by the
 #: model's output elements.
 CLIENT_7B_MS_PER_ROW = 10.8
+#: The same-zone server profile, calibrated on what was measured on AWS on 2026-12-01 (7B, one row per pass, an
+#: L40S provider with weight prefetch, a 16-core / 32-vCPU client in the provider's zone, CPUs kept awake on both
+#: sides: 19-21 tokens/s in the benchmarks, 17-19 through `pgw sdk serve` and PGW Chat): per token the provider's
+#: device 8.5 ms, the network and the lane 22-26 ms over 113 trips, the client 18 ms. The lane figure is what a
+#: trip costs on top of the measured handshake round trip (0.10 ms there). Chosen to err low.
+SAME_ZONE_DEVICE_7B_MS = 8.5
+SAME_ZONE_DEVICE_ROW_GROWTH = 0.27  # each further row per pass: 8.5 / 11.6 / 13.1 / 15.4 ms at 1 / 2 / 3 / 4 rows
+SAME_ZONE_LANE_MS_PER_TRIP = 0.13
+SAME_ZONE_CLIENT_7B_MS_PER_ROW = 18.0
 #: Plain masks at 7B, slots/s per factory thread (4 threads on 4 vCPUs, ``benchmarks/results/
 #: laptop-masks-20261130``: 31.1 / 24.0 / 18.4 / 16.0 slots/s; without AVX2 the float64 path, 3.6).
 PLAIN_7B_SLOTS_PER_THREAD: dict[str, float] = {"amx": 7.8, "avx512_vnni": 6.0, "avx_vnni": 4.6, "avx2": 4.0,
@@ -272,9 +281,27 @@ def client_ms(shape: ModelShape, rows: int = 1) -> float:
     return CLIENT_7B_MS_PER_ROW * rows * shape.out_elements() / REF_7B.out_elements()
 
 
+def same_zone_tok_s(shape: ModelShape, rtt_ms: float, *, rows: int = 1, tau: float = 1.0, fused: bool = False,
+                    head: bool = True) -> float:
+    """Decode tokens/s of one stream under the same-zone server profile, from the split measured on AWS (the
+    ``SAME_ZONE_*`` constants): device time scaled by the model's weight bytes, a trip at the measured round trip
+    plus the lane's own time, the client's work scaled by the model's output elements. ``rtt_ms`` is the round
+    trip as the client will see it (measured with the CPUs kept awake when the client can keep them awake)."""
+    rows = max(1, int(rows))
+    trips = (2 if fused else 4) * shape.layers + (1 if head else 0)
+    device = (SAME_ZONE_DEVICE_7B_MS * shape.weight_bytes(head) / max(1, REF_7B.weight_bytes(head))
+              * (1.0 + SAME_ZONE_DEVICE_ROW_GROWTH * (rows - 1)) * (1.15 if fused else 1.0))
+    lane = trips * (max(0.0, rtt_ms) + SAME_ZONE_LANE_MS_PER_TRIP)
+    client = SAME_ZONE_CLIENT_7B_MS_PER_ROW * rows * shape.out_elements() / REF_7B.out_elements()
+    return 1e3 * max(tau, 1e-9) / (device + lane + client)
+
+
 def tok_s(shape: ModelShape, link: LinkInfo, *, rows: int = 1, tau: float = 1.0, fused: bool = False,
-          head: bool = True) -> float:
-    """Modelled decode tokens/s of one stream on ``link`` (mask supply not considered)."""
+          head: bool = True, same_zone: bool = False) -> float:
+    """Modelled decode tokens/s of one stream on ``link`` (mask supply not considered). ``same_zone``: the
+    same-zone server profile applies, so the figure comes from :func:`same_zone_tok_s`."""
+    if same_zone:
+        return same_zone_tok_s(shape, link.rtt_ms, rows=rows, tau=tau, fused=fused, head=head)
     p = pass_ms(shape, link.rtt_ms, link.down, link.up, rows=rows, fused=fused, head=head)
     return 1e3 * max(tau, 1e-9) / (p["pass_ms"] + client_ms(shape, rows))
 
@@ -341,7 +368,8 @@ def _plain_layout(threads: int) -> tuple[int, int]:
 
 def plan_masks(shape: ModelShape, machine: MachineInfo, link: LinkInfo, *, rows: int = 1, tau: float = 1.0,
                streams: int = 1, allow_assist: bool = False, scheme: str = "auto", fused: bool = False,
-               head: bool = True, threads_budget: int | None = None, cpus_for: Any = None) -> MaskPlan:
+               head: bool = True, threads_budget: int | None = None, cpus_for: Any = None,
+               same_zone: bool = False) -> MaskPlan:
     """The mask method and sizes for ``shape`` on ``machine`` over ``link`` (the rule of the module docstring).
 
     Args:
@@ -353,9 +381,10 @@ def plan_masks(shape: ModelShape, machine: MachineInfo, link: LinkInfo, *, rows:
         threads_budget: The factory's CPU budget instead of rule 2 (the same-zone profile's thread split,
             :mod:`pgw.sdk.profile`: the cores left after the decode cores). cpus_for: with it, the machine size
             (CPUs) that gives a number of factory threads, for the warning's fix.
+        same_zone: The same-zone server profile applies: the speed comes from :func:`same_zone_tok_s`.
     """
     rows, streams = max(1, int(rows)), max(1, int(streams))
-    link_tok = tok_s(shape, link, rows=rows, tau=tau, fused=fused, head=head)
+    link_tok = tok_s(shape, link, rows=rows, tau=tau, fused=fused, head=head, same_zone=same_zone)
     passes = link_tok / max(tau, 1e-9)
     demand = streams * rows * passes * DEMAND_HEADROOM
     budget = max(1, int(threads_budget)) if threads_budget else factory_threads(machine.cpus)

@@ -8,7 +8,9 @@ from the pinned public checkpoint, the service CA, TLS on 8443, the native trip 
 on) but published at this instance's PRIVATE address; wait until it is ready; create a test organisation and SDK key
 over loopback (attested, then pinned to the CA, ``launch.bootstrap_sdk_key``); upload the client's connection file
 (URL, CA SHA-256, key, pack fingerprint, the net probe's address and nonce) to the peer object through the instance
-agent's presigned PUT URL. The provider and the net probe keep running detached after this command returns. The
+agent's presigned PUT URL. With ``--signup-peer`` (the test kit; the platform must be on:
+``PGW_PLATFORM_ENABLED=1`` in ``--service-env``) it also creates one sign-up link and puts it in that peer object.
+The provider and the net probe keep running detached after this command returns. The
 key is never printed.
 """
 
@@ -116,6 +118,24 @@ def cmd_provider(args: argparse.Namespace) -> int:
     with os.fdopen(fd, "w") as f:
         json.dump(info, f)
     rc = subprocess.run([sys.executable, os.environ["PGW_AGENT"], "put", args.peer, str(pf)], check=False).returncode  # noqa: S603
+    if args.signup_peer:  # the test kit: one sign-up link, as an operator sends a new customer (never printed)
+        uid = pod_boot.SERVICE_UID if os.geteuid() == 0 else None
+        r = subprocess.run([sys.executable, "-m", "pgw.cli", "service", "signup-link", "create", "--max-uses", "1",  # noqa: S603
+                            "--expires-in", "12h", "--service-url", boot["service_url"].rstrip("/"),
+                            "--accounts-db", str(DATA / "state" / "accounts.db")], preexec_fn=pod_boot._demote(uid),
+                           capture_output=True, text=True, timeout=120, cwd=PGW, check=False)
+        link = r.stdout.strip()
+        if r.returncode != 0 or "/signup#" not in link:
+            print(f"sign-up link: failed ({r.stderr[-300:]})", flush=True)
+            rc = rc or 1
+        else:
+            sf = RUN / "signup.json"
+            fd = os.open(sf, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w") as f:
+                json.dump({"link": link, "fingerprint": fp, "model": args.model}, f)
+            rc = rc or subprocess.run([sys.executable, os.environ["PGW_AGENT"], "put", args.signup_peer, str(sf)],  # noqa: S603
+                                      check=False).returncode
+            print(f"sign-up link: created -> {args.signup_peer}", flush=True)
     res = Path(os.environ.get("PGW_JOB_RESULT_DIR", "."))
     (res / f"provider-{args.model}.json").write_text(json.dumps({"boot": boot, "fingerprint": fp,
                                                                  "service_env": json.loads(args.service_env or "{}")},
@@ -133,6 +153,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--peer", required=True)
     p.add_argument("--service-env", default="")
     p.add_argument("--netprobe-port", type=int, default=8445)
+    p.add_argument("--signup-peer", default="", help="also create one sign-up link and put it in this peer object")
     p.add_argument("--ready-timeout", type=float, default=3600.0)
     p.set_defaults(fn=cmd_provider)
     a = ap.parse_args(argv)

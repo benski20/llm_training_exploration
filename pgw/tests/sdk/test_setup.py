@@ -462,3 +462,45 @@ def test_serve_command_answers_over_http(provider: Provider, tmp_path: Path) -> 
             proc.kill()
     text = log.read_text()
     assert key not in text and f"ready: http://127.0.0.1:{port}/v1" in text
+
+
+def test_setup_expects_the_speed_of_the_awake_round_trip(provider: Provider, tmp_path: Path) -> None:
+    """On a same-zone link the first round trip is measured with sleeping CPUs (0.38 ms on AWS, where `pgw setup`
+    then printed 10.6 tokens/s for a machine that did 18). The setup measures again as the client will run, with
+    the CPUs kept awake, and the expected speed uses that figure; when they cannot be kept awake the first
+    measurement stands."""
+    from pgw.core.latency import IDLE_FIX, IdleStatus
+    from pgw.modelpack import ModelPack
+    from pgw.sdk import profile, sizing
+    from pgw.sdk.options import SDKOptions
+    from pgw.sdk.setup import run_setup
+
+    with ModelPack.open(provider.pack_dir) as p:
+        fp = p.fingerprint
+    key = provider.new_key()
+    mach = sizing.MachineInfo(cpus=32, kernel="amx", mem_bytes=64 << 30, disk_free_bytes=200 << 30)
+    split = profile.thread_split([(i, i + 16) for i in range(16)])
+    recs = {}
+    for case, awake, idle in (
+            ("awake", lambda: 0.11, IdleStatus("held", "CPU idle states: can be held at 0")),
+            ("asleep", lambda: None,
+             IdleStatus("denied", "CPU idle states: not held (/dev/cpu_dma_latency: Permission denied)", IDLE_FIX)),
+            ("worse", lambda: 0.50, IdleStatus("held", "CPU idle states: can be held at 0"))):
+        opts = SDKOptions(cache_dir=tmp_path / case / "cache", state_dir=tmp_path / case / "state",
+                          model_fingerprints={MODEL: fp}, usage_reports=False)
+        full: list[str] = []
+        rec = run_setup(MODEL, api_key=key, options=opts, say=lambda _s: None, detail=full.append,
+                        link=sizing.LinkInfo(0.38, 4020.0, 4960.0), machine=mach, split=split, idle=idle,
+                        awake_rtt=awake)
+        recs[case] = (rec, "\n".join(full))
+    rec, text = recs["awake"]
+    assert rec["link"]["rtt_ms"] == 0.11 and rec["link"]["first_rtt_ms"] == 0.38
+    assert "round trip with the CPUs kept awake, as the client runs: 0.11 ms (first measurement 0.38 ms)" in text
+    assert rec["profile"]["name"] == "same-zone" and "round trip 0.38 ms" in rec["profile"]["reason"]
+    fast = rec["plan"]["sustained_tok_s"]
+    for case in ("asleep", "worse"):  # nothing better measured: the first figure stands, and so does its speed
+        rec, text = recs[case]
+        assert rec["link"]["rtt_ms"] == 0.38 and "kept awake, as the client runs" not in text
+        assert rec["plan"]["sustained_tok_s"] < fast
+    # the tiny test model is not 7B; the ratio is what the awake round trip is worth at its trip count
+    assert fast > 1.2 * recs["asleep"][0]["plan"]["sustained_tok_s"]

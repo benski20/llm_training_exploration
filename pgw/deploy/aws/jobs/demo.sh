@@ -1,46 +1,105 @@
 #!/bin/bash
-# On the client instance: PGW Chat (127.0.0.1:8765) and the OpenAI-compatible example endpoint (127.0.0.1:8000,
-# examples/fastapi_app.py) against the provider of PEER, for a person who logs in with SSH port forwarding.
-# The chat link (it carries the per-launch token) and the endpoint's bearer token are written to
-# /home/ubuntu/pgw-demo.txt (0600) on this instance only, never to the job log. Vars: PEER, MODEL, SPECULATION.
+# The test kit's client instance (awsrun.py demo-up; TEST-IN-THE-MORNING.md), set up as a customer's server:
+#   1. the onboarding flow against the live platform (deploy/runpod/onboarding_check.py): sign-up with the link in
+#      a headless browser, an API key, `pgw setup`, a first chat call, `pgw status`;
+#   2. `pgw sdk serve` (127.0.0.1:8000) and PGW Chat (127.0.0.1:8765) as systemd services with that key;
+#   3. the TLS front door with an access token made here (deploy/aws/demo_proxy.py, port PORT);
+#   4. a speed check through the front door, and what the automatic machine profile chose.
+# No tuning variable is set: the client runs with what `pgw setup` chose (root, so the idle-state hold applies).
+# The key, the link and the token stay in /var/lib/pgw-demo (0700); the token and the certificate's fingerprint go
+# to the operator through the ACCESS peer object in the private bucket, never to this log.
+# Vars: SIGNUP (peer object with the sign-up link), ACCESS (peer object to write), MODEL, PORT; REUSE_KEY=1 runs it
+# again on the same instance without a new sign-up (the link works once).
 set -uo pipefail
 cd /opt/pgw-src/current
-export PYTHONPATH=/opt/pgw-src/current/src:/opt/pgw-src/current
+export PATH="/opt/pgw/bin:$PATH" PIP_DISABLE_PIP_VERSION_CHECK=1
 py=/opt/pgw/bin/python
-pf="/workspace/peer-$PEER.json"
-python3 "$PGW_AGENT" wait "$PEER" "$pf" 5400 || exit 1
-chmod 600 "$pf"
-/opt/pgw/bin/pip install -q fastapi uvicorn >/dev/null 2>&1 || echo "fastapi / uvicorn not installed: no HTTP endpoint"
-export PGW_API_KEY="$($py -c 'import json,sys; print(json.load(open(sys.argv[1]))["key"])' "$pf")"
-export PGW_LANE_SPIN_AUTO_US=4000 PGW_MASK_THREADS=12 PGW_EXAMPLE_MODEL="$MODEL"
-export PGW_CACHE_DIR=/workspace/pgw-client/c PGW_STATE_DIR=/workspace/pgw-client/s
-export APP_TOKEN="$($py -c 'import secrets; print(secrets.token_urlsafe(24))')"
-pkill -f "pgw.cli chat" ; pkill -f "uvicorn examples.fastapi_app" ; sleep 1
-mkdir -p /workspace/demo && chmod 700 /workspace/demo
-setsid nohup $py -m pgw.cli chat --model "$MODEL" --port 8765 --no-browser --schedule standard \
-    --speculation "${SPECULATION:-off}" > /workspace/demo/chat.log 2>&1 &
-setsid nohup $py -m uvicorn examples.fastapi_app:app --host 127.0.0.1 --port 8000 --workers 1 > /workspace/demo/api.log 2>&1 &
-link=""
-for i in $(seq 180); do
-  link="$(grep -o -m1 'http://127.0.0.1:8765[^ ]*' /workspace/demo/chat.log 2>/dev/null || true)"
-  [ -n "$link" ] && break; sleep 2
-done
+D=/var/lib/pgw-demo
+W=/var/lib/pgw
+out="$PGW_JOB_RESULT_DIR"
+PORT="${PORT:-443}"
 umask 077
-{
-  echo "PGW Chat (open in your browser while the ssh tunnel is up; first answer after setup, a few minutes):"
-  echo "  ${link:-not printed yet: see /workspace/demo/chat.log (root)}"
-  echo
-  echo "OpenAI-compatible endpoint (same machine, model $MODEL):"
-  echo "  curl -s http://127.0.0.1:8000/v1/chat/completions -H 'Authorization: Bearer $APP_TOKEN' -H 'Content-Type: application/json' \\"
-  echo "    -d '{\"model\": \"$MODEL\", \"messages\": [{\"role\": \"user\", \"content\": \"Say hello in five words.\"}], \"max_tokens\": 32}'"
-} > /home/ubuntu/pgw-demo.txt
-chown ubuntu:ubuntu /home/ubuntu/pgw-demo.txt
-# readiness of the endpoint (no secret printed): one short completion through it
-ok=1
-for i in $(seq 90); do
-  code="$(curl -s -o /dev/null -w '%{http_code}' -m 600 http://127.0.0.1:8000/v1/chat/completions -H "Authorization: Bearer $APP_TOKEN" \
-      -H 'Content-Type: application/json' -d "{\"model\": \"$MODEL\", \"messages\": [{\"role\": \"user\", \"content\": \"Say hi.\"}], \"max_tokens\": 8}")"
-  [ "$code" = 200 ] && { ok=0; break; }; sleep 10
+mkdir -p "$D" "$W"
+t_start=$(date +%s)
+
+if [ "${REUSE_KEY:-0}" = 1 ] && [ -s "$D/key" ]; then
+  echo "REUSE_KEY=1: the onboarding flow ran before on this instance; restarting the services with its key"; onb=0
+else
+  python3 "$PGW_AGENT" wait "$SIGNUP" "$D/signup.json" 5400 || { echo "no sign-up link from the provider"; exit 1; }
+  $py -c 'import json,sys; open(sys.argv[2],"w").write(json.load(open(sys.argv[1]))["link"])' "$D/signup.json" "$D/signup.link"
+  echo "sign-up link received after $(( $(date +%s) - t_start )) s (provider ready)"
+
+  # 1. the onboarding flow, as a customer: browser sign-up, key, pgw setup, first answer, pgw status
+  $py deploy/runpod/onboarding_check.py --link-file "$D/signup.link" --model "$MODEL" --org-name "Morning Test Co" \
+      --out "$out/onboarding" --key-out "$D/key" --work "$W" --max-tokens 32
+  onb=$?
+  rm -f "$out"/onboarding/*.png "$D/signup.link" "$D/signup.json"
+  echo "onboarding flow: rc $onb"
+  [ -s "$D/key" ] || { echo "no API key: stopping"; exit 1; }
+fi
+
+# 2. the services, with the customer's key and nothing else set
+T="$(curl -s -m 5 -X PUT http://169.254.169.254/latest/api/token -H 'X-aws-ec2-metadata-token-ttl-seconds: 300')"
+PUB="$(curl -s -m 5 -H "X-aws-ec2-metadata-token: $T" http://169.254.169.254/latest/meta-data/public-ipv4)"
+PRIV="$(curl -s -m 5 -H "X-aws-ec2-metadata-token: $T" http://169.254.169.254/latest/meta-data/local-ipv4)"
+[ -s "$D/token" ] || $py -c 'import secrets,sys; open(sys.argv[1],"w").write(secrets.token_urlsafe(32))' "$D/token"
+printf 'PGW_API_KEY=%s\nPGW_CACHE_DIR=%s\nPGW_STATE_DIR=%s\nHOME=/root\nPYTHONUNBUFFERED=1\n' "$(cat "$D/key")" "$W/cache" "$W/state" > "$D/env"
+for u in pgw-serve pgw-chat pgw-door; do systemctl stop "$u" 2>/dev/null; systemctl reset-failed "$u" 2>/dev/null; done
+: > "$D/pgw-chat.log"
+unit() { name="$1"; shift; systemd-run -q --unit "$name" -p Restart=on-failure -p RestartSec=5 -p EnvironmentFile="$D/env" \
+    -p WorkingDirectory=/opt/pgw-src/current -p StandardOutput="append:$D/$name.log" -p StandardError="append:$D/$name.log" "$@"; }
+unit pgw-serve /opt/pgw/bin/pgw sdk serve --model "$MODEL" --port 8000 --api-key-file "$D/key" --token-file "$D/token"
+# PGW Chat prints its link (with its own per-launch token) on stdout: the front door reads it from this log
+unit pgw-chat /opt/pgw/bin/pgw chat --model "$MODEL" --port 8765 --no-browser --schedule standard
+fp="$($py deploy/aws/demo_proxy.py cert --cert-dir "$D/tls" --san "$PUB" --san "$PRIV" | sed -n 's/^certificate sha256 //p')"
+unit pgw-door $py deploy/aws/demo_proxy.py serve --port "$PORT" --token-file "$D/token" --cert-dir "$D/tls" \
+    --san "$PUB" --san "$PRIV" --chat-link-file "$D/pgw-chat.log"
+base="https://127.0.0.1:$PORT"
+
+# 3. ready when a short answer comes through the front door from both services
+ok=1; last=""
+for i in $(seq 60); do
+  now="$($py deploy/aws/demo_check.py --base "$base" --token-file "$D/token" --cert-sha256 "$fp" --model "$MODEL" --tokens 8 --chat --timeout 120 2>&1)"
+  if [ $? = 0 ]; then ok=0; break; fi
+  now="$(echo "$now" | sed -E 's/"(seconds|first_token_s|tokens_per_s|streaming_tokens_per_s)": [0-9.a-z]+,? ?//g' | cut -c1-400)"
+  [ "$now" != "$last" ] && { echo "not answering yet ($(( $(date +%s) - t_start )) s):"; echo "$now" | sed 's/^/    /'; last="$now"; }
+  sleep 10
 done
-echo "chat link written: $([ -n "$link" ] && echo yes || echo no); endpoint check: HTTP ${code:-none}"
-exit $ok
+echo "services answering through the TLS port: $([ $ok = 0 ] && echo yes || echo NO) after $(( $(date +%s) - t_start )) s"
+for u in pgw-serve pgw-chat pgw-door; do echo "  $u: $(systemctl is-active "$u")"; done
+
+# 4. speed (64 tokens, three answers each way, then one in a headless browser) and the automatic profile
+$py deploy/aws/demo_check.py --base "$base" --token-file "$D/token" --cert-sha256 "$fp" --model "$MODEL" --tokens 64 \
+    --runs 3 --chat --browser --json "$out/speed.json"
+spd=$?
+{
+  echo "== pgw status --verbose"; pgw status --verbose --cache-dir "$W/cache" --state-dir "$W/state" 2>&1
+  echo "== saved by pgw setup (profile, plan)"
+  $py - "$W/state" <<'EOF'
+import json, sys
+from pathlib import Path
+from pgw.sdk.setup import saved_setup
+for name, rec in (saved_setup(Path(sys.argv[1])).get("models") or {}).items():
+    print(name, json.dumps({k: rec.get(k) for k in ("profile", "plan", "link", "expected_tokens_per_s") if k in rec}))
+EOF
+  echo "== processes (threads, CPUs allowed)"
+  for pid in $(pgrep -f "pgw sdk serve|pgw chat|_factory_child|pgw.factory" | head -12); do
+    echo "$(ps -o pid=,nlwp=,args= -p "$pid" | cut -c1-110) | $(taskset -pc "$pid" 2>/dev/null | sed 's/.*: //')"
+  done
+  echo "== what the services logged about the profile"
+  grep -h -i "profile\|idle\|pinned\|spin" "$D/pgw-serve.log" "$D/pgw-chat.log" 2>/dev/null | cut -c1-240 | head -30
+  echo "== machine"; lscpu | grep -E "Model name|^CPU\(s\)|Thread|Core"; cat /sys/devices/system/cpu/cpu0/cpuidle/state*/name 2>/dev/null | tr '\n' ' '; echo
+  echo "cpu_dma_latency holders: $(pgrep -f 'hold-idle|pgw-dma-holder' | wc -l) helper process(es); the services hold it themselves when root"
+} > "$out/profile.txt" 2>&1
+sed -n '1,60p' "$out/profile.txt"
+
+# the operator's access file: through the private bucket only
+$py - "$D/token" "$fp" "$PORT" "$PUB" "$PRIV" "$MODEL" > "$D/access.json" <<'EOF'
+import json, sys
+print(json.dumps({"token": open(sys.argv[1]).read().strip(), "cert_sha256": sys.argv[2], "port": int(sys.argv[3]),
+                  "public_ip": sys.argv[4], "private_ip": sys.argv[5], "model": sys.argv[6]}))
+EOF
+python3 "$PGW_AGENT" put "$ACCESS" "$D/access.json"; put=$?
+rm -f "$D/access.json"
+echo "onboarding rc $onb, services rc $ok, speed rc $spd, access file rc $put; total $(( $(date +%s) - t_start )) s"
+[ $onb = 0 ] && [ $ok = 0 ] && [ $put = 0 ]

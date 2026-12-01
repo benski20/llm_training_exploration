@@ -11,6 +11,9 @@ major version is 0, minor versions may change interfaces, and such changes are l
   cores), the connection polls for replies (`PGW_LANE_SPIN_AUTO_US=4000`), and the CPUs' idle states are held
   while it runs. Nothing to set; `PGW_PROFILE=off` turns it off. A laptop or a slower connection is unchanged.
   See [Onboarding](onboarding.md#the-same-zone-server-profile).
+* **`pgw setup` expects the right speed next to our GPUs**: on a same-data-centre link it measures the round
+  trip again with the CPUs kept awake (as the running client keeps them) and takes the speed from the split
+  measured on AWS; a 32-CPU server that printed 10.6 tokens/s and then did 18 now prints about 18 to 20.
 * **`pgw setup` is short by default**: a few plain lines, one verdict (`Ready. Expect about N tokens per
   second.`) and three lines of code. A warning appears only when you can act on it, with the fix. The previous
   per-step lines, plus checks of the placement, the CPUs and the idle states, are under `--verbose`. **Changed:**

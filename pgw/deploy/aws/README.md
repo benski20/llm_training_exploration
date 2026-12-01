@@ -32,7 +32,14 @@ Limits enforced by `launch`: at most one GPU and two client instances up, the es
 
 IAM actions used: `ec2:Describe*`, `RunInstances`, `TerminateInstances`, `CreateTags`, `CreateSecurityGroup`,
 `DeleteSecurityGroup`, `AuthorizeSecurityGroupIngress`, `GetConsoleOutput`, `ssm:GetParameter` (AMI ids) and S3
-create / list / put / get / delete on `pgw-test-*`.
+create / list / put / get / delete on `pgw-test-*`; the test kit adds `ec2:DescribeAvailabilityZones` and
+`DescribeVolumes` (both `Describe*`).
+
+## The test kit: try it as a customer would
+
+`demo-up` / `demo-status` / `demo-open` / `demo-down` bring up a provider with the platform and a same-zone client
+set up through the real onboarding flow, serving PGW Chat and the OpenAI-compatible endpoint behind one TLS port
+with an access token, and take it all down again: [TEST-IN-THE-MORNING.md](TEST-IN-THE-MORNING.md).
 
 ## Repeat the 7B run
 
@@ -65,10 +72,12 @@ instances in one zone takes 0.4-0.5 ms; with `/dev/cpu_dma_latency` held at 0 on
 
 | file | where it runs | what |
 |---|---|---|
-| `awsrun.py` | the session | init, bundle, blob, launch, job, status, wait, log, fetch, console, terminate, terminate-all, cleanup |
+| `awsrun.py` | the session | init, bundle, blob, launch, job, status, wait, log, fetch, console, terminate, terminate-all, cleanup, demo-up, demo-wait, demo-open, demo-status, demo-down |
 | `instance_agent.py` | instances (from user data) | the job loop; `get` / `put` / `wait` for job scripts; stdlib only |
 | `aws_job.py` | GPU instance | start the provider, create the test key, publish the connection file |
 | `sdk_bench.py` | client instance | `deploy/runpod/sdk_remote_bench.py` plus the `engine` / `enginedraft` speculation modes |
 | `net_probe.py`, `link_summary.py` | both | the path alone: round trip, trip-sized exchanges, bulk TCP |
 | `summarize.py` | anywhere | one line per stage of a `results.json` |
-| `jobs/*.sh` | instances | setup, update (new bundle), tune, provider, bench, link tests |
+| `demo_proxy.py` | client instance (test kit) | the TLS front door with an access token in front of PGW Chat and `pgw sdk serve` |
+| `demo_check.py` | client instance, operator | health and speed checks through the front door (certificate pinned) |
+| `jobs/*.sh` | instances | setup, update (new bundle), tune, provider, bench, link tests, the test kit (`demo*.sh`) |
