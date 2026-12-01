@@ -1098,6 +1098,16 @@ pub enum CheckMode<'a> {
         /// Check vectors.
         c: usize,
     },
+    /// The prime-field (`"p31"`) output half in the same pass as the unmask ([`finish::PrimeHalf`]):
+    /// `u (c, m)` words below `p`, `rhs (rows, c)` from the prime input half.
+    Prime {
+        /// `(c, m)`.
+        u: &'a [u32],
+        /// `(rows, c)`, `uw . xq mod p`.
+        rhs: &'a [u64],
+        /// Check vectors.
+        c: usize,
+    },
 }
 
 /// Inputs of [`finish_into`] (one chunk of `rows` tokens of a linear with `m` outputs).
@@ -1130,6 +1140,12 @@ pub fn finish_into(f: &FinishArgs<'_>, out: &mut [f32], threads: usize) -> (u8, 
     finish_into_parts(f, &[], out, threads)
 }
 
+/// [`finish_into`] over exactly `split` column ranges on the persistent pool (the trip split: a one-row
+/// trip of a wide model is too little work for the automatic rule): the same bits and statuses.
+pub fn finish_into_split(f: &FinishArgs<'_>, out: &mut [f32], split: usize) -> (u8, usize) {
+    finish_into_exec(f, &[], out, Exec::PoolExact(split))
+}
+
 /// [`finish_into`] for rows whose `W r` lies in several buffers (a trip whose rows span two chunks of the
 /// mask store): `f` describes the first run of rows (`f.y_hat`, `f.wr`, `f.sx`), `more` the following runs
 /// `(y_hat, wr, sx)` in row order; `f.check`'s `rhs` covers every row. The same kernel on the same values
@@ -1141,6 +1157,10 @@ pub fn finish_into_parts(
     out: &mut [f32],
     threads: usize,
 ) -> (u8, usize) {
+    finish_into_exec(f, more, out, Exec::Pool(threads))
+}
+
+fn finish_into_exec(f: &FinishArgs<'_>, more: &[(&[u8], WrBuf, &[f64])], out: &mut [f32], exec: Exec) -> (u8, usize) {
     let rows = f.sx.len() + more.iter().map(|p| p.2.len()).sum::<usize>();
     let m = f.scale.len();
     assert_eq!(out.len(), rows * m, "out has the wrong size");
@@ -1151,6 +1171,14 @@ pub fn finish_into_parts(
             assert_eq!(rhs.len(), rows * c, "rhs has the wrong size");
             (None, Some(GroupChecks { u, uw: Src::U64(&[]), c, n: 0 }), Some(rhs))
         }
+        CheckMode::Prime { rhs, c, .. } => {
+            assert_eq!(rhs.len(), rows * c, "rhs has the wrong size");
+            (None, None, None)
+        }
+    };
+    let prime = match f.check {
+        CheckMode::Prime { u, rhs, c } => Some(finish::PrimeHalf { u, rhs, c }),
+        _ => None,
     };
     assert!(more.is_empty() || x_hat.is_none(), "several W r buffers: the input half must be precomputed");
     let mut parts = vec![Part { y_hat: f.y_hat, wr: f.wr, x_hat, sx: f.sx }];
@@ -1163,8 +1191,8 @@ pub fn finish_into_parts(
         k: f.k,
         bound: f.bound,
         m,
+        prime,
     };
-    let exec = Exec::Pool(threads);
     // SAFETY: `out` is an exclusive slice of exactly `rows * m` floats.
     let res = unsafe { finish::finish_group_into_raw(&g, out.as_mut_ptr(), exec, rhs_pre) };
     if res.0 == STATUS_U_ZERO {

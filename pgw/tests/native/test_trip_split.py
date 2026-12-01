@@ -148,3 +148,54 @@ def test_split_nonfinite_and_ticket_wipe() -> None:
     with pytest.raises(ValueError, match="single use"):
         tk.finish(bytes(4 * m), np.ones(m, np.float32), None, 1 << 30, False, 1, 4)
     assert lease.pos == 1
+
+
+def _one_pass_digest() -> str:
+    """Statuses, bad-row counts and outputs of prime-checked trips (genuine, tampered at several positions, out
+    of range, a zero check vector; one and two rows; several core counts), as one digest. Run in a fresh
+    process: ``PGW_TRIP_PRIME_ONE_PASS`` is read once."""
+    import hashlib
+
+    h = hashlib.sha256()
+    n, m = 4096 + 5, 2 * 8192 + 17
+    for rows in (1, 2):
+        s = _setup(n, m, rows, P31, seed=20 + rows)
+        for split in (0, 2, 3):
+            for tamper in ((-1, 0, m // 2, m - 1) if rows == 1 else (-1,)):  # (_trip tampers one-row replies)
+                for o in _trip(s, n, m, rows, P31, split, tamper=tamper, per_trip=rows):
+                    h.update(repr((rows, split, tamper, o[4], o[5])).encode())
+                    h.update(o[6])
+                    assert (o[4] == 0) == (tamper < 0)
+                    assert tamper < 0 or o[6] == bytes(4 * rows * m)  # rejected: outputs zeroed
+    s = _setup(n, m, 1, P31, seed=31)
+    lease = _lease(s["key"], n, m, 1, s["wr"], s["u"], s["uw"], field=P31, wnorm=s["wnorm"])
+    payload, tk, _, _, _ = lease.prepare(np.ascontiguousarray(s["x"][:1]), True, False, 1, None, 0)
+    xhat = np.frombuffer(payload, "<u4").reshape(1, n).astype(np.uint64)
+    y = ((s["w"].astype(np.uint64) @ xhat.T).T & 0xFFFFFFFF).astype("<u4")
+    st, bad, out, _ = tk.finish(y.tobytes(), np.full(m, 1e-3, np.float32), None, 5, False, 1, 0)  # bound 5: range
+    h.update(repr(("range", st, bad)).encode())
+    h.update(out.tobytes())
+    assert st != 0 and not out.any()
+    zero = _lease(s["key"], n, m, 1, s["wr"], np.zeros_like(s["u"]), s["uw"], field=P31, wnorm=s["wnorm"])
+    payload, tk, _, _, _ = zero.prepare(np.ascontiguousarray(s["x"][:1]), True, False, 1, None, 0)
+    st, bad, out, _ = tk.finish(y.tobytes(), np.full(m, 1e-3, np.float32), None, (1 << 31) - 1, False, 1, 0)
+    h.update(repr(("zero-u", st, bad)).encode())
+    assert st != 0 and not out.any()  # a zero vector verifies nothing: refused, nothing unmasked
+    return h.hexdigest()
+
+
+@needs_split
+def test_prime_check_in_the_unmask_pass_equals_the_two_pass_form() -> None:
+    """The prime output half accumulated while unmasking (default) gives the statuses, bad-row counts and
+    outputs of the check-then-unmask form (``PGW_TRIP_PRIME_ONE_PASS=0``), for genuine and bad replies."""
+    import os
+    import subprocess
+    import sys
+
+    code = "from tests.native.test_trip_split import _one_pass_digest as d; print(d())"
+    got = {}
+    for mode in ("1", "0"):
+        env = {**os.environ, "PGW_TRIP_PRIME_ONE_PASS": mode}
+        got[mode] = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True,  # noqa: S603
+                                   check=True).stdout.strip()
+    assert len(got["1"]) == 64 and got["1"] == got["0"]

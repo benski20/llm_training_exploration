@@ -398,6 +398,17 @@ impl LeaseCore {
     }
 }
 
+/// `PGW_TRIP_PRIME_ONE_PASS` (read once; default on): the prime check's output half is accumulated by the
+/// finish kernel while it unmasks (one pass over the reply and `W r` instead of two). `0`: the check first,
+/// then the unmask. The same statuses and outputs either way.
+fn prime_one_pass() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(std::env::var("PGW_TRIP_PRIME_ONE_PASS").ok().as_deref().map(str::trim),
+                  Some("0" | "false" | "no" | "off"))
+    })
+}
+
 thread_local! {
     /// `r` scratch of the calling thread: zero between calls (`fill_ring` XORs the keystream in).
     static R_SCRATCH: RefCell<Vec<i64>> = const { RefCell::new(Vec::new()) };
@@ -1432,6 +1443,15 @@ impl TripTicket {
         };
         // prime format: the output half reads W r before the finish kernel unmasks (and wipes) it
         let prime_u = if prime && mode != FinishMode::Submitted { u } else { None };
+        // ... or, for rows of one chunk, is accumulated by the finish kernel in its own pass over the reply
+        // and W r (`finish::PrimeHalf`): the outputs are zeroed again unless the verdict is OK, as for the
+        // ring check, so nothing unmasked leaves this call unchecked. PGW_TRIP_PRIME_ONE_PASS=0: two passes.
+        let (check, prime_u) = match prime_u {
+            Some(Src::U32(us)) if prime_one_pass() && !(self.direct && segs.len() > 1) => {
+                (CheckMode::Prime { u: us, rhs: &rhs, c }, None)
+            }
+            other => (check, other),
+        };
         let sx = std::mem::take(&mut self.sx);
         let direct = self.direct && segs.len() == 1;
         FIN_NS[2].fetch_add(u64::from(!self.direct), std::sync::atomic::Ordering::Relaxed);
@@ -1508,7 +1528,13 @@ impl TripTicket {
                     }
                 }
                 let tq1 = std::time::Instant::now();
-                let out = finish_into(&args, &mut *os, threads);
+                // the trip split: exactly `split` column ranges on the pool (a one-row trip is too little
+                // work for the automatic rule of `finish_into`)
+                let out = if split >= 2 {
+                    crate::trip::finish_into_split(&args, &mut *os, split)
+                } else {
+                    finish_into(&args, &mut *os, threads)
+                };
                 FIN_NS[0].fetch_add((tq1 - tq0).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
                 FIN_NS[1].fetch_add(tq1.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
                 out
