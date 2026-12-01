@@ -93,7 +93,9 @@ if [ "$PGW_PREINSTALLED" != 1 ]; then
     echo "WARNING: no PackageSha256: the release is pinned by version only ($(sha256sum "$WHEEL" | cut -c1-64))"
   fi
   # RELEASE SIGNATURE HOOK: a signature over the wheel would be verified here, before the install (not built yet).
-  /opt/pgw/bin/pip install -q "$WHEEL" --extra-index-url https://download.pytorch.org/whl/cpu
+  # with the "gateway" extra: the OpenAI-compatible server (`pgw setup`'s check and `pgw sdk serve`) needs fastapi and
+  # uvicorn, which the base install (the library alone) does not pull in
+  /opt/pgw/bin/pip install -q "${WHEEL}[gateway]" --extra-index-url https://download.pytorch.org/whl/cpu
 fi
 /opt/pgw/bin/pgw --version || true
 
