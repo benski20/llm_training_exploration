@@ -1,0 +1,107 @@
+#!/bin/bash
+# Kernel / NIC / socket settings toggled one slot at a time on BOTH instances around a plain-TCP exchange
+# (deploy/aws/xchg_probe.py), on a shared clock: the same job runs on the provider instance (SIDE=server) and on the
+# client (SIDE=client); the client publishes the start time, each side applies slot i's setting at T0 + i * SLOT,
+# the client measures inside the slot, and each side undoes the setting when the slot ends.
+# Vars: SIDE (server | client), PEER (the server's address and nonce), TPEER (the start time), NAME,
+#   SLOTS: a space list of slots; a slot is one name or several joined with "+":
+#     base ssai fq pfifo initcwnd gro tso coal busy bbr dctcp autocork rfs notsq      (system, both sides)
+#     s_quickack s_busypoll s_sockbuf s_nospin s_srvnospin                             (socket, the probe's options)
+#   SLOT (seconds, 20), XSIZES (the curve), X1 (the trip-like exchange, default 20480:25600), STUB_US (158), GAP_US (308).
+set -uo pipefail
+cd /opt/pgw-src/current
+out="$PGW_JOB_RESULT_DIR/nettoggle-${NAME:-x}"; mkdir -p "$out"
+dev="$(ip -o route get 10.255.255.255 | sed -E 's/.* dev ([^ ]+).*/\1/')"
+route="$(ip route show dev "$dev" scope link | head -1 | sed -E 's/ initcwnd [0-9]+| initrwnd [0-9]+//g')"
+SLOT="${SLOT:-20}"
+read -r -a slots <<< "${SLOTS:-base}"
+
+state() {
+  echo "== $1"; ip link show "$dev" | head -1; tc qdisc show dev "$dev" | head -6
+  ethtool -c "$dev" | grep -E "Adaptive|^rx-usecs|^tx-usecs"; ethtool -k "$dev" | grep -E "^(tcp-segmentation-offload|generic-segmentation-offload|generic-receive-offload|large-receive-offload):"
+  sysctl net.ipv4.tcp_slow_start_after_idle net.ipv4.tcp_congestion_control net.core.busy_read net.core.busy_poll net.ipv4.tcp_autocorking net.core.default_qdisc net.ipv4.tcp_limit_output_bytes net.core.rps_sock_flow_entries 2>&1
+  ip route show dev "$dev"; ethtool -l "$dev" 2>/dev/null | tail -5
+}
+
+apply() {  # $1 = name, $2 = on | off
+  case "$1:$2" in
+    base:*|s_*) ;;
+    ssai:on) sysctl -q -w net.ipv4.tcp_slow_start_after_idle=0 ;;
+    ssai:off) sysctl -q -w net.ipv4.tcp_slow_start_after_idle=1 ;;
+    fq:on) tc qdisc replace dev "$dev" root fq ;;
+    pfifo:on) tc qdisc replace dev "$dev" root pfifo_fast ;;
+    fq:off|pfifo:off) tc qdisc replace dev "$dev" root mq ;;
+    initcwnd:on) ip route change $route initcwnd 100 initrwnd 100 ;;
+    initcwnd:off) ip route change $route ;;
+    gro:on) ethtool -K "$dev" gro off ;;
+    gro:off) ethtool -K "$dev" gro on ;;
+    tso:on) ethtool -K "$dev" tso off gso off ;;
+    tso:off) ethtool -K "$dev" tso on gso on ;;
+    coal:on) ethtool -C "$dev" adaptive-rx off rx-usecs 0 tx-usecs 0 || ethtool -C "$dev" adaptive-rx off rx-usecs 0 ;;
+    coal:off) ethtool -C "$dev" adaptive-rx on ;;
+    busy:on) sysctl -q -w net.core.busy_read=50 net.core.busy_poll=50 ;;
+    busy:off) sysctl -q -w net.core.busy_read=0 net.core.busy_poll=0 ;;
+    bbr:on) modprobe tcp_bbr; sysctl -q -w net.ipv4.tcp_congestion_control=bbr ;;
+    dctcp:on) modprobe tcp_dctcp; sysctl -q -w net.ipv4.tcp_congestion_control=dctcp ;;
+    bbr:off|dctcp:off) sysctl -q -w net.ipv4.tcp_congestion_control=cubic ;;
+    autocork:on) sysctl -q -w net.ipv4.tcp_autocorking=0 ;;
+    autocork:off) sysctl -q -w net.ipv4.tcp_autocorking=1 ;;
+    notsq:on) sysctl -q -w net.ipv4.tcp_limit_output_bytes=16777216 ;;
+    notsq:off) sysctl -q -w net.ipv4.tcp_limit_output_bytes=1048576 ;;
+    rfs:on) sysctl -q -w net.core.rps_sock_flow_entries=32768
+            for q in /sys/class/net/"$dev"/queues/rx-*; do echo 4096 > "$q/rps_flow_cnt"; echo ffffffff > "$q/rps_cpus"; done ;;
+    rfs:off) for q in /sys/class/net/"$dev"/queues/rx-*; do echo 0 > "$q/rps_flow_cnt"; echo 0 > "$q/rps_cpus"; done
+             sysctl -q -w net.core.rps_sock_flow_entries=0 ;;
+    *) echo "unknown slot part $1" ;;
+  esac
+}
+
+sockargs() {
+  local a=""
+  for p in ${1//+/ }; do case "$p" in
+    s_quickack) a="$a --quickack" ;; s_busypoll) a="$a --busy-poll 50" ;; s_sockbuf) a="$a --sockbuf 4194304" ;;
+    s_nospin) a="$a --no-spin" ;; s_srvnospin) a="$a --no-server-spin" ;;
+  esac; done
+  echo "$a"
+}
+
+until_t() { local d; d="$(python3 -c "import time,sys; print(max(0.0, float(sys.argv[1]) - time.time()))" "$1")"; sleep "$d"; }
+
+state before | tee "$out/state-before.txt" | head -40
+if [ "$SIDE" = server ]; then
+  python3 -c 'import secrets; print(secrets.token_hex(16))' > /workspace/xchg-nonce.hex; chmod 600 /workspace/xchg-nonce.hex
+  pkill -f "xchg_probe.py serve" || true
+  setsid nohup python3 deploy/aws/xchg_probe.py serve --port 8446 --nonce-file /workspace/xchg-nonce.hex --seconds 7200 >/dev/null 2>&1 &
+  python3 -c 'import json,sys; print(json.dumps({"host": sys.argv[1], "port": 8446, "nonce": open("/workspace/xchg-nonce.hex").read().strip()}))' "$(hostname -I | awk '{print $1}')" > /workspace/xchg-peer.json
+  python3 "$PGW_AGENT" put "$PEER" /workspace/xchg-peer.json
+  python3 "$PGW_AGENT" wait "$TPEER" /workspace/xchg-t0 3600 || exit 1
+else
+  python3 "$PGW_AGENT" wait "$PEER" /workspace/xchg-peer.json 3600 || exit 1
+  chmod 600 /workspace/xchg-peer.json
+  host="$(python3 -c 'import json; print(json.load(open("/workspace/xchg-peer.json"))["host"])')"
+  python3 -c 'import json; print(json.load(open("/workspace/xchg-peer.json"))["nonce"])' > /workspace/xchg-nonce.hex; chmod 600 /workspace/xchg-nonce.hex
+  ping -c 3 -M do -s 8973 -q "$host" 2>&1 | tail -3 | tee "$out/pmtu.txt"
+  python3 -c 'import time; print(time.time() + 45)' > /workspace/xchg-t0
+  python3 "$PGW_AGENT" put "$TPEER" /workspace/xchg-t0
+fi
+T0="$(cat /workspace/xchg-t0)"
+i=0
+for slot in "${slots[@]}"; do
+  until_t "$(python3 -c "print($T0 + $i * $SLOT)")"
+  for p in ${slot//+/ }; do apply "$p" on; done
+  if [ "$SIDE" = client ]; then
+    sleep 3
+    x="--host $host --port 8446 --nonce-file /workspace/xchg-nonce.hex --out $out/exchanges.jsonl $(sockargs "$slot")"
+    # shellcheck disable=SC2086
+    python3 deploy/aws/xchg_probe.py client $x --label "$slot" --sizes "${XSIZES:-64,1000,1400,3000,9000,18000,36000,72000}" --count 600
+    # shellcheck disable=SC2086
+    python3 deploy/aws/xchg_probe.py client $x --label "$slot/trip" --sizes "${X1:-20480:25600}" --count 1500 --stub-us "${STUB_US:-158}" --gap-us "${GAP_US:-308}"
+  fi
+  until_t "$(python3 -c "print($T0 + ($i + 1) * $SLOT - 2)")"
+  for p in ${slot//+/ }; do apply "$p" off; done
+  i=$((i + 1))
+done
+state after > "$out/state-after.txt"
+diff <(tail -n +2 "$out/state-before.txt") <(tail -n +2 "$out/state-after.txt") && echo "settings restored"
+[ "$SIDE" = client ] && cat "$out/exchanges.jsonl" | wc -l
+exit 0

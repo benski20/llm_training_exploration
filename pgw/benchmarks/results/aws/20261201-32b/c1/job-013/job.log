@@ -1,0 +1,46 @@
+rows 1 rc 0
+      "calls_per_token": 1.0
+    },
+    "trip_prepare.o": {
+      "wall": 1.035,
+      "thread_cpu": 1.032,
+      "calls_per_token": 4.0
+    },
+    "trip_prepare.qkv": {
+      "wall": 1.165,
+      "thread_cpu": 1.159,
+      "calls_per_token": 4.0
+    }
+  },
+  "first_tokens": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+  ],
+  "lane": {
+    "trips": 2236,
+    "fallbacks": {},
+    "channels": {
+      "trips": 2236,
+      "spin_hits": 2188,
+      "blocked": 48,
+      "wait_us": 39567.301,
+      "trip_us": 118751.853,
+      "queue_us": 0,
+      "compute_us": 6091,
+      "spin_us": 111800.0,
+      "body_blocked": 195,
+      "striped_up": 0,
+      "striped_down": 0,
+      "transports": {
+        "uds": 1
+      }
+    }
+  },
+  "decode_native": true
+}
