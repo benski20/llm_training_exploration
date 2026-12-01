@@ -128,37 +128,60 @@ def test_overview_content(client: TestClient) -> None:
         assert s in html
 
 
-def test_quickstart_has_install_setup_placement_and_first_call(client: TestClient) -> None:
+def _aws(region: str = "us-east-1", **settings: Any) -> TestClient:
+    import dataclasses
+
+    acc = FixtureAccounts()
+    acc._org = dataclasses.replace(acc._org, region=region)
+    return login(make(acc, **settings))
+
+
+def test_quickstart_is_two_steps_and_everything_else_is_under_details(client: TestClient) -> None:
     html = client.get("/platform/quickstart").text
+    top, details = html.split('<details class="qs-details" id="qs-details">', 1)  # closed by default
+    # step 1: one copyable line, the region, the key; step 2: the smallest call
+    cmd = top.split('id="qs-command">', 1)[1].split("</code>", 1)[0]
+    assert cmd == "pip install pgw-sdk &amp;&amp; pgw setup" and 'data-copy="#qs-command"' in top
+    assert 'id="qs-region">Run it on a server in <strong>eu-west</strong>, the same cloud region as this' in top
+    assert "Run this on your server" in top and "Use it" in top and "asks for your API key" in top
+    assert 'action="/platform/quickstart/key"' in top and "Create API key" in top
+    first = top.split('id="qs-first">', 1)[1].split("</code>", 1)[0]
+    assert first.startswith("from pgw import OpenAI") and "model=&quot;qwen2.5-7b-instruct&quot;" in first
+    assert "PGW_API_KEY" not in top and "export " not in top  # nothing to export on the way to the first answer
+    assert "pgw sdk serve" in top and 'base_url="http://127.0.0.1:8000/v1"' in top
+    assert "callout" not in top  # no coloured callouts above the fold
+    assert "--model" not in top and "--extra-index-url" not in top
+    # everything else is kept, under Details
     for line in ("pip install pgw-sdk --extra-index-url https://download.pytorch.org/whl/cpu", "pgw doctor",
-                 "from pgw import OpenAI", "export PGW_API_KEY=&#x27;pgw_live_…&#x27;", "pgw sdk doctor --online",
-                 "pgw sdk netcheck", "pgw sdk prepare --model qwen2.5-7b-instruct<",
-                 "model=&quot;qwen2.5-7b-instruct&quot;", "same data center as our GPU service",
+                 "export PGW_API_KEY=&#x27;pgw_live_…&#x27;", "pgw sdk doctor --online",
+                 "pgw sdk netcheck", "pgw sdk prepare --model qwen2.5-7b-instruct ",
+                 "same data center as our GPU service", "about a hundred round trips",
+                 "Python 3.11 to 3.13", "16 vCPUs, 32 GB of memory and 30 GB of free disk",
                  # the default 7B's first use, as measured, and no one-time mask setup
-                 "904 mask slots in stock 2.3 minutes after a cold start", "no mask setup",
+                 "Measured on 2026-12-01", "904 mask slots in stock 2.3 minutes after a cold start", "no mask setup",
                  # the variant: an opt-in in the picker, with its first-use time stated
-                 "Opt-in: <code>qwen2.5-7b-instruct-fast</code>", "not ready after 33 minutes",
-                 "has not been timed against a live service"):
-        assert line in html, line
+                 "Opt-in: <code>qwen2.5-7b-instruct-fast</code>", "on 2026-12-01", "not ready after 33 minutes",
+                 "has not been timed against a live service",
+                 # where the key is kept, and the secret-manager way
+                 "~/.local/state/pgw/api-key", "pgw logout", "secret manager", "there is no <code>base_url</code>",
+                 "the <code>pgw</code> project on PyPI is unrelated", "stream=True", "AsyncOpenAI",
+                 "Masked before it leaves", "Every result verified", "Nothing stored", "--token-file"):
+        assert line in details, line
     assert "20 to 30 minutes" not in html  # the old pks-v3 setup time of the standard schedule
     assert "model=&quot;qwen2.5-7b-instruct-fast&quot;" not in html  # never in the default page's code
     assert "pip install pgw\n" not in html and "pip install pgw<" not in html  # the unrelated PyPI project
-    for block in ("qs-install", "qs-key", "qs-prepare", "qs-first", "qs-full"):
+    for block in ("qs-command", "qs-first", "qs-install", "qs-manual", "qs-full"):
         assert f'data-copy="#{block}"' in html
 
 
-def test_quickstart_three_commands_for_a_chosen_model_and_the_region(client: TestClient) -> None:
-    """Choose a model and see the region, get a key, copy three commands."""
+def test_quickstart_for_a_chosen_model_and_the_region(client: TestClient) -> None:
+    """The model is a choice under Details; the one line names it only when it is not the default."""
     html = client.get("/platform/quickstart").text
-    assert 'data-copy="#qs-three"' in html and "Region: eu-west." in html and 'id="qs-model"' in html
-    # the default is the base 7B (it works out of the box); the variant is offered in the picker
-    assert "pgw setup --model qwen2.5-7b-instruct<" in html and "/platform/keys/new" in html
-    assert "pgw setup --model qwen2.5-7b-instruct-fast" not in html
+    assert 'id="qs-model"' in html and "pgw setup --model qwen2.5-7b-instruct-fast" not in html
     assert 'value="qwen2.5-7b-instruct" selected' in html and 'value="qwen2.5-7b-instruct-fast">' in html
-    three = html.split('id="qs-three">', 1)[1].split("</code>", 1)[0]
-    assert three.count("\n") == 2 and three.startswith("pip install pgw-sdk") and "export PGW_API_KEY=" in three
     picked = client.get("/platform/quickstart", params={"model": "qwen2.5-7b-instruct-fast"}).text
-    assert "pgw setup --model qwen2.5-7b-instruct-fast<" in picked
+    assert 'id="qs-command">pip install pgw-sdk &amp;&amp; pgw setup --model qwen2.5-7b-instruct-fast</code>' in picked
+    assert 'id="qs-details" open>' in picked  # the choice was made there: it stays open
     assert 'value="qwen2.5-7b-instruct-fast" selected' in picked
     assert "model=&quot;qwen2.5-7b-instruct-fast&quot;" in picked
     # opting in shows what it costs: the measured first-use time, and that the base model is the default
@@ -168,7 +191,78 @@ def test_quickstart_three_commands_for_a_chosen_model_and_the_region(client: Tes
         assert line in picked, line
     # a model the provider does not serve is ignored (never echoed into the page)
     odd = client.get("/platform/quickstart", params={"model": "<script>x</script>"}).text
-    assert "<script>x" not in odd and "pgw setup --model qwen2.5-7b-instruct<" in odd
+    assert "<script>x" not in odd and 'id="qs-command">pip install pgw-sdk &amp;&amp; pgw setup</code>' in odd
+
+
+def test_quickstart_creates_a_key_inline_once(client: TestClient) -> None:
+    token = csrf(client, "/platform/quickstart")
+    r = client.post("/platform/quickstart/key", data={"csrf": token, "path": "have"})
+    assert r.status_code == 200 and r.headers["cache-control"] == "no-store"
+    m = re.search(r'<code class="secret-value mono" id="qs-key">(pgw_live_[A-Z0-9]+)</code>', r.text)
+    assert m and 'data-copy="#qs-key"' in r.text and "it is shown once" in r.text
+    assert "Create API key" not in r.text  # the button made way for the key
+    secret = m.group(1)
+    assert r.text.count(secret) == 1
+    keys = client.get("/platform/keys").text
+    assert "quickstart-20" in keys and secret not in keys  # listed by name, never shown again
+    assert secret not in client.get("/platform/quickstart").text
+    # the same guards as the Keys page: CSRF token, same origin, admins only
+    assert client.post("/platform/quickstart/key", data={"csrf": "nope"}).status_code == 403
+    assert client.post("/platform/quickstart/key", data={"csrf": token},
+                       headers={"sec-fetch-site": "cross-site"}).status_code == 403
+    assert client.get("/platform/quickstart/key", follow_redirects=False).status_code in (404, 405)
+    viewer = login(make(), "demo-viewer")
+    page = viewer.get("/platform/quickstart").text
+    assert "Ask an admin of your organisation for one." in page and "/quickstart/key" not in page
+    assert viewer.post("/platform/quickstart/key", data={"csrf": csrf(viewer, "/platform/settings")}).status_code == 403
+
+
+def test_quickstart_need_a_server_launches_the_aws_template() -> None:
+    url = "https://pgw-templates.s3.us-east-1.amazonaws.com/pgw-customer.yaml"
+    html = _aws(customer_template_url=url).get("/platform/quickstart").text
+    assert "I have a server" in html and "I need a server" in html
+    m = re.search(r'id="qs-launch" href="([^"]+)"', html)
+    assert m
+    link = m.group(1).replace("&amp;", "&")
+    assert link.startswith("https://console.aws.amazon.com/cloudformation/home?region=us-east-1#/stacks/quickcreate?")
+    from urllib.parse import parse_qs
+
+    q = parse_qs(link.split("quickcreate?", 1)[1])
+    assert q == {"templateURL": [url], "stackName": ["pgw-gateway"], "param_Size": ["Medium"],
+                 "param_Model": ["qwen2.5-7b-instruct"]}
+    assert "pgw_" not in link and "ApiKey" not in link  # the key is typed into the form's hidden field, never here
+    assert 'rel="noopener noreferrer"' in html and "Launch in AWS" in html
+    need = html.split('id="qs-need">', 1)[1].split("<details", 1)[0]
+    for s in ("Creates one server (c7i.8xlarge, 32 vCPUs) in <strong>us-east-1</strong>, in your own AWS account",
+              "OpenAI-compatible endpoint", "About $1.43 an hour", "check your region", "AWS data transfer",
+              "hidden field", "/platform/customer-template.yaml", "from openai import OpenAI", "base_url="):
+        assert s in need, s
+    # a key created from the AWS tab comes back on that tab, next to the step that asks for it
+    c = _aws(customer_template_url=url)
+    r = c.post("/platform/quickstart/key", data={"csrf": csrf(c, "/platform/quickstart"), "path": "need"})
+    assert r.status_code == 200 and 'id="qs-key-aws">pgw_live_' in r.text and 'id="qs-tab-need" checked' in r.text
+    assert "Paste it into the hidden field of the AWS form." in r.text
+    # without a template address the button is a download (it always works), never a dead link
+    plain = _aws().get("/platform/quickstart").text
+    assert "qs-launch\" href=\"https://console" not in plain and "Launch in AWS" not in plain
+    assert 'id="qs-template" href="/platform/customer-template.yaml"' in plain and "Create stack" in plain
+    # a region that is not an AWS region: no AWS button at all, the machine to rent and the one line
+    other = login(make(customer_template_url=url)).get("/platform/quickstart").text
+    assert "console.aws.amazon.com" not in other and "customer-template.yaml" not in other
+    assert "One Linux server in <strong>eu-west</strong>" in other and 'id="qs-command-need"' in other
+    with pytest.raises(Exception, match="https"):
+        make(customer_template_url="http://example.test/t.yaml")
+
+
+def test_customer_template_is_served_and_is_the_deploy_template() -> None:
+    c = make()
+    r = c.get("/platform/customer-template.yaml")  # public: it holds no secret
+    assert r.status_code == 200 and r.headers["content-type"].startswith("text/yaml")
+    assert r.headers["cache-control"] == "public, max-age=300" and "pgw-customer.yaml" in r.headers[
+        "content-disposition"]
+    src = Path(__file__).resolve().parents[2] / "deploy" / "aws" / "customer" / "pgw-customer.yaml"
+    assert r.content == src.read_bytes()  # the packaged copy is the template of deploy/aws/customer
+    assert not re.search(r"pgw_(live|test)_[A-Za-z0-9]", r.text)
 
 
 def test_quickstart_model_follows_the_catalogue() -> None:

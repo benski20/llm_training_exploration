@@ -372,6 +372,15 @@ organisation admin token, `pgw service admin-token create --org ORG`), or, with 
 `_TOKEN_FILE`, `_CA_FILE`), on `HttpAccountsClient` against another provider's admin API. Enabling it without
 accounts (`PGW_SERVICE_ACCOUNTS_DB`) or an accounts URL is a configuration error.
 
+The Quickstart page (`/platform/quickstart`): two steps (`pip install pgw-sdk && pgw setup`, then the first call),
+`POST /platform/quickstart/key` (admins, CSRF token, same origin: creates a live key named `quickstart-<date>` and
+shows it once on that page), and everything else under one closed `<details>`. `GET
+/platform/customer-template.yaml` serves the AWS launch template for a customer's own account (public, no
+secrets; `deploy/aws/customer`). `PGW_PLATFORM_CUSTOMER_TEMPLATE_URL` (the template's `https://` S3 address;
+unset by default) turns the page's download into a *Launch in AWS* button for organisations whose region is an
+AWS region: it opens the AWS console's stack form with the template, the region, the size and the model filled
+in, never the API key (the form has a hidden field for it).
+
 ### Packaging (packaging agent)
 - Distribution `pgw-sdk` (`pgw` on PyPI is an unrelated project), import name `pgw`, version from
   `pgw.__version__` only. Python >= 3.11 (abi3 wheels: one per platform). Base install = the client: add any

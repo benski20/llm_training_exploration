@@ -48,7 +48,7 @@ def parse_key(text: str | None) -> SDKKey:
         SdkKeyError: missing, malformed, truncated or mistyped key (the message never contains the key).
     """
     if text is None or not isinstance(text, str) or not text.strip():
-        raise SdkKeyError("no PGW API key: pass api_key=... or set PGW_API_KEY")
+        raise SdkKeyError("no PGW API key: run 'pgw setup' once on this machine, set PGW_API_KEY or pass api_key=...")
     s = re.sub(r"\s+", "", text)
     parts = s.split("_")
     if len(parts) == 3 and parts[0].lower() == "pgw":

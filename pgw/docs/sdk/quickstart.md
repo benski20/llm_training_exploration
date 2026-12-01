@@ -4,13 +4,38 @@ PGW lets your application use an open-weight LLM on our GPUs without our GPUs ev
 the answers. You install one Python package and change one import. Your code keeps the OpenAI client
 interface it already uses.
 
-This page takes you from nothing to a streamed answer in about ten minutes. Most of that time is the
-one-time model preparation on first use.
+## The two steps
 
-**In a hurry?** After the install (step 2) and the key (step 3), one command does the rest of the preparation:
-`pgw setup --model qwen2.5-7b-instruct`. It checks the machine, measures the link, downloads and verifies the
-model, sizes and starts the mask supply, and prints the speed to expect and the code to copy. See
-[Onboarding](onboarding.md).
+**1. Run this on your server** (a Linux server in the same cloud region as our service; the *Quickstart* page of
+the developer platform names the region):
+
+```bash
+pip install pgw-sdk && pgw setup
+```
+
+`pgw setup` asks `Paste your API key:` (hidden input; *Create API key* on the Quickstart page shows the key once),
+checks the machine, measures the link, downloads and verifies the model, sizes and starts the mask supply, and
+ends with `Ready.` and the speed to expect. It stores the key for your user, so nothing has to be exported
+([Onboarding](onboarding.md#what-pgw-setup-does)).
+
+**2. Use it:**
+
+```python
+from pgw import OpenAI
+
+client = OpenAI()
+reply = client.chat.completions.create(
+    model="qwen2.5-7b-instruct",
+    messages=[{"role": "user", "content": "Say hello."}],
+)
+print(reply.choices[0].message.content)
+```
+
+Or keep your OpenAI code: run `pgw sdk serve` and set `base_url="http://127.0.0.1:8000/v1"` in your OpenAI
+client. No server yet? See [Onboarding](onboarding.md).
+
+That is all. The rest of this page is the same path in detail, about ten minutes from nothing to a streamed
+answer; most of that time is the one-time model preparation on first use.
 
 ## 1. Requirements
 
@@ -26,8 +51,12 @@ Alpine Linux (musl) and Windows are not supported in this release.
 
 ## 2. Install
 
-Use a virtual environment. On Linux, install the CPU build of PyTorch: the default PyTorch package on
-PyPI for Linux x86_64 also pulls several gigabytes of CUDA libraries that PGW never uses. Release 0.1 is
+### A smaller install
+
+`pip install pgw-sdk` is enough everywhere. For a smaller install, use a virtual environment and, on Linux, the
+CPU build of PyTorch: the default PyTorch package on
+PyPI for Linux x86_64 also pulls several gigabytes of CUDA libraries that PGW never uses (it works all the same;
+`pgw setup --verbose` says so in one line). Release 0.1 is
 measured with PyTorch 2.15.0 (`torch==2.15.0` from the same index pins it); other versions from 2.4 on work and
 give the same results.
 
@@ -62,9 +91,11 @@ results, but much more slowly; see [Troubleshooting](troubleshooting.md#native-e
 Lines about the `gateway`, `service` and `factory` extras are warnings for server deployments and do not
 concern the client library.
 
-## 3. Set your key
+## 3. Your key
 
-Keep the key out of your code and out of version control. The library reads it from the environment:
+Keep the key out of your code and out of version control. `pgw setup` asks for it once and stores it for your
+user (`~/.local/state/pgw/api-key`, readable by you only; `pgw logout` removes it). With a secret manager, give
+your process the environment variable instead; it takes precedence over the stored key:
 
 ```bash
 export PGW_API_KEY='pgw_...'
@@ -78,7 +109,7 @@ and which certificate to trust (it is pinned), so there is no `base_url` to set.
 ```python
 from pgw import OpenAI
 
-client = OpenAI()  # reads PGW_API_KEY
+client = OpenAI()  # the key: PGW_API_KEY, else the one pgw setup stored
 resp = client.chat.completions.create(
     model="qwen2.5-7b-instruct",
     messages=[{"role": "user", "content": "Say hello in one short sentence."}],
@@ -101,7 +132,8 @@ The first call on a machine does three things before it answers:
 All three are cached. Measured on 2026-12-01 for `qwen2.5-7b-instruct` on a 16-vCPU server in our data center: 904
 mask slots in stock 2.3 minutes after a cold start, the download included; plan for about 26 GB of disk (the
 model's files and an 8 GB mask stock by default) and 16 cores. Later starts take seconds. **Before real traffic,
-run `pgw setup --model qwen2.5-7b-instruct`** (or `pgw sdk prepare --model qwen2.5-7b-instruct`) once on the
+run `pgw setup`** (`pgw setup --model qwen2.5-7b-instruct` names the model; or `pgw sdk prepare --model
+qwen2.5-7b-instruct`) once on the
 machine, or on a bigger one and copy the result
 ([Configuration](configuration.md#preparing-a-model-ahead-of-time)): it does all three ahead of time and makes a
 ready stock for one typical request, so your first requests do not wait. While a setup runs, `pgw sdk status`

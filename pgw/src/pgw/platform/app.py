@@ -1,7 +1,8 @@
 """The developer platform web app (FastAPI, server-rendered, mounted by the provider service).
 
 Pages (under the mount prefix, ``/platform`` by default): ``/login``, ``/signup`` (sign-up links), ``/`` (overview),
-``/quickstart``,
+``/quickstart`` (+ ``POST /quickstart/key``: a key created and shown once on that page; ``/customer-template.yaml``:
+the AWS launch template for a customer's own account, public, no secrets),
 ``/keys`` (+ ``/keys/new``, ``/keys/{id}/revoke``), ``/models``, ``/usage`` (+ ``/usage.csv``),
 ``/requests``, ``/settings``; static files under ``/assets/``.
 
@@ -52,6 +53,8 @@ COOKIE_NAME = "pgw_platform"
 BINDING_COOKIE = "pgw_platform_oidc"
 DESIGN_DIR = Path(__file__).resolve().parent.parent / "design"
 STATIC_DIR = Path(__file__).resolve().parent / "static"
+#: A copy of ``deploy/aws/customer/pgw-customer.yaml`` shipped in the package (kept identical by a test).
+CUSTOMER_TEMPLATE = Path(__file__).resolve().parent / "aws" / "pgw-customer.yaml"
 
 SECURITY_HEADERS: dict[str, str] = {
     "Content-Security-Policy": "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
@@ -109,6 +112,11 @@ class PlatformSettings(PGWSettings):
     oidc_label: str = "SSO"
     #: Organisation of single-sign-on users with :class:`HttpAccountsClient` (the IdP decides who may sign in).
     oidc_org: str | None = None
+    #: The ``https://`` address of ``deploy/aws/customer/pgw-customer.yaml`` in an S3 bucket (CloudFormation reads
+    #: launch templates from S3 only). When set, and the organisation's region is an AWS region, the quickstart
+    #: shows a button that opens the AWS console's stack form with that template; unset, the page offers the
+    #: template as a download. Set it once the template has been launched for real from that address.
+    customer_template_url: str | None = None
 
     def build_oidc(self) -> Any:
         """The OIDC client, or ``None`` when SSO is not configured."""
@@ -193,6 +201,9 @@ def create_platform_app(accounts: AccountsClient | None, settings: PlatformSetti
 
 
     s = settings or PlatformSettings()
+    template_url = (s.customer_template_url or "").strip() or None
+    if template_url is not None and (not template_url.startswith("https://") or any(c.isspace() for c in template_url)):
+        raise ConfigError("customer_template_url must be an https:// address (the template's S3 URL)")
     if oidc is None:
         oidc = s.build_oidc()
     sessions = ConsoleSessions(None, idle_s=s.session_idle_s, max_age_s=s.session_max_age_s, clock=clock)
@@ -318,6 +329,15 @@ def create_platform_app(accounts: AccountsClient | None, settings: PlatformSetti
         if entry is None or not entry[0].is_file():
             return Response("not found", status_code=404, media_type="text/plain")
         return FileResponse(entry[0], media_type=entry[1])
+
+    @app.get("/customer-template.yaml", include_in_schema=False)
+    async def customer_template() -> Any:
+        """The AWS launch template for a customer's own account (``deploy/aws/customer``): public, no secrets."""
+        if not CUSTOMER_TEMPLATE.is_file():
+            return Response("not found", status_code=404, media_type="text/plain")
+        return FileResponse(CUSTOMER_TEMPLATE, media_type="text/yaml; charset=utf-8", headers={
+            "Cache-Control": "public, max-age=300",
+            "Content-Disposition": 'attachment; filename="pgw-customer.yaml"'})
 
     # ---- sign-in ---------------------------------------------------------------------------------------
     def login_view(request: Request, *, error: str | None = None, status: int = 200) -> HTMLResponse:
@@ -537,7 +557,27 @@ def create_platform_app(accounts: AccountsClient | None, settings: PlatformSetti
         models, keys = await asyncio.gather(call(accounts.models, ctx.principal.org_id),
                                             call(accounts.list_keys, ctx.principal.org_id))
         return pages.quickstart_page(ctx, models=models, has_keys=any(k.active for k in keys),
-                                     model=request.query_params.get("model"))
+                                     model=request.query_params.get("model"), template_url=template_url,
+                                     path=request.query_params.get("path"))
+
+    @page("quickstart", "Quickstart")
+    async def quickstart_key(request: Request, ctx: pages.Ctx, sess: ConsoleSession) -> Any:
+        """Create a key (live, every model) and show it once on the quickstart itself."""
+        assert accounts is not None
+        if not same_origin(request):
+            return forbidden(request, "Cross-origin form submission refused.")
+        f = await form(request)
+        if not csrf_ok(sess, f):
+            return forbidden(request, "Your session token did not match. Reload the page and try again.")
+        if not ctx.admin:
+            return forbidden(request, "Viewers cannot create keys.")
+        org = ctx.principal.org_id
+        actor = ctx.principal.email or f"console-{ctx.principal.role}:{sess.public_id}"
+        name = f"quickstart-{pages.today(ctx.now).isoformat()}"  # the accounts store takes [A-Za-z0-9._-]
+        created = await call(accounts.create_key, org, name=name, env="live", models=None, actor=actor)
+        return pages.quickstart_page(ctx, models=await call(accounts.models, org), has_keys=True,
+                                     model=(f.get("model") or [""])[0] or None, template_url=template_url,
+                                     path=(f.get("path") or [""])[0] or None, created=created)
 
     @page("keys", "API keys")
     async def keys(request: Request, ctx: pages.Ctx, sess: ConsoleSession) -> Any:
@@ -681,6 +721,7 @@ def create_platform_app(accounts: AccountsClient | None, settings: PlatformSetti
 
     app.add_api_route("/", overview, methods=["GET"], include_in_schema=False)
     app.add_api_route("/quickstart", quickstart, methods=["GET"], include_in_schema=False)
+    app.add_api_route("/quickstart/key", quickstart_key, methods=["POST"], include_in_schema=False)
     app.add_api_route("/keys", keys, methods=["GET"], include_in_schema=False)
     app.add_api_route("/keys", key_create, methods=["POST"], include_in_schema=False)
     app.add_api_route("/keys/new", key_new, methods=["GET"], include_in_schema=False)

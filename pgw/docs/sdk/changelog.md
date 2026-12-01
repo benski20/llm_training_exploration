@@ -5,6 +5,19 @@ major version is 0, minor versions may change interfaces, and such changes are l
 
 ## Unreleased: automatic machine settings, a short setup, an AWS launch template
 
+* **Onboarding in two steps.** `pip install pgw-sdk && pgw setup`, then the code it prints. `pgw setup` without
+  `PGW_API_KEY` asks for the key at a hidden prompt, checks it with our service and stores it for your user
+  (`~/.local/state/pgw/api-key`, 0600 in a 0700 directory), so `OpenAI()`, `pgw sdk serve`, `pgw sdk doctor`,
+  `pgw sdk netcheck` and `pgw chat` find it without an `export`; `PGW_API_KEY` and `api_key=` still take
+  precedence, and `pgw logout` removes the stored key. Without a terminal and without a key it stops with one
+  line that names `PGW_API_KEY` (it used to print a usage text). Without `--model` it sets up the default model
+  of your key (`qwen2.5-7b-instruct` when served, else the first model that is not a variant) instead of asking
+  you to choose when several are served. Its default view no longer shows the library's log lines (`--verbose`
+  or `--log-level` brings them back). The developer platform's Quickstart page shows the same two steps, creates
+  the key on the page, and for customers without a server offers our AWS launch template, whose form now takes
+  the key in a hidden field. See [Onboarding](onboarding.md) and
+  [Security](security.md#where-the-api-key-is-kept).
+
 * **The mask factory yields to a running answer (on by default).** Making masks and decoding use the same
   memory: at Qwen2.5-32B on a 32-CPU client in our zone an answer ran at 6.75 tokens per second beside a
   producing mask factory and at 7.52 with the factory idle. Now, while a request decodes, the factory pauses as

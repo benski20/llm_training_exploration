@@ -3,17 +3,18 @@
 You need a Linux server in the same cloud region as our GPUs, Python 3.11 to 3.13 and outbound HTTPS. No GPU on
 your side.
 
-1. **Get a key.** Sign up with the link we send you. On the *Quickstart* page choose a model; the page shows the
-   region of your key. *Create an API key* shows the key once.
-2. **Run three commands** on your server:
+Sign up with the link we send you and open the *Quickstart* page. It has two steps.
+
+1. **Run this on your server**, in the region the page names:
 
    ```bash
-   pip install pgw-sdk --extra-index-url https://download.pytorch.org/whl/cpu
-   export PGW_API_KEY='pgw_live_...'
-   pgw setup --model qwen2.5-7b-instruct
+   pip install pgw-sdk && pgw setup
    ```
 
-3. **Paste the three lines** it prints into your application:
+   `pgw setup` asks `Paste your API key:` (the input is hidden). *Create API key* on the same page shows the key
+   once. It then does everything else by itself.
+
+2. **Use it.** Paste the three lines it prints into your application:
 
    ```python
    from pgw import OpenAI
@@ -21,10 +22,19 @@ your side.
    print(reply.choices[0].message.content)
    ```
 
-`pgw setup` checks the machine and the connection, downloads the model, makes the first masks and tells you the
-speed to expect:
+   Or keep your OpenAI code as it is: run `pgw sdk serve` and set `base_url="http://127.0.0.1:8000/v1"` in your
+   OpenAI client (the command prints the address it listens on).
+
+**No server yet?** The page's second tab, *I need a server*, starts one in your own AWS account from our launch
+template ([deploy/aws/customer](../../deploy/aws/customer/README.md)); you paste the key into a hidden field of
+the AWS form.
+
+`pgw setup` checks the key with our service, checks the machine and the connection, downloads the model, makes
+the first masks and tells you the speed to expect:
 
 ```text
+Paste your API key:
+Key accepted and saved for this user (/home/app/.local/state/pgw/api-key, readable by you only; 'pgw logout' removes it).
 Machine: 32 CPUs, 64 GB memory.
 Connection: 0.11 ms to the service, same data centre. The fastest settings are on.
 Model: qwen2.5-7b-instruct downloaded and verified.
@@ -46,8 +56,8 @@ instance in your VPC that serves an OpenAI-compatible endpoint to your applicati
 ([deploy/aws/customer](../../deploy/aws/customer/README.md)). The path above is the fastest way to a first answer;
 the template is the way to run it.
 
-**You choose** the model, the region (the one your key belongs to) and, with the launch template, a size. **Everything
-else is automatic**: how the masks are made and how many, the machine settings for a fast connection, and scaling
+**You choose** the region (the one your key belongs to) and, when you want another one than the default, the model
+(`pgw setup --model NAME`; with the launch template, also a size). **Everything else is automatic**: how the masks are made and how many, the machine settings for a fast connection, and scaling
 when demand grows.
 
 ---
@@ -205,9 +215,27 @@ trip stands and the figure is lower, as the answers then are.
 
 ## What `pgw setup` does
 
-It is safe to run again (each step picks up what exists) and never prints the key. The key comes from
-`PGW_API_KEY`, from `--api-key-file`, or from a hidden prompt. By default it prints the few lines shown at the
-top; `pgw setup --verbose` prints one line per step and four checks.
+It is safe to run again (each step picks up what exists) and never prints the key. By default it prints the few
+lines shown at the top and short progress lines; `pgw setup --verbose` prints one line per step, four checks and
+the library's log lines.
+
+**The key.** `pgw setup` takes it from `PGW_API_KEY`, else from `--api-key-file`, else from the key an earlier
+run stored, else it asks for it (hidden input; without a terminal it stops with one line that names
+`PGW_API_KEY`). A key typed at the prompt is checked with our service first and then stored for your user in
+`~/.local/state/pgw/api-key` (the state directory: `PGW_STATE_DIR`), mode 0600 in a 0700 directory, so that
+`OpenAI()`, `pgw sdk serve` and the other commands find it without an `export`. `pgw logout` removes it. With a
+secret manager, give your process `PGW_API_KEY` instead: it takes precedence, and a key that comes from the
+environment or a file is never written to disk by `pgw setup` ([Security](security.md#where-the-api-key-is-kept)).
+
+**The model.** Without `--model`, `pgw setup` sets up the default model of your key, the one the Quickstart page
+shows: `qwen2.5-7b-instruct` when our service serves it to you, else the first served model that is not a
+variant. `pgw setup --model NAME` sets up another.
+
+**The install.** Plain `pip install pgw-sdk` works everywhere. On Linux x86_64 it brings PyTorch's default build,
+which includes several GB of CUDA libraries that PGW never uses; the smaller install (about 1.3 GB in all) is
+`pip install pgw-sdk --extra-index-url https://download.pytorch.org/whl/cpu`
+([Quickstart](quickstart.md#a-smaller-install)). Where `pip` refuses to install into the system Python, create a
+virtual environment first (`python3 -m venv .venv && . .venv/bin/activate`).
 
 | step | what | time at 7B |
 |---|---|---|

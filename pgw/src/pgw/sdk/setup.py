@@ -223,7 +223,8 @@ def run_setup(model: str, *, api_key: str | None = None, options: Any = None, sa
     """Run the setup of ``model`` (see the module docstring); returns the record that was saved, plus ``"lines"``.
 
     Args:
-        api_key: The SDK key (default ``PGW_API_KEY``); never printed or stored by this function.
+        api_key: The SDK key (default ``PGW_API_KEY``, else the stored one: :mod:`pgw.sdk.credentials`); never
+            printed or stored by this function.
         options: :class:`pgw.sdk.options.SDKOptions` (default: from the environment).
         say: Receives the short plain lines and the verdict. detail: Receives the numbered line per step and the
             checks (``--verbose``). progress: Receives the progress of the long steps.
@@ -242,7 +243,9 @@ def run_setup(model: str, *, api_key: str | None = None, options: Any = None, sa
 
     name = canonical_model(model)
     opts = options if options is not None else SDKOptions.from_env()
-    key_text = api_key if api_key is not None else os.environ.get("PGW_API_KEY")
+    from pgw.sdk.credentials import resolve_key
+
+    key_text = resolve_key(api_key, opts.state_dir)
     key = parse_key(key_text)
     assist = bool(opts.mask_assist == "auto") if allow_assist is None else bool(allow_assist)
     lines: list[str] = []
@@ -273,6 +276,12 @@ def run_setup(model: str, *, api_key: str | None = None, options: Any = None, sa
         else "free disk unknown"
     step(1, f"machine: {mach.cpus} CPU(s), {mach.kernel_label()}, {mem}, {disk}")
     tell(f"Machine: {mach.cpus} CPUs" + (f", {mach.mem_bytes / 2**30:.0f} GB memory." if mach.mem_bytes else "."))
+    import torch
+
+    if getattr(torch.version, "cuda", None):  # plain `pip install pgw-sdk` on Linux x86_64: works, only larger
+        check("pytorch: the default build with CUDA libraries is installed. It works; PGW uses no GPU on this "
+              "machine, and the CPU build is several GB smaller (pip install torch --index-url "
+              "https://download.pytorch.org/whl/cpu)")
 
     # 2. the link
     from pgw.core import latency

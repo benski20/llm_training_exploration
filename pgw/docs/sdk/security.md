@@ -80,6 +80,21 @@ The model weights are public. Their secrecy is not a goal.
 
 We will update this page and the [changelog](changelog.md) when the external reviews conclude.
 
+## Where the API key is kept
+
+* **Typed at `pgw setup`'s prompt** (hidden input, never echoed): the key is checked with our service and then
+  stored in one file, `~/.local/state/pgw/api-key` (`$XDG_STATE_HOME/pgw` or `PGW_STATE_DIR` when set), mode 0600
+  in a directory of mode 0700, written atomically. The library refuses to read it when it is a symlink, belongs
+  to another user or is readable by group or others. `pgw logout` removes it. It is plaintext on that disk, as an
+  SSH private key without a passphrase is: anyone who can read your user's files can read it.
+* **With a secret manager** (recommended for production): do not type the key; give the process the environment
+  variable `PGW_API_KEY` from your secret manager, or pass `api_key=` in code, or use `--api-key-file` with a
+  file on a memory-backed file system. These take precedence over a stored key, and a key that arrives this way
+  is never written to disk by the library.
+* The key is never printed, logged or put into an error message, a URL or `setup.json`. The files a client keeps
+  per key (its client certificate and service token, 0600) are separate from it and are replaced on
+  re-enrollment; revoking the key in the developer platform stops all of them within a minute.
+
 ## Operational recommendations
 
 * Keep the SDK key in a secret manager or environment variable, never in code or images. Ask us to revoke a

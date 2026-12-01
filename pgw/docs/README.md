@@ -31,7 +31,7 @@ Client library (`pip install pgw-sdk`, `from pgw import OpenAI`: the gateway run
 | audience | document | contents |
 |---|---|---|
 | Developers | [Quickstart](sdk/quickstart.md) | install, key, first call, streaming, async |
-| Developers, operators | [Onboarding](sdk/onboarding.md) | the shortest path from sign-up to the first answer: three commands, `pgw setup`, the same-region requirement with speeds by link, the automatic mask rule, `pgw status` |
+| Developers, operators | [Onboarding](sdk/onboarding.md) | the shortest path from sign-up to the first answer: one command (`pip install pgw-sdk && pgw setup`), the stored key, the same-region requirement with speeds by link, the automatic mask rule, `pgw status` |
 | Developers, architects | [Concepts](sdk/concepts.md) | what stays private, verification, what runs where, why the application runs near the GPU |
 | Developers | [Configuration reference](sdk/configuration.md) | client options, request parameters, environment variables, cache directory |
 | Developers | [Supported models](sdk/models.md) | Qwen2.5-Instruct 0.5B-7B, limits, resources per model |

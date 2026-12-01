@@ -48,6 +48,7 @@ _LAZY = {
     "sdk": ("pgw.sdk.cli", "sdk_group", "gateway"),
     "setup": ("pgw.sdk.cli", "setup_cmd", "gateway"),
     "status": ("pgw.sdk.cli", "status_cmd", "gateway"),
+    "logout": ("pgw.sdk.cli", "logout_cmd", "gateway"),
     "chat": ("pgw.chat.cli", "chat_command", "client"),
     "maskbox": ("pgw.maskbox.cli", "maskbox_group", "factory"),
 }

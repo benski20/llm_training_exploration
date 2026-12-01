@@ -94,10 +94,12 @@ def test_setup_default_model_is_never_a_variant_next_to_its_base(capsys: pytest.
     assert default_setup_model([FAST]) == FAST  # the only model the key serves
     assert default_setup_model([FAST, BASE]) == BASE
     err = capsys.readouterr().err
-    assert BASE in err and "opt-in with a longer first-use setup" in err and FAST in err
-    for served in ([], [BASE, "qwen2.5-3b-instruct"], [BASE, FAST, "qwen2.5-3b-instruct"]):
-        with pytest.raises(click.UsageError, match="pass --model"):
-            default_setup_model(served)
+    assert BASE in err and "also served" in err and FAST in err and "pgw setup --model NAME" in err
+    # several models: the service's default for the key (the base 7B, else the first that is not a variant)
+    assert default_setup_model(["qwen2.5-3b-instruct", FAST, BASE]) == BASE
+    assert default_setup_model([FAST, "qwen2.5-3b-instruct"]) == "qwen2.5-3b-instruct"
+    with pytest.raises(click.ClickException, match="serves no model"):
+        default_setup_model([])
 
 
 def test_docs_and_examples_default_to_the_base_model() -> None:
@@ -108,7 +110,7 @@ def test_docs_and_examples_default_to_the_base_model() -> None:
         head, _, optin = text.partition("### Opt-in")
         assert optin, name
         assert FAST not in head, name  # nothing before the opt-in section names the variant
-        assert f"pgw setup --model {BASE}\n" in head or f"`pgw setup --model {BASE}`" in head
+        assert "pip install pgw-sdk && pgw setup\n" in head  # the one line: the default model needs no --model
         assert f'model="{BASE}"' in head
         section = " ".join(optin.split("\n## ", 1)[0].replace("**", "").split())  # one line, no emphasis marks
         assert "not ready after 33 minutes" in section and "about 8 minutes" in section

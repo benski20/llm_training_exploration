@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import os
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 from typing import Any, Literal
@@ -20,8 +21,8 @@ from typing import Any, Literal
 from pgw.core.cpus import available_cpus
 from pgw.sdk.errors import UnsupportedModelError
 
-__all__ = ["MODEL_VARIANTS", "PREVIEW_ENV", "SUPPORTED_MODELS", "SDKOptions", "canonical_model",
-           "check_variant_options", "default_mask_workers", "preview_models"]
+__all__ = ["DEFAULT_MODEL", "MODEL_VARIANTS", "PREVIEW_ENV", "SUPPORTED_MODELS", "SDKOptions", "canonical_model",
+           "check_variant_options", "default_mask_workers", "default_model", "preview_models"]
 
 #: Models of this release (provider names). Anything else is refused with a clear message.
 SUPPORTED_MODELS: tuple[str, ...] = (
@@ -47,6 +48,20 @@ VARIANT_SPECULATION: tuple[str, ...] = ("off", "lookup", "draft", "tree")
 MODEL_VARIANTS: dict[str, str] = {
     "qwen2.5-7b-instruct-fast": "qwen2.5-7b-instruct",
 }
+
+#: The model ``pgw setup`` sets up and the platform's quickstart shows when the service serves it: the 7B itself
+#: (standard schedule, masks made on the customer's machine: it works out of the box).
+DEFAULT_MODEL = "qwen2.5-7b-instruct"
+
+
+def default_model(served: Sequence[str]) -> str | None:
+    """The service's default model among ``served`` (names in the service's order): :data:`DEFAULT_MODEL` when
+    served, else the first one that is not a variant, else the first one (``None``: nothing served). One rule for
+    ``pgw setup`` without ``--model`` and for the platform's quickstart page."""
+    if DEFAULT_MODEL in served:
+        return DEFAULT_MODEL
+    plain = [m for m in served if m not in MODEL_VARIANTS]
+    return plain[0] if plain else (served[0] if served else None)
 
 
 def variant_base(name: str) -> str | None:

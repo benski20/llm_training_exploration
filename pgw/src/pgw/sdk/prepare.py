@@ -37,7 +37,6 @@ the key on the target, a copied store is ignored and the factory builds its own 
 from __future__ import annotations
 
 import asyncio
-import os
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -73,7 +72,10 @@ def prepare(model: str, *, api_key: str | None = None, options: Any = None, prov
 
     name = canonical_model(model)
     opts = options if options is not None else SDKOptions.from_env()
-    key = parse_key(api_key if api_key is not None else os.environ.get("PGW_API_KEY"))
+    from pgw.sdk.credentials import resolve_key
+
+    api_key = resolve_key(api_key, opts.state_dir)
+    key = parse_key(api_key)
     prov = provisioner if provisioner is not None else ProviderProvisioner.from_options(opts)
     if not hasattr(prov, "prepare"):
         raise ConfigError("this provisioner has no prepare step (pgw sdk prepare needs the provider provisioner)")

@@ -4,17 +4,20 @@
 Steps (each recorded as PASS / FAIL in ``results.json`` and on stdout):
 
 1. sign up in headless Chromium with the sign-up link, name the organisation, land on the Keys page;
-2. create an API key there (written to ``--key-out``, 0600);
-3. the quickstart shows the region, the chosen model and the three commands;
-4. ``pgw setup --model MODEL`` with that key: machine, link, model, mask plan, first stock, expected speed;
-5. an OpenAI-compatible chat call through the SDK with that key answers;
+2. create an API key on the Quickstart page (written to ``--key-out``, 0600);
+3. the quickstart shows one command, the region to run it in and the model;
+4. the one line's ``pgw setup`` in a terminal (a pty), the key typed at its hidden prompt: machine, link, model,
+   mask plan, first stock, expected speed; the key is stored 0600 for later processes (``--model MODEL`` is passed
+   only when MODEL is not the service's default for the key);
+5. an OpenAI-compatible chat call through the SDK answers, in a process with no key in its environment;
 6. ``pgw status`` shows the mask stock and the plan;
 7. no secret (link code, access token, key) appears in any output of the above.
 
     python deploy/runpod/onboarding_check.py --link-file /run/secrets/signup-link --model qwen2.5-7b-instruct \
         --out /tmp/onboarding
 
-With ``--key-file`` (or ``PGW_API_KEY``) instead of a link, steps 1-3 are skipped and the rest runs with that key.
+With ``--key-file`` (or ``PGW_API_KEY``) instead of a link, steps 1-3 are skipped and the rest runs with that key
+(typed at the prompt all the same).
 The link, the key and the access token come from files or the environment and are never printed; the provider uses
 its own CA until the platform has a public certificate, so the browser ignores the certificate warning
 (``tls_warning_expected`` in the results). Run it on the machine that will run the application (the setup measures
@@ -26,7 +29,9 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import pty
 import re
+import select
 import subprocess
 import sys
 import time
@@ -60,8 +65,9 @@ finally:
 """
 
 
-def _browser(link: str, org: str, model: str, out: Path, res: Results) -> str | None:
-    """Steps 1-3; returns the key."""
+def _browser(link: str, org: str, model: str, out: Path, res: Results) -> tuple[str | None, bool]:
+    """Steps 1-3; returns the key and whether ``model`` is the service's default (``pgw setup`` needs no
+    ``--model`` then)."""
     from playwright.sync_api import sync_playwright
 
     base = link.split("#", 1)[0].rsplit("/signup", 1)[0]
@@ -89,35 +95,76 @@ def _browser(link: str, org: str, model: str, out: Path, res: Results) -> str | 
         res.check("1_sign_up_in_browser", ok and bool(re.fullmatch(r"pgwa-[A-Za-z0-9_-]+", token)),
                   page.url.split("?", 1)[0])
         t1 = time.perf_counter()
-        page.click("text=Create an API key")
-        page.wait_for_url(re.compile(r".*/keys/new"), timeout=60_000)
-        page.fill("#key-name", "backend")
+        page.goto(f"{base}/quickstart")
         with page.expect_navigation(timeout=120_000):
-            page.click("button[type=submit].btn-primary")
-        key = page.inner_text("#new-key").strip()
+            page.click("#qs-have button[type=submit]")  # "Create API key", on the quickstart itself
+        key = page.inner_text("#qs-key").strip()
         res.secrets.add(key)
         res.timing("2_api_key_created_s", time.perf_counter() - t1)
         t2 = time.perf_counter()
         res.check("2_api_key_created", bool(re.fullmatch(r"pgw_\S+", key)),
                   f"{time.perf_counter() - t0:.1f} s from the link to the key")
         page.goto(f"{base}/quickstart")
-        served = model in page.content()
-        if served:
+        default = str(page.eval_on_selector("#qs-model", "e => e.value")) if page.locator("#qs-model").count() else ""
+        served = page.locator(f'#qs-model option[value="{model}"]').count() == 1
+        want = "pip install pgw-sdk && pgw setup"
+        if served and model != default:  # the model is a choice under Details
+            page.click("#qs-details > summary")
             page.select_option("#qs-model", model)
             page.wait_for_url(re.compile(r".*/quickstart\?model=.*"), timeout=60_000)
-        three = page.inner_text("#qs-three") if page.locator("#qs-three").count() else ""
+            want += f" --model {model}"
+        command = page.inner_text("#qs-command") if page.locator("#qs-command").count() else ""
         region = page.inner_text("#qs-region") if page.locator("#qs-region").count() else ""
+        first = page.inner_text("#qs-first") if page.locator("#qs-first").count() else ""
         res.timing("3_quickstart_s", time.perf_counter() - t2)
-        res.check("3_quickstart_shows_model_region_three_commands",
-                  served and three.strip().splitlines()[-1:] == [f"pgw setup --model {model}"]
-                  and len(three.strip().splitlines()) == 3 and region.startswith("Region:"),
-                  region.split(".", 1)[0])
+        res.check("3_quickstart_shows_one_command_and_region",
+                  served and command.strip() == want and region.startswith("Run it on a server in ")
+                  and f'model="{model}"' in first
+                  and page.locator("#qs-details[open]").count() == int(model != default),
+                  f"{command.strip()!r}; {region.split(',', 1)[0]}")
         page.screenshot(path=str(out / "20-quickstart.png"), full_page=True)
         browser.close()
     secrets = [s for s in (code, token, key) if s]
     res.check("no_secret_in_any_url", not [u for u in urls if any(s in u for s in secrets)], "")
     res.check("no_page_errors", not errors, "; ".join(errors)[:300])
-    return key if key and re.fullmatch(r"pgw_\S+", key) else None
+    return (key if key and re.fullmatch(r"pgw_\S+", key) else None), bool(served and model == default)
+
+
+def _in_terminal(cmd: list[str], env: dict[str, str], typed: str, timeout: float,
+                 prompt: str = "API key") -> tuple[int, str]:
+    """Run ``cmd`` with a pseudo-terminal as its only terminal, type ``typed`` and Enter when ``prompt`` appears
+    (the input is hidden: it is not echoed); returns the exit code and everything the terminal showed."""
+    master, slave = pty.openpty()
+    proc = subprocess.Popen(cmd, env=env, stdin=slave, stdout=slave, stderr=slave, start_new_session=True,  # noqa: S603
+                            close_fds=True)
+    os.close(slave)
+    seen, sent, deadline = b"", False, time.monotonic() + timeout
+    try:
+        while time.monotonic() < deadline:
+            ready, _, _ = select.select([master], [], [], 0.5)
+            if ready:
+                try:
+                    chunk = os.read(master, 65536)
+                except OSError:  # EIO: the command closed its side
+                    break
+                if not chunk:
+                    break
+                seen += chunk
+                if not sent and prompt.encode() in seen:
+                    time.sleep(0.3)  # the prompt is printed before the terminal's echo is turned off
+                    os.write(master, typed.encode() + b"\n")
+                    sent = True
+            elif proc.poll() is not None:
+                break
+        if proc.poll() is None and time.monotonic() >= deadline:
+            proc.kill()
+            raise subprocess.TimeoutExpired(cmd, timeout)
+        code = proc.wait(timeout=60)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        os.close(master)
+    return code, seen.decode("utf-8", "replace").replace("\r\n", "\n")
 
 
 def _run(cmd: list[str], env: dict[str, str], timeout: float) -> subprocess.CompletedProcess[str]:
@@ -149,6 +196,7 @@ def main(argv: list[str] | None = None) -> int:
     res.data["tls_warning_expected"] = True
     res.data["model"] = args.model
     key: str | None = None
+    default_model = False
     link = args.link or (Path(args.link_file).read_text().strip() if args.link_file else None)
     if link:
         err = ensure_playwright(out, args.install_timeout)
@@ -156,7 +204,7 @@ def main(argv: list[str] | None = None) -> int:
             res.check("1_sign_up_in_browser", False, err)
         else:
             try:
-                key = _browser(link, args.org_name, args.model, out, res)
+                key, default_model = _browser(link, args.org_name, args.model, out, res)
             except Exception as exc:
                 res.check("browser_flow", False, f"{type(exc).__name__}: {str(exc)[:300]}")
     else:
@@ -182,25 +230,32 @@ def main(argv: list[str] | None = None) -> int:
     pins = [x for p in args.pin for x in ("--pin", p)]
     outputs: list[str] = []
 
-    # 4. pgw setup
+    # 4. the one line's `pgw setup`, as a person runs it: in a terminal, no key in the environment, the key typed
+    # at the hidden prompt (and no --model when the service's default is the model under test)
+    model_arg = [] if default_model else ["--model", args.model]
+    stored = work / "state" / "api-key"
     t0 = time.perf_counter()
     try:
-        r = _run([sys.executable, "-m", "pgw.cli", "setup", "--verbose", "--model", args.model, "--api-key-file",
-                  str(key_file), *pins, *dirs], env, args.setup_timeout)
-        outputs += [r.stdout, r.stderr]
-        steps = [ln for ln in r.stdout.splitlines() if re.match(r"\[\d/6\] ", ln)]
-        (out / "setup.txt").write_text(res.secrets.redact(r.stdout + "\n--- stderr ---\n" + r.stderr[-20000:]))
+        _run([sys.executable, "-m", "pgw.cli", "logout", "--state-dir", str(work / "state")], env, 120)  # a rerun
+        code, shown = _in_terminal([sys.executable, "-m", "pgw.cli", "setup", "--verbose", *model_arg, *pins, *dirs],
+                                   env, key, args.setup_timeout)
+        outputs.append(shown)
+        steps = [ln for ln in shown.splitlines() if re.match(r"\[\d/6\] ", ln)]
+        (out / "setup.txt").write_text(res.secrets.redact(shown[-40000:]))
         res.timing("4_pgw_setup_s", time.perf_counter() - t0)
-        res.check("4_pgw_setup", r.returncode == 0 and len(steps) == 6 and "from pgw import OpenAI" in r.stdout,
-                  f"exit {r.returncode}, {len(steps)}/6 steps, {time.perf_counter() - t0:.0f} s"
-                  + ("" if r.returncode == 0 else f": {res.secrets.redact(r.stderr.strip()[-300:])}"))
+        kept = stored.is_file() and (stored.stat().st_mode & 0o777) == 0o600 and stored.read_text().strip() == key
+        res.check("4_pgw_setup", code == 0 and len(steps) == 6 and "from pgw import OpenAI" in shown and kept
+                  and "Paste your API key" in shown,
+                  f"exit {code}, {len(steps)}/6 steps, key typed at the prompt and stored 0600: {kept}, "
+                  f"{time.perf_counter() - t0:.0f} s"
+                  + ("" if code == 0 else f": {res.secrets.redact(shown.strip()[-300:])}"))
         for ln in steps:
             say("    " + res.secrets.redact(ln))
         res.data["setup_steps"] = [res.secrets.redact(x) for x in steps]
-        # what a customer sees without --verbose: the same command again (every step picks up what exists)
+        # what a customer sees without --verbose: the same command again (every step picks up what exists, the
+        # stored key included: nothing is asked)
         tq = time.perf_counter()
-        q = _run([sys.executable, "-m", "pgw.cli", "setup", "--model", args.model, "--api-key-file", str(key_file),
-                  *pins, *dirs], env, args.setup_timeout)
+        q = _run([sys.executable, "-m", "pgw.cli", "setup", *model_arg, *pins, *dirs], env, args.setup_timeout)
         outputs += [q.stdout, q.stderr]
         res.timing("4b_pgw_setup_again_s", time.perf_counter() - tq)
         res.data["setup_lines"] = [res.secrets.redact(x) for x in q.stdout.splitlines()]
@@ -210,10 +265,11 @@ def main(argv: list[str] | None = None) -> int:
     except subprocess.TimeoutExpired:
         res.check("4_pgw_setup", False, f"no result within {args.setup_timeout:.0f} s")
 
-    # 5. the first call, as the printed snippet makes it (the key in the environment of that process only)
+    # 5. the first call, as the printed snippet makes it: a new process with no key in its environment (it finds
+    # the key `pgw setup` stored)
     t5 = time.perf_counter()
     try:
-        cenv = {**env, "PGW_API_KEY": key, "ONBOARDING_CACHE": str(work / "cache"),
+        cenv = {**env, "ONBOARDING_CACHE": str(work / "cache"),
                 "ONBOARDING_STATE": str(work / "state"), "ONBOARDING_PINS": ",".join(args.pin)}
         c = _run([sys.executable, "-c", _CALL, args.model, str(args.max_tokens)], cenv, args.call_timeout)
         outputs += [c.stdout, c.stderr]

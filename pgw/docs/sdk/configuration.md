@@ -9,7 +9,7 @@ behaviour of the OpenAI client it replaces.
 
 | option | default | meaning |
 |---|---|---|
-| `api_key` | `PGW_API_KEY` from the environment | your SDK key (`pgw_<environment>_...`). It carries the provider address, the pinned certificate authority of our service and a revocable credential |
+| `api_key` | `PGW_API_KEY` from the environment, else the key `pgw setup` stored ([Security](security.md#where-the-api-key-is-kept)) | your SDK key (`pgw_<environment>_...`). It carries the provider address, the pinned certificate authority of our service and a revocable credential |
 | `timeout` | 600 s | budget of one request in seconds (queueing and the wait for masks included). `create(timeout=...)` sets it for one request; the first request of a model additionally waits up to `ready_timeout_s` for the one-time preparation unless you pass `timeout` to `create` |
 | `max_retries` | 2 | retries after a transport failure, only before the first token |
 | `cache_dir` | `PGW_CACHE_DIR`, else `~/.cache/pgw` | where enrollment credentials, model data and the mask stock are kept ([below](#cache-directory)) |
@@ -159,7 +159,7 @@ together with conversation prefix reuse (the choices share the prompt among them
 
 | variable | default | meaning |
 |---|---|---|
-| `PGW_API_KEY` | none | your SDK key, used when `api_key` is not passed |
+| `PGW_API_KEY` | none | your SDK key, used when `api_key` is not passed; without it the client uses the key `pgw setup` stored in the state directory (`pgw logout` removes that) |
 | `PGW_CACHE_DIR` | `~/.cache/pgw` | cache directory (`cache_dir`) |
 | `PGW_STATE_DIR` | `~/.local/state/pgw` | state directory (`state_dir`) |
 | `PGW_HINT` | `auto` | `hint` |
@@ -549,12 +549,14 @@ The `pgw` command installed with the package is for diagnosis:
 pgw version                # library and protocol version
 pgw doctor                 # environment, native extensions, exact arithmetic self-test
 pgw doctor --json          # the same as JSON, for support requests
-pgw setup --model qwen2.5-7b-instruct   # one-time setup: machine, link, model, mask plan, first stock (onboarding.md)
+pgw setup                  # one-time setup: asks for the key once, then machine, link, model, mask plan, first stock (onboarding.md)
+pgw setup --model qwen2.5-7b-instruct   # the same for a model you name (default: the default model of your key)
+pgw logout                 # remove the key pgw setup stored for your user (model data and masks stay)
 pgw status                 # the same as pgw sdk status
 pgw sdk status             # enrolled keys, prepared models, mask stock and supply, last integrity check (no network)
 pgw sdk doctor             # the key's format, the cache and state directories, the mask workers
 pgw sdk doctor --online    # also contact the service and check its certificate authority against the key
-pgw sdk netcheck           # line check to the service named in PGW_API_KEY (round-trip time, throughput, advice)
+pgw sdk netcheck           # line check to the service your key names (round-trip time, throughput, advice)
 sudo pgw sdk hold-idle --install     # the root helper of the same-zone profile (onboarding.md); --uninstall removes it
 sudo pgw sdk net-restore   # put the network card's and busy polling's previous values back now, whoever holds them
 ```
