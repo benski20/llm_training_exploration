@@ -572,6 +572,12 @@ mod chan {
         pub spin_ns: u64,
         /// Trips whose reply body was not read wholly while spinning (a blocking socket read inside the body).
         pub body_blocked: u64,
+        /// Sum of the time to seal and write the request (trip start to the last byte handed to the socket),
+        /// nanoseconds (the socket and TLS paths of one connection; striped and shm trips are not split).
+        pub send_ns: u64,
+        /// Sum of the caller's work inside the wait (`wait_prefetch::run`: cache hints and the next trip's
+        /// pad), nanoseconds; `wait_ns` starts after it.
+        pub wait_work_ns: u64,
         /// Trips whose request body went over more than one connection (a striped session).
         pub striped_up: u64,
         /// Trips whose reply body came over more than one connection.
@@ -1806,8 +1812,11 @@ mod chan {
             self.timeouts(rto, wto)?;
             let conn = self.conn.as_mut().ok_or(LaneError::Closed)?;
             conn.send(&hdr, body, &mut self.scratch)?;
+            let written = Instant::now();
             super::wait_prefetch::run();
             let sent = Instant::now();
+            self.stats.send_ns += (written - start).as_nanos() as u64;
+            self.stats.wait_work_ns += (sent - written).as_nanos() as u64;
             let spin = self.spin_for(u32::from(h.linear), h.rows);
             let spin_until = if spin.is_zero() { None } else { Some(sent + spin) };
             let mut rh = [0u8; REPLY_LEN];
@@ -1886,8 +1895,11 @@ mod chan {
             self.timeouts(rto, wto)?;
             let conn = self.conn.as_mut().ok_or(LaneError::Closed)?;
             conn.send(&hdr, body, &mut self.scratch)?;
+            let written = Instant::now();
             super::wait_prefetch::run();
             let sent = Instant::now();
+            self.stats.send_ns += (written - start).as_nanos() as u64;
+            self.stats.wait_work_ns += (sent - written).as_nanos() as u64;
             let spin = self.spin_for(u32::from(h.linear), h.rows);
             let spin_until = if spin.is_zero() { None } else { Some(sent + spin) };
             let mut rb = [0u8; SVC_REPLY_LEN];
@@ -2851,6 +2863,8 @@ mod chan {
                 d.set_item("spin_hits", st.spin_hits)?;
                 d.set_item("blocked", st.blocked)?;
                 d.set_item("body_blocked", st.body_blocked)?;
+            d.set_item("send_us", st.send_ns as f64 / 1e3)?;
+            d.set_item("wait_work_us", st.wait_work_ns as f64 / 1e3)?;
                 out.push(d);
             }
             Ok(out)
@@ -2908,6 +2922,8 @@ mod chan {
             d.set_item("compute_us", st.compute_us)?;
             d.set_item("spin_us", st.spin_ns as f64 / 1e3)?;
             d.set_item("body_blocked", st.body_blocked)?;
+            d.set_item("send_us", st.send_ns as f64 / 1e3)?;
+            d.set_item("wait_work_us", st.wait_work_ns as f64 / 1e3)?;
             d.set_item("striped_up", st.striped_up)?;
             d.set_item("striped_down", st.striped_down)?;
             if let Some(g) = &self.group {

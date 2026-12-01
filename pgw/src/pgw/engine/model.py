@@ -46,6 +46,7 @@ from pgw.core import native
 from pgw.core.errors import ConfigError, ShapeError
 from pgw.core.types import LinearId, LinearKind, ModelArch
 from pgw.engine import decode_native as _decode_native
+from pgw.engine import decode_profile as _decode_profile
 from pgw.engine.backends import DUMMY, PAD_ROWS, LinearBackend, LinearCall
 from pgw.engine.kv_cache import ContextOverflowError, KVCache
 from pgw.engine.lm_head import compact_head, lm_head_logits, native_lm_head
@@ -1781,15 +1782,24 @@ class TransformerModel:
         tls = _decode_native.sync_pass
         outer = getattr(tls, "on", False)
         tls.on = True  # a synchronous pass: the native decode driver may run it (PGW_DECODE_NATIVE)
+        prof = _decode_profile.ON  # PGW_DECODE_PROFILE: lap marks at the borders of the pass (timing only)
+        if prof:
+            _decode_profile.new_pass(rows)
         try:
             finished, out = self._advance_local(gen, None, rows)
             while not finished:
+                if prof:
+                    _decode_profile.lap("pass_python")
                 res = self._check_results(out, self.backend.forward_many(out))
+                if prof:
+                    _decode_profile.lap("ordinary_trip")
                 finished, out = self._advance_local(gen, res, rows)
             return out  # type: ignore[no-any-return]
         finally:
             tls.on = outer
             gen.close()  # drop references to activations promptly on failure
+            if prof:
+                _decode_profile.lap("pass_python")
 
     # ---- off-loop execution ----------------------------------------------------------------------
     def _plain_executor(self) -> ThreadPoolExecutor:
@@ -1887,6 +1897,16 @@ class TransformerModel:
         backend = self.backend
         if self._sync_pass(seqs, backend):
             return await self.run_plain(self.forward_batch, seqs)
+        if not _decode_profile.ON:
+            return await self._aforward_hops(seqs, backend)
+        _decode_profile.new_pass(self._pass_rows(seqs))  # PGW_DECODE_PROFILE: the whole pass as one lap
+        try:
+            return await self._aforward_hops(seqs, backend)
+        finally:
+            _decode_profile.lap("async_pass")
+
+    async def _aforward_hops(self, seqs: Sequence[SequenceInput], backend: Any) -> list[torch.Tensor]:
+        """:meth:`aforward_batch` for a pass that is not one synchronous call (prompts)."""
         gen = self._steps(seqs)
         rows = self._pass_rows(seqs)
         if getattr(backend, "split_hop", False):

@@ -364,6 +364,11 @@ async def run(args: argparse.Namespace) -> dict[str, Any]:
 
     _lease_counts = _store_mod.LEASE_COUNTS
     lease0 = dict(_lease_counts)
+    if args.laps:  # PGW_DECODE_PROFILE's lap timer over the timed runs: all of the wall time, split
+        from pgw.engine import decode_profile as _dp
+
+        _dp.enable(True)
+        _dp.start(client if lane_proc is not None else None)
     for _ in range(args.repeat):
         st0 = backend.stats.snapshot()
         if prof:
@@ -381,6 +386,10 @@ async def run(args: argparse.Namespace) -> dict[str, Any]:
             "backend_ms_per_token": 1e3 * (st1["local_seconds"] - st0["local_seconds"]) / toks,
             "round_trips_per_token": (st1["round_trips"] - st0["round_trips"]) / toks,
         })
+    laps_report = None
+    if args.laps:
+        laps_report = _dp.report(client if lane_proc is not None else None)
+        _dp.enable(False)
     thr1 = _thread_cpu()
     minflt = (resource.getrusage(resource.RUSAGE_SELF).ru_minflt - flt0) / max(1, args.repeat * args.tokens)
     lane_split: dict[str, Any] = {}
@@ -463,6 +472,7 @@ async def run(args: argparse.Namespace) -> dict[str, Any]:
             "wall_ms_per_token": extra(med["wall_ms_per_token"]),
             "backend_ms_per_token": round(med["backend_ms_per_token"] * full / lay, 2),
         },
+        "laps": laps_report,
         "outputs_repeat_identical": all(o == outs[0] for o in outs),
         "prompt_len": prompt_len,
         "rows": rows_per_pass, "spec_mode": args.spec_mode if rows_per_pass > 1 else "off",
@@ -747,6 +757,9 @@ def main() -> None:
     ap.add_argument("--tokens", type=int, default=32)
     ap.add_argument("--window", type=int, default=16)
     ap.add_argument("--window-ahead", action="store_true", help="reserve the next window in the background")
+    ap.add_argument("--laps", action="store_true",
+                    help="the lap timer of pgw.engine.decode_profile (PGW_DECODE_PROFILE) over the timed runs: "
+                         "every part of the wall time per pass, client and lane, in the result's 'laps'")
     ap.add_argument("--chunked", action="store_true",
                     help="the client library's incremental reservation: extensions are whole chunks of --window "
                          "slots and used-up parts are closed on a background thread, not on the token step")
