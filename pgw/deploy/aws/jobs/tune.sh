@@ -4,6 +4,8 @@
 #   cstate    hold /dev/cpu_dma_latency at 0 (no deep CPU idle states; a detached holder process)
 #   busypoll  socket busy polling (net.core.busy_read = busy_poll = 50 us)
 #   off       back to the defaults (adaptive-rx on, no holder, busy polling 0)
+#   enadefaults  the ENA driver's and the image's network defaults only (adaptive-rx on, rx-usecs 20, tx-usecs 64,
+#             busy polling 0, tcp_limit_output_bytes 4194304); the idle-state holder is left alone
 set -uo pipefail
 export DEBIAN_FRONTEND=noninteractive
 command -v ethtool >/dev/null || apt-get -o DPkg::Lock::Timeout=300 install -y -qq --no-install-recommends ethtool >/dev/null
@@ -16,6 +18,8 @@ for w in $WHAT; do
     cstate) pkill -f pgw-dma-holder || true
             setsid nohup python3 -c 'import os,time,struct; f=os.open("/dev/cpu_dma_latency",os.O_WRONLY); os.write(f,struct.pack("i",0)); time.sleep(10**7)  # pgw-dma-holder' >/dev/null 2>&1 & ;;
     busypoll) sysctl -q -w net.core.busy_read=50 net.core.busy_poll=50 ;;
+    enadefaults) ethtool -C "$dev" adaptive-rx on rx-usecs 20 tx-usecs 64 || ethtool -C "$dev" adaptive-rx on
+                 sysctl -q -w net.core.busy_read=0 net.core.busy_poll=0 net.ipv4.tcp_limit_output_bytes=4194304 ;;
     off) ethtool -C "$dev" adaptive-rx on; pkill -f pgw-dma-holder; sysctl -q -w net.core.busy_read=0 net.core.busy_poll=0 ;;
   esac
 done

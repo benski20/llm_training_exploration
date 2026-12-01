@@ -5,10 +5,13 @@
 # the client measures inside the slot, and each side undoes the setting when the slot ends.
 # Vars: SIDE (server | client), PEER (the server's address and nonce), TPEER (the start time), NAME,
 #   SLOTS: a space list of slots; a slot is one name or several joined with "+":
-#     base ssai fq pfifo initcwnd gro tso coal busy bbr dctcp autocork rfs notsq      (system, both sides)
+#     base ssai fq pfifo initcwnd gro tso coal busy busyN bbr dctcp autocork rfs notsq (system, both sides; busyN:
+#     net.core.busy_read = busy_poll = N us, busy = 50)
 #     s_quickack s_busypoll s_sockbuf s_nospin s_srvnospin                             (socket, the probe's options)
 #   SLOT (seconds, 20), TESTS: a space list of label/sizes/stub us/gap us/count measured in every slot (default: the
-#   size curve back to back, and a trip-like 20480:25600 exchange with a 158 us stub and a 308 us gap).
+#   size curve back to back, and a trip-like 20480:25600 exchange with a 158 us stub and a 308 us gap);
+#   LANE_PEER (client, optional: a lane-bench bundle from lanebench_serve.sh; the lane path test then runs in every
+#   slot with LANE_ARGS; give SLOT about 90).
 set -uo pipefail
 cd /opt/pgw-src/current
 out="$PGW_JOB_RESULT_DIR/nettoggle-${NAME:-x}"; mkdir -p "$out"
@@ -42,8 +45,8 @@ apply() {  # $1 = name, $2 = on | off
     tso:off) ethtool -K "$dev" tso on gso on ;;
     coal:on) ethtool -C "$dev" adaptive-rx off rx-usecs 0 tx-usecs 0 || ethtool -C "$dev" adaptive-rx off rx-usecs 0 ;;
     coal:off) ethtool -C "$dev" adaptive-rx on rx-usecs "$rxu" tx-usecs "$txu" || ethtool -C "$dev" adaptive-rx on rx-usecs "$rxu" ;;
-    busy:on) sysctl -q -w net.core.busy_read=50 net.core.busy_poll=50 ;;
-    busy:off) sysctl -q -w net.core.busy_read=0 net.core.busy_poll=0 ;;
+    busy*:on) v="${1#busy}"; sysctl -q -w net.core.busy_read="${v:-50}" net.core.busy_poll="${v:-50}" ;;
+    busy*:off) sysctl -q -w net.core.busy_read=0 net.core.busy_poll=0 ;;
     bbr:on) modprobe tcp_bbr; sysctl -q -w net.ipv4.tcp_congestion_control=bbr ;;
     dctcp:on) modprobe tcp_dctcp; sysctl -q -w net.ipv4.tcp_congestion_control=dctcp ;;
     bbr:off|dctcp:off) sysctl -q -w net.ipv4.tcp_congestion_control=cubic ;;
@@ -83,6 +86,7 @@ else
   chmod 600 /workspace/xchg-peer.json
   host="$(python3 -c 'import json; print(json.load(open("/workspace/xchg-peer.json"))["host"])')"
   python3 -c 'import json; print(json.load(open("/workspace/xchg-peer.json"))["nonce"])' > /workspace/xchg-nonce.hex; chmod 600 /workspace/xchg-nonce.hex
+  if [ -n "${LANE_PEER:-}" ]; then python3 "$PGW_AGENT" wait "$LANE_PEER" /workspace/lane-toggle.json 600 || exit 1; chmod 600 /workspace/lane-toggle.json; fi
   ping -c 3 -M do -s 8973 -q "$host" 2>&1 | tail -3 | tee "$out/pmtu.txt"
   python3 -c 'import time; print(time.time() + 45)' > /workspace/xchg-t0
   python3 "$PGW_AGENT" put "$TPEER" /workspace/xchg-t0
@@ -100,7 +104,20 @@ for slot in "${slots[@]}"; do
       IFS=/ read -r tl ts tstub tgap tn <<< "$t"
       python3 deploy/aws/xchg_probe.py client $x --label "$slot/$tl" --sizes "$ts" --count "$tn" --stub-us "$tstub" --gap-us "$tgap"
     done
+    if [ -n "${LANE_PEER:-}" ]; then  # the lane path test (benchmarks/lane_token_bench.py) inside the slot
+      # shellcheck disable=SC2086
+      PYTHONPATH=/opt/pgw-src/current/src:/opt/pgw-src/current /opt/pgw/bin/python benchmarks/lane_token_bench.py \
+          --remote /workspace/lane-toggle.json --host "$host" ${LANE_ARGS:-} --label "$slot" --out "$out/lane.jsonl" > "$out/lane-$i.txt" 2>&1
+      echo "lane $slot: $(tr -d '\n' < "$out/lane-$i.txt" | sed 's/  */ /g' | grep -o '"split_us".*"tokens_per_s": [0-9.]*' | cut -c1-260)"
+    fi
   fi
+  until_t "$(python3 -c "print($T0 + ($i + 1) * $SLOT - 6)")"   # the measurement is over: CPU of this machine at rest
+  python3 -c 'import sys, time
+def rd():
+    v = [int(x) for x in open("/proc/stat").readline().split()[1:8]]
+    return sum(v), v[3] + v[4]
+a = rd(); time.sleep(3); b = rd()
+print(f"idle check {sys.argv[1]}: {100 * (1 - (b[1] - a[1]) / max(1, b[0] - a[0])):.2f} % of all CPUs busy at rest")' "$slot" | tee -a "$out/idle.txt"
   until_t "$(python3 -c "print($T0 + ($i + 1) * $SLOT - 2)")"
   for p in ${slot//+/ }; do apply "$p" off; done
   i=$((i + 1))

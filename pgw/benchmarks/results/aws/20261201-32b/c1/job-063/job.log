@@ -1,0 +1,32 @@
+./c/sessions/8175a023a973903d/factory/a4cf6ba9ac2b654f/factory.log
+== ./c/sessions/8175a023a973903d/factory/a4cf6ba9ac2b654f/factory.log (42 lines)
+  mask generator for: 1
+  factory loaded pack: 1
+  weight streamer:: 1
+  committed segment: 11
+  scal: 0
+  started: 1
+  exited: 0
+  stopped responding: 0
+-- first lines
+{"ts": "2026-12-01T14:32:55.658Z", "level": "INFO", "logger": "pgw.factory.governor", "msg": "factory process niceness now 19"}
+{"ts": "2026-12-01T14:32:55.659Z", "level": "INFO", "logger": "pgw.factory.governor", "msg": "torch intra-op threads set to 12"}
+{"ts": "2026-12-01T14:32:55.663Z", "level": "INFO", "logger": "pgw.maskstore.store", "msg": "opened mask store /workspace/pgw-client/c/sessions/8175a023a973903d/masks (store c9062eff, generation 0)"}
+{"ts": "2026-12-01T14:33:34.607Z", "level": "INFO", "logger": "pgw.modelpack.loader", "msg": "verified 16 file(s) of model pack qwen2.5-32b-instruct (linears)"}
+{"ts": "2026-12-01T14:33:34.607Z", "level": "INFO", "logger": "pgw.modelpack.loader", "msg": "opened model pack qwen2.5-32b-instruct fp=a4cf6ba9ac2b components=linears verify=full"}
+-- generator / pack / scaling lines
+{"ts": "2026-12-01T14:33:34.626Z", "level": "INFO", "logger": "pgw.factory.runtime", "msg": "factory loaded pack qwen2.5-32b-instruct (7bdaee50418e) from factory-pack"}
+{"ts": "2026-12-01T14:33:35.039Z", "level": "INFO", "logger": "pgw.factory.generator", "msg": "mask generator for qwen2.5-32b-instruct (7bdaee50418e) ring K32A12C27 on cpu/cpu_native, 257 linears, 19.22 MB/slot"}
+{"ts": "2026-12-01T14:33:35.068Z", "level": "INFO", "logger": "pgw.factory.scheduler", "msg": "mask factory scheduler started (1 model/ring pair(s), low water 4034, target 4162, poll 2s)"}
+{"ts": "2026-12-01T14:33:35.068Z", "level": "INFO", "logger": "pgw.factory.scheduler", "msg": "factory plan: 7bdaee50418e/K32A12C27 x1 (no masks yet: a first segment of 32 slots)"}
+{"ts": "2026-12-01T14:33:47.631Z", "level": "INFO", "logger": "pgw.factory.scheduler", "msg": "factory plan: 7bdaee50418e/K32A12C27 x1 (32 slots available < low water 4034: ramp segment of 64 slots)"}
+{"ts": "2026-12-01T14:34:03.142Z", "level": "INFO", "logger": "pgw.factory.scheduler", "msg": "factory plan: 7bdaee50418e/K32A12C27 x32 (96 slots available < low water 4034)"}
+-- last committed segments
+{"ts": "2026-12-01T14:34:51.304Z", "level": "INFO", "logger": "pgw.maskstore.store", "msg": "committed segment 5594d763c69140d580d0ee36918ada0c: 7bdaee50418e K32A12C27, 128 slots, 2471.8 MB"}
+{"ts": "2026-12-01T14:35:15.225Z", "level": "INFO", "logger": "pgw.maskstore.store", "msg": "committed segment 1f623669c7194e5485430adbe72f4d11: 7bdaee50418e K32A12C27, 128 slots, 2471.8 MB"}
+{"ts": "2026-12-01T14:35:39.043Z", "level": "INFO", "logger": "pgw.maskstore.store", "msg": "committed segment 306877bdf11f4b0dbc5906e7bec288d1: 7bdaee50418e K32A12C27, 128 slots, 2471.8 MB"}
+{"ts": "2026-12-01T14:36:03.329Z", "level": "INFO", "logger": "pgw.maskstore.store", "msg": "committed segment 77e10d1a542347c8aa0750e852fc4d9c: 7bdaee50418e K32A12C27, 128 slots, 2471.8 MB"}
+{"ts": "2026-12-01T14:36:27.433Z", "level": "INFO", "logger": "pgw.maskstore.store", "msg": "committed segment 4c63f9b822b74243a08b2192dd690d5a: 7bdaee50418e K32A12C27, 128 slots, 2471.8 MB"}
+{"ts": "2026-12-01T14:36:51.523Z", "level": "INFO", "logger": "pgw.maskstore.store", "msg": "committed segment 4fb6e2425b7346c89cdfc4c10e60fbb9: 7bdaee50418e K32A12C27, 128 slots, 2471.8 MB"}
+{"ts": "2026-12-01T14:37:15.426Z", "level": "INFO", "logger": "pgw.maskstore.store", "msg": "committed segment 098ca3de0c784919ba9943d83676f1e0: 7bdaee50418e K32A12C27, 128 slots, 2471.8 MB"}
+{"ts": "2026-12-01T14:37:40.564Z", "level": "INFO", "logger": "pgw.maskstore.store", "msg": "committed segment a9775e8581f54800be139591232eb4cf: 7bdaee50418e K32A12C27, 128 slots, 2471.8 MB"}

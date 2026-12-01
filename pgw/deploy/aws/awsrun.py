@@ -47,6 +47,7 @@ import io
 import json
 import os
 import secrets
+import shlex
 import shutil
 import subprocess
 import sys
@@ -359,7 +360,8 @@ def cmd_job(args: argparse.Namespace) -> int:
     _, s3, _ = clients()
     st = load_state()
     role = st["roles"][args.role]
-    head = "".join(f"export {k}={json.dumps(v)}\n" for k, v in (x.split("=", 1) for x in args.var))
+    # single quotes: the value reaches the job as given ($ and backquotes are not expanded when it is exported)
+    head = "".join(f"export {k}={shlex.quote(v)}\n" for k, v in (x.split("=", 1) for x in args.var))
     body = Path(args.script).read_text()
     if body.startswith("#!"):
         first, _, rest = body.partition("\n")
