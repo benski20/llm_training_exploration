@@ -1847,6 +1847,19 @@ class SegmentWriter:
                     self._wipe()
                 raise
 
+    def start_writeback(self) -> bool:
+        """Start the write-out of the chunks written so far without waiting for it
+        (:meth:`pgw.maskstore.segment_io.RawSegmentWriter.start_writeback`): the mask factory calls it after every
+        linear, so that the device works while the next linears are computed and :meth:`commit`'s ``fsync`` finds
+        little left. A hint only; never an error."""
+        with self._lock:
+            if self._state != "open":
+                return False
+            try:
+                return self._raw.start_writeback()
+            except Exception:  # a hint: any failure is the fsync's to report
+                return False
+
     def _write_linear_locked(self, key: str, wr: torch.Tensor, uw: torch.Tensor) -> None:
         if key not in self._linears:
             raise ConfigError(f"linear {key} is not part of this segment")

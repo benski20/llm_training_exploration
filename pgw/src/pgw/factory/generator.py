@@ -29,6 +29,7 @@ and the output self-check re-derives its sampled rows on the CPU.
 from __future__ import annotations
 
 import contextlib
+import ctypes
 import logging
 import os
 import queue
@@ -166,7 +167,11 @@ def _wipe(t: torch.Tensor) -> None:
     kernels' own threads, which start right after, then find their cores busy (measured on 4 vCPUs at 32B shapes:
     a ``zero_`` or ``index_select`` just before a product made that product 15-40% slower)."""
     if t.device.type == "cpu" and t.layout == torch.strided and not t.requires_grad:
-        t.numpy().fill(0)
+        if t.is_contiguous():
+            if t.numel():
+                ctypes.memset(t.data_ptr(), 0, t.numel() * t.element_size())  # releases the GIL
+        else:
+            t.numpy().fill(0)
     else:
         t.zero_()
 
@@ -227,9 +232,10 @@ def check_flags(r: np.ndarray, wr: np.ndarray, cu: np.ndarray, cw: np.ndarray, m
 class _FusedChecks:
     """The check vectors of one linear as rows of one product with the weight, and what turns the sums back into
     the segment's ``u W8`` and the self-check's ``(cu, cw)``. The product is either
-    :func:`pgw.factory.kernels.exact_vecmat` (one pass over the weight for all of them: the default where the
-    native AMX check kernel runs) or :meth:`pgw.factory.kernels.RingKernel.matmul_checks` (in the ``W8 r`` pass;
-    ``PGW_FACTORY_FUSED_CHECKS=1``).
+    :meth:`pgw.factory.kernels.RingKernel.matmul_checks` (in the ``W8 r`` pass, from the weight block in cache: the
+    default with the native AMX kernel; ``PGW_FACTORY_FUSED_CHECKS=0`` switches it off) or
+    :func:`pgw.factory.kernels.exact_vecmat` (one pass of their own over the weight: other CPU backends on AMX
+    hosts).
 
     Exactly the vectors and values of the separate path (:func:`pgw.factory.kernels.ring_vecmat`,
     :func:`pgw.factory.kernels.prime_vecmat`, :meth:`MaskGenerator._private_check`), in this order:
@@ -272,12 +278,12 @@ class _FusedChecks:
             un = up.numpy()
             limbs[0:2 * checks:2] = un & 0xFFFF
             limbs[1:2 * checks:2] = un >> 16
-            up.zero_()
+            _wipe(up)
         elif checks:
             u = exp.ring_uniform((checks, spec.out_features), k, "u", spec.id.key)
             limbs[:checks] = u.numpy().astype(np.uint32).view(np.int32)
             if not gen.self_check_rows:
-                u.zero_()
+                _wipe(u)
                 u = None
         if n_priv:
             v = SeedExpander(new_seed()).ring_uniform((n_priv, spec.out_features), k, "v")
@@ -314,7 +320,7 @@ class _FusedChecks:
         self.limbs.fill(0)
         for t in (self.u, self.v):
             if t is not None:
-                t.zero_()
+                _wipe(t)
         self.u = self.v = None
 
 
@@ -526,7 +532,7 @@ class _HostCopy:
         self.stream.wait_stream(torch.cuda.current_stream(wr.device))
         with torch.cuda.stream(self.stream):
             host.copy_(wr, non_blocking=True)
-            wr.zero_()
+            _wipe(wr)
             ev = torch.cuda.Event()  # type: ignore[no-untyped-call]
             ev.record(self.stream)
         wr.record_stream(self.stream)  # the allocator must not reuse wr before the copy stream is done
@@ -557,10 +563,10 @@ class _Chunk:
             self.job.cancel()  # waits until no stage reads r any more; wipes the job's output
             self.job = None
         if self.r is not None:
-            self.r.zero_()
+            _wipe(self.r)
             self.r = None
         if self.wr is not None:
-            self.wr.zero_()
+            _wipe(self.wr)
 
 
 class MaskGenerator:
@@ -971,11 +977,11 @@ class MaskGenerator:
                 r = cpu_ring.rows(specs[i].id.key, specs[i].in_features, k, start, rows, out=buf)
             except BaseException:
                 if buf is not None:
-                    buf.zero_()
+                    _wipe(buf)
                 raise
             if cuda:  # pragma: no cover - GPU only
                 pinned = r.pin_memory()
-                r.zero_()
+                _wipe(r)
                 r = pinned
             rng_time[0] += time.perf_counter() - t0
             return r
@@ -1021,7 +1027,7 @@ class MaskGenerator:
                     t0 = time.perf_counter()
                     wr = kern.matmul_planes(d8, rows, self.ring)
                 finally:
-                    d8.zero_()
+                    _wipe(d8)
                     del d8
             else:
                 if pending is not None:
@@ -1034,7 +1040,7 @@ class MaskGenerator:
                     try:
                         job = self.remote.submit(lid.key, r)
                     except BaseException:
-                        r.zero_()
+                        _wipe(r)
                         raise
                     return _Chunk(lid, start, rows, r, None, None, time.perf_counter() - t0, None, job=job,
                                   nbytes=self.remote.job_bytes(lid.key, rows))
@@ -1047,9 +1053,9 @@ class MaskGenerator:
                     else:
                         wr = kern.matmul(r, self.ring) if buf is None else kern.matmul(r, self.ring, out=buf)
                 except BaseException:
-                    r.zero_()
+                    _wipe(r)
                     if buf is not None:
-                        buf.zero_()  # partial products
+                        _wipe(buf)  # partial products
                     raise
             ev = None
             if copier is not None:  # pragma: no cover - GPU only
@@ -1071,7 +1077,7 @@ class MaskGenerator:
                     except BaseException:
                         with contextlib.suppress(Exception):
                             torch.cuda.synchronize(self.device)  # the copy must not write wr after the wipe
-                        c.wr.zero_()
+                        _wipe(c.wr)
                         raise
                 dt = c.seconds + time.perf_counter() - t0
                 if cu is not None and cw is not None:
@@ -1080,7 +1086,7 @@ class MaskGenerator:
                         stats.self_checked_rows += self._self_check(c.lid, c.r, c.wr, cu, cw, stream=c.stream,
                                                                     row0=c.start)
                     except BaseException as exc:
-                        c.wr.zero_()
+                        _wipe(c.wr)
                         if c.stream is not None and isinstance(exc, IntegrityError):
                             self._disable_device_prng("a failed output self-check")
                         raise
@@ -1117,8 +1123,8 @@ class MaskGenerator:
                 cu: np.ndarray | None = None
                 cw: np.ndarray | None = None
                 # All check vectors of the linear (the segment's and the private self-check's) as rows of one
-                # product with the weight (_FusedChecks): in the W8 r pass (opt-in), else in one pass of their own
-                # (the native AMX check kernel); without either, one pass per kind as below. Same values.
+                # product with the weight (_FusedChecks): in the W8 r pass (the native AMX kernel), else in one
+                # pass of their own (the AMX check kernel); without either, one pass per kind as below. Same values.
                 local = check_item is None and self.remote is None and slots > 0 and isinstance(kern, RingKernel)
                 fused = local and dev_prng is None and kern.supports_checks(self.ring)
                 one_pass = local and not fused and w.device.type == "cpu" and exact_vecmat_ok()
@@ -1145,13 +1151,13 @@ class MaskGenerator:
 
                     u = prime_check_vectors(bytes(seed), checks, spec.out_features, lid.key)
                     uw = prime_vecmat(u, w)  # native exact sums on a CPU weight (same integers)
-                    u.zero_()  # the W r self-check below uses private ring vectors
+                    _wipe(u)  # the W r self-check below uses private ring vectors
                 elif checks:
                     u = exp.ring_uniform((checks, spec.out_features), k, "u", lid.key)
                     uw = ring_vecmat(u, w, self.ring)
                     if self.self_check_rows and self.remote is None:
                         cu, cw = _u64(u.t()), _u64(uw.t())
-                    u.zero_()
+                    _wipe(u)
                 else:
                     uw = torch.zeros((0, spec.in_features), dtype=torch.int64)
                 if plan is None and cu is None and self.self_check_rows:  # private check vectors, never stored
@@ -1217,7 +1223,7 @@ class MaskGenerator:
             if pool is not None:
                 pool.shutdown(wait=True, cancel_futures=True)
             if pending is not None and pending.done() and not pending.cancelled() and pending.exception() is None:
-                pending.result().zero_()  # prefetched r of a chunk that was never used
+                _wipe(pending.result())  # prefetched r of a chunk that was never used
             cpu_ring.wipe()
             if rbuf is not None:
                 stats.extra["r_reused"] = rbuf.reused
@@ -1264,9 +1270,9 @@ class MaskGenerator:
             vw = ring_vecmat(v, w, self.ring)
             cu = np.ascontiguousarray(v.t().numpy().astype(dt))
             cw = np.ascontiguousarray(vw.t().numpy().astype(dt))
-            vw.zero_()
+            _wipe(vw)
         finally:
-            v.zero_()
+            _wipe(v)
         nbytes = cu.nbytes + cw.nbytes
         if cache and self._priv_bytes + nbytes <= self.PRIVATE_CACHE_BYTES:
             self._priv_cache[key] = (cu, cw)
@@ -1482,6 +1488,7 @@ class MaskGenerator:
         release = getattr(self.remote, "release_output", None)
 
         pool = self._out_pool
+        writeback = getattr(writer, "start_writeback", None)
 
         def done(item: GeneratedLinear) -> None:
             _wipe(item.wr)
@@ -1495,6 +1502,8 @@ class MaskGenerator:
                 uw_by_linear[item.id.key] = item.uw
             t = time.perf_counter()
             writer.write_linear(item.id, item.wr, uw_by_linear[item.id.key])
+            if writeback is not None:
+                writeback()  # the device starts on these chunks now, not at the commit's fsync
             write_time[0] += time.perf_counter() - t
             done(item)
 
