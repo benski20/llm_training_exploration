@@ -303,8 +303,9 @@ bearer service token and/or verified client certificate, `PGW-Protocol: 1`; erro
 | `GET /pgw/v1/provision/models` | - | `{"models": [{"name", "fingerprint", "masked_head": bool, "hint_build": bool, "device": "cuda" or "cpu"}]}` |
 | `GET /pgw/v1/provision/<fp>/manifest` | - | provisioning manifest (below) |
 | `GET /pgw/v1/provision/<fp>/object?id=<id>&chunk=<i>` | - | raw bytes of chunk `i` of object `id` (`application/octet-stream`, header `PGW-Chunk-Sha256`) |
-| `POST /pgw/v1/provision/<fp>/hint` | `{"a_seed": <64 hex>, "masked_head": bool, "linears": [keys] or null}` | `{"job": str, "scheme": "pks-v3", "form": "h56", "rows_per_chunk": int, "device": str, "linears": [{"key", "m", "n", "chunks"}]}` |
+| `POST /pgw/v1/provision/<fp>/hint` | `{"a_seed": <64 hex>, "masked_head": bool, "linears": [keys] or null}` | `{"job": str, "scheme": "pks-v3", "form": "h56", "rows_per_chunk": int, "max_rows": int, "device": str, "linears": [{"key", "m", "n", "chunks"}]}` (`max_rows`: since 2026-12-01; a service without it serves chunks only) |
 | `GET /pgw/v1/provision/hint/<job>/h?linear=<key>&chunk=<i>` | - | rows `[i R, min(m, (i+1) R))` of `H = W8 A(a_seed) mod 2^56`, 7 bytes little endian per entry, row major (`rows x 4096 x 7`) |
+| `GET /pgw/v1/provision/hint/<job>/h?linear=<key>&row0=<r>&rows=<n>` | - | rows `[r, r + n)` in the same form: `r` and `n` multiples of 32, `n <= max_rows`, the range within one block of `max_rows` rows (a block is computed once; `400` otherwise). Counted against the key's row rate as `n` rows |
 | `DELETE /pgw/v1/provision/hint/<job>` | - | `{"ok": true}` |
 
 Provisioning manifest: `{"format": "pgw-provision", "version": 1, "fingerprint", "name", "chunk_bytes",

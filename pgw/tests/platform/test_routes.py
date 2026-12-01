@@ -132,10 +132,16 @@ def test_quickstart_has_install_setup_placement_and_first_call(client: TestClien
     html = client.get("/platform/quickstart").text
     for line in ("pip install pgw-sdk --extra-index-url https://download.pytorch.org/whl/cpu", "pgw doctor",
                  "from pgw import OpenAI", "export PGW_API_KEY=&#x27;pgw_live_…&#x27;", "pgw sdk doctor --online",
-                 "pgw sdk netcheck", "pgw sdk prepare --model qwen2.5-7b-instruct-fast",
-                 "model=&quot;qwen2.5-7b-instruct-fast&quot;", "same data center as our GPU service",
-                 "20 to 30 minutes", "<code>qwen2.5-7b-instruct</code> for the exact original model"):
+                 "pgw sdk netcheck", "pgw sdk prepare --model qwen2.5-7b-instruct<",
+                 "model=&quot;qwen2.5-7b-instruct&quot;", "same data center as our GPU service",
+                 # the default 7B's first use, as measured, and no one-time mask setup
+                 "904 mask slots in stock 2.3 minutes after a cold start", "no mask setup",
+                 # the variant: an opt-in in the picker, with its first-use time stated
+                 "Opt-in: <code>qwen2.5-7b-instruct-fast</code>", "not ready after 33 minutes",
+                 "has not been timed against a live service"):
         assert line in html, line
+    assert "20 to 30 minutes" not in html  # the old pks-v3 setup time of the standard schedule
+    assert "model=&quot;qwen2.5-7b-instruct-fast&quot;" not in html  # never in the default page's code
     assert "pip install pgw\n" not in html and "pip install pgw<" not in html  # the unrelated PyPI project
     for block in ("qs-install", "qs-key", "qs-prepare", "qs-first", "qs-full"):
         assert f'data-copy="#{block}"' in html
@@ -145,16 +151,24 @@ def test_quickstart_three_commands_for_a_chosen_model_and_the_region(client: Tes
     """Choose a model and see the region, get a key, copy three commands."""
     html = client.get("/platform/quickstart").text
     assert 'data-copy="#qs-three"' in html and "Region: eu-west." in html and 'id="qs-model"' in html
-    assert "pgw setup --model qwen2.5-7b-instruct-fast" in html and "/platform/keys/new" in html
+    # the default is the base 7B (it works out of the box); the variant is offered in the picker
+    assert "pgw setup --model qwen2.5-7b-instruct<" in html and "/platform/keys/new" in html
+    assert "pgw setup --model qwen2.5-7b-instruct-fast" not in html
+    assert 'value="qwen2.5-7b-instruct" selected' in html and 'value="qwen2.5-7b-instruct-fast">' in html
     three = html.split('id="qs-three">', 1)[1].split("</code>", 1)[0]
     assert three.count("\n") == 2 and three.startswith("pip install pgw-sdk") and "export PGW_API_KEY=" in three
-    picked = client.get("/platform/quickstart", params={"model": "qwen2.5-7b-instruct"}).text
-    assert "pgw setup --model qwen2.5-7b-instruct\n" in picked.split('id="qs-three">', 1)[1] + "\n" or \
-        "pgw setup --model qwen2.5-7b-instruct<" in picked
-    assert 'value="qwen2.5-7b-instruct" selected' in picked and "model=&quot;qwen2.5-7b-instruct&quot;" in picked
+    picked = client.get("/platform/quickstart", params={"model": "qwen2.5-7b-instruct-fast"}).text
+    assert "pgw setup --model qwen2.5-7b-instruct-fast<" in picked
+    assert 'value="qwen2.5-7b-instruct-fast" selected' in picked
+    assert "model=&quot;qwen2.5-7b-instruct-fast&quot;" in picked
+    # opting in shows what it costs: the measured first-use time, and that the base model is the default
+    for line in ("is an opt-in variant", "not ready after 33 minutes", "about 8 minutes",
+                 "has not been timed against a live service", "works out of the box and is the default",
+                 "pgw sdk prepare --model qwen2.5-7b-instruct-fast"):
+        assert line in picked, line
     # a model the provider does not serve is ignored (never echoed into the page)
     odd = client.get("/platform/quickstart", params={"model": "<script>x</script>"}).text
-    assert "<script>x" not in odd and "pgw setup --model qwen2.5-7b-instruct-fast" in odd
+    assert "<script>x" not in odd and "pgw setup --model qwen2.5-7b-instruct<" in odd
 
 
 def test_quickstart_model_follows_the_catalogue() -> None:
@@ -164,12 +178,15 @@ def test_quickstart_model_follows_the_catalogue() -> None:
     def m(i: str, status: str = "available") -> ModelInfo:
         return ModelInfo.parse({"id": i, "name": i, "status": status})
 
-    assert quickstart_model([m("qwen2.5-0.5b-instruct"), m("qwen2.5-7b-instruct"),
-                             m("qwen2.5-7b-instruct-fast")]) == "qwen2.5-7b-instruct-fast"
+    # the base 7B is the default, whatever the catalogue's order; its variant never is next to another model
+    assert quickstart_model([m("qwen2.5-0.5b-instruct"), m("qwen2.5-7b-instruct-fast"),
+                             m("qwen2.5-7b-instruct")]) == "qwen2.5-7b-instruct"
     assert quickstart_model([m("qwen2.5-0.5b-instruct"), m("qwen2.5-7b-instruct")]) == "qwen2.5-7b-instruct"
-    assert quickstart_model([m("qwen2.5-7b-instruct-fast", "unavailable"),
+    assert quickstart_model([m("qwen2.5-7b-instruct-fast"), m("qwen2.5-3b-instruct")]) == "qwen2.5-3b-instruct"
+    assert quickstart_model([m("qwen2.5-7b-instruct", "unavailable"), m("qwen2.5-7b-instruct-fast"),
                              m("qwen2.5-3b-instruct")]) == "qwen2.5-3b-instruct"
-    assert quickstart_model([]) == "qwen2.5-7b-instruct-fast"
+    assert quickstart_model([m("qwen2.5-7b-instruct-fast")]) == "qwen2.5-7b-instruct-fast"  # the only one served
+    assert quickstart_model([]) == "qwen2.5-7b-instruct"
 
 
 def test_login_page_says_where_the_token_comes_from() -> None:

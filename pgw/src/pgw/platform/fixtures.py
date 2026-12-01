@@ -37,10 +37,11 @@ DEMO_ORG_ID = "org_northwind"
 _DAY = 86_400.0
 
 _MODELS = [
-    ModelInfo("qwen2.5-7b-instruct-fast", "Qwen2.5 7B Instruct (fast)", "available", "7.6B", 32_768,
-              "The default 7B: faster, with slightly different answers than the original.", 280.0, 48.0),
-    ModelInfo("qwen2.5-7b-instruct","Qwen2.5 7B Instruct", "available", "7.6B", 32_768,
+    ModelInfo("qwen2.5-7b-instruct", "Qwen2.5 7B Instruct", "available", "7.6B", 32_768,
               "General-purpose assistant; the strongest model of this release.", 310.0, 41.0),
+    ModelInfo("qwen2.5-7b-instruct-fast", "Qwen2.5 7B Instruct (fast)", "available", "7.6B", 32_768,
+              "Opt-in variant of the 7B: fewer round trips per token, slightly different answers, a long first-use "
+              "setup.", 280.0, 48.0),
     ModelInfo("qwen2.5-3b-instruct", "Qwen2.5 3B Instruct", "available", "3.1B", 32_768,
               "Balanced quality and latency for chat and extraction.", 190.0, 68.0),
     ModelInfo("qwen2.5-1.5b-instruct", "Qwen2.5 1.5B Instruct", "available", "1.5B", 32_768,

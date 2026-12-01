@@ -117,7 +117,8 @@ class FactoryPlan:
     #: its own lane fingerprint (never the base's)
     variant_path: Path | None = None
     #: pks-v3: where a missing hint store's expensive part comes from (``SDKOptions.hint``; the fused schedule's
-    #: ``"auto"`` is ``"provider"``): ``"provider"`` = the provider's ``H``, verified by the factory before use
+    #: ``"auto"``): ``"provider"`` = the provider's ``H``, verified by the factory before use; ``"auto"`` = per
+    #: linear the faster of that and this machine's own GEMM, timed on the first two linears
     hint_source: str = "local"
     #: fused2: the derived public tables, memory-mapped from this directory (shared with the gateway; None: in memory)
     tables_cache_dir: Path | None = None
@@ -201,8 +202,8 @@ def factory_env(plan: FactoryPlan) -> dict[str, str]:
             env["PGW_FACTORY_HE_PKS_ACK"] = PKS_V3_ACK
             if plan.hint_key_file is not None:
                 env["PGW_FACTORY_HE_HINT_KEY_FILE"] = str(plan.hint_key_file)
-            if plan.hint_source == "provider":
-                env["PGW_FACTORY_HE_HINT_SOURCE"] = "provider"
+            if plan.hint_source in ("provider", "auto"):
+                env["PGW_FACTORY_HE_HINT_SOURCE"] = plan.hint_source
     if plan.pack_fingerprint is not None:
         env["PGW_FACTORY_PACK_FINGERPRINT"] = plan.pack_fingerprint
     if plan.factory_weights == "stream":

@@ -35,13 +35,14 @@ MODEL_INFO: dict[str, dict[str, Any]] = {
                             "download_gb": 11, "disk_gb": 26, "stream_disk_gb": 20, "memory_gb": 32, "cpus": 16,
                             "note": "Best answers, the exact original 7B; needs a strong machine"},
     # a model variant (pgw.sdk.options.MODEL_VARIANTS): listed only when this release pins it and the provider
-    # serves it; the same machine figures as its base, fewer round trips per token. The default 7B by product
-    # decision, below the usual quality bar (docs/sdk/models.md: chat top-1 0.931, MMLU -2.2 points, ppl +3.3 %)
+    # serves it; the same machine figures as its base, fewer round trips per token. An opt-in (the base 7B is the
+    # default since 2026-12-01: it works out of the box, the variant has a long first-use setup), below the usual
+    # quality bar (docs/sdk/models.md: chat top-1 0.931, MMLU -2.2 points, ppl +3.3 %)
     "qwen2.5-7b-instruct-fast": {"label": "Qwen2.5 7B fast", "params": "7B", "trips_per_token": 49, "download_gb": 13,
                                  "disk_gb": 28, "stream_disk_gb": 28, "memory_gb": 32, "cpus": 16,
                                  "variant_of": "qwen2.5-7b-instruct",
-                                 "note": "Faster, slightly different answers than Qwen2.5 7B (93 % of tokens agree, "
-                                         "MMLU -2.2 points)"},
+                                 "note": "Opt-in: fewer round trips, slightly different answers than Qwen2.5 7B (93 % "
+                                         "of tokens agree, MMLU -2.2 points); long first-use setup"},
 }
 
 

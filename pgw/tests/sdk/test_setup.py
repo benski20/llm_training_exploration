@@ -220,6 +220,10 @@ def test_setup_command_end_to_end(provider: Provider, tmp_path: Path) -> None:
     assert fp[:12] in steps[2] and "public data verified" in steps[2]
     assert "plain (made on this machine)" in steps[3] and "stock target" in steps[3]
     assert "mask slots ready" in steps[4] and "tokens/s sustained" in steps[5]
+    # one line on the first-use setup time of the chosen model, after the link and before the long steps
+    out_lines = r.stdout.splitlines()
+    note = next(i for i, ln in enumerate(out_lines) if ln.startswith(f"      {MODEL}: first use:"))
+    assert out_lines.index(steps[1]) < note < out_lines.index(steps[2])
     assert "from pgw import OpenAI" in r.stdout and f'model="{MODEL}"' in r.stdout and "pgw status" in r.stdout
     saved = json.loads((tmp_path / "state" / "setup.json").read_text())["models"][MODEL]
     assert saved["plan"]["scheme"] == "plain" and saved["stock_slots"] > 0 and saved["link"]["down_mbit"]

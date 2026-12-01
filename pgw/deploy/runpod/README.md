@@ -96,8 +96,11 @@ packs, PKI and keys across pods, use a network volume: `--network-volume pgw-pro
   per run with `--service-env PGW_SERVICE_LANE_READ_SPIN_US=2000` etc.;
 * client provisioning on (`PGW_SERVICE_PROVISION=true`): the SDK downloads the weight-free gateway pack and the
   fingerprint-checked int8 weights for its mask factory from `/pgw/v1/provision/...` (public artifacts);
-* model variants (`pod_boot.VARIANTS`, e.g. `qwen2.5-7b-instruct-fast`, the default 7B of the client library):
-  naming one in `PGW_RUNPOD_MODELS` packs its base too; its tables are rebuilt in `variants/<name>/` from the
+* model variants (`pod_boot.VARIANTS`, e.g. `qwen2.5-7b-instruct-fast`, an opt-in of the client library; the
+  default 7B is the base model). A variant needs a 48 GB GPU: the service plans its memory before loading one
+  (`python -m pgw.service.memplan --model qwen2.5-7b --gpu rtx4090 --gpu l40s --fused-entries 2`) and on a smaller
+  card does not serve it, with the reason in its log and under `refused` in `/readyz` (`PGW_SERVICE_MEMPLAN`:
+  `enforce` by default, `strict` refuses to start, `warn` only logs). Naming one in `PGW_RUNPOD_MODELS` packs its base too; its tables are rebuilt in `variants/<name>/` from the
   committed manifests (`deploy/variants/<name>/`) and the compact float16 tables `<name>.f16.safetensors`
   (`PGW_RUNPOD_VARIANT_TABLES`, or the job's pinned large file: `jobs.py` uploads `~/pgw-variants/<name>.f16.safetensors`
   or `$PGW_VARIANT_TABLES_DIR/...` with `PUT /large/<name>` before the bundle, its SHA-256 pinned in the pod's

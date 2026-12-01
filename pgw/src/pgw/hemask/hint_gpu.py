@@ -58,7 +58,22 @@ class GpuHintPlanes:
         self._w_src: np.ndarray | None = None  # the cached weights' host array (held: no address reuse)
         self._w: Any = None
         self._wsum: Any = None
+        self._a_src: np.ndarray | None = None  # the cached A's host array (held: no address reuse)
+        self._a: Any = None
         self.calls = 0
+
+    def _a_bytes(self, a: np.ndarray) -> Any:
+        """``A``'s bytes on the device, ``(cols, n, 8)`` uint8, kept while the same array object is passed again
+        (the provider's hint job calls once per row block of a linear with one ``A``: transposing and uploading it
+        per block cost 0.2 s at ``n = 3584`` and 1.8 s at ``n = 18944`` of host time, measured 2026-12-01, more than
+        the block's GEMMs). Another array replaces it."""
+        if a is not self._a_src:
+            cols, n = int(a.shape[1]), int(a.shape[0])
+            self._a = None  # free the previous linear's before the upload
+            a_bytes = np.ascontiguousarray(np.asarray(a, dtype="<u8").T).view(np.uint8).reshape(cols, n, 8)
+            self._a = self.torch.from_numpy(a_bytes).to(self.device)
+            self._a_src = a
+        return self._a
 
     def _weights(self, w: np.ndarray) -> tuple[Any, Any]:
         torch = self.torch
@@ -76,8 +91,7 @@ class GpuHintPlanes:
         cols = int(a.shape[1])
         wd, wsum = self._weights(w)
         # (cols, 8) bytes of each A entry -> 8 planes of (cols, n) int8 = byte - 128 (column-major mat2 for cuBLASLt)
-        a_bytes = np.ascontiguousarray(np.asarray(a, dtype="<u8").T).view(np.uint8).reshape(cols, n, 8)
-        ad = torch.from_numpy(a_bytes).to(self.device)
+        ad = self._a_bytes(a)
         acc = torch.zeros((m, cols), dtype=torch.int64, device=self.device)
         for p in range(8):
             bt = (ad[:, :, p].to(torch.int16) - 128).to(torch.int8).contiguous()  # (cols, n)
@@ -113,10 +127,10 @@ class GpuHintPlanes:
             log.warning("GPU hint build unavailable (%s: %s); using the CPU", type(exc).__name__, exc)
             return False
         finally:
-            self._w_src = self._w = self._wsum = None
+            self._w_src = self._w = self._wsum = self._a_src = self._a = None
         return True
 
     def release(self) -> None:
-        self._w_src = self._w = self._wsum = None
+        self._w_src = self._w = self._wsum = self._a_src = self._a = None
         if self.device.type == "cuda":
             self.torch.cuda.empty_cache()

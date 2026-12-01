@@ -17,6 +17,27 @@ major version is 0, minor versions may change interfaces, and such changes are l
   See [WAN](wan.md#the-other-extreme-a-link-inside-one-data-centre).
 * `benchmarks/lane_token_bench.py`: one token's 113 round trips at 7B sizes through the real lane, on loopback,
   over a shaped link, over an emulated path, or between two machines.
+## Unreleased: the 7B's default is the original model; the faster variant is an opt-in
+
+Live runs on 2026-12-01 (`benchmarks/results/runpod/20261201-colo7b`) found that `qwen2.5-7b-instruct-fast` was not
+ready 33 minutes after its first start on a 16-vCPU server in our data center, and that our service reported
+ready on a 24 GB GPU that could not hold the variant.
+
+* **Default changed:** the quickstart, the onboarding guide, the platform's quickstart page and `pgw setup` use
+  `qwen2.5-7b-instruct` (standard schedule, masks made on your machine: first use 2 to 3 minutes, download
+  included). `qwen2.5-7b-instruct-fast` stays available under its own name as an opt-in, with its first-use time
+  stated wherever it is offered. Nothing changes for code that already names a model.
+* **`pgw setup` prints the first-use setup time** of the chosen model in one line, from measurements
+  (`pgw.sdk.firstuse`), and without `--model` never picks a variant next to its base model.
+* **The variant's one-time mask setup is faster.** `hint="auto"` on the fused schedule now times our service's
+  part on the first layer and your machine's own computation on the second, and takes the faster source for each
+  further layer (same result; what comes from our service is checked as before). Our service prepares its part with
+  about a fifth of the host work per block and serves it in larger requests; your machine checks a block while it
+  converts the previous one. Measured on a 4-vCPU AMX machine with synthetic layers of the 7B's shapes: 3.2
+  minutes when computed locally; client work per row of the service's part 121 -> 83 microseconds. Not yet timed
+  against a live service.
+* **The service refuses a variant that does not fit its GPU** instead of running out of memory later: the reason
+  is in `/readyz` (`refused`) and in the client's `model_not_found` error ([Supported models](models.md)).
 
 ## Unreleased: one-command setup and automatic mask supply
 

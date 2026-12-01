@@ -1,6 +1,7 @@
 """``pgw setup``: from an API key and a model name to a machine that is ready for the first call.
 
-Six steps, one line each (:func:`run_setup`):
+Six steps, one line each (:func:`run_setup`), and after the link one line on the first-use setup time of the chosen
+model, from measurements (:mod:`pgw.sdk.firstuse`):
 
 1. the machine (CPUs and their int8 kernel, memory, free disk);
 2. the link to the provider the key names (round-trip time; throughput when the provider offers the probe);
@@ -216,6 +217,12 @@ def run_setup(model: str, *, api_key: str | None = None, options: Any = None, sa
         step(2, f"link to {where}: round trip {link.rtt_ms:.2f} ms; throughput not measured (the provider's probe is "
                 f"off or its budget for this address is spent; {link.assumed_mbit:.0f} Mbit/s assumed)")
 
+    # what the rest takes on first use, from measurements (pgw.sdk.firstuse), before the long steps start
+    from pgw.sdk.firstuse import first_use_note
+
+    note = first_use_note(name)
+    say(f"      {name}: {note}")
+
     # 3. the model's public data (no hint, no stock yet: the plan needs the model's shape first)
     first = prepare(name, api_key=key_text, options=opts, provisioner=provisioner, progress=progress,
                     enroll_transport=enroll_transport, build_hint=False, stock_slots=0)
@@ -273,7 +280,7 @@ def run_setup(model: str, *, api_key: str | None = None, options: Any = None, sa
                     "disk_free_bytes": mach2.disk_free_bytes},
         "link": {"rtt_ms": link.rtt_ms, "down_mbit": link.down_mbit, "up_mbit": link.up_mbit},
         "plan": {**plan.as_dict(), "workers": workers, "threads": threads, "target_slots": target},
-        "stock_slots": made,
+        "stock_slots": made, "first_use": note,
     }
     path = None
     with contextlib.suppress(OSError):

@@ -4,7 +4,7 @@
 
     from pgw import OpenAI                       # or: from pgw.sdk import OpenAI, AsyncOpenAI
     client = OpenAI()                            # reads PGW_API_KEY
-    client.chat.completions.create(model="qwen2.5-7b-instruct-fast", messages=[...], stream=True)
+    client.chat.completions.create(model="qwen2.5-7b-instruct", messages=[...], stream=True)
 
 The provider (the GPU compute service) only ever sees masked data; every result it returns is checked
 (Freivalds / prime-field / range checks) before it is used, and a failed check is a hard

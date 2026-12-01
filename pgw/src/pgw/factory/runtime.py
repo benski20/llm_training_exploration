@@ -331,7 +331,7 @@ def _build_pks_backend(settings: FactorySettings, pack: Any, ring: str, clients:
             write_key_file(key_file)
             log.info("factory: created the hint key %s (keep it outside the hint directory)", key_file)
         mac_key = _read_key_file(Path(key_file))
-    if getattr(settings, "he_hint_source", "local") == "provider":
+    if getattr(settings, "he_hint_source", "local") in ("provider", "auto"):
         _provider_hint(settings, pack, hint_root, mac_key, linear_keys(pack, skip))
     try:
         store = PKSHintStore.open_or_build(hint_root, pack, only=linear_keys(pack, skip), mac_key=mac_key)
@@ -369,7 +369,8 @@ def _provider_hint(settings: FactorySettings, pack: Any, hint_root: Path, mac_ke
                           client_cert_file=settings.he_client_cert_file, client_key_file=settings.he_client_key_file,
                           timeout_s=max(60.0, float(settings.he_timeout_s)))
     try:
-        ensure_provider_hint(hint_root, str(pack.fingerprint), specs, weights, ps, mac_key=mac_key)
+        ensure_provider_hint(hint_root, str(pack.fingerprint), specs, weights, ps, mac_key=mac_key,
+                             auto=getattr(settings, "he_hint_source", "local") == "auto")
     except (IntegrityError, ServiceUnavailableError):
         raise  # a failed check (nothing stored), or the provider briefly unreachable (the factory retries)
     except PGWError as exc:
