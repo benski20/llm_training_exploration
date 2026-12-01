@@ -130,7 +130,7 @@ class ServiceState:
                 details["maskgen_progress"] = prog.operator_view()
         if self.load_error:
             details["error"] = self.load_error
-        if self.refused:
+        if getattr(self, "refused", None):
             # asked for but not served (it does not fit the GPU): public shapes and sizes only. The service is
             # ready for its other models; a client asking for a refused one gets this reason in its error
             details["refused"] = dict(self.refused)
