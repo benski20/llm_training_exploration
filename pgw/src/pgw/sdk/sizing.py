@@ -341,7 +341,7 @@ def _plain_layout(threads: int) -> tuple[int, int]:
 
 def plan_masks(shape: ModelShape, machine: MachineInfo, link: LinkInfo, *, rows: int = 1, tau: float = 1.0,
                streams: int = 1, allow_assist: bool = False, scheme: str = "auto", fused: bool = False,
-               head: bool = True) -> MaskPlan:
+               head: bool = True, threads_budget: int | None = None, cpus_for: Any = None) -> MaskPlan:
     """The mask method and sizes for ``shape`` on ``machine`` over ``link`` (the rule of the module docstring).
 
     Args:
@@ -350,12 +350,15 @@ def plan_masks(shape: ModelShape, machine: MachineInfo, link: LinkInfo, *, rows:
         allow_assist: Whether provider-assisted ``pks-v3`` masks may be chosen.
         scheme: ``"auto"``, or a scheme the user fixed (sized, not replaced).
         fused: The fused schedule (model variants): its masks are ``pks-v3`` unless the user fixed a scheme.
+        threads_budget: The factory's CPU budget instead of rule 2 (the same-zone profile's thread split,
+            :mod:`pgw.sdk.profile`: the cores left after the decode cores). cpus_for: with it, the machine size
+            (CPUs) that gives a number of factory threads, for the warning's fix.
     """
     rows, streams = max(1, int(rows)), max(1, int(streams))
     link_tok = tok_s(shape, link, rows=rows, tau=tau, fused=fused, head=head)
     passes = link_tok / max(tau, 1e-9)
     demand = streams * rows * passes * DEMAND_HEADROOM
-    budget = factory_threads(machine.cpus)
+    budget = max(1, int(threads_budget)) if threads_budget else factory_threads(machine.cpus)
     plain = plain_slots_per_s(shape, machine.kernel, budget, head)
     pks = pks_slots_per_s(shape, budget, link, head)
     warnings: list[str] = []
@@ -415,7 +418,12 @@ def plan_masks(shape: ModelShape, machine: MachineInfo, link: LinkInfo, *, rows:
             warnings.append(f"{machine.mem_bytes / 2**30:.0f} GiB of memory is less than the {need / 2**30:.0f} GiB "
                             "this model's local masks and the client want together; expect swapping")
     if not keeps_up:
-        warnings.append(supply_warning(chosen, supply, demand, machine.cpus, workers * threads))
+        if threads_budget:  # never "every CPU" here: the decode cores stay free
+            need_threads = math.ceil(workers * threads * demand / max(supply, 1e-9))
+            need = int(cpus_for(need_threads)) if cpus_for is not None else need_threads + 8
+            warnings.append(supply_warning(chosen, supply, demand, need, workers * threads, machine_cpus=need))
+        else:
+            warnings.append(supply_warning(chosen, supply, demand, machine.cpus, workers * threads))
     return MaskPlan(scheme=chosen, workers=workers, threads=threads, target_slots=int(target),
                     stock_slots=int(min(typical, target)), supply_slots_per_s=round(supply, 2),
                     demand_slots_per_s=round(demand, 2), link_tok_s=round(link_tok, 2),
@@ -425,11 +433,14 @@ def plan_masks(shape: ModelShape, machine: MachineInfo, link: LinkInfo, *, rows:
 
 
 def supply_warning(scheme: str, supply: float, demand: float, cpus: int, threads_total: int,
-                   assist: str = "off") -> str:
-    """One plain line for a supply that does not cover the demand, with the exact fix."""
+                   assist: str = "off", machine_cpus: int | None = None) -> str:
+    """One plain line for a supply that does not cover the demand, with the exact fix. ``machine_cpus``: the
+    machine size to name (the same-zone profile's split; "every CPU" is then not offered)."""
     need = math.ceil(threads_total * demand / max(supply, 1e-9)) + (2 if cpus >= 8 else 1) if supply > 0 else 0
     fixes = []
-    if threads_total < cpus:
+    if machine_cpus is not None:
+        need, cpus = int(machine_cpus), 0
+    elif threads_total < cpus:
         fixes.append(f"give the mask factory every CPU: PGW_MASK_THREADS={cpus}")
     if need > cpus:
         fixes.append(f"run on a machine with about {need} CPUs")

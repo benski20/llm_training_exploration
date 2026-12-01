@@ -122,6 +122,9 @@ class FactoryPlan:
     hint_source: str = "local"
     #: fused2: the derived public tables, memory-mapped from this directory (shared with the gateway; None: in memory)
     tables_cache_dir: Path | None = None
+    #: the CPUs the child (and its workers) may run on (the same-zone profile's thread split,
+    #: :mod:`pgw.sdk.profile`: away from the decode CPUs); empty: no pinning
+    cpus: tuple[int, ...] = ()
 
 
 #: pks-v3 encrypts in groups of 256 slots and amortises the upload's public NTTs over the groups of one request:
@@ -230,6 +233,10 @@ def _child_env(plan: FactoryPlan) -> dict[str, str]:
     env.update(factory_env(plan))
     env["PGW_SDK_PARENT_PID"] = str(os.getpid())
     env["OMP_NUM_THREADS"] = str(max(1, plan.threads))
+    if plan.cpus:
+        from pgw.core.latency import cpu_list
+
+        env["PGW_SDK_FACTORY_CPUS"] = cpu_list(plan.cpus)
     env["PGW_LOG_LEVEL"] = "INFO"
     return env
 

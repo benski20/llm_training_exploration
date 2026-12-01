@@ -10,6 +10,13 @@ model, from measurements (:mod:`pgw.sdk.firstuse`):
 5. the initial mask stock;
 6. the expected sustained tokens/s for this machine and link, and the code to copy.
 
+By default it says this in a few plain lines and one verdict (``say``); the numbered lines with every machine detail
+go to ``detail`` (``pgw setup --verbose``), together with four checks: where the machine is relative to the provider
+(from the measured round trip), its CPUs against what the masks need, the CPU idle states, and the performance
+profile chosen from the link test (:mod:`pgw.sdk.profile`: the same-zone server profile on a fast, low-latency link,
+which a client started later applies by itself). A warning appears in the default output only when the customer can
+act on it, as one sentence with the fix.
+
 It is safe to run again (every step picks up what exists) and never prints the key. What it decides is stored in
 ``<state dir>/setup.json`` (public values only: machine, link and plan per model). A client started later on this
 machine reads the plan of its model for the factory's workers, threads and stock target, unless ``mask_workers``,
@@ -21,6 +28,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
 import os
 import time
 from collections.abc import Callable
@@ -79,14 +87,35 @@ def _size(n: float) -> str:
 
 def snippet(model: str) -> str:
     """The code a customer copies (the key stays in the environment)."""
-    return ("from pgw import OpenAI\n\n"
-            "client = OpenAI()  # reads PGW_API_KEY\n"
-            "resp = client.chat.completions.create(\n"
-            f'    model="{model}",\n'
-            '    messages=[{"role": "user", "content": "Say hello in one short sentence."}],\n'
-            "    max_tokens=64,\n"
-            ")\n"
-            "print(resp.choices[0].message.content)\n")
+    return ("from pgw import OpenAI\n"
+            f'reply = OpenAI().chat.completions.create(model="{model}", '
+            'messages=[{"role": "user", "content": "Say hello."}])\n'
+            "print(reply.choices[0].message.content)\n")
+
+
+def aws_zone_id(timeout_s: float = 0.25) -> str | None:
+    """This machine's availability-zone ID (``use1-az4``; the same for every account, unlike zone names) from the
+    EC2 instance metadata service, or ``None`` when this is not an EC2 instance."""
+    import http.client
+
+    try:
+        c = http.client.HTTPConnection("169.254.169.254", 80, timeout=timeout_s)
+        try:
+            c.request("PUT", "/latest/api/token", headers={"X-aws-ec2-metadata-token-ttl-seconds": "60"})
+            r = c.getresponse()
+            token = r.read().decode("ascii", "replace").strip()
+            if r.status != 200 or not token:
+                return None
+            c.request("GET", "/latest/meta-data/placement/availability-zone-id",
+                      headers={"X-aws-ec2-metadata-token": token})
+            r = c.getresponse()
+            zone = r.read().decode("ascii", "replace").strip()
+        finally:
+            c.close()
+    except (OSError, http.client.HTTPException, ValueError):
+        return None
+    ok = r.status == 200 and 0 < len(zone) <= 32 and all(ch.isalnum() or ch == "-" for ch in zone)
+    return zone if ok else None
 
 
 #: The link test is bounded in time and in bytes (the provider's probe allows 512 MiB per address per minute, and a
@@ -167,14 +196,18 @@ def measure_link(key: Any, *, seconds: float = 2.0) -> tuple[Any, str]:
 def run_setup(model: str, *, api_key: str | None = None, options: Any = None, say: Callable[[str], None] = print,
               progress: Callable[[str], None] | None = None, allow_assist: bool | None = None, streams: int = 1,
               stock_slots: int | None = None, stock_timeout_s: float | None = None, link_seconds: float = 2.0,
-              link: Any = None, machine: Any = None, provisioner: Any = None, enroll_transport: Any = None
-              ) -> dict[str, Any]:
+              link: Any = None, machine: Any = None, provisioner: Any = None, enroll_transport: Any = None,
+              detail: Callable[[str], None] | None = None, split: Any = None, idle: Any = None,
+              zone_id: str | None = None) -> dict[str, Any]:
     """Run the setup of ``model`` (see the module docstring); returns the record that was saved, plus ``"lines"``.
 
     Args:
         api_key: The SDK key (default ``PGW_API_KEY``); never printed or stored by this function.
         options: :class:`pgw.sdk.options.SDKOptions` (default: from the environment).
-        say: Receives the one line per step. progress: Receives the progress of the long steps.
+        say: Receives the short plain lines and the verdict. detail: Receives the numbered line per step and the
+            checks (``--verbose``). progress: Receives the progress of the long steps.
+        split / idle / zone_id: the machine's thread split, idle-state status and zone ID, measured elsewhere
+            (tests).
         allow_assist: Allow provider-assisted ``pks-v3`` masks (default: ``options.mask_assist == "auto"``).
         streams: Answers generated at once that the mask supply should carry.
         stock_slots: Initial stock (default: one typical request). link / machine: measured elsewhere (tests).
@@ -190,11 +223,22 @@ def run_setup(model: str, *, api_key: str | None = None, options: Any = None, sa
     key = parse_key(key_text)
     assist = bool(opts.mask_assist == "auto") if allow_assist is None else bool(allow_assist)
     lines: list[str] = []
+    summary: list[str] = []
+    more = detail if detail is not None else (lambda _line: None)
 
     def step(n: int, text: str) -> None:
         line = f"[{n}/6] {text}"
         lines.append(line)
-        say(line)
+        more(line)
+
+    def check(text: str) -> None:
+        line = f"      {text}"
+        lines.append(line)
+        more(line)
+
+    def tell(text: str) -> None:
+        summary.append(text)
+        say(text)
 
     # 1. the machine
     from pgw.sdk.cache import CacheLayout
@@ -205,17 +249,36 @@ def run_setup(model: str, *, api_key: str | None = None, options: Any = None, sa
     disk = f"{mach.disk_free_bytes / 2**30:.1f} GiB free disk at {lay.root}" if mach.disk_free_bytes is not None \
         else "free disk unknown"
     step(1, f"machine: {mach.cpus} CPU(s), {mach.kernel_label()}, {mem}, {disk}")
+    tell(f"Machine: {mach.cpus} CPUs" + (f", {mach.mem_bytes / 2**30:.0f} GB memory." if mach.mem_bytes else "."))
 
     # 2. the link
+    from pgw.core import latency
+    from pgw.sdk import profile
+
     where = key.service_url
     if link is None:
         link, where = measure_link(key, seconds=link_seconds)
+        if zone_id is None:
+            zone_id = aws_zone_id()
     if link.measured:
         step(2, f"link to {where}: round trip {link.rtt_ms:.2f} ms, download {link.down:.0f} Mbit/s, upload "
                 f"{link.up:.0f} Mbit/s")
     else:
         step(2, f"link to {where}: round trip {link.rtt_ms:.2f} ms; throughput not measured (the provider's probe is "
                 f"off or its budget for this address is spent; {link.assumed_mbit:.0f} Mbit/s assumed)")
+    near, place = profile.placement(link.rtt_ms)
+    choice = profile.choose_profile(link.rtt_ms, link.down_mbit, link.up_mbit, mach.cpus,
+                                    os.environ.get(profile.ENV_PROFILE, "auto"))
+    zone = f" (this machine: zone {zone_id})" if zone_id else ""
+    far_fix = ("run this machine in the same region and availability zone as the service (zone IDs such as "
+               "use1-az4 are the same for every account; zone names are not)")
+    check(f"placement: round trip {link.rtt_ms:.2f} ms: {place}{zone}" + (f". Fix: {far_fix}" if near == "far" else ""))
+    tell(f"Connection: {link.rtt_ms:.2f} ms to the service"
+         + (", same data centre. The fastest settings are on." if choice.same_zone
+            else ", same data centre." if near == "same" else "."))
+    if near == "far":
+        tell("Warning: this machine is far from the service, so answers are slow. Fix: run it in the same region "
+             "and availability zone as the service.")
 
     # what the rest takes on first use, from measurements (pgw.sdk.firstuse), before the long steps start
     from pgw.sdk.firstuse import first_use_note
@@ -232,6 +295,7 @@ def run_setup(model: str, *, api_key: str | None = None, options: Any = None, sa
     step(3, f"model {name}: public data verified (fingerprint {first['fingerprint'][:12]}, "
             f"{_size(first.get('pack_bytes', 0) + first.get('factory_pack_bytes', 0))} on disk, "
             f"{shape.layers} layers, {_size(shape.weight_bytes(head))} of int8 weights)")
+    tell(f"Model: {name} downloaded and verified.")
 
     # 4. the mask plan
     spec = opts.speculation
@@ -242,8 +306,15 @@ def run_setup(model: str, *, api_key: str | None = None, options: Any = None, sa
                           "come from the box, so there is nothing to size here; 'pgw sdk prepare' fetches the model")
     # the free disk now, with the model's data already on it
     mach2 = sizing.detect_machine(lay.root) if machine is None else mach
+    # the same-zone profile keeps the decode cores free: the factory's budget is the rest, one thread per core
+    sp = None
+    if choice.same_zone:
+        sp = split if split is not None else profile.machine_split()
+    smt = max(1, round(mach.cpus / sp.cores)) if sp is not None and sp.cores else 2
+    budget: dict[str, Any] = {} if sp is None else {
+        "threads_budget": sp.factory_threads, "cpus_for": lambda t: profile.cpus_needed(t, smt)}
     plan = sizing.plan_masks(shape, mach2, link, rows=rows, tau=tau, streams=streams, allow_assist=assist,
-                             scheme=opts.mask_scheme, fused=fused, head=head)
+                             scheme=opts.mask_scheme, fused=fused, head=head, **budget)
     workers = opts.mask_workers if opts.mask_workers is not None else plan.workers
     threads = opts.mask_threads if opts.mask_threads is not None else plan.threads
     target = opts.mask_target_slots if opts.mask_target_slots is not None else plan.target_slots
@@ -252,7 +323,35 @@ def run_setup(model: str, *, api_key: str | None = None, options: Any = None, sa
     step(4, f"masks: {method}, {workers} worker(s) x {threads} thread(s), stock target {target} slots; "
             f"{plan.reason}")
     for w in plan.warnings:
-        say(f"      warning: {w}")
+        check(f"warning: {w}")
+    # the CPU check: what the masks need now and with speculation, against what this machine makes
+    need_now = plan.demand_slots_per_s
+    spec_plan = plan if spec != "off" else sizing.plan_masks(
+        shape, mach2, link, rows=4, tau=sizing.TAU_ESTIMATE["draft"], streams=streams, scheme="plain", fused=fused,
+        head=head, **budget)
+    need_spec = spec_plan.demand_slots_per_s
+    local = float(plan.alternatives.get("plain", 0.0))
+    want_threads = max(1, math.ceil(need_spec / max(sizing.plain_slots_per_s(shape, "amx", 1, head), 1e-9)))
+    want_cpus = profile.cpus_needed(want_threads, smt) if sp is not None else want_threads + 2
+    cpu_fix = (f"use a machine with AMX and about {want_cpus} CPUs (on AWS: {profile.aws_size_for(want_cpus)} or "
+               "a newer Intel type of that size)")
+    cpu_ok = bool(plan.keeps_up) and (plan.scheme != "plain" or local >= need_spec) and mach.kernel == "amx"
+    cores = f" on {sp.cores} core(s), {sp.factory_threads} factory thread(s)" if sp is not None else ""
+    check(f"cpu: {mach.kernel_label()}, {mach.cpus} CPU(s){cores}: local masks {_num(local)} slots/s; needed "
+          f"{_num(need_now)} now" + ("" if spec != "off" else f", {_num(need_spec)} with speculation")
+          + (": ok" if cpu_ok else f". Fix: {cpu_fix}"))
+    # the idle-state check (a probe: the client holds them itself while it runs)
+    st = idle if idle is not None else latency.idle_states()
+    check(f"idle states: {st.line()}")
+    if choice.same_zone and sp is not None:
+        pin = (f"mask factory {sp.factory_threads} thread(s) on CPUs {latency.cpu_list(sp.factory_cpus)}, decoding "
+               f"on CPUs {latency.cpu_list(sp.decode_cpus)}" if sp.pinned else
+               f"mask factory {sp.factory_threads} thread(s) (CPU quota: nothing pinned)")
+        check(f"profile: same-zone server ({choice.reason}): {pin}; reply polling up to "
+              f"{profile.LANE_SPIN_AUTO_US} us; applied by the client at start ({profile.ENV_PROFILE}=off turns "
+              "it off)")
+    else:
+        check(f"profile: standard ({choice.reason}; the same-zone settings would only cost CPU here)")
     run_opts = opts.with_(mask_scheme=plan.scheme if opts.mask_scheme == "auto" and not fused else opts.mask_scheme,
                           mask_workers=workers, mask_threads=threads, mask_target_slots=target)
     run_opts.validate()
@@ -266,6 +365,19 @@ def run_setup(model: str, *, api_key: str | None = None, options: Any = None, sa
         step(5, "initial stock: skipped (the client's factory fills the stock on first use)")
     else:
         step(5, f"initial stock: {made} mask slots ready" + (f" ({float(secs):.0f} s)" if secs else ""))
+    answers = made // (256 + 256 * rows + 16)
+    tell("Masks: " + (f"ready, enough for about {answers} answer{'s' if answers != 1 else ''}; more are made in the "
+                      "background." if answers >= 1 else "being made in the background."))
+    if not plan.keeps_up:
+        tell(f"Warning: this machine makes masks too slowly for full speed. Fix: {cpu_fix}.")
+    if any("free disk" in w for w in plan.warnings):
+        tell(f"Warning: the disk is nearly full, so long answers can fail. Fix: free disk space at {lay.root}.")
+    if any("of memory is less" in w for w in plan.warnings):
+        tell("Warning: this machine has too little memory for this model, so it will be slow. Fix: use a machine "
+             f"with at least {(shape.weight_bytes(head) * 1.3 + (4 << 30)) / 2**30:.0f} GB of memory.")
+    if choice.same_zone and st.state == "denied":
+        tell("Warning: this machine's CPUs sleep between messages, which slows every answer. Fix: run "
+             "'sudo pgw sdk hold-idle --install' once.")
 
     # 6. what to expect
     bound = "the link" if plan.keeps_up else "the mask supply"
@@ -273,6 +385,11 @@ def run_setup(model: str, *, api_key: str | None = None, options: Any = None, sa
             f"(modelled, not measured: link {_num(plan.link_tok_s)} tokens/s; masks "
             f"{_num(plan.supply_slots_per_s)} slots/s for {_num(plan.demand_slots_per_s)} needed"
             + (f"; speculation {spec}: {tau:g} tokens per pass assumed" if spec != "off" else "") + ")")
+    tell(f"Ready. Expect about {_num(plan.sustained_tok_s)} tokens per second.")
+    prof: dict[str, Any] = {"name": choice.name, "reason": choice.reason}
+    if choice.same_zone and sp is not None:
+        prof.update(sp.public())
+        prof["lane_spin_auto_us"] = profile.LANE_SPIN_AUTO_US
     record: dict[str, Any] = {
         "model": name, "decided_at": time.time(), "service_url": key.service_url, "fingerprint": first["fingerprint"],
         "schedule": "fused" if fused else "standard", "masked_head": head,
@@ -281,6 +398,9 @@ def run_setup(model: str, *, api_key: str | None = None, options: Any = None, sa
         "link": {"rtt_ms": link.rtt_ms, "down_mbit": link.down_mbit, "up_mbit": link.up_mbit},
         "plan": {**plan.as_dict(), "workers": workers, "threads": threads, "target_slots": target},
         "stock_slots": made, "first_use": note,
+        "answer_slots": 256 + 256 * rows + 16,
+        "profile": prof,
+        "checks": {"placement": near, "zone_id": zone_id, "idle_states": st.state, "cpu_ok": cpu_ok},
     }
     path = None
     with contextlib.suppress(OSError):
@@ -288,5 +408,6 @@ def run_setup(model: str, *, api_key: str | None = None, options: Any = None, sa
     extra_env = []
     if plan.scheme != "plain" and opts.mask_scheme == "auto" and not fused:
         extra_env.append(f"export PGW_MASK_SCHEME={plan.scheme}   # the method chosen above; set it for your process")
-    return {**record, "lines": lines, "setup_file": str(path) if path else None, "snippet": snippet(name),
+    return {**record, "lines": lines, "summary": summary, "setup_file": str(path) if path else None,
+            "snippet": snippet(name),
             "extra_env": extra_env}

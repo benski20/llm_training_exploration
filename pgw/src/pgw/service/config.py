@@ -317,6 +317,14 @@ class ServiceSettings(PGWSettings):
     lane_max_rows: int = Field(
         8, ge=1, le=8, description="Largest rows per item the lane serves; bigger calls use the stream channel",
     )
+    latency_profile: Literal["auto", "on", "off"] = Field(
+        "auto", description="Low-latency machine settings of the trip lane, applied at start by 'pgw service serve' "
+        "(timing only; nothing on the wire changes): the lane polls a connection for its next request for 1000 us "
+        "before blocking (PGW_SERVICE_LANE_READ_SPIN_US, when that variable is not set; one busy core per "
+        "connection while it answers) and the CPUs' idle states are held at 0 (/dev/cpu_dma_latency; needs root, "
+        "reported once when not permitted). 'auto' (default) = when a lane is configured (lane != 'off') and the "
+        "host has at least 8 CPUs; 'on' = always; 'off' = never (the previous behaviour)",
+    )
 
     # ---- bulk maskgen channel (pgw.hemask.bulk) -------------------------------------------
     maskgen_bulk_port: int | None = Field(

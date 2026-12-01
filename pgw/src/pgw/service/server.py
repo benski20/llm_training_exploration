@@ -406,6 +406,39 @@ def _start_maskgen_bulk(settings: ServiceSettings, state: Any, loop: asyncio.Abs
     return srv
 
 
+#: The lane's read poll under the latency profile, microseconds (measured with a same-zone client: with the
+#: client's 4000 us reply poll and the idle states held on both ends, 13.9 tokens/s at 7B).
+LATENCY_READ_SPIN_US = 1000
+#: Fewest CPUs for ``latency_profile = "auto"`` (each answering lane connection keeps one core busy).
+LATENCY_MIN_CPUS = 8
+
+
+def apply_latency_profile(s: ServiceSettings) -> dict[str, Any]:
+    """Apply ``ServiceSettings.latency_profile`` to this process before the lane starts; one log line per setting.
+    Returns what was done (``{"applied": False, ...}`` when the profile does not apply)."""
+    import os
+
+    from pgw.core import latency
+    from pgw.core.cpus import available_cpus
+
+    mode = s.latency_profile
+    cpus = available_cpus()
+    if mode == "off" or (mode == "auto" and (s.lane == "off" or cpus < LATENCY_MIN_CPUS)):
+        why = "latency_profile = off" if mode == "off" else (
+            "no lane is configured" if s.lane == "off" else f"{cpus} CPU(s) is fewer than {LATENCY_MIN_CPUS}")
+        log.info("latency profile: not applied (%s)", why)
+        return {"applied": False, "reason": why}
+    had = os.environ.get("PGW_SERVICE_LANE_READ_SPIN_US", "").strip()
+    os.environ.setdefault("PGW_SERVICE_LANE_READ_SPIN_US", str(LATENCY_READ_SPIN_US))
+    spin = os.environ["PGW_SERVICE_LANE_READ_SPIN_US"]
+    log.info("latency profile: the lane polls for the next request up to %s us%s", spin,
+             " (PGW_SERVICE_LANE_READ_SPIN_US from the environment)" if had else
+             " (one busy core per answering connection; PGW_SERVICE_LATENCY_PROFILE=off turns it off)")
+    idle = latency.hold_idle_states()
+    (log.info if idle.ok else log.warning)("latency profile: %s", idle.line())
+    return {"applied": True, "read_spin_us": spin, "idle_states": idle.state}
+
+
 def serve(settings: ServiceSettings | None = None) -> None:
     """Blocking entry point used by ``pgw service serve`` and ``python -m pgw.service``."""
     from pgw.core.log import configure_logging
@@ -418,5 +451,6 @@ def serve(settings: ServiceSettings | None = None) -> None:
     s = settings or ServiceSettings()
     log.info("starting %s on %s:%d (tls=%s, mtls=%s, packs=%d, loop=%s, malloc_tuning=%s)", s.server_name, s.host,
              s.port, s.tls.enabled, s.tls.require_client_cert, len(s.packs), loop_name(), malloc_tuned)
+    apply_latency_profile(s)
     with asyncio.Runner(loop_factory=new_event_loop) as runner:  # = asyncio.run(..., loop_factory=) on 3.11+
         runner.run(serve_async(s))

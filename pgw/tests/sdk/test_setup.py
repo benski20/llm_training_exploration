@@ -209,10 +209,13 @@ def test_setup_command_end_to_end(provider: Provider, tmp_path: Path) -> None:
     key = provider.new_key()
     dirs = ["--cache-dir", str(tmp_path / "cache"), "--state-dir", str(tmp_path / "state")]
     args = ["setup", "--model", MODEL, "--pin", f"{MODEL}={fp}", *dirs]
-    r = _pgw(*args, env={"PGW_API_KEY": key})
-    print("\n$ pgw setup --model " + MODEL + "\n" + r.stdout)
+    r = _pgw(*args, "--verbose", env={"PGW_API_KEY": key})
+    print("\n$ pgw setup --verbose --model " + MODEL + "\n" + r.stdout)
     assert r.returncode == 0, (r.stdout + r.stderr)[-3000:]
     assert key not in r.stdout + r.stderr and key.split("_", 2)[-1] not in r.stdout + r.stderr
+    # the checks of the verbose view: placement, CPU, idle states, the performance profile
+    for label in ("placement: round trip", "cpu: ", "idle states: CPU idle states", "profile: "):
+        assert sum(ln.strip().startswith(label) for ln in r.stdout.splitlines()) == 1, (label, r.stdout)
     steps = [ln for ln in r.stdout.splitlines() if ln.startswith("[")]
     assert [s[:5] for s in steps] == [f"[{i}/6]" for i in range(1, 7)], r.stdout
     assert "machine:" in steps[0] and "CPU(s)" in steps[0] and "free disk" in steps[0]
@@ -220,13 +223,24 @@ def test_setup_command_end_to_end(provider: Provider, tmp_path: Path) -> None:
     assert fp[:12] in steps[2] and "public data verified" in steps[2]
     assert "plain (made on this machine)" in steps[3] and "stock target" in steps[3]
     assert "mask slots ready" in steps[4] and "tokens/s sustained" in steps[5]
-    # one line on the first-use setup time of the chosen model, after the link and before the long steps
-    out_lines = r.stdout.splitlines()
-    note = next(i for i, ln in enumerate(out_lines) if ln.startswith(f"      {MODEL}: first use:"))
-    assert out_lines.index(steps[1]) < note < out_lines.index(steps[2])
-    assert "from pgw import OpenAI" in r.stdout and f'model="{MODEL}"' in r.stdout and "pgw status" in r.stdout
+    assert "from pgw import OpenAI" in r.stdout and f'model="{MODEL}"' in r.stdout
     saved = json.loads((tmp_path / "state" / "setup.json").read_text())["models"][MODEL]
     assert saved["plan"]["scheme"] == "plain" and saved["stock_slots"] > 0 and saved["link"]["down_mbit"]
+    assert saved["profile"]["name"] in ("same-zone", "standard") and saved["checks"]["placement"] == "same"
+
+    # the default view: at most six short plain lines, the verdict last, then the three-line snippet; no machine
+    # detail and no internal terms
+    rd = _pgw(*args, env={"PGW_API_KEY": key})
+    print("\n$ pgw setup --model " + MODEL + "\n" + rd.stdout)
+    assert rd.returncode == 0, (rd.stdout + rd.stderr)[-3000:]
+    body, _, code = rd.stdout.partition("\n\n")
+    short = body.splitlines()
+    assert 4 <= len(short) <= 6 and short[0].startswith("Machine: ") and short[1].startswith("Connection: ")
+    assert short[-1].startswith("Ready. Expect about ") and short[-1].endswith(" tokens per second.")
+    assert [ln.strip()[:4] for ln in code.strip().splitlines()] == ["from", "repl", "prin"]
+    for word in ("lane", "spin", "pks", "slot", "schedule", "thread", "AMX", "idle", "[1/6]"):
+        assert word not in rd.stdout, (word, rd.stdout)
+    assert key not in rd.stdout + rd.stderr
     assert key not in json.dumps(saved) and (tmp_path / "state" / "setup.json").stat().st_mode & 0o777 == 0o600
 
     # safe to run again: the same plan, the stock is already there (seconds, not a rebuild)
@@ -266,7 +280,129 @@ def test_setup_command_end_to_end(provider: Provider, tmp_path: Path) -> None:
             os.environ.pop("PGW_SDK_SUPPLY_POLL_S", None)
         else:
             os.environ["PGW_SDK_SUPPLY_POLL_S"] = env_poll
-    st = _pgw("status", *dirs)
-    print("$ pgw status\n" + st.stdout)
+    st = _pgw("status", "--verbose", *dirs)
+    print("$ pgw status --verbose\n" + st.stdout)
     assert st.returncode == 0 and "slots in stock; method plain" in st.stdout and "plan (pgw setup): plain" in st.stdout
-    assert "mask stock" in st.stdout and key not in st.stdout
+    assert "mask stock" in st.stdout and "profile: " in st.stdout and key not in st.stdout
+    # the default view: three lines
+    sd = _pgw("status", *dirs)
+    print("$ pgw status\n" + sd.stdout)
+    three = sd.stdout.strip().splitlines()
+    assert sd.returncode == 0 and len(three) == 3, sd.stdout
+    assert three[0].startswith("Speed: ") and three[1].startswith("Masks: ") and key not in sd.stdout
+    assert three[2] == "Everything is healthy."
+
+
+def test_setup_lines_for_a_fast_and_a_slow_link(provider: Provider, tmp_path: Path) -> None:
+    """The same machine on a same-zone link and on a far one (link, machine, split and idle states injected): the
+    profile is chosen only for the fast link, saved for the client, and the default lines stay short and plain."""
+    from pgw.core.latency import IDLE_FIX, IdleStatus
+    from pgw.modelpack import ModelPack
+    from pgw.sdk import profile, sizing
+    from pgw.sdk.options import SDKOptions
+    from pgw.sdk.setup import run_setup, saved_plan
+
+    with ModelPack.open(provider.pack_dir) as p:
+        fp = p.fingerprint
+    key = provider.new_key()
+    mach = sizing.MachineInfo(cpus=32, kernel="amx", mem_bytes=64 << 30, disk_free_bytes=200 << 30)
+    split = profile.thread_split([(i, i + 16) for i in range(16)])
+    out: dict[str, Any] = {}
+    for case, link, idle in (
+            ("fast", sizing.LinkInfo(0.12, 9400.0, 9100.0), IdleStatus("held", "CPU idle states: can be held at 0")),
+            ("slow", sizing.LinkInfo(18.3, 310.0, 42.0),
+             IdleStatus("denied", "CPU idle states: not held (/dev/cpu_dma_latency: Permission denied)", IDLE_FIX))):
+        state = tmp_path / case / "state"
+        opts = SDKOptions(cache_dir=tmp_path / case / "cache", state_dir=state, model_fingerprints={MODEL: fp},
+                          usage_reports=False)
+        short: list[str] = []
+        full: list[str] = []
+        rec = run_setup(MODEL, api_key=key, options=opts, say=short.append, detail=full.append, link=link,
+                        machine=mach, split=split, idle=idle, zone_id="use1-az4")
+        print(f"\n--- {case} link: pgw setup ---\n" + "\n".join(short))
+        print(f"--- {case} link: pgw setup --verbose ---\n" + "\n".join(full))
+        out[case] = (short, full, rec, saved_plan(state, MODEL))
+        assert rec["summary"] == short and key not in "\n".join(short + full)
+        assert len(short) <= 6 and short[-1].startswith("Ready. Expect about ")
+    short, full, rec, saved = out["fast"]
+    assert "same data centre. The fastest settings are on." in short[1] and not any("Warning" in x for x in short)
+    text = "\n".join(full)
+    assert "placement: round trip 0.12 ms: same data centre as the service (this machine: zone use1-az4)" in text
+    assert "profile: same-zone server" in text and "12 thread(s) on CPUs 0-11,16-27" in text
+    assert "decoding on CPUs 12-15,28-31" in text and "4000 us" in text
+    assert "1 worker(s) x 12 thread(s)" in text  # the factory's plan is the split's, not every CPU
+    assert saved["profile"]["name"] == "same-zone" and saved["profile"]["factory_threads"] == 12
+    assert saved["plan"]["threads"] == 12 and saved["checks"] == {
+        "placement": "same", "zone_id": "use1-az4", "idle_states": "held", "cpu_ok": True}
+    short, full, rec, saved = out["slow"]
+    assert short[1] == "Connection: 18.30 ms to the service."
+    assert sum(x.startswith("Warning: this machine is far from the service") for x in short) == 1
+    assert not any("idle" in x or "sleep" in x for x in short)  # only said where it matters: a same-zone link
+    text = "\n".join(full)
+    assert "placement: round trip 18.30 ms: this machine is not in the service's availability zone" in text
+    assert "Fix: run this machine in the same region and availability zone" in text
+    assert "profile: standard (round trip 18.30 ms is above 0.5 ms" in text
+    assert "Fix: run 'sudo pgw sdk hold-idle --install' once" in text
+    assert saved["profile"] == {"name": "standard", "reason": "round trip 18.30 ms is above 0.5 ms"}
+    assert saved["plan"]["threads"] == 15  # the standard rule
+
+
+def test_client_applies_the_same_zone_profile(provider: Provider, tmp_path: Path,
+                                              monkeypatch: pytest.MonkeyPatch) -> None:
+    """A real client under the same-zone profile (forced: this machine is too small for the automatic choice):
+    the answer is the same as without it, the reply polling and the idle-state hold are set, the mask factory's
+    process is pinned to its own CPUs, and the status carries the profile."""
+    from pgw import OpenAI
+    from pgw.core import latency
+    from pgw.modelpack import ModelPack
+    from pgw.sdk import profile
+
+    if not hasattr(os, "sched_getaffinity") or len(os.sched_getaffinity(0)) < 2:
+        pytest.skip("needs two CPUs and CPU affinity")
+    with ModelPack.open(provider.pack_dir) as p:
+        fp = p.fingerprint
+    key = provider.new_key()
+    ask = {"model": MODEL, "messages": [{"role": "user", "content": "Say hello."}], "max_tokens": 8, "temperature": 0}
+
+    def answer(case: str, want: str | None = None) -> tuple[str, dict[str, Any], str | None]:
+        profile._reset()
+        monkeypatch.delenv("PGW_LANE_SPIN_AUTO_US", raising=False)
+        client = OpenAI(api_key=key, cache_dir=tmp_path / case / "cache", state_dir=tmp_path / case / "state",
+                        model_fingerprints={MODEL: fp}, timeout=900)
+        try:
+            text = client.chat.completions.create(**ask).choices[0].message.content
+            pinned = None
+            deadline = time.monotonic() + 60
+            while (pinned is None or (want is not None and pinned != want)) and time.monotonic() < deadline:
+                for d in Path("/proc").iterdir():  # the factory child of this process
+                    try:
+                        if d.name.isdigit() and b"pgw.sdk._factory_child" in (d / "cmdline").read_bytes() and \
+                                f"PPid:\t{os.getpid()}\n" in (d / "status").read_text():
+                            pinned = next(ln.split(":")[1].strip() for ln in (d / "status").read_text().splitlines()
+                                          if ln.startswith("Cpus_allowed_list"))
+                    except (OSError, StopIteration):
+                        continue
+                time.sleep(0.2)
+            return text, dict(client.status()["models"][MODEL].get("profile") or {}), pinned
+        finally:
+            client.close()
+
+    try:
+        monkeypatch.setenv("PGW_PROFILE", "off")
+        plain, rec0, cpus0 = answer("off")
+        assert rec0["name"] == "standard" and "PGW_LANE_SPIN_AUTO_US" not in rec0
+        assert os.environ.get("PGW_LANE_SPIN_AUTO_US") == "400"  # the standard value
+        monkeypatch.setenv("PGW_PROFILE", "same-zone")
+        profile._reset()
+        split = profile.machine_split()
+        text, rec, cpus = answer("on", latency.cpu_list(split.factory_cpus) if split.pinned else None)
+        assert text == plain  # timing only: the same answer
+        assert rec["name"] == "same-zone" and os.environ["PGW_LANE_SPIN_AUTO_US"] == "4000"
+        assert rec["idle_states"] in ("held", "helper", "none", "denied", "unsupported")
+        assert rec["factory_threads"] == split.factory_threads
+        if split.pinned:
+            assert cpus == latency.cpu_list(split.factory_cpus) and cpus != cpus0, (cpus, cpus0, split)
+        print(f"\nprofile applied by the client: {rec}; factory child on CPUs {cpus} (without the profile: {cpus0})")
+    finally:
+        profile._reset()
+        os.environ.pop("PGW_LANE_SPIN_AUTO_US", None)
