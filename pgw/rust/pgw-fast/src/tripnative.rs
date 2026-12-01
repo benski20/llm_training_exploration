@@ -60,6 +60,15 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
 /// (process-wide, for benchmarks; timing only).
 pub(crate) static FIN_NS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
+/// Cumulative ns inside [`TripLease::prepare_core`]: `[finite scan + taking the rows, deriving r (when it was
+/// not derived ahead), quantize + mask + pack + input half, the noise fingerprints]`, then the prepares whose
+/// `r` was derived ahead and all prepares (process-wide, for benchmarks; timing only).
+pub(crate) static PREP_NS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+fn prep_add(i: usize, v: u64) {
+    PREP_NS[i].fetch_add(v, std::sync::atomic::Ordering::Relaxed);
+}
+
 fn verr(msg: impl Into<String>) -> PyErr {
     PyValueError::new_err(msg.into())
 }
@@ -747,6 +756,7 @@ impl TripLease {
                 return Err(CoreErr::Msg("bad fingerprint parameters".into()));
             }
         }
+        let tp0 = std::time::Instant::now();
         if !all_finite(xs) {
             return Err(CoreErr::NonFinite);
         }
@@ -804,6 +814,9 @@ impl TripLease {
         let slot = self.slot0 + row0 as u64;
         let field = if check { self.field } else { 0 };
         let mut pre = pre;
+        prep_add(0, tp0.elapsed().as_nanos() as u64);
+        prep_add(4, u64::from(pre.is_some()));
+        prep_add(5, 1);
         let res: Result<(), CoreErr> = {
             let sx: &mut [f64] = &mut ticket.sx;
             let rhs: &mut [u64] = &mut ticket.rhs;
@@ -820,6 +833,7 @@ impl TripLease {
                     }
                 };
                 let out = (|| -> Result<(), CoreErr> {
+                    let tp1 = std::time::Instant::now();
                     if !have {
                         if split >= 2 {
                             crate::trip::split::fill_ring_split(&key, slot * n as u64, rs, prm.k, split)
@@ -828,6 +842,9 @@ impl TripLease {
                             fill_ring(&key, slot * n as u64, rs, prm.k).map_err(|e| CoreErr::Msg(e.to_string()))?;
                         }
                     }
+                    let tp2 = std::time::Instant::now();
+                    prep_add(1, (tp2 - tp1).as_nanos() as u64);
+                    let _t = PrepTimer(tp2);
                     let po = PrepOut { payload: &mut *pl, sx, xhat: &mut *xh, rhs };
                     if split >= 2 {
                         crate::trip::split::prepare_split(xs, rs, n, prm, half, field, po, split)
@@ -850,11 +867,13 @@ impl TripLease {
             })
         };
         key.zeroize();
+        let tp3 = std::time::Instant::now();
         let res = res.and_then(|()| match dup {
             Some(d) => crate::noise::dup_keys(pl, t, n, nb, d.cols, d.shift, d.mult, d.groups, d.per, keys)
                 .map_err(CoreErr::Msg),
             None => Ok(()),
         });
+        prep_add(3, tp3.elapsed().as_nanos() as u64);
         if let Err(e) = res {
             wipe(pl);
             wipe(xh);
@@ -873,6 +892,15 @@ impl Drop for TripLease {
         g.key.zeroize();
         g.pieces.clear();
         g.drop_ahead();
+    }
+}
+
+/// Adds the time since its start to the "quantize + mask + pack" counter when dropped.
+struct PrepTimer(std::time::Instant);
+
+impl Drop for PrepTimer {
+    fn drop(&mut self) {
+        prep_add(2, self.0.elapsed().as_nanos() as u64);
     }
 }
 

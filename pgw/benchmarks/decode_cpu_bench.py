@@ -329,6 +329,12 @@ async def run(args: argparse.Namespace) -> dict[str, Any]:
                                                    "unmask_rescale": round(ph[17] / 1e3 / max(1, ph[12]), 1)}
             if len(ph) >= 21:  # finishes that copied W r out first, that unmasked several chunks' rows, all
                 phases["finishes_copied_runs_all"] = [ph[18], ph[20], ph[19]]
+            if len(ph) >= 27:  # of every prepare (us per layer): scan + rows, r, quantize/mask/pack, fingerprints
+                nl = max(1, ph[12])
+                phases["prepare_split_us_per_layer"] = {
+                    "scan_and_rows": round(ph[21] / 1e3 / nl, 1), "derive_r": round(ph[22] / 1e3 / nl, 1),
+                    "quantize_mask_pack": round(ph[23] / 1e3 / nl, 1), "fingerprints": round(ph[24] / 1e3 / nl, 1),
+                    "r_derived_ahead": [ph[25], ph[26]]}
     ntk = max(1, args.repeat * args.tokens)
     by_name: dict[str, float] = {}
     for tid, (name, c1) in thr1.items():

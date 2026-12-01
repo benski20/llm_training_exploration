@@ -84,6 +84,15 @@ macro_rules! isa_dispatch {
                 unsafe fn avx2($($a: $t),*) {
                     $body($($a),*)
                 }
+                // 512-bit lanes (twice as many elements per operation; the same IEEE operations per element)
+                #[target_feature(enable = "avx512f,avx512dq,avx512vl,avx512bw")]
+                unsafe fn avx512($($a: $t),*) {
+                    $body($($a),*)
+                }
+                if $crate::layer::wide512() {
+                    // SAFETY: AVX-512 F/DQ/VL/BW are available (checked in wide512).
+                    return unsafe { avx512($($a),*) };
+                }
                 if std::is_x86_feature_detected!("avx2") {
                     // SAFETY: AVX2 is available (checked above).
                     return unsafe { avx2($($a),*) };
@@ -95,6 +104,27 @@ macro_rules! isa_dispatch {
 }
 #[allow(unused_imports)]
 pub(crate) use isa_dispatch;
+
+/// The 512-bit build of the float kernels is used: the CPU has AVX-512 F/DQ/VL/BW and
+/// `PGW_FLOAT_AVX512` is not `0` (read once). Same bits either way.
+pub(crate) fn wide512() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        #[cfg(target_arch = "x86_64")]
+        {
+            let off = matches!(std::env::var("PGW_FLOAT_AVX512").ok().as_deref().map(str::trim),
+                               Some("0" | "false" | "no" | "off"));
+            !off && std::is_x86_feature_detected!("avx512f")
+                && std::is_x86_feature_detected!("avx512dq")
+                && std::is_x86_feature_detected!("avx512vl")
+                && std::is_x86_feature_detected!("avx512bw")
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            false
+        }
+    })
+}
 
 /// `sum x_i^2` in float64: 8 lane sums (`i mod 8`, in order), then `((l0+l1)+(l2+l3))+((l4+l5)+(l6+l7))`.
 #[inline(always)]

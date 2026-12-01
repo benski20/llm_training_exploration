@@ -565,6 +565,21 @@ unsafe fn work_avx2<W: Word, const NB: usize>(
     work::<W, NB>(g, rows, out, ja, jb, na, nb)
 }
 
+/// Same as [`work`], compiled for AVX-512 (512-bit lanes; the same operations per element).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl,avx512bw")]
+unsafe fn work_avx512<W: Word, const NB: usize>(
+    g: &Group<'_>,
+    rows: &[(usize, usize)],
+    out: OutPtr,
+    ja: usize,
+    jb: usize,
+    na: usize,
+    nb: usize,
+) -> Partial<W> {
+    work::<W, NB>(g, rows, out, ja, jb, na, nb)
+}
+
 fn work_dispatch<W: Word, const NB: usize>(
     g: &Group<'_>,
     rows: &[(usize, usize)],
@@ -576,6 +591,10 @@ fn work_dispatch<W: Word, const NB: usize>(
 ) -> Partial<W> {
     #[cfg(target_arch = "x86_64")]
     {
+        if crate::layer::wide512() {
+            // SAFETY: the CPU supports AVX-512 F/DQ/VL/BW (checked in wide512).
+            return unsafe { work_avx512::<W, NB>(g, rows, out, ja, jb, na, nb) };
+        }
         if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
             // SAFETY: the CPU supports the enabled features.
             return unsafe { work_avx2::<W, NB>(g, rows, out, ja, jb, na, nb) };
