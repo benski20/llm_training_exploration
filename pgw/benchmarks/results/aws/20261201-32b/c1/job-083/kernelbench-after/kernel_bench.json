@@ -1,0 +1,260 @@
+{
+ "cpu": {
+  "machine": "x86_64",
+  "cpus": 32,
+  "torch": "2.15.0+cpu",
+  "model": "Intel(R) Xeon(R) 6975P-C",
+  "flags": [
+   "amx_bf16",
+   "amx_int8",
+   "amx_tile",
+   "avx2",
+   "avx512_vnni",
+   "avx512f",
+   "avx_vnni"
+  ]
+ },
+ "auto": "cpu_native",
+ "rows": [
+  {
+   "shape": "32b",
+   "backend": "auto",
+   "resolved": "cpu_native",
+   "threads": 12,
+   "slots": 128,
+   "seconds": 0.056109577999450266,
+   "gmac_s": 1112.309978888301,
+   "slots_s": 35.64453826438679
+  },
+  {
+   "shape": "32b",
+   "backend": "auto",
+   "resolved": "cpu_native",
+   "threads": 24,
+   "slots": 128,
+   "seconds": 0.040379203999691526,
+   "gmac_s": 1545.6283764404268,
+   "slots_s": 49.53044641532009
+  },
+  {
+   "shape": "32b",
+   "backend": "auto",
+   "resolved": "cpu_native",
+   "threads": 12,
+   "slots": 256,
+   "seconds": 0.10134520899919153,
+   "gmac_s": 1231.6565161062103,
+   "slots_s": 39.46905867086336
+  },
+  {
+   "shape": "32b",
+   "backend": "auto",
+   "resolved": "cpu_native",
+   "threads": 24,
+   "slots": 256,
+   "seconds": 0.07539840399840614,
+   "gmac_s": 1655.5056927019123,
+   "slots_s": 53.051520826416386
+  },
+  {
+   "shape": "32b",
+   "backend": "cpu_native",
+   "resolved": "cpu_native",
+   "threads": 12,
+   "slots": 128,
+   "seconds": 0.05539808300090954,
+   "gmac_s": 1126.5957256855859,
+   "slots_s": 36.1023322768617
+  },
+  {
+   "shape": "32b",
+   "backend": "cpu_native",
+   "resolved": "cpu_native",
+   "threads": 24,
+   "slots": 128,
+   "seconds": 0.039935488000992336,
+   "gmac_s": 1562.8015743403255,
+   "slots_s": 50.08077026504103
+  },
+  {
+   "shape": "32b",
+   "backend": "cpu_native",
+   "resolved": "cpu_native",
+   "threads": 12,
+   "slots": 256,
+   "seconds": 0.10870420100036426,
+   "gmac_s": 1148.2765697305638,
+   "slots_s": 36.797105936932425
+  },
+  {
+   "shape": "32b",
+   "backend": "cpu_native",
+   "resolved": "cpu_native",
+   "threads": 24,
+   "slots": 256,
+   "seconds": 0.07536294199962867,
+   "gmac_s": 1656.2846901679477,
+   "slots_s": 53.07648419590239
+  },
+  {
+   "shape": "32b",
+   "backend": "cpu_int8",
+   "resolved": "cpu_int8",
+   "threads": 12,
+   "slots": 128,
+   "seconds": 0.04470778799986874,
+   "gmac_s": 1395.9814679308945,
+   "slots_s": 44.734935219918995
+  },
+  {
+   "shape": "32b",
+   "backend": "cpu_int8",
+   "resolved": "cpu_int8",
+   "threads": 24,
+   "slots": 128,
+   "seconds": 0.04742561300008674,
+   "gmac_s": 1315.9817991152977,
+   "slots_s": 42.171305197390744
+  },
+  {
+   "shape": "32b",
+   "backend": "cpu_int8",
+   "resolved": "cpu_int8",
+   "threads": 12,
+   "slots": 256,
+   "seconds": 0.1895657500008383,
+   "gmac_s": 658.4653980977471,
+   "slots_s": 21.100858145431392
+  },
+  {
+   "shape": "32b",
+   "backend": "cpu_int8",
+   "resolved": "cpu_int8",
+   "threads": 24,
+   "slots": 256,
+   "seconds": 0.1284822029992938,
+   "gmac_s": 971.5157751512563,
+   "slots_s": 31.132716490096186
+  },
+  {
+   "shape": "7b",
+   "backend": "auto",
+   "resolved": "cpu_native",
+   "threads": 12,
+   "slots": 128,
+   "seconds": 0.02322329300113779,
+   "gmac_s": 1284.481492204337,
+   "slots_s": 196.84669918278178
+  },
+  {
+   "shape": "7b",
+   "backend": "auto",
+   "resolved": "cpu_native",
+   "threads": 24,
+   "slots": 128,
+   "seconds": 0.022763241999200545,
+   "gmac_s": 1310.4411950216775,
+   "slots_s": 200.82502183077094
+  },
+  {
+   "shape": "7b",
+   "backend": "auto",
+   "resolved": "cpu_native",
+   "threads": 12,
+   "slots": 256,
+   "seconds": 0.05188195899972925,
+   "gmac_s": 1149.9137898071917,
+   "slots_s": 176.22420816655853
+  },
+  {
+   "shape": "7b",
+   "backend": "auto",
+   "resolved": "cpu_native",
+   "threads": 24,
+   "slots": 256,
+   "seconds": 0.04039373900013743,
+   "gmac_s": 1476.9561217345347,
+   "slots_s": 226.34342274742224
+  },
+  {
+   "shape": "7b",
+   "backend": "cpu_native",
+   "resolved": "cpu_native",
+   "threads": 12,
+   "slots": 128,
+   "seconds": 0.01989638799932436,
+   "gmac_s": 1499.2615769763315,
+   "slots_s": 229.76173220907268
+  },
+  {
+   "shape": "7b",
+   "backend": "cpu_native",
+   "resolved": "cpu_native",
+   "threads": 24,
+   "slots": 128,
+   "seconds": 0.02276984800118953,
+   "gmac_s": 1310.0610090344758,
+   "slots_s": 200.76675835472213
+  },
+  {
+   "shape": "7b",
+   "backend": "cpu_native",
+   "resolved": "cpu_native",
+   "threads": 12,
+   "slots": 256,
+   "seconds": 0.05202710499906971,
+   "gmac_s": 1146.7057430365726,
+   "slots_s": 175.73257522248502
+  },
+  {
+   "shape": "7b",
+   "backend": "cpu_native",
+   "resolved": "cpu_native",
+   "threads": 24,
+   "slots": 256,
+   "seconds": 0.03991337399929762,
+   "gmac_s": 1494.7315678461528,
+   "slots_s": 229.06750862550572
+  },
+  {
+   "shape": "7b",
+   "backend": "cpu_int8",
+   "resolved": "cpu_int8",
+   "threads": 12,
+   "slots": 128,
+   "seconds": 0.023885426000560983,
+   "gmac_s": 1248.874106214367,
+   "slots_s": 191.38986976079912
+  },
+  {
+   "shape": "7b",
+   "backend": "cpu_int8",
+   "resolved": "cpu_int8",
+   "threads": 24,
+   "slots": 128,
+   "seconds": 0.025559707000866183,
+   "gmac_s": 1167.0669795623676,
+   "slots_s": 178.8529333013736
+  },
+  {
+   "shape": "7b",
+   "backend": "cpu_int8",
+   "resolved": "cpu_int8",
+   "threads": 12,
+   "slots": 256,
+   "seconds": 0.08744558300168137,
+   "gmac_s": 682.2503555708798,
+   "slots_s": 104.55481945476134
+  },
+  {
+   "shape": "7b",
+   "backend": "cpu_int8",
+   "resolved": "cpu_int8",
+   "threads": 24,
+   "slots": 256,
+   "seconds": 0.0788307029997668,
+   "gmac_s": 756.8089313649339,
+   "slots_s": 115.98091600025677
+  }
+ ]
+}

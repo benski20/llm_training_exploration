@@ -1,0 +1,17 @@
+CPU(s):                                  32
+Model name:                              Intel(R) Xeon(R) 6975P-C
+BIOS Model name:                         Intel(R) Xeon(R) 6975P-C  CPU @ 2.7GHz
+amx_int8 amx_tile avx512_vnni avx512f avx_vnni 
+cpu: Intel(R) Xeon(R) 6975P-C; 32 cpus; amx_bf16 amx_int8 amx_tile avx2 avx512_vnni avx512f avx_vnni; torch 2.15.0+cpu
+native kernel: isa amx
+  [pgw.factory.kernels] native plain-mask kernel ok (isa amx)
+  [pgw.core.ringmm] CPU int8 GEMM (torch._int_mm) 0.015 ms vs float64 0.019 ms on 8 rows x (512 x 1024): not 2x faster at this size
+  [pgw.core.ringmm] CPU int8 GEMM (torch._int_mm) 0.043 ms vs float64 0.158 ms on 8 rows x (1024 x 4096): int8 GEMMs are used where no native kernel is
+  [pgw.factory.kernels] plain-mask K32 product (128 rows, 8192 x 4096 weight, 24 threads): native (pgw_pks.ringmm_wrap32, isa amx) 4.4 ms = 974 GMAC/s, cpu_int8 3.7 ms = 1148 GMAC/s: using cpu_int8
+  [pgw.factory.kernels] factory backend: cpu_int8 (torch._int_mm digit GEMMs)
+auto backend at K32: cpu_int8 (torch._int_mm digit GEMMs)
+
+32b: hidden 5120, mlp 27648, 64 layers, 31.2 GMAC per slot; timing q, k, v, o, gate, up, down (488 MMAC per slot)
+  backend                  threads  slots  seconds   GMAC/s  /thread  slots/s
+  cpu_native                    12    128    0.044   1408.5    117.4    45.13
+  cpu_native                    24    128    0.037   1695.9     70.7    54.35

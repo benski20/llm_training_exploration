@@ -27,7 +27,7 @@ Two people can share one account: set `PGW_AWS_OWNER` (default `client-eng`). Ev
 security group and limits, and `status`, `terminate`, `terminate-all` and `cleanup` act only on resources carrying
 both tags (and on the bucket in that owner's state file).
 
-Limits enforced by `launch`: at most one GPU and two client instances up, the estimate (price x TTL) within
+Limits enforced by `launch`: at most one GPU (`PGW_AWS_MAX_GPU` raises it) and two client instances up, the estimate (price x TTL) within
 `--max-usd`, the night's total within `--budget-usd` (default 55).
 
 IAM actions used: `ec2:Describe*`, `RunInstances`, `TerminateInstances`, `CreateTags`, `CreateSecurityGroup`,

@@ -1,0 +1,45 @@
+cpus 32; torch 2.15.0+cpu; native kernel isa amx; fused checks (default)
+32b: 4 of 64 layers, 1.82 GiB of int8 weights (file; made in 7.1s), ring K32A8, 128 slots per segment, store null under /dev/shm/pgw-segbench-pc81i8p7
+  [pgw.factory.kernels] native plain-mask kernel ok (isa amx)
+  [pgw.core.ringmm] CPU int8 GEMM (torch._int_mm) 0.015 ms vs float64 0.018 ms on 8 rows x (512 x 1024): not 2x faster at this size
+  [pgw.core.ringmm] CPU int8 GEMM (torch._int_mm) 0.044 ms vs float64 0.171 ms on 8 rows x (1024 x 4096): int8 GEMMs are used where no native kernel is
+  [pgw.factory.kernels] plain-mask K32 product (128 rows, 8192 x 4096 weight, 24 threads): native (pgw_pks.ringmm_wrap32, isa amx) 3.7 ms = 1153 GMAC/s, cpu_int8 4.0 ms = 1067 GMAC/s: using cpu_native
+  [pgw.factory.kernels] factory backend: cpu_native (pgw_pks.ringmm_wrap32, isa amx)
+  [pgw.factory.streaming] weight streamer: 0/16 linears resident (0.0 MiB of 1860.0 MiB) on cpu
+  [pgw.factory.generator] mask generator for synthetic-32b-4 (ac2faf49d146) ring K32A8 on cpu/cpu_native, 16 linears, 1.16 MB/slot
+backend cpu_native (pgw_pks.ringmm_wrap32, isa amx), check field p31, checks 1, self-check rows 8, 18.6 MB per slot (model)
+
+threads 12
+  [pgw.factory.generator] segment 6c709a0a8e2dabe7: ac2faf49d146 K32A8, 128 slots in 0.54s (236.7 slots/s = 852,181/h; rng 0.03s [native], gemm 0.18s, check 0.34s, write 0.04s, throttle 0.00s; chunk 256); check field p31
+  segment 0: 128 slots in 0.54s (236.7 slots/s = 852,181/h; rng 0.03s [native], gemm 0.18s, check 0.34s, write 0.04s, throttle 0.00s; chunk 256)
+  [pgw.factory.generator] segment eb6e831ffbb96b0e: ac2faf49d146 K32A8, 128 slots in 0.43s (295.3 slots/s = 1,063,241/h; rng 0.02s [native], gemm 0.18s, check 0.23s, write 0.04s, throttle 0.00s; chunk 256); check field p31
+  segment 1: 128 slots in 0.43s (295.3 slots/s = 1,063,241/h; rng 0.02s [native], gemm 0.18s, check 0.23s, write 0.04s, throttle 0.00s; chunk 256)
+  [pgw.factory.generator] segment 179542920695b211: ac2faf49d146 K32A8, 128 slots in 0.43s (298.2 slots/s = 1,073,646/h; rng 0.02s [native], gemm 0.18s, check 0.23s, write 0.04s, throttle 0.00s; chunk 256); check field p31
+  segment 2: 128 slots in 0.43s (298.2 slots/s = 1,073,646/h; rng 0.02s [native], gemm 0.18s, check 0.23s, write 0.04s, throttle 0.00s; chunk 256)
+  whole model (64 layers, median of segments 1..): segment 6.90s = rng 0.33 + gemm 2.85 + check 3.64 + write 0.63 (rng and write overlap the products)
+  kernel alone 2.53s; inside the gemm timer besides the kernel 0.32s; segment besides the kernel 4.37s
+  RESULT threads=12 slots_per_s=18.55 kernel_only_slots_per_s=50.51 non_kernel_s=4.37
+
+threads 16
+  [pgw.factory.generator] segment cc6a47e7d71c3a3e: ac2faf49d146 K32A8, 128 slots in 0.46s (278.5 slots/s = 1,002,692/h; rng 0.03s [native], gemm 0.18s, check 0.25s, write 0.04s, throttle 0.00s; chunk 256); check field p31
+  segment 0: 128 slots in 0.46s (278.5 slots/s = 1,002,692/h; rng 0.03s [native], gemm 0.18s, check 0.25s, write 0.04s, throttle 0.00s; chunk 256)
+  [pgw.factory.generator] segment 529d3928b7c85b82: ac2faf49d146 K32A8, 128 slots in 0.47s (269.9 slots/s = 971,582/h; rng 0.03s [native], gemm 0.19s, check 0.26s, write 0.04s, throttle 0.00s; chunk 256); check field p31
+  segment 1: 128 slots in 0.47s (269.9 slots/s = 971,582/h; rng 0.03s [native], gemm 0.19s, check 0.26s, write 0.04s, throttle 0.00s; chunk 256)
+  [pgw.factory.generator] segment dbae8ddc5a8a59f7: ac2faf49d146 K32A8, 128 slots in 0.48s (265.8 slots/s = 956,712/h; rng 0.04s [native], gemm 0.20s, check 0.26s, write 0.04s, throttle 0.00s; chunk 256); check field p31
+  segment 2: 128 slots in 0.48s (265.8 slots/s = 956,712/h; rng 0.04s [native], gemm 0.20s, check 0.26s, write 0.04s, throttle 0.00s; chunk 256)
+  whole model (64 layers, median of segments 1..): segment 7.65s = rng 0.52 + gemm 3.09 + check 4.18 + write 0.66 (rng and write overlap the products)
+  kernel alone 2.11s; inside the gemm timer besides the kernel 0.98s; segment besides the kernel 5.54s
+  RESULT threads=16 slots_per_s=16.74 kernel_only_slots_per_s=60.71 non_kernel_s=5.54
+
+threads 24
+  [pgw.factory.generator] segment 1f9989c902f01a5b: ac2faf49d146 K32A8, 128 slots in 0.31s (408.6 slots/s = 1,470,868/h; rng 0.02s [native], gemm 0.13s, check 0.16s, write 0.04s, throttle 0.00s; chunk 256); check field p31
+  segment 0: 128 slots in 0.31s (408.6 slots/s = 1,470,868/h; rng 0.02s [native], gemm 0.13s, check 0.16s, write 0.04s, throttle 0.00s; chunk 256)
+  [pgw.factory.generator] segment 96bcff12b1415706: ac2faf49d146 K32A8, 128 slots in 0.32s (404.0 slots/s = 1,454,388/h; rng 0.02s [native], gemm 0.14s, check 0.16s, write 0.04s, throttle 0.00s; chunk 256); check field p31
+  segment 1: 128 slots in 0.32s (404.0 slots/s = 1,454,388/h; rng 0.02s [native], gemm 0.14s, check 0.16s, write 0.04s, throttle 0.00s; chunk 256)
+  [pgw.factory.generator] segment e5f4d04e464fb0d7: ac2faf49d146 K32A8, 128 slots in 0.33s (393.5 slots/s = 1,416,538/h; rng 0.02s [native], gemm 0.14s, check 0.16s, write 0.04s, throttle 0.00s; chunk 256); check field p31
+  segment 2: 128 slots in 0.33s (393.5 slots/s = 1,416,538/h; rng 0.02s [native], gemm 0.14s, check 0.16s, write 0.04s, throttle 0.00s; chunk 256)
+  whole model (64 layers, median of segments 1..): segment 5.14s = rng 0.32 + gemm 2.18 + check 2.54 + write 0.68 (rng and write overlap the products)
+  kernel alone 2.05s; inside the gemm timer besides the kernel 0.13s; segment besides the kernel 3.09s
+  RESULT threads=24 slots_per_s=24.92 kernel_only_slots_per_s=62.42 non_kernel_s=3.09
+/dev/root       145G   55G   90G  39% /
+tmpfs            31G     0   31G   0% /dev/shm
