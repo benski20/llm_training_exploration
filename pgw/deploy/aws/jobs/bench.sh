@@ -12,6 +12,7 @@ chmod 600 "$pf"
 j() { $py -c 'import json,sys; print(json.load(open(sys.argv[1]))[sys.argv[2]])' "$pf" "$1"; }
 export PGW_API_KEY="$(j key)"
 out="$PGW_JOB_RESULT_DIR"
+scheme="--mask-scheme ${SCHEME:-plain}"; [ "${SCHEME:-plain}" = default ] && scheme=""   # default: the library's own choice
 if [ "${PROBE:-0}" = 1 ]; then
   $py deploy/runpod/rtt_probe.py "$(j url)" --ca-sha256 "$(j ca_sha256)" -n 300 > "$out/rtt.log" 2>&1; tail -5 "$out/rtt.log"
   j netprobe_nonce > /workspace/nonce.hex; chmod 600 /workspace/nonce.hex
@@ -27,7 +28,7 @@ if [ "${PROBE:-0}" = 1 ]; then
   $py deploy/aws/link_summary.py "$out/link"
 fi
 $py deploy/aws/sdk_bench.py --model "$MODEL" --tokens "${TOKENS:-64}" --runs "${RUNS:-3}" --spec "$SPEC" --conc 1 \
-    --stages "${STAGES:-spec}" --prompts "${PROMPTS:-chat,edit}" --mask-scheme "${SCHEME:-plain}" --mask-store-gb "${STORE_GB:-20}" \
+    --stages "${STAGES:-spec}" --prompts "${PROMPTS:-chat,edit}" $scheme --mask-store-gb "${STORE_GB:-20}" \
     --cache "${CACHE:-/workspace/pgw-client}" --out "$out/sdk-$NAME" ${EXTRA:-}
 rc=$?
 $py deploy/aws/summarize.py "$out/sdk-$NAME/results.json"
