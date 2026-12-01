@@ -68,6 +68,13 @@ def test_slow_threads_and_full_rate(tmp_path: Path) -> None:
 def test_status_line() -> None:
     assert yield_line(None) is None
     assert "off (PGW_MASK_YIELD=0)" in str(yield_line({"enabled": False}))
+    off = str(yield_line({"enabled": False, "setting": "auto", "why": "CPU idle states are not held on this machine"}))
+    assert off.startswith("request-aware production: off: CPU idle states are not held on this machine")
+    assert "hold-idle" in off and "PGW_MASK_YIELD=1 forces it on" in off
+    assert "on (PGW_MASK_YIELD=1; now: idle)" in str(yield_line({"enabled": True, "setting": "on", "mode": "idle"}))
+    auto = str(yield_line({"enabled": True, "setting": "auto", "mode": "idle",
+                           "why": "CPU idle states: held at 0 while this process runs"}))
+    assert "on (automatic: CPU idle states: held at 0 while this process runs; now: idle)" in auto
     line = str(yield_line({"enabled": True, "mode": "pause", "paused_s": 41.23, "slowed_s": 3.0,
                            "slots_during_requests": 12.4, "stock_low_slots": 388}))
     assert "now: pause" in line and "paused 41.2 s" in line and "slowed 3.0 s" in line
@@ -82,7 +89,7 @@ def test_supply_lines_show_it() -> None:
            "yield": {"enabled": True, "mode": "slow", "paused_s": 2.0, "slowed_s": 9.0,
                      "slots_during_requests": 70.0, "stock_low_slots": 301}}
     lines = supply_lines(MODEL, {"mask_supply": sup})
-    assert any(x.startswith("request-aware production: on (now: slow)") for x in lines), lines
+    assert any(x.startswith("request-aware production: on (automatic; now: slow)") for x in lines), lines
 
 
 def test_option_env_and_plan(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -90,7 +97,10 @@ def test_option_env_and_plan(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
     from pgw.sdk.options import SDKOptions
     from tests.sdk.test_local_masks import _plan_for
 
-    assert SDKOptions().mask_yield is True and SDKOptions().mask_yield_reserve_slots is None
+    assert SDKOptions().mask_yield is None and SDKOptions().mask_yield_reserve_slots is None  # automatic
+    monkeypatch.setenv("PGW_MASK_YIELD", "auto")
+    assert SDKOptions.from_env().mask_yield is None
+    monkeypatch.delenv("PGW_MASK_YIELD")
     plan = _plan_for(tmp_path / "on")
     assert plan.yield_dir == plan.state_dir / "yield" and plan.demand_file == plan.state_dir / "demand.json"
     assert factory_env(plan)["PGW_FACTORY_YIELD_DIR"] == str(plan.yield_dir)
@@ -132,7 +142,7 @@ class Sim:
                                                     s["cap"]) for s in self.sessions])
         rt = SimpleNamespace(started=True, mask_ledger=ledger, _available_slots=lambda: int(self.stock))
         self.h = SimpleNamespace(active=0, mask_waiters=[], runtime=rt, factory=SimpleNamespace(plan=plan))
-        self.ctl = YieldController(self.h, reserve_slots=reserve, clock=lambda: self.t)
+        self.ctl = YieldController(self.h, reserve_slots=reserve, clock=lambda: self.t, force=True)
         self.dir = plan.yield_dir
 
     def open(self, prompt: int, max_tokens: int, tok_s: float, rows: float = 1.0, chunk: int = 8) -> dict[str, Any]:
@@ -369,7 +379,7 @@ def test_the_scaler_leaves_a_factory_alone_that_was_held_back(tmp_path: Path, mo
     from dataclasses import replace
 
     h.factory.plan = replace(h.factory.plan, yield_dir=tmp_path / "f" / "yield")  # type: ignore[union-attr]
-    ctl = YieldController(h)
+    ctl = YieldController(h, force=True)
     h.mask_yield = ctl
     tracker = sizing.SupplyTracker(sustain_s=0.0)
     state: dict[str, Any] = {"cooldown_until": 0.0, "steps": 0, "exhausted": False}
@@ -397,6 +407,73 @@ def test_the_scaler_leaves_a_factory_alone_that_was_held_back(tmp_path: Path, mo
         assert h.supply["short"] is True
     finally:
         eng.close()
+
+
+# ---- automatic: only while the CPUs' idle states are held ------------------------------------------------------
+def test_idle_held_reports_the_hold_without_taking_it(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from pgw.core import latency
+
+    monkeypatch.setattr(latency, "_fd", None)
+    sys_cpu = tmp_path / "cpu"
+    (sys_cpu / "cpu0" / "cpuidle" / "state1").mkdir(parents=True)
+    pid = tmp_path / "idle-hold.pid"
+    st = latency.idle_held(sys_cpu=sys_cpu, pid_file=pid)
+    assert (st.state, st.ok) == ("denied", False) and "not held" in st.detail and st.fix  # cores may sleep
+    pid.write_text(str(os.getpid()))
+    assert latency.idle_held(sys_cpu=sys_cpu, pid_file=pid).state == "helper"  # pgw sdk hold-idle runs
+    pid.unlink()
+    monkeypatch.setattr(latency, "_fd", 99)  # this process holds /dev/cpu_dma_latency (the same-zone profile)
+    assert latency.idle_held(sys_cpu=sys_cpu, pid_file=pid).state == "held"
+    monkeypatch.setattr(latency, "_fd", None)
+    (sys_cpu / "cpu0" / "cpuidle" / "state1").rmdir()  # a machine without deep idle states: nothing can sleep
+    st = latency.idle_held(sys_cpu=sys_cpu, pid_file=pid)
+    assert (st.state, st.ok) == ("none", True)
+    assert latency.idle_held(sys_cpu=tmp_path / "nothing", pid_file=pid).state == "denied"  # unknown: not held
+
+
+def test_automatic_follows_the_idle_hold_and_never_holds_the_factory_back_without_it(tmp_path: Path) -> None:
+    """Without the hold a paused factory lets the cores sleep and every reply wakes one (live: 13.37 -> 10.44
+    tokens/s), so the automatic setting writes nothing then; it starts when the hold appears and stops, removing
+    its directive, when the hold is lost."""
+    from pgw.core.latency import IdleStatus
+
+    sim = Sim(tmp_path, stock=900, target=1000)
+    hold = {"st": IdleStatus("denied", "CPU idle states are not held on this machine", "fix")}
+    sim.ctl = YieldController(sim.h, clock=lambda: sim.t, idle_held=lambda: hold["st"])
+
+    async def go() -> None:
+        sim.open(prompt=40, max_tokens=400, tok_s=7.5)
+        await sim.run(8.0)
+        assert sim.ctl.mode == "off" and read_directive(sim.dir) is None and not list(sim.dir.glob("[0-9]*.json"))
+        snap = sim.ctl.snapshot()
+        assert snap["enabled"] is False and snap["setting"] == "auto" and snap["mode"] == "off"
+        assert snap["why"] == "CPU idle states are not held on this machine"
+        assert not sim.ctl.held_recently(60.0)  # the scaler sees a factory that was never held back
+        # the hold appears (the helper was installed): picked up within seconds
+        hold["st"] = IdleStatus("helper", "CPU idle states: held at 0 by the pgw sdk hold-idle helper")
+        await sim.run(7.0)
+        assert sim.ctl.mode == "pause" and read_directive(sim.dir).threads == 0
+        snap = sim.ctl.snapshot()
+        assert snap["enabled"] is True and "hold-idle helper" in snap["why"] and snap["mode"] == "pause"
+        # and is lost again: the directive is removed, the factory runs
+        hold["st"] = IdleStatus("denied", "CPU idle states are not held on this machine", "fix")
+        await sim.run(7.0)
+        assert sim.ctl.mode == "off" and read_directive(sim.dir) is None
+        await sim.run(40.0)
+        assert sim.h.active == 0 and sim.stalled_s == 0.0
+
+    asyncio.run(go())
+    # forced on: whatever the hold says
+    forced = YieldController(sim.h, force=True, idle_held=lambda: hold["st"])
+    assert forced.active() == (True, "forced on (PGW_MASK_YIELD=1)") and forced.snapshot()["setting"] == "on"
+
+
+def test_the_engine_gives_the_factory_the_directory_unless_turned_off(tmp_path: Path) -> None:
+    from tests.sdk.test_local_masks import _plan_for
+
+    assert _plan_for(tmp_path / "auto").yield_dir is not None  # automatic: decided while it runs
+    assert _plan_for(tmp_path / "on", mask_yield=True).yield_dir is not None
+    assert _plan_for(tmp_path / "off", mask_yield=False).yield_dir is None
 
 
 # ---- end to end: a long answer outlasts the stock ---------------------------------------------------------------
@@ -434,7 +511,8 @@ def test_soak_long_answers_outlast_the_stock_with_the_factory_yielding(provider:
     texts: dict[str, list[Any]] = {}
     stats: dict[str, dict[str, Any]] = {}
     # "reserve0": nothing kept for the next request, so the factory pauses while the running answers are covered
-    variants: dict[str, dict[str, Any]] = {"on": {}, "reserve0": {"mask_yield_reserve_slots": 0},
+    variants: dict[str, dict[str, Any]] = {"on": {"mask_yield": True},
+                                           "reserve0": {"mask_yield": True, "mask_yield_reserve_slots": 0},
                                            "off": {"mask_yield": False}}
     for name, extra in variants.items():
         on = name != "off"
@@ -471,6 +549,7 @@ def test_soak_long_answers_outlast_the_stock_with_the_factory_yielding(provider:
             assert (plan_dir / "yield").is_dir() == on
             if on:
                 assert y["enabled"] is True and y["requests"] >= 6 and y["mode"] == "idle"
+                assert y["setting"] == "on" and "PGW_MASK_YIELD=1" in y["why"]
                 # 6 x 190 slots against a stock of 448, no gap to speak of: most were made during the requests
                 assert y["slots_during_requests"] >= 300, y
                 if name == "reserve0":  # nothing kept for the next request: paused while the answers are covered
@@ -480,7 +559,7 @@ def test_soak_long_answers_outlast_the_stock_with_the_factory_yielding(provider:
                 assert y["stock_low_slots"] is not None and y["stock_low_slots"] >= 0
                 assert not list((plan_dir / "yield").glob("[0-9]*.json"))  # no directive left behind
             else:
-                assert y == {"enabled": False}
+                assert y == {"enabled": False, "setting": "off", "why": "turned off (PGW_MASK_YIELD=0)"}
         finally:
             c.close()
     assert texts["on"] == texts["off"] == texts["reserve0"] and all(t == texts["on"][0] for t in texts["on"])

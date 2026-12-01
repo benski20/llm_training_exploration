@@ -1,9 +1,33 @@
 # Request-aware mask production (`PGW_MASK_YIELD`), 2026-12-01
 
-What is being fixed (live, AWS, Qwen2.5-32B, c7i.8xlarge client, same zone, factory on 12 threads on its own
-cores): 6.75 tokens/s beside a producing plain-mask factory (148.1 ms per token = GPU 40.7 + lane 57.8 + client
-49.8) against 7.52 with the factory idle (132.9 = 40.0 + 56.2 + 39.3). The factory's products saturate the memory
-bandwidth the decode's loops need.
+What it was built for (live, AWS, Qwen2.5-32B, c7i.8xlarge client, same zone, factory on 12 threads on its own
+cores, an earlier build): 6.75 tokens/s beside a producing plain-mask factory (148.1 ms per token = GPU 40.7 +
+lane 57.8 + client 49.8) against 7.52 with the factory idle (132.9 = 40.0 + 56.2 + 39.3).
+
+## 0. Live result and the rule that follows (2026-12-01, L40S provider + c7i.8xlarge client, same zone)
+
+Speculation off, the factory producing throughout, answers bit-identical in every run. Per token: total = GPU +
+lane + client, in ms.
+
+| model | CPU idle states | `PGW_MASK_YIELD=0` | `PGW_MASK_YIELD=1` |
+|---|---|---|---|
+| Qwen2.5-14B | held (same-zone profile) | 14.08 tok/s (71.0 = 15.6 + 34.2 + 21.4) | 14.62 tok/s (68.4 = 15.5 + 33.2 + 19.9) |
+| Qwen2.5-32B | held (same-zone profile) | 7.66 tok/s (130.5 = 40.9 + 53.4 + 38.2) | 7.67 tok/s (130.4 = 40.9 + 52.9 + 36.7) |
+| Qwen2.5-14B | not held (standard profile) | 13.37 tok/s (74.8 = 16.0 + 40.4 + 18.1) | 10.44 tok/s (95.8 = 15.6 + 61.5 + 19.9) |
+
+A 600-token answer that started with 250 slots in stock (32B, `--admission overcommit`) completed with the
+policy on and off (12.05 / 11.99 tok/s), without a stall.
+
+Reading: with the idle states held, yielding gives 2.6 ms per token at 14B and nothing measurable at 32B (the
+client part falls by 1.5 ms, inside the run-to-run scatter of the total): far less than the 20 % of the earlier
+finding. Without the hold, yielding costs 21 ms per token, all of it in the lane: a held factory leaves the
+machine quiet, cores drop into idle states, and every reply wakes a sleeping core.
+
+The rule since then: `mask_yield` unset is automatic, on only while the CPU idle states are held for the client
+process (`pgw.core.latency.idle_held`: this process's hold from the same-zone profile, the `pgw sdk hold-idle`
+helper, or a machine with no deep idle state; looked at again every 5 s), off otherwise. `PGW_MASK_YIELD=1`
+forces it on, `=0` off. The alternative (never pausing fully where the hold is missing, only slowing) was not
+taken: this machine exposes no CPU idle states, so its neutrality could not be measured here.
 
 ## 1. This machine: the mechanism works, the contention does not show here
 

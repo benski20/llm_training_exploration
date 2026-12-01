@@ -33,8 +33,15 @@ The directive goes to the factory through its ``yield_dir`` (a file per client p
 for at most three seconds after its last refresh: a client that stops for any reason stops holding the factory
 back). When the last request of this process ends the file is removed at once and the factory runs at full rate.
 The policy only shapes the rate: admission, reservation and the checks of every mask are what they were, and a
-stream that needs masks always gets the factory at full rate. ``PGW_MASK_YIELD=0`` (``SDKOptions.mask_yield``)
-turns it off: no directory is given to the factory and nothing is written.
+stream that needs masks always gets the factory at full rate.
+
+When it is on (``SDKOptions.mask_yield``, ``PGW_MASK_YIELD``): by default only while the CPUs' idle states are
+held for this process (:func:`pgw.core.latency.idle_held`: the same-zone profile's hold, the ``pgw sdk hold-idle``
+helper, or a machine without deep idle states), looked at again every few seconds. Live, Qwen2.5-14B, a
+c7i.8xlarge client beside an L40S, 2026-12-01: with the hold, yielding gave 14.08 -> 14.62 tokens/s; without it,
+13.37 -> 10.44: a paused factory leaves the machine quiet, its cores go to sleep, and every reply wakes one (10 to
+20 ms more lane time per token). So without the hold nothing is written and the factory is never held back.
+``PGW_MASK_YIELD=1`` forces it on; ``PGW_MASK_YIELD=0`` turns it off (no directory is given to the factory).
 """
 
 from __future__ import annotations
@@ -69,6 +76,9 @@ DEFAULT_RESERVE_SLOTS = 528
 RATE_TAU_S = 4.0
 #: A request's entitlement counts toward the reserve for this long after it was last seen.
 RESERVE_MEMORY_S = 600.0
+#: How often the automatic setting looks at the idle-state hold again.
+HOLD_CHECK_S = 5.0
+OFF_NO_HOLD = "CPU idle states are not held on this machine"
 
 
 def decide(*, active: int, waiting: int, stock: int, need: int, rate: float | None, lead_s: float, reserve: int,
@@ -135,12 +145,20 @@ class YieldController:
         h: The engine's model handle (``active``, ``mask_waiters``, ``runtime``, ``factory``).
         reserve_slots: The reserve for the next request (default: the largest entitlement of a recent request).
         tick_s: The period while a request is in flight.
+        force: On whatever the machine; else on only while the CPUs' idle states are held (see the module docstring).
+        idle_held: Returns the hold's status (default :func:`pgw.core.latency.idle_held`; tests).
     """
 
     def __init__(self, h: Any, *, reserve_slots: int | None = None, tick_s: float = TICK_S,
-                 margin_slots: int = MARGIN_SLOTS, clock: Callable[[], float] = time.monotonic):
+                 margin_slots: int = MARGIN_SLOTS, clock: Callable[[], float] = time.monotonic,
+                 force: bool = False, idle_held: Callable[[], Any] | None = None):
         self.h = h
         self._clock = clock
+        #: ``True``: on whatever the machine (``PGW_MASK_YIELD=1``); else automatic: on while the idle states are held
+        self.force = bool(force)
+        self._idle_held = idle_held
+        self._on: tuple[bool, str] | None = None
+        self._on_at = -1e18
         self.reserve_slots = reserve_slots
         self.tick_s = float(tick_s)
         self.margin = int(margin_slots)
@@ -171,6 +189,29 @@ class YieldController:
         """The factory's ``yield_dir`` (``None``: no factory, or pacing is off)."""
         fac = self.h.factory
         return getattr(fac.plan, "yield_dir", None) if fac is not None else None
+
+    def active(self, refresh: bool = False) -> tuple[bool, str]:
+        """``(whether the policy acts now, why)``: forced on, or (automatic) on while the CPUs' idle states are
+        held for this process; the hold is looked at again every :data:`HOLD_CHECK_S`."""
+        if self.force:
+            return True, "forced on (PGW_MASK_YIELD=1)"
+        now = self._clock()
+        if self._on is None or refresh or now - self._on_at > HOLD_CHECK_S:
+            try:
+                if self._idle_held is not None:
+                    st = self._idle_held()
+                else:
+                    from pgw.core.latency import idle_held
+
+                    st = idle_held()
+                ok = bool(st.ok)
+                why = str(st.detail) if ok else OFF_NO_HOLD
+            except Exception:  # pragma: no cover - in doubt the factory is not held back
+                ok, why = False, OFF_NO_HOLD
+            if self._on is not None and self._on[0] != ok:
+                log.info("request-aware mask production: %s (%s)", "on" if ok else "off", why)
+            self._on, self._on_at = (ok, why), now
+        return self._on
 
     def enter(self) -> None:
         """A request entered the model: decide now (the loop wakes at once)."""
@@ -259,6 +300,12 @@ class YieldController:
         d = self.directory
         if fac is None or rt is None or d is None or h.active <= 0:
             return
+        if not self.active()[0]:  # the cores of a quiet machine would go to sleep: the factory is not held back
+            if self.mode != "off":
+                clear_directive(d)
+            self.mode, self.threads = "off", None
+            self._reserved = {}
+            return
         ledger = getattr(rt, "mask_ledger", None)
         if ledger is None or not getattr(rt, "started", True):
             return
@@ -344,8 +391,10 @@ class YieldController:
         request ran."""
         d = self.directory
         st = read_stats(d) if d is not None else {}
+        on, why = self.active()
         return {
-            "enabled": True, "mode": self.mode, "threads": self.threads,
+            "enabled": on, "setting": "on" if self.force else "auto", "why": why,
+            "mode": self.mode if on or self.mode == "idle" else "off", "threads": self.threads,
             "paused_s": round(float(st.get("paused_s") or 0.0), 1),
             "slowed_s": round(float(st.get("slowed_s") or 0.0), 1), "pauses": int(st.get("pauses") or 0),
             "slots_during_requests": round(float(st.get("slots_during_requests") or 0.0), 1),
@@ -358,14 +407,22 @@ class YieldController:
 
 
 def yield_line(y: dict[str, Any] | None) -> str | None:
-    """One line for the status view, e.g. ``"request-aware production: on (now: pause); the factory was paused
-    41.2 s and slowed 3.0 s for requests and made 12 slots while they ran; lowest stock during a request 388
-    slots"``; ``None`` without the counters."""
+    """One line for the status view, e.g. ``"request-aware production: on (automatic: CPU idle states: held at 0
+    while this process runs; now: pause); the factory was paused 41.2 s and slowed 3.0 s for requests and made 12
+    slots while they ran; lowest stock during a request 388 slots"``, or why it is off; ``None`` without the
+    counters."""
     if not isinstance(y, dict):
         return None
+    why = str(y.get("why") or "")
     if not y.get("enabled"):
-        return "request-aware production: off (PGW_MASK_YIELD=0): the mask factory produces beside a decode"
-    out = (f"request-aware production: on (now: {y.get('mode', '?')}); the factory was paused "
+        if y.get("setting") == "auto":
+            return (f"request-aware production: off: {why or OFF_NO_HOLD} (the mask factory also produces while a "
+                    "request decodes: pausing it would let the cores sleep between replies. 'sudo pgw sdk hold-idle "
+                    "--install' holds them; PGW_MASK_YIELD=1 forces it on)")
+        return ("request-aware production: off (PGW_MASK_YIELD=0): the mask factory also produces while a request "
+                "decodes")
+    how = "PGW_MASK_YIELD=1" if y.get("setting") == "on" else f"automatic: {why}" if why else "automatic"
+    out = (f"request-aware production: on ({how}; now: {y.get('mode', '?')}); the factory was paused "
            f"{float(y.get('paused_s') or 0):.1f} s and slowed {float(y.get('slowed_s') or 0):.1f} s for requests and "
            f"made {float(y.get('slots_during_requests') or 0):.0f} slots while they ran")
     if y.get("stock_low_slots") is not None:

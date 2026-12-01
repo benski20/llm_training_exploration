@@ -430,6 +430,11 @@ client = OpenAI(
   (up to 30 s, then fails closed). Under a burst every answer slows to the factory's rate instead of new requests
   queueing, and the stock no longer has to hold every request's `max_tokens`. The waits happen inside the batched
   step, so a stalled answer stalls the others of its process for that time.
+* While a request decodes, the mask factory may pause or run on fewer threads
+  ([Onboarding](onboarding.md#the-mask-factory-yields-to-a-running-answer); automatic, only where the CPU idle
+  states are held; `PGW_MASK_YIELD=0` turns it off). It never does so when a request waits for masks, when the
+  stock is below what the running answers take in the next seconds, or when the answers take about as much as
+  the factory can make: a burst always gets the factory at full rate.
 * Single use of masks never depends on any of this: the store advances its durable cursor before any mask is
   used, so a crash or a failed request loses masks but never reuses them.
 

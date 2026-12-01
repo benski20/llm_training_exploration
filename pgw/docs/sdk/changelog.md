@@ -20,20 +20,20 @@ major version is 0, minor versions may change interfaces, and such changes are l
   `PGW_PLATFORM_PACKAGE_URL` and others, [CONTRACT](CONTRACT.md)). See [Onboarding](onboarding.md) and
   [Security](security.md#where-the-api-key-is-kept).
 
-* **The mask factory yields to a running answer (on by default).** Making masks and decoding use the same
-  memory: at Qwen2.5-32B on a 32-CPU client in our zone an answer ran at 6.75 tokens per second beside a
-  producing mask factory and at 7.52 with the factory idle. Now, while a request decodes, the factory pauses as
-  long as the stock covers the running answers and the next request, runs on fewer threads at a rate just above
-  consumption when it does not (a long answer, several answers at once, speculation), and runs at full rate
-  when a request waits for masks and between requests. The masks, the checks and the one-time use of every slot
-  are the same; a paused segment is the same segment, finished later. The speed-up itself is not measured yet:
-  on our 4-CPU test machine the factory does not slow a decode in the first place, so there was nothing to
-  recover; what was tested there is that the factory obeys (nothing made during a paused decode, full rate in
-  the gap), that long answers that outlast the stock complete, and that answers are identical with the feature
-  on and off. `pgw status --verbose` shows what it did. `PGW_MASK_YIELD=0` turns it off;
-  `PGW_MASK_YIELD_RESERVE_SLOTS` sets the stock kept for the next request. No rebuild of the native extensions
-  is needed. See [Onboarding](onboarding.md#the-mask-factory-yields-to-a-running-answer).
-
+* **The mask factory yields to a running answer (automatic).** Making masks and decoding use the same memory.
+  While a request decodes, the factory now pauses as long as the stock covers the running answers and the next
+  request, runs on fewer threads at a rate just above consumption when it does not (a long answer, several
+  answers at once, speculation), and runs at full rate when a request waits for masks and between requests. The
+  masks, the checks and the one-time use of every slot are the same; a paused segment is the same segment,
+  finished later. Measured on 2026-12-01, c7i.8xlarge client beside an L40S in our zone, speculation off, the
+  factory producing throughout: with the CPU idle states held (the same-zone profile) Qwen2.5-14B went from
+  14.08 to 14.62 tokens per second and Qwen2.5-32B stayed the same (7.66 and 7.67); a 600-token answer that
+  started with 250 slots in stock completed without a wait. Without the idle-state hold yielding made 14B
+  slower (13.37 to 10.44): a paused factory lets the cores sleep and every reply wakes one. So it is on only
+  while the idle states are held for the client (the same-zone profile, or `sudo pgw sdk hold-idle --install`),
+  and off otherwise; `pgw status --verbose` says which and why. `PGW_MASK_YIELD=1` forces it on, `=0` turns it
+  off; `PGW_MASK_YIELD_RESERVE_SLOTS` sets the stock kept for the next request. No rebuild of the native
+  extensions is needed. See [Onboarding](onboarding.md#the-mask-factory-yields-to-a-running-answer).
 * **Long round-trip messages leave while they are encrypted.** A request or reply of more than 64 KB used to be
   encrypted whole and then written to the network. Now its first 32 KB are written as soon as they are encrypted,
   then 64 KB, 128 KB and so on, so the other side receives and decrypts while the rest is encrypted. The same TLS
