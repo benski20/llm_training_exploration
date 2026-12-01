@@ -518,6 +518,36 @@ fn ringmm_wrap32<'py>(py: Python<'py>, r: PyReadonlyArray2<'py, i64>, w: PyReado
     Ok(Array2::from_shape_vec((b, m), out).map_err(|e| verr(e.to_string()))?.into_pyarray(py))
 }
 
+/// ``ringmm_wrap32_checks(r, w, k, limbs, threads)``: :func:`ringmm_wrap32` and, in the same pass over the weight,
+/// ``sums = limbs @ w`` for the int32 ``(cl, m)`` check rows ``limbs`` (``cl <= 16``), as ``(out, sums)`` with
+/// ``sums`` int64 ``(cl, n)``: right modulo ``2^32`` for any row, exact for rows with ``|limb| <= 2^16``. AMX only:
+/// raises ``ValueError`` where :func:`ringmm_isa` is not ``amx``.
+#[pyfunction]
+#[pyo3(signature = (r, w, k, limbs, threads = 1))]
+#[allow(clippy::type_complexity)]
+fn ringmm_wrap32_checks<'py>(py: Python<'py>, r: PyReadonlyArray2<'py, i64>, w: PyReadonlyArray2<'py, i8>, k: u32,
+                             limbs: PyReadonlyArray2<'py, i32>, threads: usize)
+                             -> PyResult<(Bound<'py, PyArray2<i64>>, Bound<'py, PyArray2<i64>>)> {
+    let (b, n) = (r.shape()[0], r.shape()[1]);
+    let (m, wn) = (w.shape()[0], w.shape()[1]);
+    let (cl, lm) = (limbs.shape()[0], limbs.shape()[1]);
+    if wn != n || lm != m || b == 0 || m == 0 || n == 0 {
+        return Err(verr(format!("r is ({b}, {n}), w is ({m}, {wn}), limbs is ({cl}, {lm}): shapes must agree and be non-empty")));
+    }
+    let rs = r.as_slice().map_err(|_| verr("r must be C-contiguous"))?;
+    let ws = w.as_slice().map_err(|_| verr("w must be C-contiguous"))?;
+    let ls = limbs.as_slice().map_err(|_| verr("limbs must be C-contiguous"))?;
+    let mut out = vec![0i64; b * m];
+    let mut sums = vec![0i64; cl * n];
+    let done = py.allow_threads(|| crate::ringmm::ringmm_wrap32_checks(rs, b, n, ws, m, k, &mut out, ls, cl, &mut sums,
+                                                                       threads)).map_err(|e| verr(e.0))?;
+    if !done {
+        return Err(verr("ringmm_wrap32_checks needs the amx path"));
+    }
+    Ok((Array2::from_shape_vec((b, m), out).map_err(|e| verr(e.to_string()))?.into_pyarray(py),
+        Array2::from_shape_vec((cl, n), sums).map_err(|e| verr(e.to_string()))?.into_pyarray(py)))
+}
+
 /// ``ringmm_isa(name)``: the ISA :func:`ringmm_wrap32` runs with for ``name`` (``auto`` honours ``PGW_RINGMM_ISA``),
 /// capped at the CPU's: ``amx``, ``avx512vnni``, ``avxvnni``, ``avx2`` or ``scalar``.
 #[pyfunction]
@@ -586,6 +616,7 @@ fn pgw_pks(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(vecmat_p31, m)?)?;
     m.add_function(wrap_pyfunction!(check_rows32, m)?)?;
     m.add_function(wrap_pyfunction!(ringmm_wrap32, m)?)?;
+    m.add_function(wrap_pyfunction!(ringmm_wrap32_checks, m)?)?;
     m.add_function(wrap_pyfunction!(ringmm_isa, m)?)?;
     m.add_class::<KHat>()?;
     Ok(())
