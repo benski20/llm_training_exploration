@@ -152,7 +152,8 @@ def cmd_init(args: argparse.Namespace) -> int:
     region = ec2.meta.region_name
     if not st.get("bucket"):
         name = "pgw-test-" + secrets.token_hex(8)
-        s3.create_bucket(Bucket=name, CreateBucketConfiguration={"LocationConstraint": region})
+        s3.create_bucket(Bucket=name, **({} if region == "us-east-1" else
+                                         {"CreateBucketConfiguration": {"LocationConstraint": region}}))
         st["bucket"] = name
         save_state(st)
         try:
