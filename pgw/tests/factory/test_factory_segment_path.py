@@ -4,6 +4,8 @@ keep torch's thread pool out of the path. Everything must give the same segment 
 
 from __future__ import annotations
 
+import sys
+
 import numpy as np
 import pytest
 import torch
@@ -129,6 +131,7 @@ def test_exact_vecmat_probe_rejects_a_wrong_kernel(monkeypatch: pytest.MonkeyPat
         monkeypatch.setattr(pgw_pks, "vecmat_exact32_available", lambda: False)
     assert not exact_vecmat_ok()
     # the generator then takes the separate check kernels and still makes the right segment
+    monkeypatch.setenv("PGW_FACTORY_FUSED_CHECKS", "0")
     pack = FakePack(layers=1, seed=3)
     gen = MaskGenerator(pack, K32, device="cpu", backend="cpu_native")
     seed = bytes(range(32))
@@ -185,13 +188,29 @@ def test_generator_one_pass_checks_identical(monkeypatch: pytest.MonkeyPatch, ch
 
 
 @needs_exact
-def test_generator_one_pass_is_the_default(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_generator_default_check_path(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defaults: with the native AMX product kernel the check rows ride in its pass; any other CPU backend on an
+    AMX host takes the one-pass kernel; the switches go back one step each."""
     monkeypatch.delenv("PGW_FACTORY_FUSED_CHECKS", raising=False)
     monkeypatch.delenv("PGW_VECMAT_AMX", raising=False)
     pack = FakePack(layers=1, seed=2)
-    gen = MaskGenerator(pack, K32, device="cpu", check_field="p31")
-    list(gen.generate(bytes(range(32)), 4, checks=1))
-    assert gen.last_stats.extra["checks"] == "one-pass"
+
+    def how(backend: str) -> str:
+        gen = MaskGenerator(pack, K32, device="cpu", backend=backend, check_field="p31")
+        list(gen.generate(bytes(range(32)), 4, checks=1))
+        return str(gen.last_stats.extra["checks"])
+
+    amx = pgw_pks.ringmm_isa("auto") == "amx"
+    assert how("cpu_native") == ("fused" if amx else "one-pass")
+    assert how("cpu_f64") == "one-pass"
+    monkeypatch.setenv("PGW_FACTORY_FUSED_CHECKS", "0")
+    assert how("cpu_native") == "one-pass"
+    monkeypatch.setenv("PGW_VECMAT_AMX", "0")
+    assert how("cpu_native") == "separate"
+    monkeypatch.setenv("PGW_RINGMM_ISA", "avx2")  # the fused pass needs the AMX path of the product
+    monkeypatch.delenv("PGW_FACTORY_FUSED_CHECKS")
+    monkeypatch.delenv("PGW_VECMAT_AMX")
+    assert how("cpu_native") == "one-pass"
 
 
 @needs_exact
@@ -219,6 +238,7 @@ def test_generator_one_pass_self_check_still_catches_faults(monkeypatch: pytest.
             return sums
 
         monkeypatch.setattr(generator, "exact_vecmat", faulty)
+    monkeypatch.setenv("PGW_FACTORY_FUSED_CHECKS", "0")
     gen = MaskGenerator(FakePack(layers=1, seed=7), K32, device="cpu", backend="cpu_native", check_field=check_field,
                         self_check_rows=-1)
     with pytest.raises(IntegrityError):
@@ -400,3 +420,40 @@ def test_wipe_and_take_rows_match_torch() -> None:
     view_base = t.clone()
     _wipe(view_base[2:4])
     assert not bool(view_base[2:4].any()) and bool(view_base[0].any())
+
+
+def test_early_writeback_hint_changes_nothing(monkeypatch: pytest.MonkeyPatch, tmp_path: object) -> None:
+    """``PGW_MASKSTORE_EARLY_WRITEBACK=1``: the factory asks the kernel to start writing each linear's chunks; the
+    committed segment holds the same masks, and the hint is off by default and after the writer closed."""
+    from pathlib import Path
+
+    from pgw.maskstore import FileKeyProvider, MaskStore, segment_io
+
+    root = Path(str(tmp_path))
+    pack = FakePack(layers=1, seed=8)
+    seed = bytes([9]) * 32
+    ref = reference_segment(pack, K32, seed, 6, 2)
+    for i, on in enumerate((False, True)):
+        monkeypatch.setattr(segment_io, "EARLY_WRITEBACK", on)
+        store = MaskStore.open(root / f"store{i}", FileKeyProvider(root / f"kek{i}", create=True))
+        hints: list[bool] = []
+        real = segment_io.RawSegmentWriter.start_writeback
+
+        def spy(self: segment_io.RawSegmentWriter, real: object = real, hints: list[bool] = hints) -> bool:
+            hints.append(bool(real(self)))  # type: ignore[operator]
+            return hints[-1]
+
+        monkeypatch.setattr(segment_io.RawSegmentWriter, "start_writeback", spy)
+        try:
+            gen = MaskGenerator(pack, K32, device="cpu")
+            gen.generate_into_store(store, 6, checks=2, seed=seed)
+            assert len(hints) == len(pack.linear_specs())  # once per linear chunk
+            assert not on or all(hints) or sys.platform != "linux"
+            assert on or not any(hints)
+            with store.reserve(pack.fingerprint, K32, 6) as res:
+                for spec in pack.linear_specs():
+                    _, wr = res.take(spec.id, 6)
+                    assert torch.equal(wr, ref[spec.id.key][0])
+        finally:
+            monkeypatch.setattr(segment_io.RawSegmentWriter, "start_writeback", real)
+            store.close()

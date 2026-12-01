@@ -5,6 +5,22 @@ major version is 0, minor versions may change interfaces, and such changes are l
 
 ## Unreleased: automatic machine settings, a short setup, an AWS launch template
 
+* **Row split: one model on several providers (opt-in).** `row_provider_keys` (`PGW_ROW_PROVIDER_KEYS`) names
+  the keys of further providers that each hold a slice of the output rows of every weight; every round trip goes
+  to all of them at the same time and the replies are put together in row order, byte for byte the reply of one
+  provider. Answers, masks and the integrity check are unchanged, and each provider sees what a single provider
+  sees. For GPUs whose memory rate limits a token. Not measured on a GPU yet. See [Row split](row-split.md).
+* **Mask factory: about 1.6 times the masks per second on servers with AMX, more with a current build.** Besides
+  the mask products themselves, a mask segment used to spend as long again on its check vectors (two more reads
+  of every weight), on fresh result buffers (4.8 GB of new memory pages per 128 answers' worth of masks at
+  Qwen2.5-32B) and on thread-pool hand-offs between libraries. Now the check vectors are computed inside the mask
+  product's own pass, from the weight block that is already in the CPU's cache; result buffers are zeroed and
+  reused; and the hand-offs are gone. Measured on a 32-CPU server (Granite Rapids, 12 threads) at Qwen2.5-32B
+  with the first of these changes: 18.5 -> 29.1 mask slots per second. The masks, the check vectors and every
+  check are the same, bit for bit. Needs the native extensions of this version (`pip install` builds them; an
+  older build keeps the previous speed). New switches, for diagnosis: `PGW_FACTORY_FUSED_CHECKS`, `PGW_VECMAT_AMX`,
+  `PGW_FACTORY_OUT_POOL_MB`, `PGW_MASKSTORE_EARLY_WRITEBACK`; now documented: `PGW_FACTORY_BACKEND`,
+  `PGW_RINGMM_ISA`, `PGW_RINGMM_AMX_KS` ([Configuration](configuration.md#environment-variables)).
 * **Mask factory: cheaper starts, no restarts for nothing.** The int8 LM head the factory derives at every start
   (from the hash-checked float head; kept in memory for the life of the process) is quantized in cache-sized
   blocks on several threads: 7.8 s -> 1.3 s for the 32B head and 6.0 s -> 0.9 s for the 7B head on 4 cores (29 s

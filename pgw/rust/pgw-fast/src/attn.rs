@@ -1133,8 +1133,16 @@ pub(crate) fn auto_threads(rows: usize, start: usize, threads: usize) -> usize {
     if (rows < 4 && start + rows < AUTO_THREADS_MIN_CONTEXT) || work < 1 << 14 {
         1
     } else {
-        std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(8)
+        cpus().min(8)
     }
+}
+
+/// The CPUs this process may use, asked once: `std::thread::available_parallelism` reads the scheduler
+/// affinity and the cgroup's CPU quota files at every call (tens of microseconds), and the decode driver
+/// asks at every layer of every token.
+fn cpus() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1))
 }
 
 /// Query-head elements a decode-sized pass must attend over before it uses the pool below
@@ -1159,8 +1167,7 @@ pub(crate) fn auto_threads_work(rows: usize, start: usize, dm: Dims, threads: us
     let work = rows * (start + rows) * dm.nh * dm.hd;
     // half the CPUs at most: the decode thread's helpers and a co-located mask factory need the others
     // (4 shared vCPUs, 32B, 300 positions, per layer: one thread 426 us, two 250, three 324)
-    let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
-    let cap = (cpus / 2).min(8).min(rows * dm.kvh);
+    let cap = (cpus() / 2).min(8).min(rows * dm.kvh);
     if min == 0 || work < min || cap < 2 {
         return 1;
     }

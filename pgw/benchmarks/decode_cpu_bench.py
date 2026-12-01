@@ -51,6 +51,14 @@ PRESETS: dict[str, dict[str, int]] = {
             "num_key_value_heads": 8, "full_layers": 64, "vocab": 152064},
     "72b": {"hidden_size": 8192, "intermediate_size": 29568, "num_attention_heads": 64,
             "num_key_value_heads": 8, "full_layers": 80, "vocab": 152064},
+    # Qwen2.5-32B's and 7B's trip counts (64 / 28 layers: 257 / 113 round trips per token) at an eighth of the
+    # widths: what the client does per trip and per token whatever the width (mask leases, the Python around
+    # the native driver, noise sampling) at the real number of trips, on a machine that cannot hold all the
+    # layers at full width. Use with --layers 64 / 28; the per-trip native work is measured by "32b" / "7b"
+    "32b-thin": {"hidden_size": 640, "intermediate_size": 3456, "num_attention_heads": 40,
+                 "num_key_value_heads": 8, "full_layers": 64, "vocab": 152064},
+    "7b-thin": {"hidden_size": 448, "intermediate_size": 2368, "num_attention_heads": 28,
+                "num_key_value_heads": 4, "full_layers": 28, "vocab": 152064},
 }
 
 
@@ -251,7 +259,7 @@ async def run(args: argparse.Namespace) -> dict[str, Any]:
         if first >= n:
             return res
         return WindowedReservation(res, lambda s: store.reserve(fp, ring, s), cap=n, window=args.window,
-                                   ahead=args.window_ahead)
+                                   ahead=args.window_ahead, chunked=args.chunked)
 
     spec_kw: dict[str, Any] = {}
     if rows_per_pass > 1:  # fixed-row speculation with a stand-in draft source (every draft rejected)
@@ -739,6 +747,9 @@ def main() -> None:
     ap.add_argument("--tokens", type=int, default=32)
     ap.add_argument("--window", type=int, default=16)
     ap.add_argument("--window-ahead", action="store_true", help="reserve the next window in the background")
+    ap.add_argument("--chunked", action="store_true",
+                    help="the client library's incremental reservation: extensions are whole chunks of --window "
+                         "slots and used-up parts are closed on a background thread, not on the token step")
     ap.add_argument("--prime", action="store_true", help="prime-field check segments (p31) + prime_check")
     ap.add_argument("--decrypt-ahead", action="store_true", help="PGW_TRIP_DECRYPT_AHEAD (W r chunks ahead)")
     ap.add_argument("--prompt-len", type=int, default=8, help="prompt tokens (prefill_ms: prompt pass + 1 token)")

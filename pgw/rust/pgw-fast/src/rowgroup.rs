@@ -4,9 +4,9 @@
 //! Provider `i` computes `W8[rows_i] (x + r) mod 2^K` for the same masked input, so every provider receives
 //! exactly the header and body the single provider receives (the same request id, linear, rows, ring,
 //! deadline and packed `x_hat`), and replies with its slice of the columns of `y_hat`. This module sends the
-//! request on every connection at the same time (shard 0 on the calling thread, each further shard on its
-//! own thread), reads the replies at the same time and places them, in shard order, into the buffer the
-//! single-provider path fills: `out[row, m0_i..m1_i]` for shard `i`. Everything after that (unmasking with
+//! request on every connection, reads the replies as they arrive on all of them at the same time and places
+//! them, in shard order, into the buffer the single-provider path fills: `out[row, m0_i..m1_i]` for shard
+//! `i` (one row: every reply is read straight into its place). Everything after that (unmasking with
 //! `W r`, the integrity check on the whole result, the non-linear steps) runs on the assembled buffer, as
 //! with one provider; nothing of a failed or refused trip is used (the caller sees an error or a non-OK
 //! status, exactly as with one connection, and never reads `out` then).
@@ -15,9 +15,18 @@
 //! `pgw.core.rowsplit.shard_bounds`); a provider with another layout replies with a body of another length,
 //! which is a protocol error here (and its ticket is refused before that, `pgw.wire.rowsplit`).
 //!
-//! Threads: `n - 1`, one per further connection. Each polls for its next job for
-//! `PGW_ROW_SPLIT_SPIN_US` (default 2000) after a trip before it sleeps, so while a token is in flight (trips
-//! less than that apart) every one keeps a core busy and a trip pays no thread wake-up.
+//! How the connections are driven:
+//!
+//! * by default from the calling thread alone ([`crate::lane::mux_trip`]): the request is written to each
+//!   connection in turn (on TLS that seals the body once per provider, a few microseconds at the lane's
+//!   message sizes), then every connection is polled in turn with non-blocking reads while the replies arrive
+//!   (the connections' own reply spin, then a `poll` on the sockets still expected). No further thread, no
+//!   further busy core: the providers work at the same time, which is where the time goes.
+//! * with `PGW_ROW_SPLIT_THREADS=1` (or when a connection is striped): shard 0 on the calling thread and each
+//!   further shard on its own thread, which seals, writes, reads and opens its connection's bytes. Each such
+//!   thread polls for its next job for `PGW_ROW_SPLIT_SPIN_US` (default 2000) after a trip before it sleeps,
+//!   so while a token is in flight every one keeps a core busy. For clients with idle cores and replies large
+//!   enough that one core's cipher is the limit.
 
 use crate::lane::{status, Channel, LaneError, RequestHeader};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::SeqCst};
@@ -50,6 +59,11 @@ fn plock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
 }
 
+fn threads_env() -> bool {
+    std::env::var("PGW_ROW_SPLIT_THREADS")
+        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"))
+}
+
 fn idle_spin_env() -> Duration {
     let us = std::env::var("PGW_ROW_SPLIT_SPIN_US").ok().and_then(|v| v.trim().parse::<u64>().ok());
     Duration::from_micros(us.unwrap_or(2000).min(100_000))
@@ -61,7 +75,12 @@ type TripResult = Result<(u8, u32), LaneError>;
 /// `Peer::post` to the end of the matching `Peer::finish` (the group's trip functions guarantee it: they
 /// never return between the two).
 enum Job {
-    Call { h: RequestHeader, body: (*const u8, usize), out: (*mut u8, usize), timeout: Duration },
+    Call {
+        h: RequestHeader,
+        body: (*const u8, usize),
+        out: (*mut u8, usize),
+        timeout: Duration,
+    },
     Multi {
         ring: u16,
         items: Vec<(u32, u16)>,
@@ -88,9 +107,8 @@ struct Shared {
     result: Mutex<Option<TripResult>>,
 }
 
-/// A further shard's connection and the thread that drives it.
+/// The thread that drives a further shard's connection (`PGW_ROW_SPLIT_THREADS`).
 struct Peer {
-    ch: Arc<Mutex<Channel>>,
     sh: Arc<Shared>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -104,10 +122,10 @@ impl Peer {
             job: Mutex::new(None),
             result: Mutex::new(None),
         });
-        let (sh2, ch2) = (sh.clone(), ch.clone());
+        let sh2 = sh.clone();
         let thread =
-            std::thread::Builder::new().name("pgw-row-shard".into()).spawn(move || peer_run(&ch2, &sh2, idle_spin))?;
-        Ok(Peer { ch, sh, thread: Some(thread) })
+            std::thread::Builder::new().name("pgw-row-shard".into()).spawn(move || peer_run(&ch, &sh2, idle_spin))?;
+        Ok(Peer { sh, thread: Some(thread) })
     }
 
     /// # Safety
@@ -147,7 +165,6 @@ impl Drop for Peer {
             t.thread().unpark();
             let _ = t.join();
         }
-        plock(&self.ch).close();
     }
 }
 
@@ -204,6 +221,23 @@ fn run_job(ch: &Mutex<Channel>, job: Job) -> TripResult {
     }
 }
 
+/// One call of the group, as every shard gets it.
+enum Call<'a> {
+    One { h: &'a RequestHeader, body: &'a [u8] },
+    Multi { ring: u16, items: &'a [(u32, u16)], rid: [u8; 16], deadline_ms: u32, bodies: &'a [&'a [u8]] },
+}
+
+impl Call<'_> {
+    fn run(&self, ch: &Mutex<Channel>, out: &mut [u8], timeout: Duration) -> TripResult {
+        match self {
+            Call::One { h, body } => plock(ch).trip(h, body, out, timeout),
+            Call::Multi { ring, items, rid, deadline_ms, bodies } => {
+                plock(ch).trip_multi(*ring, items, *rid, *deadline_ms, bodies, out, timeout)
+            }
+        }
+    }
+}
+
 /// Per-shard counters (`TripChannel.shard_stats()`): OK trips and the summed time of this shard's own call
 /// (request written to reply body read), nanoseconds.
 #[derive(Default)]
@@ -214,6 +248,9 @@ pub struct ShardCounters {
 
 /// The further shards of a row split and its layout (shard 0 is the `TripChannel`'s own connection).
 pub struct RowGroup {
+    /// The connections of shards `1..n`.
+    chans: Vec<Arc<Mutex<Channel>>>,
+    /// One thread per further connection (`PGW_ROW_SPLIT_THREADS`); empty: the calling thread drives all.
     peers: Vec<Peer>,
     /// `bounds[linear][shard] = (m0, m1)`.
     bounds: Vec<Vec<(usize, usize)>>,
@@ -247,12 +284,19 @@ impl RowGroup {
                     .ok_or_else(|| format!("row split: cannot split {m} output rows over {n} providers"))?,
             );
         }
-        let spin = idle_spin_env();
-        let mut ps = Vec::with_capacity(peers.len());
-        for ch in peers {
-            ps.push(Peer::spawn(ch, spin).map_err(|e| format!("row split: cannot start a shard thread ({e})"))?);
+        let threads = threads_env() || peers.iter().any(|c| !plock(c).mux_capable());
+        let mut ps = Vec::new();
+        if threads {
+            let spin = idle_spin_env();
+            for ch in &peers {
+                ps.push(
+                    Peer::spawn(ch.clone(), spin)
+                        .map_err(|e| format!("row split: cannot start a shard thread ({e})"))?,
+                );
+            }
         }
         Ok(RowGroup {
+            chans: peers,
             peers: ps,
             bounds,
             out_features: out_features.iter().map(|&m| m as usize).collect(),
@@ -267,7 +311,12 @@ impl RowGroup {
 
     /// Providers of the split.
     pub fn shards(&self) -> usize {
-        self.peers.len() + 1
+        self.chans.len() + 1
+    }
+
+    /// Threads driving further connections (0: the calling thread drives every connection).
+    pub fn threads(&self) -> usize {
+        self.peers.len()
     }
 
     /// `(m0, m1)` of every shard for linear index `linear`.
@@ -281,18 +330,101 @@ impl RowGroup {
 
     /// The further shards' connections (shard order).
     pub fn peer_channels(&self) -> impl Iterator<Item = &Arc<Mutex<Channel>>> {
-        self.peers.iter().map(|p| &p.ch)
+        self.chans.iter()
     }
 
     /// Close every further connection (the group ends as a whole: no connection of it is used again).
     pub fn close(&self) {
-        for p in &self.peers {
-            plock(&p.ch).close();
+        for c in &self.chans {
+            plock(c).close();
         }
     }
 
     pub fn any_closed(&self) -> bool {
-        self.peers.iter().any(|p| p.ch.try_lock().map(|c| c.closed()).unwrap_or(false))
+        self.chans.iter().any(|c| c.try_lock().map(|c| c.closed()).unwrap_or(false))
+    }
+
+    /// The call on every shard: reply `i` into `dst[i]`, one result per shard, `ns[i]` the time from the
+    /// start to shard `i`'s reply.
+    ///
+    /// # Safety
+    /// Every `dst[i]` is valid for writes of its length, the parts are disjoint, and nobody else touches
+    /// them (or the call's buffers) until this returns.
+    unsafe fn dispatch(
+        &self,
+        primary: &Mutex<Channel>,
+        call: &Call<'_>,
+        dst: &[(*mut u8, usize)],
+        timeout: Duration,
+        ns: &mut [u64],
+    ) -> Vec<TripResult> {
+        let t0 = Instant::now();
+        if self.peers.is_empty() && plock(primary).mux_capable() {
+            // one thread: every connection locked (shard order) for the call
+            let mut g0 = plock(primary);
+            let mut gs: Vec<std::sync::MutexGuard<'_, Channel>> = self.chans.iter().map(|c| plock(c)).collect();
+            let mut refs: Vec<&mut Channel> = Vec::with_capacity(dst.len());
+            refs.push(&mut g0);
+            refs.extend(gs.iter_mut().map(|g| &mut **g));
+            // SAFETY: this function's contract.
+            let mut outs: Vec<&mut [u8]> =
+                dst.iter().map(|&(p, l)| unsafe { std::slice::from_raw_parts_mut(p, l) }).collect();
+            return match call {
+                Call::One { h, body } => crate::lane::mux_trip(&mut refs, h, body, &mut outs, timeout, ns),
+                Call::Multi { ring, items, rid, deadline_ms, bodies } => crate::lane::mux_trip_multi(
+                    &mut refs,
+                    *ring,
+                    items,
+                    *rid,
+                    *deadline_ms,
+                    bodies,
+                    &mut outs,
+                    timeout,
+                    ns,
+                ),
+            };
+        }
+        if self.peers.is_empty() {
+            // (a primary that cannot be multiplexed, without shard threads: one connection after the other)
+            let mut results = Vec::with_capacity(dst.len());
+            for (i, ch) in std::iter::once(primary).chain(self.chans.iter().map(|c| &**c)).enumerate() {
+                // SAFETY: this function's contract.
+                let d = unsafe { std::slice::from_raw_parts_mut(dst[i].0, dst[i].1) };
+                results.push(call.run(ch, d, timeout));
+                ns[i] = t0.elapsed().as_nanos() as u64;
+            }
+            return results;
+        }
+        for (i, p) in self.peers.iter().enumerate() {
+            let job = match call {
+                Call::One { h, body } => {
+                    Job::Call { h: **h, body: (body.as_ptr(), body.len()), out: dst[i + 1], timeout }
+                }
+                Call::Multi { ring, items, rid, deadline_ms, bodies } => Job::Multi {
+                    ring: *ring,
+                    items: items.to_vec(),
+                    rid: *rid,
+                    deadline_ms: *deadline_ms,
+                    bodies: bodies.iter().map(|b| (b.as_ptr(), b.len())).collect(),
+                    out: dst[i + 1],
+                    timeout,
+                },
+            };
+            // SAFETY: this function's contract; every `post` is followed by its `finish` below.
+            unsafe { p.post(job) };
+        }
+        let mut results: Vec<TripResult> = Vec::with_capacity(dst.len());
+        {
+            // SAFETY: shard 0's part, disjoint from the parts the workers hold.
+            let d0 = unsafe { std::slice::from_raw_parts_mut(dst[0].0, dst[0].1) };
+            results.push(call.run(primary, d0, timeout));
+            ns[0] = t0.elapsed().as_nanos() as u64;
+        }
+        for (i, p) in self.peers.iter().enumerate() {
+            results.push(p.finish());
+            ns[i + 1] = t0.elapsed().as_nanos() as u64;
+        }
+        results
     }
 
     fn layout(&self, linear: usize, ring: usize) -> Result<(usize, usize, &[(usize, usize)]), LaneError> {
@@ -377,25 +509,10 @@ impl RowGroup {
                 dst.push((s.as_mut_ptr(), len));
             }
         }
-        for (i, p) in self.peers.iter().enumerate() {
-            let job = Job::Call { h: *h, body: (body.as_ptr(), body.len()), out: dst[i + 1], timeout };
-            // SAFETY: `body`, `out` and `scratch` are borrowed (or locked) by this function until every
-            // `finish` below has returned; each shard writes only its own part.
-            unsafe { p.post(job) };
-        }
         let mut ns = vec![0u64; n];
-        let mut results: Vec<TripResult> = Vec::with_capacity(n);
-        {
-            // SAFETY: shard 0's part of `out` (or its scratch), disjoint from the parts the workers hold.
-            let d0 = unsafe { std::slice::from_raw_parts_mut(dst[0].0, dst[0].1) };
-            let r = plock(primary).trip(h, body, d0, timeout);
-            ns[0] = t0.elapsed().as_nanos() as u64;
-            results.push(r);
-        }
-        for (i, p) in self.peers.iter().enumerate() {
-            results.push(p.finish());
-            ns[i + 1] = t0.elapsed().as_nanos() as u64;
-        }
+        // SAFETY: `body`, `out` and `scratch` are borrowed (or locked) by this function until `dispatch`
+        // returns; the parts of `out` (or the scratch buffers) are disjoint.
+        let results = unsafe { self.dispatch(primary, &Call::One { h, body }, &dst, timeout, &mut ns) };
         let res = self.settle(primary, results, &ns);
         if matches!(res, Ok((s, _)) if s == status::OK) {
             if !direct {
@@ -452,32 +569,10 @@ impl RowGroup {
             s.resize(len, 0);
             dst.push((s.as_mut_ptr(), len));
         }
-        for (i, p) in self.peers.iter().enumerate() {
-            let job = Job::Multi {
-                ring,
-                items: items.to_vec(),
-                rid,
-                deadline_ms,
-                bodies: bodies.iter().map(|b| (b.as_ptr(), b.len())).collect(),
-                out: dst[i + 1],
-                timeout,
-            };
-            // SAFETY: as in `trip`.
-            unsafe { p.post(job) };
-        }
         let mut ns = vec![0u64; n];
-        let mut results: Vec<TripResult> = Vec::with_capacity(n);
-        {
-            // SAFETY: shard 0's scratch, which no worker holds.
-            let d0 = unsafe { std::slice::from_raw_parts_mut(dst[0].0, dst[0].1) };
-            let r = plock(primary).trip_multi(ring, items, rid, deadline_ms, bodies, d0, timeout);
-            ns[0] = t0.elapsed().as_nanos() as u64;
-            results.push(r);
-        }
-        for (i, p) in self.peers.iter().enumerate() {
-            results.push(p.finish());
-            ns[i + 1] = t0.elapsed().as_nanos() as u64;
-        }
+        let call = Call::Multi { ring, items, rid, deadline_ms, bodies };
+        // SAFETY: as in `trip`: the scratch buffers are locked by this function and disjoint.
+        let results = unsafe { self.dispatch(primary, &call, &dst, timeout, &mut ns) };
         let res = self.settle(primary, results, &ns);
         if matches!(res, Ok((s, _)) if s == status::OK) {
             let t1 = Instant::now();
