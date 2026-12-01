@@ -590,6 +590,14 @@ class SDKOptions:
             # masks come from the box: speculation (several rows per pass) is on unless the user chose otherwise
             base.update(speculation=MASK_BOX_SPECULATION, speculation_auto=True)
             base.setdefault("spec_rows", MASK_BOX_SPEC_ROWS)
+        # the engine's draft settings from the environment apply only to the engine: a client created with another
+        # speculation mode in the same process (and explicit options) must not fail on them
+        if base.get("speculation", cls.speculation) != "engine":
+            for k in ("engine_draft_model", "engine_draft_ahead"):
+                if overrides.get(k) is None:
+                    base.pop(k, None)
+        elif not base.get("engine_draft_model") and overrides.get("engine_draft_ahead") is None:
+            base.pop("engine_draft_ahead", None)
         opts = cls(**base)
         opts.validate()
         return opts
