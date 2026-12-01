@@ -97,6 +97,13 @@ pub struct ServerConfig {
     /// off: a `stripe` frame gets `Fallback` and the connection stays as it is. At most
     /// [`crate::stripe::MAX_STRIPES`]. The further connections count against `max_connections`.
     pub stripes: u16,
+    /// Opt-in, with `stripes`: each further connection of a striped session gets its own thread
+    /// ([`crate::stripe::PartWorker`]), so a body's parts are read and opened, and a reply's parts sealed
+    /// and written, at the same time on several cores instead of in turn on the session's thread. Nothing
+    /// changes on the wire. Each such thread polls for its next part for `read_spin` after the last one
+    /// (a busy core while a token is in flight) and sleeps after that: a striped session of `n`
+    /// connections keeps up to `n - 1` further cores busy here.
+    pub stripe_threads: bool,
 }
 
 impl Default for ServerConfig {
@@ -117,6 +124,7 @@ impl Default for ServerConfig {
             max_items: 0,
             merge_rows: 0,
             stripes: 0,
+            stripe_threads: false,
         }
     }
 }
@@ -1417,6 +1425,8 @@ fn serve_calls(s: &mut Io, sh: &Arc<Shared>, cfg: &ServerConfig, conn: Conn) {
 /// The further connections of a striped session (index 1.. in order); closed with the session.
 struct Group {
     extra: Vec<Io>,
+    /// `stripe_threads`: the further connections, each owned by its thread (`extra` is then empty).
+    workers: Vec<stripe::PartWorker>,
     /// Dropping these ends the joining connections' threads.
     _holds: Vec<mpsc::Sender<()>>,
     threshold: u32,
@@ -1427,6 +1437,45 @@ impl Drop for Group {
         for io in &mut self.extra {
             io.close();
         }
+        self.workers.clear(); // each thread closes its connection and ends
+    }
+}
+
+impl Group {
+    /// Connections of the session, the primary included.
+    fn conns(&self) -> usize {
+        1 + self.extra.len() + self.workers.len()
+    }
+}
+
+impl stripe::PartIo for Io {
+    fn seal(&mut self, parts: &[&[u8]]) -> std::io::Result<()> {
+        match self {
+            Io::Tls(t) => t.queue_parts(parts),
+            Io::Uds(_) => Err(ErrorKind::NotConnected.into()),
+        }
+    }
+
+    fn flush_dontwait(&mut self) -> std::io::Result<bool> {
+        match self {
+            Io::Tls(t) => t.flush_dontwait(),
+            Io::Uds(_) => Err(ErrorKind::NotConnected.into()),
+        }
+    }
+
+    fn read_dontwait(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        Io::read_dontwait(self, buf)
+    }
+
+    fn fd(&self) -> std::os::fd::RawFd {
+        match self {
+            Io::Tls(t) => t.raw_fd(),
+            Io::Uds(s) => s.as_raw_fd(),
+        }
+    }
+
+    fn close(&mut self) {
+        Io::close(self);
     }
 }
 
@@ -1491,11 +1540,19 @@ fn stripe_setup(
     }
     sh.stripe_groups.plock().retain(|g| !ticket_eq(&g.secret, &secret));
     secret.fill(0);
-    let mut group = Group { extra: Vec::new(), _holds: Vec::new(), threshold };
+    let mut group = Group { extra: Vec::new(), workers: Vec::new(), _holds: Vec::new(), threshold };
     for j in slots.into_iter().flatten() {
         let _ = j.io.set_read_timeout(Some(cfg.poll));
-        group.extra.push(j.io);
         group._holds.push(j.hold);
+        if cfg.stripe_threads && ok {
+            // the connection's own thread from here on: it reads and opens, seals and writes its parts
+            match stripe::PartWorker::spawn(j.io, cfg.read_spin) {
+                Ok(w) => group.workers.push(w),
+                Err(_) => ok = false,
+            }
+        } else {
+            group.extra.push(j.io);
+        }
     }
     if ok {
         Ok(Some(group))
@@ -1606,7 +1663,10 @@ impl StripedFrames<'_> {
             self.queued = self.queued.max(1);
             return self.tls(0)?.queue(&hb, &[]);
         }
-        let count = stripe::part_count(body.len(), self.g.threshold, 1 + self.g.extra.len());
+        let count = stripe::part_count(body.len(), self.g.threshold, self.g.conns());
+        if count > 1 && !self.g.workers.is_empty() {
+            return self.queue_parallel(&hb, h, body, count);
+        }
         for i in 0..count {
             let (a, b) = stripe::part_range(body.len(), count, i);
             let ph = PartHeader::of(h.request_id, body.len(), count, i).encode();
@@ -1619,6 +1679,96 @@ impl StripedFrames<'_> {
         }
         self.queued = self.queued.max(count);
         Ok(())
+    }
+
+    /// [`Self::queue`] with a thread per further connection: each seals and writes its part while this
+    /// thread seals the header and part 0 (written by [`Self::flush`], as an unstriped reply). Returns
+    /// when every further part is on its socket; a part that fails fails the reply.
+    fn queue_parallel(&mut self, hb: &[u8], h: &ReplyHeader, body: &[u8], count: usize) -> std::io::Result<()> {
+        let deadline = Instant::now() + self.stall;
+        for i in 1..count {
+            let (a, b) = stripe::part_range(body.len(), count, i);
+            let job = stripe::PartJob {
+                send: Some(stripe::PartSend {
+                    header: PartHeader::of(h.request_id, body.len(), count, i).encode(),
+                    slices: vec![(body[a..b].as_ptr(), b - a)],
+                }),
+                recv: None,
+                deadline,
+            };
+            // SAFETY: `body` is borrowed for this whole call and every posted job is finished below
+            // before it returns; the workers only read it.
+            unsafe { self.g.workers[i - 1].post(job) };
+        }
+        let (a, b) = stripe::part_range(body.len(), count, 0);
+        let ph = PartHeader::of(h.request_id, body.len(), count, 0).encode();
+        let mut res = self.tls(0).and_then(|t| t.queue_parts(&[hb, &ph, &body[a..b]]));
+        for w in &self.g.workers[..count - 1] {
+            match w.finish() {
+                Ok(true) => {}
+                Ok(false) => res = res.and(Err(ErrorKind::Interrupted.into())),
+                Err(e) => res = res.and(Err(e)),
+            }
+        }
+        self.queued = self.queued.max(1); // only the primary holds records now
+        res
+    }
+
+    /// [`Self::read_parts`] with a thread per further connection: each reads and opens its piece while
+    /// this thread reads the primary's.
+    fn read_parts_parallel(&mut self, parts: Vec<PartRead<'_>>, sh: &Shared, cfg: &ServerConfig) -> bool {
+        let conns = self.g.conns();
+        let (id, total, count) = (self.id, self.total, self.count);
+        let deadline = Instant::now() + cfg.stall_timeout;
+        let spin = cfg.read_spin.min(BODY_SPIN_GRACE);
+        let mut mine: Option<PartRead<'_>> = None;
+        let mut posted: Vec<usize> = Vec::with_capacity(parts.len());
+        let mut ok = true;
+        for p in parts {
+            if p.index == 0 {
+                mine = Some(p);
+                continue;
+            }
+            let Some(w) = self.g.workers.get(p.index - 1) else {
+                ok = false;
+                break;
+            };
+            let job = stripe::PartJob {
+                send: None,
+                recv: Some(stripe::PartRecv {
+                    header: p.hgot < PART_HEADER_LEN,
+                    id,
+                    total,
+                    index: p.index,
+                    count,
+                    conns,
+                    buf: p.buf.as_mut_ptr(),
+                    len: p.buf.len(),
+                    spin,
+                }),
+                deadline,
+            };
+            // SAFETY: the piece is a disjoint part of the caller's buffer, borrowed for this whole call;
+            // nothing else touches it and every posted job is finished below before the call returns.
+            unsafe { w.post(job) };
+            posted.push(p.index - 1);
+        }
+        if ok {
+            if let Some(p) = mine {
+                ok = if cfg.read_spin.is_zero() {
+                    read_full(self.io, p.buf, sh, false, cfg.stall_timeout).is_ok()
+                } else {
+                    read_spinning(self.io, p.buf, sh, cfg.stall_timeout, spin).is_ok()
+                };
+            }
+        }
+        for &i in &posted {
+            if !ok {
+                self.g.workers[i].cancel_recv();
+            }
+            ok &= matches!(self.g.workers[i].finish(), Ok(true));
+        }
+        ok
     }
 
     /// Send what [`Self::queue`] encrypted: every connection at the same time.
@@ -1650,7 +1800,7 @@ impl StripedFrames<'_> {
     /// Fill every piece from its connection, all at the same time. False: a connection closed, stalled
     /// or sent something that is not its part of this body.
     fn read_parts(&mut self, mut parts: Vec<PartRead<'_>>, sh: &Shared, cfg: &ServerConfig) -> bool {
-        let conns = 1 + self.g.extra.len();
+        let conns = self.g.conns();
         let grace = cfg.read_spin.min(BODY_SPIN_GRACE);
         let (id, total, count) = (self.id, self.total, self.count);
         let mut last = Instant::now();
@@ -1725,7 +1875,7 @@ impl Frames for StripedFrames<'_> {
                 return false;
             }
             match PartHeader::parse(&pb) {
-                Some(p) if p.answers(&self.id, self.total, 0, 0, 1 + self.g.extra.len()) => {
+                Some(p) if p.answers(&self.id, self.total, 0, 0, self.g.conns()) => {
                     self.count = p.count as usize;
                 }
                 _ => return false,
@@ -1755,7 +1905,13 @@ impl Frames for StripedFrames<'_> {
             }
             return read_spinning(self.io, p.buf, sh, cfg.stall_timeout, cfg.read_spin.min(BODY_SPIN_GRACE)).is_ok();
         }
-        parts.is_empty() || self.read_parts(parts, sh, cfg)
+        if parts.is_empty() {
+            return true;
+        }
+        if !self.g.workers.is_empty() {
+            return self.read_parts_parallel(parts, sh, cfg);
+        }
+        self.read_parts(parts, sh, cfg)
     }
 
     fn reply(&mut self, h: &ReplyHeader, body: &[u8]) -> std::io::Result<()> {

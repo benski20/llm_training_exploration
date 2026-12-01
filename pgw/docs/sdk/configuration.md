@@ -195,6 +195,9 @@ together with conversation prefix reuse (the choices share the prompt among them
 | `PGW_SDK_FACTORY_HANG_S` | `300` | a mask factory process without a heartbeat for this long is killed and restarted |
 | `PGW_LANE_STRIPES` | unset (off) | `lane_stripes`: `on` = 4 connections, or a number from 2 to 8 |
 | `PGW_LANE_STRIPE_THRESHOLD` | `24576` | with `PGW_LANE_STRIPES`: messages smaller than this many bytes stay on one connection |
+| `PGW_LANE_STRIPE_THREADS` | unset (off) | with `PGW_LANE_STRIPES`: `1` gives every further connection its own thread in your process, so the parts of a message are encrypted and sent, received and decrypted at the same time on several cores. The same bytes on the same connections; our service needs no matching setting. Each such thread keeps one core busy while an answer is being generated (`lane_stripes - 1` cores); not measured on a real network yet |
+| `PGW_LANE_STRIPE_SPIN_US` | `1000` | with `PGW_LANE_STRIPE_THREADS`: how long each of those threads polls without sleeping for its part of a reply and for the next round trip; `0` = they sleep in between (no busy core, a thread wake-up per part) |
+| `PGW_LANE_TLS_CRYPTO` | unset (AWS-LC) | `ring` = the TLS records of the round-trip connection are encrypted by the `ring` library, as before 2026-12-01, instead of AWS-LC. The same TLS 1.3 cipher suites and checks either way |
 | `PGW_NATIVE` | `1` | `0` disables all native extensions (pure-Python path: same results, much slower). For diagnosis only |
 | `PGW_NTT` | `1` | `0` disables only the native NTT products of mask generation |
 | `PGW_PKS_NATIVE` | `1` | `0` disables only the native `pks-v3` kernels |

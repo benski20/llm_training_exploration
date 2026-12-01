@@ -211,7 +211,8 @@ impl PyLaneService {
                         open_timeout_s = 10.0, stall_timeout_s = 30.0, tls_addr = None, tls_cert_pem = None,
                         tls_key_pem = None, tls_client_ca_pem = None, require_client_cert = false, read_spin_us = 0,
                         persistent = false, coalesce = false, coalesce_max_rows = 0, zero_copy = false,
-                        shm = false, bench_stub_us = None, max_items = 0, multi_merge_rows = 0, stripes = 0))]
+                        shm = false, bench_stub_us = None, max_items = 0, multi_merge_rows = 0, stripes = 0,
+                        stripe_threads = None))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         py: Python<'_>,
@@ -246,7 +247,14 @@ impl PyLaneService {
         max_items: u16,
         multi_merge_rows: u16,
         stripes: u16,
+        stripe_threads: Option<bool>,
     ) -> PyResult<Self> {
+        // opt-in: a thread per further connection of a striped session (`ServerConfig::stripe_threads`);
+        // not given: `PGW_SERVICE_LANE_STRIPE_THREADS` (off unless 1 / true / on / yes)
+        let stripe_threads = stripe_threads.unwrap_or_else(|| {
+            std::env::var("PGW_SERVICE_LANE_STRIPE_THREADS")
+                .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"))
+        });
         if stripes > pgw_lane::stripe::MAX_STRIPES {
             return Err(PyValueError::new_err(format!("stripes must be at most {}", pgw_lane::stripe::MAX_STRIPES)));
         }
@@ -329,6 +337,7 @@ impl PyLaneService {
             merge_rows: multi_merge_rows.min(pgw_lane::proto::MAX_MULTI_ROWS),
             // striping is a TLS feature: a UDS listener never offers it
             stripes: if tls_addr_given && stripes >= 2 { stripes } else { 0 },
+            stripe_threads: tls_addr_given && stripes >= 2 && stripe_threads,
         };
         let adm = admission.clone();
         let server = py
@@ -341,6 +350,13 @@ impl PyLaneService {
     #[getter]
     fn stripes(&self) -> u16 {
         self.server.config().stripes
+    }
+
+    /// True when each further connection of a striped session gets its own thread here (opt-in:
+    /// `stripe_threads=True` or `PGW_SERVICE_LANE_STRIPE_THREADS=1`, with `stripes` >= 2).
+    #[getter]
+    fn stripe_threads(&self) -> bool {
+        self.server.config().stripe_threads
     }
 
     /// The default threshold of a striped session in bytes.
