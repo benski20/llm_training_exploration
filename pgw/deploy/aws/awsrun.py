@@ -198,8 +198,11 @@ def cmd_bundle(args: argparse.Namespace) -> int:
         data = Path(args.file).read_bytes()
     else:
         data = build_bundle([Path(e) for e in args.extra])
-    st["bundles"] += 1
-    name = f"bundle-{st['bundles']:02d}"
+    if args.replace:  # same object name, new content: queued update jobs that name it pick up the newer code
+        name = args.replace
+    else:
+        st["bundles"] += 1
+        name = f"bundle-{st['bundles']:02d}"
     s3.put_object(Bucket=st["bucket"], Key=f"shared/{name}", Body=data)
     save_state(st)
     print(f"{name}: {len(data) / 1e6:.1f} MB, sha256 {hashlib.sha256(data).hexdigest()}")
@@ -695,6 +698,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("bundle")
     p.add_argument("--extra", action="append", default=[])
     p.add_argument("--file", default=None, help="upload this ready-made bundle instead of building one")
+    p.add_argument("--replace", default=None, help="overwrite this bundle-NN instead of making a new one")
     p.set_defaults(fn=cmd_bundle)
     p = sub.add_parser("blob")
     p.add_argument("file")

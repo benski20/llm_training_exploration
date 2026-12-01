@@ -1,0 +1,7 @@
+[08:34:35] stage setup
+[08:35:36] setup 60s: {"state": "connecting", "progress": "model variant tables: surrogate.safetensors", "error": null}
+[08:36:36] setup 120s: {"state": "connecting", "progress": "model variant tables: surrogate.safetensors", "error": null}
+[08:48:39] results in /opt/pgw-jobs/job-008-result/sdk-fused-setup/results.json
+bench rc 0 (124: stopped at the 1560 s limit)
+errors: []
+setup {"warmup_s": 135.2, "first_answer_s": 841.4, "first_ttft_s": 705.55, "cpu": {"client_cpu_ms_per_token": 955992.61, "factory_cpu_ms_per_token": 0.0, "box_cores_busy": 3.55, "wall_s": 842.53}, "lane": "open", "native": {"trip_engine": false, "trip_native": false, "decode_native": false, "prime_check": false}, "masked_head": false, "scheme": null}
