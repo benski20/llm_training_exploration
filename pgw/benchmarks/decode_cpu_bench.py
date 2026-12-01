@@ -472,6 +472,7 @@ async def run(args: argparse.Namespace) -> dict[str, Any]:
             "gap_prepare_leases_ready": gap_prep[2], "gap_prepare_leases_ahead": gap_prep[3],
             "native_driver_trips": int(getattr(getattr(model, "_native_decode", None), "totals", [0, 0])[1]),
             } if pass_times else {}),
+        "leases_made": {k: v - lease0.get(k, 0) for k, v in _lease_counts.items()},
         **lane_split, "minor_faults_per_token": round(minflt, 1),
         "thread_cpu_ms_per_token": thread_cpu,
         "prefill_ms": round(sorted(pre_rows)[1], 2),
