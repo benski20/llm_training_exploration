@@ -265,6 +265,12 @@ class OutboundNoiseMonitor:
         # Sampling decisions only (not key material); seeded from the OS CSPRNG.
         self._rng = random.Random(seed if seed is not None else int.from_bytes(os.urandom(16), "little"))  # noqa: S311
         self._lock = threading.Lock()
+        #: Deferred statistics (:meth:`defer_begin`): every statistics path takes this gate before the lock, so
+        #: while a caller holds statistics back no other thread's statistics run in between. Reentrant: the
+        #: holder applies its own. ``_defer_values`` / ``_defer_rows``: what the held-back calls will add.
+        self._defer_gate = threading.RLock()
+        self._defer_values = 0
+        self._defer_rows: dict[int, int] = {}
         self._listeners: list[Callable[[NoiseReport], None]] = []
         self._metrics = metrics
         self._model = model
@@ -346,6 +352,65 @@ class OutboundNoiseMonitor:
     def _draw_sample_locked(self) -> bool:
         return self._calls <= self.config.always_sample_first or self._rng.random() < self.config.sample_rate
 
+    # ---- statistics applied after the payload left, where they cannot alarm ----------------------
+    #: The methods whose behaviour :meth:`defer_fits` reasons about. A subclass that replaces one of them
+    #: (a test monitor alarming at will) is never deferred for.
+    _DEFER_RELIES_ON = ("inspect_planned", "_inspect", "_inspect_native", "_update_features", "_evaluate_window")
+
+    def defer_begin(self) -> bool:
+        """Start holding sampled calls' statistics back (the native decode driver, inline statistics).
+
+        A sampled call's statistics normally run before its payload leaves, so an alarm they raise stops that
+        payload. They can only raise one when they close a window: the statistical window (``window_values``
+        inspected values) or a per-width feature window (``feature_window_rows`` rows). For a call that closes
+        neither, running them before or after the payload makes no difference to what leaves, as long as they
+        run in call order and nothing else touches the statistics in between. This is that arrangement:
+
+        * :meth:`defer_begin` takes the statistics gate (other threads' statistics wait until
+          :meth:`defer_end`; this thread's own run as usual);
+        * :meth:`defer_fits` says, per sampled call in call order, whether its statistics may wait: it closes
+          no window, counting the calls already held back, and the inspection makes no random draw (every
+          row inspected). A call that does not fit keeps its statistics before its payload;
+        * the caller then applies the held-back calls with :meth:`inspect_planned`, in call order, before any
+          other statistics, and calls :meth:`defer_end`.
+
+        Returns ``False`` (nothing taken, nothing may be held back) for a subclass that replaces the
+        statistics methods this reasoning relies on."""
+        cls = type(self)
+        if any(getattr(cls, name) is not getattr(OutboundNoiseMonitor, name) for name in self._DEFER_RELIES_ON):
+            return False
+        self._defer_gate.acquire()
+        return True
+
+    def defer_fits(self, rows: int, n: int) -> bool:
+        """Whether the statistics of a sampled ``rows x n`` call may run after its payload left (see
+        :meth:`defer_begin`, which must have returned ``True`` on this thread). ``True`` books the call: the
+        next question counts it."""
+        rows, n = int(rows), int(n)
+        if rows < 1 or n < 1:
+            return False
+        with self._lock:
+            if self._alarm or rows > max(1, self._max_values // n):  # (an inspection of fewer rows draws them)
+                return False
+            values = rows * n
+            if self._win.values + self._defer_values + values >= self.config.window_values:
+                return False  # this call closes the statistical window: evaluated before its payload leaves
+            held = self._defer_rows.get(n, 0)
+            if n >= 2:
+                ent = self._features.get(n)
+                if (ent[1][0] if ent is not None else 0) + held + rows >= self.config.feature_window_rows:
+                    return False  # ... or this width's feature window
+            self._defer_values += values
+            self._defer_rows[n] = held + rows
+            return True
+
+    def defer_end(self) -> None:
+        """End :meth:`defer_begin` (after the held-back statistics were applied, or on an error)."""
+        with self._lock:
+            self._defer_values = 0
+            self._defer_rows.clear()
+        self._defer_gate.release()
+
     def guard(self, x_hat: torch.Tensor, xq: torch.Tensor | None = None, *, planned: bool | None = None) -> None:
         """Inspect (maybe) and raise if alarmed in fail-closed mode. Cheap on the fast path.
 
@@ -370,7 +435,7 @@ class OutboundNoiseMonitor:
             if xq_shape != tuple(x.shape):
                 raise ShapeError(f"xq shape {tuple(xq.shape)} != x_hat shape {tuple(x_hat.shape)}")
         new_reasons: list[str] = []
-        with self._lock:
+        with self._defer_gate, self._lock:
             if planned is None:
                 self._calls += 1
             in_ring = True
@@ -493,7 +558,7 @@ class OutboundNoiseMonitor:
         """
         x = self._as_2d(x_hat, "x_hat")
         new_reasons: list[str] = []
-        with self._lock:
+        with self._defer_gate, self._lock:
             in_ring = True
             if x.numel():
                 xn = x.numpy()  # (numpy: on this thread whatever the size; the same integers as torch.aminmax)
@@ -515,7 +580,7 @@ class OutboundNoiseMonitor:
     def flush(self) -> None:
         """Evaluate the current partial window now (if it holds at least 4096 values)."""
         reasons: list[str] = []
-        with self._lock:
+        with self._defer_gate, self._lock:
             if self._win.values >= _MIN_WINDOW_VALUES:
                 self._evaluate_window(reasons)
             if reasons:
@@ -553,7 +618,7 @@ class OutboundNoiseMonitor:
         Also discards the partial statistical windows. Cumulative counters and the duplicate-row
         history are kept, so a mask that was reused before the reset is still caught if it recurs.
         """
-        with self._lock:
+        with self._defer_gate, self._lock:
             was = self._alarm
             self._clear_state()
             self._set_gauge(0.0)

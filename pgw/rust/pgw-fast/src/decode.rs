@@ -472,8 +472,11 @@ fn run_loop<T: crate::attn::Kv>(
         let tr = &trips[pos - base];
         let lin = tr.lin;
         let (n, m) = (lin.n, lin.m);
-        // a trip that is not this call's first is itself asked for by the trip before it next time
-        crate::tripnative::set_r_by_driver(r_by_driver && pos > base);
+        // a trip that is not this call's first is itself asked for by the trip before it next time. With the
+        // pad derived inside the wait (PGW_TRIP_R_WAIT) the call's first trip schedules nothing either: its
+        // own pad, when no trip before it derived one (the first trip of a pass), is derived by its prepare
+        // (8 us for a qkv input at 32B), and the pad helper thread is not woken, or kept polling, by a decode
+        crate::tripnative::set_r_by_driver(r_by_driver && (pos > base || r_wait));
         // the previous trip's deferred check: joined before any row is taken or payload built
         if let Some((s, bad, at)) = join(&mut pending, st) {
             p.pos = at;
@@ -1417,19 +1420,11 @@ impl DecodeDriver {
             .take(count)
             .map(|o| o.downcast_into::<TripLease>().map_err(|_| verr("leases must be TripLease")).map(|b| b.borrow()))
             .collect::<PyResult<_>>()?;
-        let mut rings: Vec<(Option<RoRing<'py>>, Option<RoRing<'py>>)> = Vec::with_capacity(count);
         for (i, lr) in lease_refs.iter().enumerate() {
             let idx = first + i;
             let lin = self.lin[idx].as_ref().ok_or_else(|| verr(format!("trip {idx} not configured")))?;
             if lr.n_in() != lin.n || lr.m_out() != lin.m {
                 return Err(verr(format!("trip {idx}: lease shape does not match")));
-            }
-            if flags[i] & F_CHECK != 0 {
-                let k = lr.k_bits();
-                rings.push((Some(RoRing::extract(lr.uw_obj().bind(py), "uw", k)?),
-                            Some(RoRing::extract(lr.u_obj().bind(py), "u", k)?)));
-            } else {
-                rings.push((None, None));
             }
         }
         let lane_ix_ro = match &lane {
@@ -1446,15 +1441,9 @@ impl DecodeDriver {
         let mut trips: Vec<TripIn<'_>> = Vec::with_capacity(count);
         for (i, lr) in lease_refs.iter().enumerate() {
             let idx = first + i;
-            let (uw, u) = &rings[i];
-            let uws = match uw {
-                Some(a) => Some(a.src("uw")?.0),
-                None => None,
-            };
-            let us = match u {
-                Some(a) => Some(a.src("u")?.0),
-                None => None,
-            };
+            // a checked trip's vectors: the lease's own arrays, validated when it was created (no array
+            // look-up per trip and call)
+            let (uws, us) = if flags[i] & F_CHECK != 0 { (Some(lr.uw_src()), Some(lr.u_src())) } else { (None, None) };
             let mut rid = [0u8; 16];
             rid.copy_from_slice(&rids[16 * i..16 * i + 16]);
             trips.push(TripIn {
@@ -1548,7 +1537,6 @@ impl DecodeDriver {
             })
         };
         drop(trips);
-        drop(rings);
         let st = &stats;
         let stats_t = PyTuple::new(
             py,

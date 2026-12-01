@@ -19,6 +19,7 @@ from pgw.core.errors import IntegrityError
 from pgw.core.ring import DEFAULT_RING
 from pgw.engine import InMemoryPack, LocalComputeClient, MaskedBackend, PlainBackend, TransformerModel
 from pgw.engine import decode_native as dn
+from pgw.observability.noise import OutboundNoiseMonitor
 from pgw.wire.messages import ComputeResponse, ComputeResult
 from tests.engine import test_model_hooks as hooks
 from tests.engine.test_trip_engine import _masked, _same
@@ -435,6 +436,7 @@ def test_sampled_trips_stay_on_the_native_lane(qwen_pack: InMemoryPack, store_te
 
     if native_channel_class() is None or not getattr(native.fast, "DECODE_HOLD", 0):
         pytest.skip("pgw_fast without the native lane channel or the held trip")
+    monkeypatch.setenv("PGW_NOISE_DEFER_SAMPLED", "0")  # every sampled trip's statistics before its payload
     runs = []
     for driver, hold in ((False, "1"), (True, "0"), (True, "1")):
         monkeypatch.setenv("PGW_DECODE_NATIVE_HOLD", hold)
@@ -466,6 +468,64 @@ def test_sampled_trips_stay_on_the_native_lane(qwen_pack: InMemoryPack, store_te
     assert s1 == s0 and s2 == s0  # same noise draws and statistics
     assert h1 > 0  # without the hold: each sampled decode trip came back to Python
     assert h2 == 0  # with it: none did
+
+
+class _SmallWindows(_Seeded):
+    """Windows that close every few sampled trips of the small test model."""
+
+    def __init__(self) -> None:
+        OutboundNoiseMonitor.__init__(self, DEFAULT_RING, sample_rate=0.5, fail_closed=True, window_values=4096,
+                                      feature_window_rows=64)
+        import random
+
+        self._rng = random.Random(7)
+
+
+@pytest.mark.parametrize("small", [False, True])
+def test_sampled_statistics_that_cannot_alarm_do_not_hold_the_trip(
+        qwen_pack: InMemoryPack, store_template: Path,  # noqa: F811
+        monkeypatch: pytest.MonkeyPatch, ref_native: dict[str, torch.Tensor], small: bool) -> None:
+    """Inline statistics of a sampled trip that closes no window of the monitor cannot alarm, so the driver
+    runs them right after its call instead of holding the trip for a call of its own
+    (``PGW_NOISE_DEFER_SAMPLED``, default on; ``OutboundNoiseMonitor.defer_begin``). A trip that closes a
+    window is held as before. Same bytes in the same order, same logits, same sampling draws and statistics
+    (windows included) as with every sampled trip held and as without the driver; fewer driver calls."""
+    from pgw.wire.lane import native_channel_class
+
+    if native_channel_class() is None or not getattr(native.fast, "DECODE_HOLD", 0):
+        pytest.skip("pgw_fast without the native lane channel or the held trip")
+    runs = []
+    for driver, defer in ((False, "1"), (True, "0"), (True, "1")):
+        monkeypatch.setenv("PGW_NOISE_DEFER_SAMPLED", defer)
+        calls: list[Any] = []
+        real = dn.NativeDecode._call
+
+        def spy(self: Any, *a: Any, _real: Any = real, _n: list[Any] = calls) -> Any:
+            _n.append(self)
+            return _real(self, *a)
+
+        monkeypatch.setattr(dn.NativeDecode, "_call", spy)
+        with tempfile.TemporaryDirectory(prefix="pgwd") as d:
+            lane = _Lane(qwen_pack, d)
+            try:
+                out, _, stats, (_passes, snap) = _run(qwen_pack, store_template, monkeypatch, driver,
+                                                      client=lane.client,
+                                                      noise=_SmallWindows() if small else None)
+                payloads = lane.payloads()
+                regular = [x.numpy().tobytes() for _, x in lane.local.received]
+            finally:
+                lane.client.close()
+        monkeypatch.setattr(dn.NativeDecode, "_call", real)
+        _same(ref_native, out)
+        assert snap["integrity_failures"] == 0
+        after = sum({id(c): c.stats_after_call for c in calls}.values())
+        runs.append((payloads, regular, stats, len(calls), after))
+    (p0, r0, s0, _, _), (p1, r1, s1, c1, a1), (p2, r2, s2, c2, a2) = runs
+    assert p1 == p0 and p2 == p0 and r1 == r0 and r2 == r0  # the same bytes, same order
+    assert s1 == s0 and s2 == s0  # same draws, statistics and windows
+    assert s0[1] > 0 and (s0[5] > 0) == small  # sampled calls; windows closed with the small ones
+    assert a1 == 0 and a2 > 0  # statistics ran after their call only when allowed
+    assert c2 < c1  # ... and those trips needed no call of their own
 
 
 def test_driver_serves_passes_that_capture_the_last_hidden_state(qwen_pack: InMemoryPack, store_template: Path,  # noqa: F811
