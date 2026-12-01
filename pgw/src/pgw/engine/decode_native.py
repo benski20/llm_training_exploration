@@ -79,10 +79,7 @@ class NativeDecode:
         if noise is not None and hasattr(noise, "native_dup_history") and hasattr(noise, "packed_dup_params"):
             self.dup_hist = noise.native_dup_history()
         self.rows = 0
-        try:
-            self.pool_min = max(1, int(os.environ.get("PGW_DECODE_POOL_MIN_ELEMS", "") or (1 << 20)))
-        except ValueError:
-            self.pool_min = 1 << 20
+        self.pool_min = int(getattr(backend, "decode_pool_min_elems", 1 << 20))
         self.per_call = max(0, int(os.environ.get("PGW_DECODE_NATIVE_LAYERS", "0") or 0)) or L
         self._lane_ix: tuple[int, Any] | None = None
         #: Draws of trips a call did not reach (after a hand-back): used by the next call of the pass.

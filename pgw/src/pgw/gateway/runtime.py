@@ -1383,11 +1383,16 @@ class ModelRuntime:
         width = 1
         if c.spec_tree is not None:
             width = 1 + max(b for b, _ in branch_shape([(int(p), int(r)) for p, r in c.spec_tree]))
-        threads = max(1, min(4, (os.cpu_count() or 2) // 2))
+        from pgw.engine.draft_llamacpp import draft_cpus, draft_threads
+
+        # PGW_DRAFT_THREADS / PGW_DRAFT_CPUS: the draft model on its own cores (not the mask factory's)
+        threads = draft_threads(max(1, min(4, (os.cpu_count() or 2) // 2)))
         src = LlamaCppDraftSource.from_file(c.draft_gguf_path, n_threads=threads, n_ctx=4096, tree_width=width,
                                             vocab_limit=getattr(getattr(self.model, "arch", None), "vocab_size", None))
-        log.info("model %s: strict speculation with the llama.cpp draft %s (%d threads)", self.name,
-                 getattr(c.draft_gguf_path, "name", c.draft_gguf_path), threads)
+        cpus = draft_cpus()
+        log.info("model %s: strict speculation with the llama.cpp draft %s (%d threads%s)", self.name,
+                 getattr(c.draft_gguf_path, "name", c.draft_gguf_path), threads,
+                 f", CPUs {','.join(map(str, cpus))}" if cpus else "")
         return src
 
     def _load_draft_head(self, lookup: bool = True) -> Any:
