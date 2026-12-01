@@ -41,6 +41,15 @@ trip, goes in one multi call on the native channel: the same items in the same o
 id as the stream channel's request, under the same connection's tenant. A format-1 ticket, the Python channel or
 a shm connection keep one item per call (several-item requests take the stream channel, as before).
 
+Striping (TCP lane, ``rust/pgw-lane/src/stripe.rs``): a service that offers it lists ``"stripes"`` (the most
+connections per session) in its ticket. With :attr:`~pgw.wire.lane.LaneConfig.stripes` >= 2 (``PGW_LANE_STRIPES``)
+the native TLS channel then opens that many TLS connections for the session (the same pinned CA, server name and
+client certificate on each; the further ones join with a secret the service sent inside the first) and message
+bodies of at least ``stripe_threshold`` bytes travel in contiguous parts, one per connection, at the same time.
+The request and reply bytes, their checks and the order of trips are unchanged; a failure of any connection
+fails the trip and closes the session, as a dropped single connection does. A ticket without ``"stripes"``
+(an older service, or one with it off) keeps one connection.
+
 ``build_lane_client`` is what the gateway uses (``GatewayModelConfig.lane``: ``auto`` / ``required`` accept
 UDS tickets only, ``tls`` TCP tickets only).
 """
@@ -94,6 +103,10 @@ _KIND_CALL = 2
 _VERSION_MULTI = 2
 _MAX_ITEMS = 64
 _MAX_MULTI_ROWS = 256
+#: Striping of the TCP lane (``rust/pgw-lane/src/stripe.rs``): most connections per session, and the count
+#: ``PGW_LANE_STRIPES=on`` asks for.
+_MAX_STRIPES = 8
+_DEFAULT_STRIPES = 4
 _TICKET_LEN = 32
 _MAX_TICKET_BODY = 1 << 20
 
@@ -273,6 +286,8 @@ class ServiceLaneOpener:
             if isinstance(versions, list) and _VERSION_MULTI in [int(v) for v in versions]:
                 multi = {"max_items": max(0, min(_MAX_ITEMS, int(d.get("max_items", 0)))),
                          "max_multi_rows": max(0, min(_MAX_MULTI_ROWS, int(d.get("max_multi_rows", 0))))}
+            if d["transport"] == "tcp":  # striping is offered for the TLS lane only
+                multi["stripes"] = max(0, min(_MAX_STRIPES, int(d.get("stripes", 0))))
             common = (rid, _VERSION, str(d["transport"]), secret, ttl_ms, int(self._lane_config.max_channels),
                       int(d["max_rows"]), fingerprint, rings, linears)
             if d["transport"] == "tcp":
@@ -358,8 +373,8 @@ class ServiceLaneOpener:
             if native is None:
                 raise ProtocolError("the TCP service lane needs the native pgw_fast.TripChannel")
             assert ticket.port is not None
-            return tune_channel(_connect_tls(native, self._client.config, ticket, use, timeout, int(cfg.spin_us)),
-                                cfg)
+            return tune_channel(_connect_tls(native, self._client.config, ticket, use, timeout, int(cfg.spin_us),
+                                             int(cfg.stripes), int(cfg.stripe_threshold)), cfg)
         assert ticket.path is not None
         if native is not None and cfg.native is not False:
             return tune_channel(native.connect_service_uds(ticket.path, use, timeout, int(ticket.max_rows),
@@ -376,9 +391,11 @@ class ServiceLaneOpener:
 
 
 def _connect_tls(native: Any, config: Any, ticket: LaneTicket, secret: bytes | bytearray, timeout: float,
-                 spin_us: int) -> Any:
+                 spin_us: int, stripes: int = 0, stripe_threshold: int = 0) -> Any:
     """The native TLS channel to the service host of ``config.base_url`` (never a host from the service),
     verified against ``config.ca_file`` as that host, presenting the client certificate when configured.
+    ``stripes`` >= 2: a striped session of at most that many connections, when the ticket offers it (each
+    connection is made here, to the same address, with the same CA, server name and client certificate).
 
     Raises:
         ProtocolError: TLS off or unverified, no ``ca_file``, or a password-protected client key (the lane is
@@ -400,18 +417,41 @@ def _connect_tls(native: Any, config: Any, ticket: LaneTicket, secret: bytes | b
             raise ProtocolError("the TCP lane cannot use a password-protected client key")
         # read per connection: a renewed certificate is presented from the next connection on
         cert_pem, key_pem = Path(cert_file).read_bytes(), bytearray(Path(key_file).read_bytes())
+    # striping only with a service that offered it in this ticket (an older listener closes on the frame)
+    n = min(int(stripes), int(getattr(ticket, "stripes", 0) or 0))
+    extra: dict[str, int] = {}
+    if n >= 2 and "stripes" in (getattr(native.connect_service_tls, "__text_signature__", None) or ""):
+        extra = {"stripes": n, "stripe_threshold": int(stripe_threshold)}
     try:
         return native.connect_service_tls(host, int(ticket.port or 0), host, Path(ca_file).read_bytes(), secret,
                                           timeout, int(ticket.max_rows), spin_us, cert_pem,
-                                          bytes(key_pem) if key_pem is not None else None)
+                                          bytes(key_pem) if key_pem is not None else None, **extra)
     finally:
         if key_pem is not None:
             key_pem[:] = bytes(len(key_pem))
 
 
+def lane_stripes_from_env() -> int:
+    """``PGW_LANE_STRIPES``: connections per TCP lane session. Unset / ``0`` / ``off`` = one (no striping),
+    ``on`` / ``1`` = 4, a number 2..8 = that many (used only when the service's ticket offers striping)."""
+    raw = os.environ.get("PGW_LANE_STRIPES", "").strip().lower()
+    if raw in ("", "0", "off", "false", "no"):
+        return 0
+    if raw in ("1", "on", "true", "yes"):
+        return _DEFAULT_STRIPES
+    try:
+        n = int(raw)
+    except ValueError as exc:
+        raise ValueError(f"PGW_LANE_STRIPES must be on, off or 2..{_MAX_STRIPES}, got {raw!r}") from exc
+    if not 2 <= n <= _MAX_STRIPES:
+        raise ValueError(f"PGW_LANE_STRIPES must be on, off or 2..{_MAX_STRIPES}, got {raw!r}")
+    return n
+
+
 def build_lane_client(client: Any, *, uds_dir: str | None = None, pool_wait_s: float = 0.01,
                       max_channels: int = 4, transports: tuple[str, ...] = ("uds",), spin_us: int | None = None,
-                      native: bool | None = False, tcp_ports: Any = None) -> LaneComputeClient:
+                      native: bool | None = False, tcp_ports: Any = None, stripes: int | None = None,
+                      stripe_threshold: int | None = None) -> LaneComputeClient:
     """Wrap ``client`` (a connected-or-connecting :class:`~pgw.wire.client.ComputeClient`, or a wrapper of one
     such as :class:`~pgw.wire.sync_stream.SyncStreamClient`) so eligible calls use the service's trip lane,
     everything else (and every lane failure) the wrapped client with the byte-identical request.
@@ -419,7 +459,10 @@ def build_lane_client(client: Any, *, uds_dir: str | None = None, pool_wait_s: f
     ``native``: None = the native channel when the extension has it, False (default, as before) = the Python
     channel on UDS. The TCP lane always uses the native channel (there is no Python TLS channel for A1 frames).
     ``tcp_ports``: the only TCP lane ports accepted from a ticket (the gateway passes the ports its egress
-    allowlist allows on the service host); ``None`` = any port (tests and tools without an allowlist)."""
+    allowlist allows on the service host); ``None`` = any port (tests and tools without an allowlist).
+    ``stripes`` / ``stripe_threshold``: striping of the TCP lane (see the module docs); ``None`` = from
+    ``PGW_LANE_STRIPES`` (off by default; ``on`` = 4 connections, or a number 2..8) and
+    ``PGW_LANE_STRIPE_THRESHOLD`` (bytes; unset = the default)."""
     if spin_us is None:  # PGW_LANE_SPIN_US (default 50): the native channel's busy-poll before blocking
         raw = os.environ.get("PGW_LANE_SPIN_US", "").strip()
         try:
@@ -436,10 +479,19 @@ def build_lane_client(client: Any, *, uds_dir: str | None = None, pool_wait_s: f
     shm = os.environ.get("PGW_LANE_SHM", "0").strip().lower() in ("1", "true", "yes", "on")
     # opt-in (the SDK sets it): several-item requests in one lane-format-2 multi call when the service offers it
     multi = os.environ.get("PGW_LANE_MULTI", "0").strip().lower() in ("1", "true", "yes", "on")
+    if stripes is None:
+        stripes = lane_stripes_from_env()
+    if stripe_threshold is None:
+        raw = os.environ.get("PGW_LANE_STRIPE_THRESHOLD", "").strip()
+        try:
+            stripe_threshold = min(1 << 30, max(0, int(raw))) if raw else 0
+        except ValueError as exc:
+            raise ValueError(f"PGW_LANE_STRIPE_THRESHOLD must be a number of bytes, got {raw!r}") from exc
     bad = set(transports) - {"uds", "tcp"}
     if bad or not transports:
         raise ValueError(f"unknown lane transports {sorted(bad)}")
     cfg = LaneConfig(native=native, uds_dir=uds_dir, pool_wait_s=pool_wait_s, max_channels=max_channels,
-                     transports=tuple(transports), spin_us=spin_us, spin_auto_us=spin_auto_us, shm=shm, multi=multi)
+                     transports=tuple(transports), spin_us=spin_us, spin_auto_us=spin_auto_us, shm=shm, multi=multi,
+                     stripes=int(stripes), stripe_threshold=int(stripe_threshold))
     opener = ServiceLaneOpener(client, cfg, tcp_ports=tcp_ports)
     return LaneComputeClient(opener, cfg, channel_factory=opener.channel)

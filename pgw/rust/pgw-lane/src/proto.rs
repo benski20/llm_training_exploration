@@ -47,6 +47,10 @@
 //! means "send the whole request on the stream channel" as for a single call. The connection's
 //! tenant (its ticket) owns every item: a frame never mixes tenants.
 //!
+//! **Striping** (opt-in, TLS only) adds the `stripe` and `join` frames (kinds 5 and 6, header version 1) and
+//! a part header in front of the bodies of a striped session: see [`crate::stripe`]. A client sends them only
+//! to a service whose ticket offered `"stripes"`; frames of other sessions are unchanged.
+//!
 //! Statuses below [`FATAL_MIN`] leave the connection usable; statuses at or above it are followed
 //! by the service closing the connection. [`Status::is_fallback`] statuses mean "send the
 //! byte-identical body on the regular stream channel under the same request id".
@@ -91,6 +95,14 @@ pub enum Kind {
     /// Version 2: the items of one batched trip (see the module docs). `linear` = item count, `rows`
     /// = total rows, body = item table + the items' `x_hat`.
     Multi,
+    /// Opt-in (TLS only, after a successful open, when the ticket offered `stripes`): carry this
+    /// session's bodies over several connections ([`crate::stripe`]). `linear` = connections wanted
+    /// (2..=[`crate::stripe::MAX_STRIPES`]), `deadline_ms` = the threshold in bytes (0 = default), no
+    /// body. A service without it answers [`Status::Fallback`] (non-fatal): the connection stays as it is.
+    Stripe,
+    /// First frame of a further connection of a striped session ([`crate::stripe`]): `linear` = the
+    /// connection's index (1..), body = the join secret the `stripe` reply carried.
+    Join,
 }
 
 impl Kind {
@@ -100,6 +112,8 @@ impl Kind {
             2 => Some(Kind::Call),
             3 => Some(Kind::Shm),
             4 => Some(Kind::Multi),
+            5 => Some(Kind::Stripe),
+            6 => Some(Kind::Join),
             _ => None,
         }
     }
@@ -110,6 +124,8 @@ impl Kind {
             Kind::Call => 2,
             Kind::Shm => 3,
             Kind::Multi => 4,
+            Kind::Stripe => 5,
+            Kind::Join => 6,
         }
     }
 
@@ -339,6 +355,27 @@ impl RequestHeader {
                     return Err((Status::BadHeader, id));
                 }
             }
+            Kind::Stripe => {
+                if h.linear < 2
+                    || h.linear > u32::from(crate::stripe::MAX_STRIPES)
+                    || h.rows != 0
+                    || h.ring != 0
+                    || h.body_len != 0
+                {
+                    return Err((Status::BadHeader, id));
+                }
+            }
+            Kind::Join => {
+                if h.linear == 0
+                    || h.linear >= u32::from(crate::stripe::MAX_STRIPES)
+                    || h.rows != 0
+                    || h.ring != 0
+                    || h.deadline_ms != 0
+                    || h.body_len as usize != crate::stripe::JOIN_SECRET_LEN
+                {
+                    return Err((Status::BadHeader, id));
+                }
+            }
             Kind::Multi => {
                 if h.linear == 0
                     || h.linear > u32::from(MAX_ITEMS)
@@ -561,6 +598,47 @@ mod tests {
         big[4] = 0x01;
         big[5] = 0x01; // 257 rows: above MAX_MULTI_ROWS
         assert_eq!(parse_items(&big, 3, 268).unwrap_err(), Status::BadHeader);
+    }
+
+    #[test]
+    fn stripe_and_join_frames() {
+        let mut h = RequestHeader {
+            kind: Kind::Stripe,
+            request_id: [3; 16],
+            linear: 4,
+            rows: 0,
+            ring: 0,
+            deadline_ms: 32 << 10,
+            body_len: 0,
+        };
+        let b = h.encode();
+        assert_eq!(&b[4..8], &[1, 0, 5, 0]);
+        assert_eq!(RequestHeader::parse(&b).unwrap(), h);
+        for bad in [0u32, 1, 9] {
+            h.linear = bad;
+            assert_eq!(RequestHeader::parse(&h.encode()).unwrap_err().0, Status::BadHeader);
+        }
+        h.linear = 2;
+        h.body_len = 1;
+        assert_eq!(RequestHeader::parse(&h.encode()).unwrap_err().0, Status::BadHeader);
+        let mut j = RequestHeader {
+            kind: Kind::Join,
+            request_id: [0; 16],
+            linear: 1,
+            rows: 0,
+            ring: 0,
+            deadline_ms: 0,
+            body_len: crate::stripe::JOIN_SECRET_LEN as u32,
+        };
+        assert_eq!(&j.encode()[4..8], &[1, 0, 6, 0]);
+        assert_eq!(RequestHeader::parse(&j.encode()).unwrap(), j);
+        for bad in [0u32, 8] {
+            j.linear = bad;
+            assert_eq!(RequestHeader::parse(&j.encode()).unwrap_err().0, Status::BadHeader);
+        }
+        j.linear = 7;
+        j.body_len = 31;
+        assert_eq!(RequestHeader::parse(&j.encode()).unwrap_err().0, Status::BadHeader);
     }
 
     #[test]

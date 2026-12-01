@@ -21,7 +21,7 @@ use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{mpsc, Arc, Mutex, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -33,6 +33,7 @@ use crate::proto::{
 };
 use crate::shm::{self, Region};
 use crate::stats::Stats;
+use crate::stripe::{self, PartHeader, JOIN_SECRET_LEN, MAX_STRIPES, PART_HEADER_LEN, STRIPE_REPLY_LEN};
 use crate::sync::{MutexExt, RwLockExt};
 use crate::tls::TlsIo;
 
@@ -91,6 +92,11 @@ pub struct ServerConfig {
     /// path; CUDA graphs exist for 1..=8 rows): a merged call the executor answers with `Fallback` is
     /// served again in calls of at most `max_rows` rows.
     pub merge_rows: u16,
+    /// Opt-in (TLS only): most connections of one striped session, the primary included ([`crate::stripe`]:
+    /// a session's bodies over several connections, for paths that limit each TCP connection). 0 or 1 =
+    /// off: a `stripe` frame gets `Fallback` and the connection stays as it is. At most
+    /// [`crate::stripe::MAX_STRIPES`]. The further connections count against `max_connections`.
+    pub stripes: u16,
 }
 
 impl Default for ServerConfig {
@@ -110,6 +116,7 @@ impl Default for ServerConfig {
             shm: false,
             max_items: 0,
             merge_rows: 0,
+            stripes: 0,
         }
     }
 }
@@ -233,6 +240,26 @@ pub struct Shared {
     connections: AtomicUsize,
     /// Where the listener's own time per OK single call goes (monotonic sums, nanoseconds).
     pub timing: TripTiming,
+    /// Striped sessions waiting for their further connections ([`crate::stripe`]).
+    stripe_groups: Mutex<Vec<PendingGroup>>,
+}
+
+/// A striped session being set up: its primary waits on the other end of `tx` for the joining connections.
+struct PendingGroup {
+    secret: [u8; JOIN_SECRET_LEN],
+    expires: Instant,
+    /// The client certificate the primary presented (a joining connection must present the same).
+    cert: Option<[u8; 32]>,
+    granted: u16,
+    tx: mpsc::Sender<Joined>,
+}
+
+/// A connection that joined a striped session, handed to the session's primary thread.
+struct Joined {
+    index: u16,
+    io: Io,
+    /// Dropped with the session: the joining connection's thread (which holds its connection slot) ends.
+    hold: mpsc::Sender<()>,
 }
 
 /// Sums over OK single calls (format-1 frames), nanoseconds: the provider's side of a round trip around
@@ -490,6 +517,18 @@ struct Conn {
     model: Arc<ModelEntry>,
     model_id: u32,
     generation: u64,
+    /// TLS: the SHA-256 of the client certificate this connection presented, if any.
+    cert: Option<[u8; 32]>,
+}
+
+/// What the first frame of a connection made of it.
+enum Opened {
+    /// Refused (already answered) or failed.
+    No,
+    /// A session: the ticket was good.
+    Session(Conn),
+    /// A further connection of a striped session ([`crate::stripe`]): hand it to that session's primary.
+    Join { index: u16, id: [u8; 16], tx: mpsc::Sender<Joined> },
 }
 
 /// What the transport established about the peer before the `open` frame.
@@ -500,7 +539,51 @@ enum Peer {
     Tls(Option<[u8; 32]>),
 }
 
-fn open(s: &mut Io, sh: &Shared, cfg: &ServerConfig, peer: Peer, by: Instant) -> Option<Conn> {
+fn open(s: &mut Io, sh: &Shared, cfg: &ServerConfig, peer: Peer, by: Instant) -> Opened {
+    open_inner(s, sh, cfg, peer, by).unwrap_or(Opened::No)
+}
+
+/// The `join` frame of a further connection of a striped session: the secret must be a waiting
+/// session's (every one is compared in constant time), the connection TLS with the client certificate
+/// that session's primary presented, the index one the session was granted.
+fn join(s: &mut Io, sh: &Shared, cfg: &ServerConfig, peer: &Peer, h: &RequestHeader, by: Instant) -> Option<Opened> {
+    let mut secret = [0u8; JOIN_SECRET_LEN];
+    if read_until(s, &mut secret, sh, false, cfg.open_timeout, Some(by)).is_err() {
+        return None;
+    }
+    let now = Instant::now();
+    let mut found = None;
+    {
+        let mut groups = sh.stripe_groups.plock();
+        groups.retain(|g| g.expires > now);
+        for g in groups.iter() {
+            if ticket_eq(&g.secret, &secret) {
+                found = Some((g.cert, g.granted, g.tx.clone()));
+            }
+        }
+    }
+    secret.fill(0);
+    let ok = match (&found, peer) {
+        (Some((cert, granted, _)), Peer::Tls(got)) => {
+            h.linear < u32::from(*granted)
+                && match (cert, got) {
+                    (None, None) => true,
+                    (Some(a), Some(b)) => ticket_eq(a, b),
+                    _ => false,
+                }
+        }
+        _ => false,
+    };
+    match (ok, found) {
+        (true, Some((_, _, tx))) => Some(Opened::Join { index: h.linear as u16, id: h.request_id, tx }),
+        _ => {
+            let _ = refuse(s, Status::Unauthenticated, h.request_id, 0);
+            None
+        }
+    }
+}
+
+fn open_inner(s: &mut Io, sh: &Shared, cfg: &ServerConfig, peer: Peer, by: Instant) -> Option<Opened> {
     if let (Peer::Uds, Io::Uds(u)) = (&peer, &*s) {
         let allowed = match peer_uid(u) {
             Ok(uid) => {
@@ -531,6 +614,9 @@ fn open(s: &mut Io, sh: &Shared, cfg: &ServerConfig, peer: Peer, by: Instant) ->
             return None;
         }
     };
+    if h.kind == Kind::Join {
+        return join(s, sh, cfg, &peer, &h, by.unwrap_or_else(Instant::now));
+    }
     if h.kind != Kind::Open {
         let _ = refuse(s, Status::NotOpen, h.request_id, 0);
         return None;
@@ -571,7 +657,11 @@ fn open(s: &mut Io, sh: &Shared, cfg: &ServerConfig, peer: Peer, by: Instant) ->
     if refuse(s, Status::Ok, h.request_id, 0).is_err() {
         return None;
     }
-    Some(Conn { tenant: entry.tenant, model, model_id: entry.model, generation })
+    let cert = match peer {
+        Peer::Tls(d) => d,
+        Peer::Uds => None,
+    };
+    Some(Opened::Session(Conn { tenant: entry.tenant, model, model_id: entry.model, generation, cert }))
 }
 
 enum Listener {
@@ -623,12 +713,33 @@ fn serve(acc: Accepted, sh: Arc<Shared>, cfg: ServerConfig) {
         }
     };
     let _ = s.set_read_timeout(Some(cfg.poll));
-    let conn = open(&mut s, &sh, &cfg, peer, by);
-    sh.stats.connection(conn.is_some());
-    let Some(conn) = conn else {
-        s.close();
-        return;
+    let conn = match open(&mut s, &sh, &cfg, peer, by) {
+        Opened::Session(conn) => conn,
+        Opened::No => {
+            sh.stats.connection(false);
+            s.close();
+            return;
+        }
+        Opened::Join { index, id, tx } => {
+            // a further connection of a striped session: answer, hand the connection to the session's
+            // primary thread and keep this thread (and its connection slot) until the session ends
+            let ok = refuse(&mut s, Status::Ok, id, 0).is_ok();
+            sh.stats.connection(ok);
+            if !ok {
+                s.close();
+                return;
+            }
+            let (hold, held) = mpsc::channel::<()>();
+            match tx.send(Joined { index, io: s, hold }) {
+                Ok(()) => {
+                    let _ = held.recv(); // an error: the session dropped its end
+                }
+                Err(mpsc::SendError(mut j)) => j.io.close(),
+            }
+            return;
+        }
     };
+    sh.stats.connection(true);
     serve_calls(&mut s, &sh, &cfg, conn);
     s.close();
 }
@@ -1281,11 +1392,388 @@ fn serve_calls(s: &mut Io, sh: &Arc<Shared>, cfg: &ServerConfig, conn: Conn) {
                 }
             }
         }
+        if h.kind == Kind::Stripe {
+            match stripe_setup(s, sh, cfg, &conn, &h) {
+                Ok(Some(group)) => {
+                    serve_striped(s, group, sh, cfg, &conn, &mut sc);
+                    return;
+                }
+                Ok(None) => continue, // not offered here: the connection stays as it is
+                Err(()) => return,
+            }
+        }
         let mut f = SockFrames { io: &mut *s, zero_copy: cfg.zero_copy, pending: Vec::new(), tls_queued: false };
         if !handle_call(&mut f, sh, cfg, &conn, h, received, &mut sc) {
             return;
         }
         idle_from = Some(Instant::now());
+    }
+}
+
+// -------------------------------------------------------------------------------------------------
+// striped sessions (crate::stripe)
+// -------------------------------------------------------------------------------------------------
+
+/// The further connections of a striped session (index 1.. in order); closed with the session.
+struct Group {
+    extra: Vec<Io>,
+    /// Dropping these ends the joining connections' threads.
+    _holds: Vec<mpsc::Sender<()>>,
+    threshold: u32,
+}
+
+impl Drop for Group {
+    fn drop(&mut self) {
+        for io in &mut self.extra {
+            io.close();
+        }
+    }
+}
+
+/// Answer a `stripe` frame. `Ok(None)`: not offered (answered `Fallback`, the connection stays as it is);
+/// `Ok(Some)`: the session's further connections have joined; `Err`: close the connection.
+fn stripe_setup(
+    s: &mut Io,
+    sh: &Arc<Shared>,
+    cfg: &ServerConfig,
+    conn: &Conn,
+    h: &RequestHeader,
+) -> Result<Option<Group>, ()> {
+    let granted = (h.linear.min(u32::from(cfg.stripes.min(MAX_STRIPES)))) as u16;
+    let mut secret = [0u8; JOIN_SECRET_LEN];
+    let offered = granted >= 2
+        && matches!(s, Io::Tls(_))
+        && ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut secret).is_ok();
+    if !offered {
+        return refuse(s, Status::Fallback, h.request_id, 0).map(|()| None).map_err(|_| ());
+    }
+    let threshold = stripe::effective_threshold(h.deadline_ms);
+    let (tx, rx) = mpsc::channel::<Joined>();
+    let by = Instant::now() + cfg.open_timeout;
+    sh.stripe_groups.plock().push(PendingGroup { secret, expires: by, cert: conn.cert, granted, tx });
+    let mut body = [0u8; STRIPE_REPLY_LEN];
+    body[..JOIN_SECRET_LEN].copy_from_slice(&secret);
+    body[JOIN_SECRET_LEN..JOIN_SECRET_LEN + 2].copy_from_slice(&granted.to_le_bytes());
+    body[JOIN_SECRET_LEN + 4..].copy_from_slice(&threshold.to_le_bytes());
+    let rh = ReplyHeader {
+        status: Status::Ok,
+        request_id: h.request_id,
+        queue_us: 0,
+        compute_us: 0,
+        retry_after_ms: 0,
+        body_len: STRIPE_REPLY_LEN as u32,
+    };
+    let mut slots: Vec<Option<Joined>> = (1..granted).map(|_| None).collect();
+    let mut ok = write_reply(s, &rh, &body).is_ok();
+    body.fill(0);
+    while ok && slots.iter().any(|j| j.is_none()) {
+        if sh.shutdown.load(Ordering::SeqCst) || Instant::now() >= by {
+            ok = false;
+            break;
+        }
+        match rx.recv_timeout(cfg.poll) {
+            Ok(j) => {
+                // `join` checked the index against the grant; each index joins once
+                match slots.get_mut(usize::from(j.index).wrapping_sub(1)) {
+                    Some(slot) if slot.is_none() => *slot = Some(j),
+                    _ => ok = false,
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => ok = false,
+        }
+    }
+    sh.stripe_groups.plock().retain(|g| !ticket_eq(&g.secret, &secret));
+    secret.fill(0);
+    let mut group = Group { extra: Vec::new(), _holds: Vec::new(), threshold };
+    for j in slots.into_iter().flatten() {
+        let _ = j.io.set_read_timeout(Some(cfg.poll));
+        group.extra.push(j.io);
+        group._holds.push(j.hold);
+    }
+    if ok {
+        Ok(Some(group))
+    } else {
+        Err(()) // `group` closes what did join
+    }
+}
+
+/// The calls of a striped session: as [`serve_calls`], bodies over the session's connections.
+fn serve_striped(s: &mut Io, mut group: Group, sh: &Arc<Shared>, cfg: &ServerConfig, conn: &Conn, sc: &mut Scratch) {
+    let mut hb = [0u8; REQUEST_HEADER_LEN];
+    let mut idle_from: Option<Instant> = None;
+    loop {
+        if !cfg.read_spin.is_zero() {
+            s.spin_readable(cfg.read_spin, sh);
+        }
+        if read_full(s, &mut hb, sh, true, cfg.stall_timeout).is_err() {
+            return;
+        }
+        let received = Instant::now();
+        if let Some(t) = idle_from {
+            sh.timing.gap_ns.fetch_add(received.saturating_duration_since(t).as_nanos() as u64, Ordering::Relaxed);
+        }
+        let h = match RequestHeader::parse(&hb) {
+            Ok(h) => h,
+            Err((st, id)) => {
+                sh.stats.request(&conn.tenant, st.name(), 0.0);
+                let _ = refuse(s, st, id, 0);
+                return;
+            }
+        };
+        if matches!(h.kind, Kind::Shm | Kind::Stripe) {
+            // neither is offered inside a striped session
+            if refuse(s, Status::Fallback, h.request_id, 0).is_err() {
+                return;
+            }
+            continue;
+        }
+        let mut f = StripedFrames {
+            io: &mut *s,
+            g: &mut group,
+            zero_copy: cfg.zero_copy,
+            id: h.request_id,
+            total: h.body_len as usize,
+            pos: 0,
+            count: 0,
+            queued: 0,
+            stall: cfg.stall_timeout,
+        };
+        if !handle_call(&mut f, sh, cfg, conn, h, received, sc) {
+            return;
+        }
+        idle_from = Some(Instant::now());
+    }
+}
+
+/// The transport of a striped session ([`crate::stripe`]): a frame's header on the primary; its body
+/// in parts, one per connection, read and written at the same time (non-blocking reads and writes of
+/// every connection from this one thread; `poll` when none is ready).
+struct StripedFrames<'a> {
+    io: &'a mut Io,
+    g: &'a mut Group,
+    zero_copy: bool,
+    /// The request being read: its id and body length (from the frame header).
+    id: [u8; 16],
+    total: usize,
+    /// Body bytes handed out so far.
+    pos: usize,
+    /// Parts of the request body (0: the primary's part header is not read yet).
+    count: usize,
+    /// Connections holding queued reply records (0: none).
+    queued: usize,
+    stall: Duration,
+}
+
+/// One connection's share of a body read: its part header (further connections, once per body), then
+/// its bytes.
+struct PartRead<'b> {
+    index: usize,
+    hdr: [u8; PART_HEADER_LEN],
+    /// Header bytes read (`PART_HEADER_LEN`: nothing to read).
+    hgot: usize,
+    buf: &'b mut [u8],
+    got: usize,
+}
+
+impl StripedFrames<'_> {
+    fn conn(&mut self, index: usize) -> Option<&mut Io> {
+        if index == 0 {
+            Some(&mut *self.io)
+        } else {
+            self.g.extra.get_mut(index - 1)
+        }
+    }
+
+    fn tls(&mut self, index: usize) -> std::io::Result<&mut TlsIo> {
+        match self.conn(index) {
+            Some(Io::Tls(t)) => Ok(&mut **t),
+            _ => Err(ErrorKind::NotConnected.into()),
+        }
+    }
+
+    /// Encrypt a reply into the connections' outgoing records (no socket is touched): the header and
+    /// part 0 on the primary, the other parts on their connections.
+    fn queue(&mut self, h: &ReplyHeader, body: &[u8]) -> std::io::Result<()> {
+        let hb = h.encode();
+        if body.is_empty() {
+            self.queued = self.queued.max(1);
+            return self.tls(0)?.queue(&hb, &[]);
+        }
+        let count = stripe::part_count(body.len(), self.g.threshold, 1 + self.g.extra.len());
+        for i in 0..count {
+            let (a, b) = stripe::part_range(body.len(), count, i);
+            let ph = PartHeader::of(h.request_id, body.len(), count, i).encode();
+            let t = self.tls(i)?;
+            if i == 0 {
+                t.queue_parts(&[&hb, &ph, &body[a..b]])?;
+            } else {
+                t.queue_parts(&[&ph, &body[a..b]])?;
+            }
+        }
+        self.queued = self.queued.max(count);
+        Ok(())
+    }
+
+    /// Send what [`Self::queue`] encrypted: every connection at the same time.
+    fn flush(&mut self) -> std::io::Result<()> {
+        let count = std::mem::take(&mut self.queued);
+        if count <= 1 {
+            return self.tls(0)?.flush_tls();
+        }
+        let t0 = Instant::now();
+        let mut fds = Vec::with_capacity(count);
+        loop {
+            fds.clear();
+            for i in 0..count {
+                let t = self.tls(i)?;
+                if !t.flush_dontwait()? {
+                    fds.push(t.raw_fd());
+                }
+            }
+            if fds.is_empty() {
+                return Ok(());
+            }
+            if t0.elapsed() >= self.stall {
+                return Err(ErrorKind::TimedOut.into());
+            }
+            stripe::wait_any(&fds, libc::POLLOUT, Duration::from_millis(100));
+        }
+    }
+
+    /// Fill every piece from its connection, all at the same time. False: a connection closed, stalled
+    /// or sent something that is not its part of this body.
+    fn read_parts(&mut self, mut parts: Vec<PartRead<'_>>, sh: &Shared, cfg: &ServerConfig) -> bool {
+        let conns = 1 + self.g.extra.len();
+        let grace = cfg.read_spin.min(BODY_SPIN_GRACE);
+        let (id, total, count) = (self.id, self.total, self.count);
+        let mut last = Instant::now();
+        let mut fds = Vec::with_capacity(parts.len());
+        loop {
+            let mut progress = false;
+            fds.clear();
+            for p in parts.iter_mut() {
+                loop {
+                    let in_hdr = p.hgot < PART_HEADER_LEN;
+                    if !in_hdr && p.got == p.buf.len() {
+                        break;
+                    }
+                    let Some(io) = self.conn(p.index) else { return false };
+                    let r = if in_hdr {
+                        io.read_dontwait(&mut p.hdr[p.hgot..])
+                    } else {
+                        io.read_dontwait(&mut p.buf[p.got..])
+                    };
+                    match r {
+                        Ok(0) => return false,
+                        Ok(n) => {
+                            progress = true;
+                            if in_hdr {
+                                p.hgot += n;
+                                if p.hgot == PART_HEADER_LEN {
+                                    let ok = PartHeader::parse(&p.hdr)
+                                        .is_some_and(|h| h.answers(&id, total, p.index, count, conns));
+                                    if !ok {
+                                        return false;
+                                    }
+                                }
+                            } else {
+                                p.got += n;
+                            }
+                        }
+                        Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {
+                            if let Io::Tls(t) = io {
+                                fds.push(t.raw_fd());
+                            }
+                            break;
+                        }
+                        Err(_) => return false,
+                    }
+                }
+            }
+            if fds.is_empty() {
+                return true;
+            }
+            if progress {
+                last = Instant::now();
+                continue;
+            }
+            let idle = last.elapsed();
+            if idle < grace {
+                std::hint::spin_loop();
+                continue;
+            }
+            if sh.shutdown.load(Ordering::SeqCst) || idle >= cfg.stall_timeout {
+                return false;
+            }
+            stripe::wait_any(&fds, libc::POLLIN, cfg.poll);
+        }
+    }
+}
+
+impl Frames for StripedFrames<'_> {
+    fn body(&mut self, buf: &mut [u8], sh: &Shared, cfg: &ServerConfig) -> bool {
+        if self.count == 0 {
+            let mut pb = [0u8; PART_HEADER_LEN];
+            if read_full(self.io, &mut pb, sh, false, cfg.stall_timeout).is_err() {
+                return false;
+            }
+            match PartHeader::parse(&pb) {
+                Some(p) if p.answers(&self.id, self.total, 0, 0, 1 + self.g.extra.len()) => {
+                    self.count = p.count as usize;
+                }
+                _ => return false,
+            }
+        }
+        if self.pos + buf.len() > self.total {
+            return false;
+        }
+        let (pos, total, count) = (self.pos, self.total, self.count);
+        self.pos += buf.len();
+        let mut parts: Vec<PartRead<'_>> = stripe::split_mut(buf, pos, total, count)
+            .into_iter()
+            .map(|(index, buf)| PartRead {
+                index,
+                hdr: [0u8; PART_HEADER_LEN],
+                // a further connection's part header comes in front of the first byte of its part
+                hgot: if index > 0 && stripe::part_range(total, count, index).0 >= pos { 0 } else { PART_HEADER_LEN },
+                buf,
+                got: 0,
+            })
+            .collect();
+        if parts.len() == 1 && parts[0].index == 0 {
+            // the primary alone: exactly the unstriped read
+            let Some(p) = parts.pop() else { return false };
+            if cfg.read_spin.is_zero() {
+                return read_full(self.io, p.buf, sh, false, cfg.stall_timeout).is_ok();
+            }
+            return read_spinning(self.io, p.buf, sh, cfg.stall_timeout, cfg.read_spin.min(BODY_SPIN_GRACE)).is_ok();
+        }
+        parts.is_empty() || self.read_parts(parts, sh, cfg)
+    }
+
+    fn reply(&mut self, h: &ReplyHeader, body: &[u8]) -> std::io::Result<()> {
+        self.queue(h, body)?;
+        self.flush()
+    }
+
+    fn direct(&self) -> bool {
+        self.zero_copy
+    }
+
+    fn reply_direct(&mut self, h: &ReplyHeader, body: &[u8]) -> std::io::Result<()> {
+        self.queue(h, body)
+    }
+
+    fn finish(&mut self) -> std::io::Result<()> {
+        if self.queued == 0 {
+            return Ok(());
+        }
+        self.flush()
+    }
+
+    fn multi(&self) -> bool {
+        true
     }
 }
 
@@ -1379,6 +1867,7 @@ impl LaneServer {
             shutdown: AtomicBool::new(false),
             connections: AtomicUsize::new(0),
             timing: TripTiming::default(),
+            stripe_groups: Mutex::new(Vec::new()),
         });
         let conns: Arc<Mutex<Vec<JoinHandle<()>>>> = Arc::new(Mutex::new(Vec::new()));
         let (sh, c2, cfg2) = (shared.clone(), conns.clone(), cfg.clone());

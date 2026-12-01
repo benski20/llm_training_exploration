@@ -292,6 +292,43 @@ impl TlsIo {
         Ok(())
     }
 
+    /// [`TlsIo::queue`] of any number of parts, in order.
+    pub fn queue_parts(&mut self, parts: &[&[u8]]) -> io::Result<()> {
+        let mut bufs: Vec<IoSlice<'_>> = parts.iter().map(|p| IoSlice::new(p)).collect();
+        let mut slices: &mut [IoSlice<'_>] = &mut bufs;
+        while !slices.is_empty() && slices.iter().any(|b| !b.is_empty()) {
+            let n = self.conn.writer().write_vectored(slices)?;
+            if n == 0 {
+                return Err(ErrorKind::WriteZero.into());
+            }
+            IoSlice::advance_slices(&mut slices, n);
+        }
+        Ok(())
+    }
+
+    /// Write queued records to the socket without blocking. `Ok(true)`: nothing is left; `Ok(false)`:
+    /// the socket takes no more for now (wait for it to become writable).
+    pub fn flush_dontwait(&mut self) -> io::Result<bool> {
+        use std::os::fd::AsRawFd;
+        let mut w = crate::stripe::DontWait(self.sock.as_raw_fd());
+        while self.conn.wants_write() {
+            match self.conn.write_tls(&mut w) {
+                Ok(0) => return Err(ErrorKind::WriteZero.into()),
+                Ok(_) => {}
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(false),
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(true)
+    }
+
+    /// The socket's descriptor (for `poll`).
+    pub fn raw_fd(&self) -> std::os::fd::RawFd {
+        use std::os::fd::AsRawFd;
+        self.sock.as_raw_fd()
+    }
+
     /// Write every queued record to the socket.
     pub fn flush_tls(&mut self) -> io::Result<()> {
         while self.conn.wants_write() {
