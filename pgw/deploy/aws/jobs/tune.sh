@@ -3,6 +3,9 @@
 #   coalesce  ENA interrupt moderation off (adaptive-rx off, rx-usecs 0, tx-usecs 0)
 #   cstate    hold /dev/cpu_dma_latency at 0 (no deep CPU idle states; a detached holder process)
 #   busypoll  socket busy polling (net.core.busy_read = busy_poll = 50 us)
+#   autocork  TCP autocorking off (net.ipv4.tcp_autocorking = 0): the last, partial segment of a message is sent
+#             at once instead of when an earlier segment's transmit completion arrives (an experiment: measure
+#             with benchmarks/lane_token_bench.py --sweep before and after)
 #   off       back to the defaults (adaptive-rx on, no holder, busy polling 0)
 set -uo pipefail
 export DEBIAN_FRONTEND=noninteractive
@@ -16,9 +19,11 @@ for w in $WHAT; do
     cstate) pkill -f pgw-dma-holder || true
             setsid nohup python3 -c 'import os,time,struct; f=os.open("/dev/cpu_dma_latency",os.O_WRONLY); os.write(f,struct.pack("i",0)); time.sleep(10**7)  # pgw-dma-holder' >/dev/null 2>&1 & ;;
     busypoll) sysctl -q -w net.core.busy_read=50 net.core.busy_poll=50 ;;
-    off) ethtool -C "$dev" adaptive-rx on; pkill -f pgw-dma-holder; sysctl -q -w net.core.busy_read=0 net.core.busy_poll=0 ;;
+    autocork) sysctl -q -w net.ipv4.tcp_autocorking=0 ;;
+    off) ethtool -C "$dev" adaptive-rx on; pkill -f pgw-dma-holder; sysctl -q -w net.core.busy_read=0 net.core.busy_poll=0
+         sysctl -q -w net.ipv4.tcp_autocorking=1 ;;
   esac
 done
 sleep 1
-echo "after:"; ethtool -c "$dev" | grep -E "Adaptive|^rx-usecs|^tx-usecs"; sysctl net.core.busy_read net.core.busy_poll
+echo "after:"; ethtool -c "$dev" | grep -E "Adaptive|^rx-usecs|^tx-usecs"; sysctl net.core.busy_read net.core.busy_poll net.ipv4.tcp_autocorking
 pgrep -f pgw-dma-holder >/dev/null && echo "cpu_dma_latency held at 0" || echo "no cpu_dma_latency holder"

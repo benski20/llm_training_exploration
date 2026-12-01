@@ -1,6 +1,8 @@
 #!/bin/bash
 # The lane path test without a model, client side. Vars: PEER (a lane-bench bundle), HOST (provider private
-# address), NAME, ARGS (lane_token_bench.py arguments, e.g. "--gap-us 162 --spin-auto-us 4000").
+# address), NAME, ARGS (lane_token_bench.py arguments, e.g. "--gap-us 162 --spin-auto-us 4000"; "--sweep" for the
+# cost of a message by size on the plain exchange). PGW_LANE_TLS_STREAM=0 as a job variable: this side's
+# requests are sealed whole before they are written (the provider's replies: lanebench_serve.sh TLS_STREAM).
 set -uo pipefail
 cd /opt/pgw-src/current
 export PYTHONPATH=/opt/pgw-src/current/src:/opt/pgw-src/current

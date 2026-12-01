@@ -34,6 +34,33 @@ def test_split_adds_up() -> None:
                  "client_gap_us": 162.0, "trip_us": 912.0, "plain_trip_us": 715.0}
 
 
+def test_fit_line_and_size_sweep() -> None:
+    """``--sweep``: the line through (KB, microseconds) and one sweep of the plain exchange on loopback."""
+    a, b = ltb.fit_line([(16.0, 13.0), (32.0, 21.0), (64.0, 37.0)])
+    assert abs(a - 5.0) < 1e-9 and abs(b - 0.5) < 1e-9
+    assert ltb.fit_line([(1.0, 2.0)]) == (2.0, 0.0)
+    listener = socket.create_server(("127.0.0.1", 0))
+
+    def accept() -> None:
+        while True:
+            try:
+                conn, _ = listener.accept()
+            except OSError:
+                return
+            threading.Thread(target=ltb._plain_serve, args=(conn, 0.0), daemon=True).start()
+
+    threading.Thread(target=accept, daemon=True).start()
+    try:
+        res = ltb.sweep("127.0.0.1", listener.getsockname()[1], 50, count=5, sizes=(64, 16384, 65536, 262144))
+    finally:
+        listener.close()
+    for direction in ("up", "down"):
+        d = res[direction]
+        assert set(d["us"]) == {"64", "16384", "65536", "262144"} and d["over_64B_us"]["64"] == 0.0
+        assert all(v > 0 for v in d["us"].values())
+        assert isinstance(d["fixed_us"], float) and isinstance(d["us_per_kb"], float)
+
+
 @pytest.mark.parametrize("stripes", [1, 2, 3])
 def test_plain_exchange_over_several_connections(stripes: int) -> None:
     """The plain exchange (the bench's baseline) completes every message whole, over one connection or cut
