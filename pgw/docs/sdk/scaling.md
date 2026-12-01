@@ -26,6 +26,20 @@ client machine as the number of concurrent streams grows, how to size it, and ho
    5 GB/s at 7B with 16 streams (column "stock writes" below), twice that while `shred_zero_fill` (the default)
    zeroes consumed segments; on SSDs set it off (`PGW_MASKSTORE_SHRED_ZERO_FILL=false`: the crypto-erase of the
    segment's key header is what deletes the masks; the zero-fill is useless there).
+   Measured at the block device (a loop device under the store, 7B and 32B shapes, 128-slot segments; the
+   client library's store reads the same `PGW_MASKSTORE_*` variables):
+
+   | per slot consumed, in slot bytes (6.2 MB at 7B, 19.3 MB at 32B) | device traffic |
+   |---|---|
+   | the factory writes the segment (encrypted in memory, straight into its final file, one rename) | 1.00 x written |
+   | the consumed segment is zero-filled (`shred_zero_fill`, the default) | 1.00 x written (0.002 x when off) |
+   | the gateway reads the segment when it has left the page cache (a stock larger than the free RAM) | 1.00 x read (0 while cached) |
+
+   So a volume with a throughput limit carries up to three times the mask rate: at 7B, two mask rows per token
+   at 20 tokens/s are 40 slots/s = 250 MB/s of masks and up to 750 MB/s of volume traffic (the whole budget of
+   a gp3 volume provisioned at 750 MB/s). With the zero-fill off and a stock that fits the page cache it is
+   250 MB/s. Size the volume for 3 x (or 1 x with both), and keep the stock (`mask_store_gb`) below the RAM
+   left after the model's files when the volume is the limit.
 3. **Gateway CPU, one core per process.** The masking, checks, float ops and sampling of every running answer
    run on one plaintext thread per process (the GIL). Batching amortises the per-trip part (measured: client CPU
    per token falls from 7.2 to 2.4 ms between 1 and 64 streams on the tiny model), but the per-row part (unmask,

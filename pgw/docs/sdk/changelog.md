@@ -5,6 +5,13 @@ major version is 0, minor versions may change interfaces, and such changes are l
 
 ## Unreleased: automatic machine settings, a short setup, an AWS launch template
 
+* **Mask factory: cheaper starts, no restarts for nothing.** The int8 LM head the factory derives at every start
+  (from the hash-checked float head; kept in memory for the life of the process) is quantized in cache-sized
+  blocks on several threads: 7.8 s -> 1.3 s for the 32B head and 6.0 s -> 0.9 s for the 7B head on 4 cores (29 s
+  -> 3 s on one), bit-identical. The run-time scaler no longer restarts the factory for the plan it already
+  runs (with 17, 31 or any CPU count that does not divide into equal workers it restarted the factory after
+  every 2-minute cool-down, each time losing the segment in progress), waits for the segment being made to be
+  committed, and takes at most 3 steps.
 * **The same-zone server profile.** When `pgw setup` measures a fast, low-latency connection (round trip at most
   0.5 ms, at least 8 CPUs), the client applies the machine settings that connection needs by itself at every
   start: the mask factory keeps to its own cores (12 threads on a 16-core machine, pinned away from the decode

@@ -203,3 +203,29 @@ def test_default_off(qwen_pack: InMemoryPack) -> None:
         assert all(s.id.kind != LinearKind.LM_HEAD for s in qwen_pack.linear_specs())
     finally:
         model.close()
+
+
+def test_quantize_head_blocks_and_threads_are_bit_identical() -> None:
+    """The threaded block quantizer is :func:`quantize_weight_rows` bit for bit: float32, bfloat16 and float16
+    sources, rows of zeros, ties, a short last block, any number of threads; NaN and Inf are refused."""
+    from pgw.core.errors import RingOverflowError
+    from pgw.core.ring import quantize_weight_rows
+    from pgw.modelpack import masked_head as mh
+
+    g = torch.Generator().manual_seed(7)
+    w = torch.randn(3 * mh._BLOCK_ROWS + 37, 96, generator=g)
+    w[5] = 0.0
+    w[9] = torch.arange(96, dtype=torch.float32) / 2.0  # exact halves: ties round to even in both
+    w[11, 3] = 1e30
+    for dtype in (torch.float32, torch.bfloat16, torch.float16):
+        src = w.to(dtype) if dtype != torch.float16 else w.clamp(-6e4, 6e4).to(dtype)
+        ref8, refs = quantize_weight_rows(src)
+        for threads in (None, 1, 3, 64):
+            w8, sw = mh.quantize_head(src, threads=threads)
+            assert w8.dtype == torch.int8 and sw.dtype == torch.float32
+            assert torch.equal(w8, ref8) and torch.equal(sw, refs)
+    for bad in (float("nan"), float("inf")):
+        x = w.clone()
+        x[2 * mh._BLOCK_ROWS + 1, 4] = bad
+        with pytest.raises(RingOverflowError):
+            mh.quantize_head(x, threads=3)
