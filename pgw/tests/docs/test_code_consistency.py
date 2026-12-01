@@ -187,6 +187,8 @@ _NON_FIELD_ENV = {
     "PGW_SERVICE_LANE_MULTI",  # lane format 2 offer of the service lane (pgw.service.lane._multi_items)
     "PGW_SERVICE_LANE_PREFETCH",  # weight prefetch between trips (pgw.service.lane._prefetch_mb; docs/sdk/wan.md)
     "PGW_SERVICE_LANE_ZERO_COPY",  # replies straight from the pinned buffer (pgw.service.lane._zero_copy_wanted)
+    "PGW_LANE_STRIPES",  # SDKOptions.lane_stripes: striping of the TCP lane (pgw.wire.service_lane)
+    "PGW_LANE_STRIPE_THRESHOLD",  # its threshold in bytes (pgw.wire.service_lane.build_lane_client)
     "PGW_SYNC_MULTI",  # several-answer decode passes on the plaintext thread (MaskedBackend; NATIVE_ENV sets it)
     "PGW_TRIP_NATIVE_MULTI",  # one native lease per answer in a shared trip (MaskedBackend; NATIVE_ENV sets it)
     "PGW_SAMPLE_THREADS",  # sampling threads per step (pgw.engine.generate.Generator; NATIVE_ENV sets it)

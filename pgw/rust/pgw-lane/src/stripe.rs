@@ -309,6 +309,34 @@ mod tests {
         assert_eq!(PartHeader::parse(&zero), None);
     }
 
+    /// Timing only (`cargo test --release -p pgw-lane seal_cost -- --ignored --nocapture`): what sealing or
+    /// opening a part costs one thread (AES-256-GCM, the lane's TLS 1.3 suite, 16 KB records), for the
+    /// question whether a thread per connection would pay: it could save at most this per part, per end and
+    /// direction, and costs a hand-off to that thread (`benchmarks/results/stripe-20261201/README.md`).
+    #[test]
+    #[ignore = "timing, not a check"]
+    fn seal_cost() {
+        use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
+        let key = LessSafeKey::new(UnboundKey::new(&AES_256_GCM, &[7u8; 32]).unwrap());
+        for part in [14_336usize, 18_944, 37_888, 75_776, 151_552] {
+            let mut best = f64::MAX;
+            for _ in 0..200 {
+                let mut records: Vec<Vec<u8>> =
+                    (0..part.div_ceil(16_384)).map(|i| vec![i as u8; 16_384.min(part - i * 16_384)]).collect();
+                let t0 = std::time::Instant::now();
+                for (i, r) in records.iter_mut().enumerate() {
+                    let mut n = [0u8; 12];
+                    n[..8].copy_from_slice(&(i as u64).to_le_bytes());
+                    key.seal_in_place_append_tag(Nonce::assume_unique_for_key(n), Aad::from([23u8, 3, 3, 0, 0]), r)
+                        .unwrap();
+                }
+                best = best.min(t0.elapsed().as_secs_f64() * 1e6);
+                std::hint::black_box(&records);
+            }
+            println!("seal {part:>7} bytes: {best:6.1} us ({:.2} GB/s)", part as f64 / best / 1e3);
+        }
+    }
+
     #[test]
     fn split_and_reassembly_are_the_identity() {
         let mut s: u64 = 0x1234_5678_9ABC_DEF1;

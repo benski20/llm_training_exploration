@@ -1316,7 +1316,7 @@ mod chan {
                     }
                     parts.push(&ph);
                     parts.extend(stripe::slices_in(bodies, a, b));
-                    let c: &mut TlsConn = if i == 0 { &mut **primary } else { &mut self.extra[i - 1] };
+                    let c: &mut TlsConn = if i == 0 { primary } else { &mut self.extra[i - 1] };
                     c.seal(&parts)?;
                 }
                 if count == 1 {
@@ -1327,7 +1327,7 @@ mod chan {
                     loop {
                         fds.clear();
                         for i in 0..count {
-                            let c: &mut TlsConn = if i == 0 { &mut **primary } else { &mut self.extra[i - 1] };
+                            let c: &mut TlsConn = if i == 0 { primary } else { &mut self.extra[i - 1] };
                             if !c.flush_dontwait()? {
                                 fds.push(c.sock.as_raw_fd());
                             }
@@ -1423,7 +1423,7 @@ mod chan {
                 fds.clear();
                 let mut progress = false;
                 for p in parts.iter_mut() {
-                    let c: &mut TlsConn = if p.index == 0 { &mut **primary } else { &mut extra[p.index - 1] };
+                    let c: &mut TlsConn = if p.index == 0 { primary } else { &mut extra[p.index - 1] };
                     loop {
                         let in_hdr = p.hgot < PART_HEADER_LEN;
                         if !in_hdr && p.got == p.buf.len() {
@@ -1604,7 +1604,8 @@ mod chan {
                 return self.trip_shm(h, &hdr, body, out, start, deadline);
             }
             if !self.extra.is_empty() {
-                return self.trip_striped(u32::from(h.linear), h.rows, &hdr, h.request_id, &[body], out, start, timeout);
+                let (key, id) = (u32::from(h.linear), h.request_id);
+                return self.trip_striped(key, h.rows, &hdr, id, &[body], out, start, timeout);
             }
             self.set_nb(false)?;
             let rto = self.read_to;

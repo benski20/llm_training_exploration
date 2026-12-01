@@ -437,6 +437,27 @@ impl TlsIo {
         }
     }
 
+    /// True once the peer has closed this connection (its close_notify, the end of the stream or an error
+    /// was received). Reads what the socket holds without blocking; decrypted bytes stay queued for the reader.
+    pub fn peer_closed(&mut self) -> bool {
+        loop {
+            match self.feed() {
+                Ok(true) => {
+                    // decrypted bytes or the peer's close are waiting
+                    return self.conn.process_new_packets().map(|st| st.peer_has_closed()).unwrap_or(true);
+                }
+                Ok(false) => {}
+                Err(_) => return true,
+            }
+            match self.pull(true) {
+                Ok(0) => return true,
+                Ok(_) => {}
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => return false,
+                Err(_) => return true,
+            }
+        }
+    }
+
     pub fn set_read_timeout(&self, d: Option<Duration>) -> io::Result<()> {
         self.sock.set_read_timeout(d)
     }

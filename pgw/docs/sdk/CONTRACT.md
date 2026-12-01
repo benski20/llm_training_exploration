@@ -426,6 +426,15 @@ Response 200 (same fields as `POST /pgw/v1/enroll`, plus `masked_head` per model
   the same items, order, bytes and request id as the stream channel's compute request. A reply without
   `versions` (format 1) gets one item per call; several-item trips then take the stream lane.
   `PGW_SERVICE_LANE_MULTI=0` makes a service answer format 1.
+  Striping (opt-in on both ends, `rust/pgw-lane/src/stripe.rs`): a service started with
+  `PGW_SERVICE_LANE_STRIPES` (`on` = 4, or 2 to 8) adds `"stripes": N` to the reply. A client that asks
+  (`lane_stripes` / `PGW_LANE_STRIPES`) then opens up to N TLS connections to the lane port for one lane session, each verified
+  against the same pinned CA and presenting the same client certificate; the further ones join the session with a
+  secret the service sends inside the first. Message bodies at or above a threshold travel in contiguous parts,
+  one per connection; the number and sizes of the parts depend on the body's length and these settings only. The
+  frames' headers, the bodies' bytes, the request ids, the checks and the order of round trips are unchanged; a
+  connection that drops fails the round trip and closes the whole session. A reply without `stripes` keeps one
+  connection.
 * `masked_head` is informational: the SDK decides the masked LM head from the service's `GET /pgw/v1/models`
   (the derived fingerprint `pgw.modelpack.masked_head.head_fingerprint(fp)` must be served:
   `PGW_SERVICE_MASKED_HEAD=also`).

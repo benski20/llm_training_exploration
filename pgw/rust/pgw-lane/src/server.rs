@@ -1467,7 +1467,13 @@ fn stripe_setup(
     let mut ok = write_reply(s, &rh, &body).is_ok();
     body.fill(0);
     while ok && slots.iter().any(|j| j.is_none()) {
-        if sh.shutdown.load(Ordering::SeqCst) || Instant::now() >= by {
+        // a client that gave up (one of its further connections failed) closes the primary: do not hold
+        // the session's connection slots until the open timeout
+        let gone = match s {
+            Io::Tls(t) => t.peer_closed(),
+            Io::Uds(_) => false,
+        };
+        if gone || sh.shutdown.load(Ordering::SeqCst) || Instant::now() >= by {
             ok = false;
             break;
         }

@@ -926,6 +926,16 @@ class Engine:
         # the machine profile pgw setup chose for this link (sets only what the environment leaves unset)
         h.profile = _profile.apply(self.options.state_dir, h.name, self.key.service_url)
         apply_native_env(self.options.native)
+        # striping of the trip lane (opt-in): the lane client built below reads PGW_LANE_STRIPES
+        # (pgw.wire.service_lane); an option that differs from the environment is written there
+        from pgw.wire.service_lane import lane_stripes_from_env
+
+        try:
+            env_stripes = lane_stripes_from_env()
+        except ValueError:
+            env_stripes = -1
+        if int(self.options.lane_stripes) != env_stripes:
+            os.environ["PGW_LANE_STRIPES"] = str(int(self.options.lane_stripes))
         session = await self._route(h, session, prov.fingerprint)
         mode = self._spec_mode(h.name)
         if mode in ("draft", "tree") or (mode == "engine" and self.options.engine_draft_model):

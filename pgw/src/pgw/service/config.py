@@ -12,7 +12,7 @@ Examples::
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Literal, Self
+from typing import Any, Literal, Self
 
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import SettingsConfigDict
@@ -317,6 +317,16 @@ class ServiceSettings(PGWSettings):
     lane_max_rows: int = Field(
         8, ge=1, le=8, description="Largest rows per item the lane serves; bigger calls use the stream channel",
     )
+    lane_stripes: int = Field(
+        0, ge=0, le=8, description="Striping of the TCP lane (lane = 'tcp'), opt-in: the most TLS connections one "
+        "lane session's message bodies may be carried over at once, for network paths that limit each TCP "
+        "connection (AWS outside a placement group: about 5 Gbit/s per flow). 0 or 1 (default) = no striping; "
+        "'on' = 4; 2..8 = that many. The ticket then offers it and a client that asks (PGW_LANE_STRIPES / "
+        "lane_stripes) opens that many connections per session, each its own TLS 1.3 connection with the same "
+        "certificate checks, joined with a secret sent inside the session's first connection; each counts against "
+        "max_inflight_requests connections. The bytes of every message are unchanged and how a body is cut "
+        "depends on its length alone; clients that do not ask are served on one connection as before",
+    )
     latency_profile: Literal["auto", "on", "off"] = Field(
         "auto", description="Low-latency machine settings of the trip lane, applied at start by 'pgw service serve' "
         "(timing only; nothing on the wire changes): the lane polls a connection for its next request for 1000 us "
@@ -339,6 +349,17 @@ class ServiceSettings(PGWSettings):
     drain_timeout_s: float = Field(30.0, ge=0, description="Max wait for in-flight work on shutdown")
     metrics_enabled: bool = True
     server_name: str = "pgw-service"
+
+    @field_validator("lane_stripes", mode="before")
+    @classmethod
+    def _lane_stripes_words(cls, v: Any) -> Any:
+        if isinstance(v, str):
+            w = v.strip().lower()
+            if w in ("", "off", "false", "no"):
+                return 0
+            if w in ("on", "true", "yes"):
+                return 4
+        return v
 
     @field_validator("rings")
     @classmethod
