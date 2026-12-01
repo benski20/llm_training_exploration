@@ -399,7 +399,9 @@ client = OpenAI(
   `PGW_NOISE_DEFER_SAMPLED` (the statistics of a sampled trip that closes no window of the outbound-noise monitor,
   and so cannot raise an alarm, run right after the driver call instead of before the trip leaves: the same
   payloads leave, the trip is not held for a call of its own; a trip that closes a window is held as before).
-  Measurements:
+  `PGW_DECODE_PROFILE=1` (off by default) times the whole decode path with a lap timer and prints one JSON line
+  (`PGW_DECODE_PROFILE {...}`) to stderr at exit: per decode pass the wall time, the lane and every part of the
+  client share (`pgw.engine.decode_profile`). Measurements:
   `benchmarks/results/client-32b-20261201/README.md`.
 
 ## When the stock runs short (bursts)

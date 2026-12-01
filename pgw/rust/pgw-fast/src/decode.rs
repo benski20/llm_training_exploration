@@ -239,6 +239,9 @@ struct Stats {
     last_rtt_ns: u64,
     dup_rows: u64,
     dups: u64,
+    /// Of `remote_ns`: the time inside the lane call itself (the rest is what the driver does around it:
+    /// registering the wait's cache hints and the next pad's job, the channel's lock).
+    lane_call_ns: u64,
     /// Items finished (several-answer runs: one per answer and trip).
     items: u64,
 }
@@ -625,7 +628,9 @@ fn run_loop<T: crate::attn::Kv>(
                 }
             }
         }
+        let tl = Instant::now();
         let res = lane.ch.trip_raw(&hdr, &p.payload, &mut p.reply, lane.timeout);
+        st.lane_call_ns += ns(tl.elapsed());
         crate::lane::wait_prefetch::clear();
         let t2 = Instant::now();
         match res {
@@ -1541,7 +1546,8 @@ impl DecodeDriver {
         let stats_t = PyTuple::new(
             py,
             [st.trips, st.rows, st.bytes_up, st.bytes_down, st.checked, st.skipped, st.deferred, st.deferred_ok,
-             st.remote_ns, st.local_ns, st.lane_trips, st.lane_sent, st.lane_recv, st.last_rtt_ns, st.dup_rows, st.dups],
+             st.remote_ns, st.local_ns, st.lane_trips, st.lane_sent, st.lane_recv, st.last_rtt_ns, st.dup_rows, st.dups,
+             st.lane_call_ns],
         )?;
         let n_of = |pos: usize| self.lin[pos].as_ref().map_or(0, |l| l.n);
         let samp = PyList::empty(py);
