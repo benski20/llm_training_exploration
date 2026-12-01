@@ -873,7 +873,8 @@ class Engine:
             h.ring = self._pick_ring(entry)
         apply_native_env(self.options.native)
         session = await self._route(h, session, prov.fingerprint)
-        if self._spec_mode(h.name) in ("draft", "tree"):  # the draft pack, off the loop
+        if self._spec_mode(h.name) in ("draft", "tree") or (
+                self._spec_mode(h.name) == "engine" and self.options.engine_draft_model):  # the draft pack, off the loop
             try:
                 await asyncio.to_thread(self._draft_model_config, h.name)
             except ConfigError as exc:
@@ -1159,6 +1160,24 @@ class Engine:
                 from pgw.sdk.draft_models import default_tree
 
                 kw["spec_tree"] = default_tree(r)
+        elif o.speculation == "engine":
+            # every source this client has: the lookup (suffixes of up to 8 tokens), the model's pinned head
+            # (or draft_head_path) and, with engine_draft_model, the local draft model
+            kw.update(spec_engine=True, spec_lookup=8)
+            path = o.draft_head_path
+            if path is None:
+                from pgw.sdk.draft_heads import PINNED_DRAFT_HEADS, resolve_draft_head
+
+                if str(model) in PINNED_DRAFT_HEADS:
+                    layout = getattr(self, "layout", None)
+                    path = resolve_draft_head(str(model), cache_dir=None if layout is None else layout.models_dir)
+                else:
+                    log.info("model %s: no draft head ships for it; the speculation engine runs on lookup%s", model,
+                             " and the draft model" if o.engine_draft_model else " only")
+            if path is not None:
+                kw.update(draft_head_path=path)
+            if o.engine_draft_model:
+                kw.update(self._draft_model_config(model))
         else:
             path = o.draft_head_path
             if path is None:

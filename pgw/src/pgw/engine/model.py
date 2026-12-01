@@ -128,6 +128,11 @@ class SequenceInput:
             ``None`` (default): ordinary causal rows.
         tree_base: First cache position of the tree (``-1``: the cache length, i.e. the tree is this
             pass's new rows only).
+        tree_uniform: The tree shape is private (it follows the text: the dynamic trees of
+            :mod:`pgw.engine.spec_engine`). Tree attention then does the same work for every shape of the
+            same size: each new row is attended on its own after a fixed number of ancestor-slot copies
+            (``nodes - 1`` per row), so the time between two round trips does not tell a chain from a
+            star. Same results as without it, bit for bit.
     """
 
     input_ids: torch.Tensor | Sequence[int]
@@ -142,6 +147,7 @@ class SequenceInput:
     fixed_item: bool = False
     tree_parents: Sequence[int] | None = None
     tree_base: int = -1
+    tree_uniform: bool = False
 
 
 @dataclass
@@ -151,6 +157,9 @@ class _Tree:
     ``chains``: ``(lo, hi, depth, ancestors)`` per run of new rows ``lo..hi-1`` where each row's parent is
     the row before it; ``ancestors`` are the tree nodes (region indices) on the path above row ``lo``.
     Everything here is a function of the parent array (a public topology in strict mode), never of tokens.
+    With ``SequenceInput.tree_uniform`` (a private shape) every row is its own chain and ``ancestors`` is
+    padded to ``nodes - 1`` entries (the slots after the real ancestors are scratch: the row itself and the
+    final write-back overwrite them), so the plan's work depends on the node count only.
     """
 
     base: int
@@ -159,7 +168,7 @@ class _Tree:
     chains: list[tuple[int, int, int, list[int]]]
 
 
-def _tree_plan(parents: Sequence[int], base: int, start: int, rows: int) -> _Tree:
+def _tree_plan(parents: Sequence[int], base: int, start: int, rows: int, uniform: bool = False) -> _Tree:
     n_old = start - base
     total = n_old + rows
     if base < 0 or n_old < 0 or len(parents) != total:
@@ -179,6 +188,12 @@ def _tree_plan(parents: Sequence[int], base: int, start: int, rows: int) -> _Tre
         return out[::-1]
 
     chains: list[tuple[int, int, int, list[int]]] = []
+    if uniform:  # one row per chain, a fixed number of ancestor-slot copies per row
+        for j in range(rows):
+            node = n_old + j
+            anc = path(par[node]) if par[node] >= 0 else []
+            chains.append((j, j + 1, depths[node], anc + [0] * (total - 1 - len(anc))))
+        return _Tree(base, n_old, depths, chains)
     j = 0
     while j < rows:
         lo = j
@@ -1235,7 +1250,8 @@ class TransformerModel:
                 raise ConfigError("tree attention needs the standard layer schedule or a schedule with tree "
                                   "attention (supports_tree: fused2, the hybrid / parallel fused schedules)")
             base = starts[si] if s.tree_base < 0 else int(s.tree_base)
-            tr = _tree_plan(cast(Sequence[int], s.tree_parents), base, starts[si], int(ids[si].numel()))
+            tr = _tree_plan(cast(Sequence[int], s.tree_parents), base, starts[si], int(ids[si].numel()),
+                            bool(getattr(s, "tree_uniform", False)))
             trees[si] = tr
             dep = tr.depths[tr.n_old:]
             cos, sin = self.rope.cos_sin(base, max(dep) + 1, self.dtype)
@@ -1633,8 +1649,8 @@ class TransformerModel:
         for lo, hi, d0, anc in tr.chains:
             if anc:
                 idx = torch.tensor(anc, dtype=torch.long)
-                kl[b : b + d0] = bk[idx]
-                vl[b : b + d0] = bv[idx]
+                kl[b : b + len(anc)] = bk[idx]
+                vl[b : b + len(anc)] = bv[idx]
             p0 = b + d0
             kl[p0 : p0 + hi - lo] = bk[n_old + lo : n_old + hi]
             vl[p0 : p0 + hi - lo] = bv[n_old + lo : n_old + hi]
@@ -1654,14 +1670,14 @@ class TransformerModel:
         rows = int(y.shape[0])
         total = n_old + rows
         kl, vl = kc[layer], vc[layer]
-        bk = np.empty((total, *kl.shape[1:]), dtype=kl.dtype)
-        bv = np.empty_like(bk)
+        bk = np.zeros((total, *kl.shape[1:]), dtype=kl.dtype)  # zeros: a uniform plan copies not-yet-set slots
+        bv = np.zeros_like(bk)
         bk[:n_old] = kl[b : b + n_old]
         bv[:n_old] = vl[b : b + n_old]
         for lo, hi, d0, anc in tr.chains:
             if anc:
-                kl[b : b + d0] = bk[anc]
-                vl[b : b + d0] = bv[anc]
+                kl[b : b + len(anc)] = bk[anc]
+                vl[b : b + len(anc)] = bv[anc]
             p0 = b + d0
             o = out[lo:hi]
             attend(np.ascontiguousarray(y[lo:hi]), np.ascontiguousarray(cos[lo:hi]),

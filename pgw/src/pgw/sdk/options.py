@@ -33,7 +33,7 @@ SUPPORTED_MODELS: tuple[str, ...] = (
 
 #: ``SDKOptions.speculation`` values; the ones that run a local draft model; the ones a model variant runs with
 #: (strict speculation on its hybrid fused schedule; the shipped draft heads are trained on the base models).
-SPECULATION_MODES: tuple[str, ...] = ("off", "lookup", "draft_head", "draft", "tree")
+SPECULATION_MODES: tuple[str, ...] = ("off", "lookup", "draft_head", "draft", "tree", "engine")
 DRAFT_MODEL_MODES: tuple[str, ...] = ("draft", "tree")
 VARIANT_SPECULATION: tuple[str, ...] = ("off", "lookup", "draft", "tree")
 
@@ -68,7 +68,8 @@ def check_variant_options(options: Any, name: str) -> None:
         return
     why = []
     if getattr(options, "speculation", "off") not in VARIANT_SPECULATION:
-        why.append("speculation='draft_head' (its head is trained on the base model; use 'draft' or 'lookup')")
+        why.append(f"speculation={getattr(options, 'speculation', 'off')!r} (the draft heads are trained on the "
+                   "base models; use 'draft' or 'lookup')")
     if getattr(options, "masked_head", "auto") == "on":
         why.append("masked_head='on' (its LM head is folded into the last provider trip)")
     if getattr(options, "prefix_cache", "auto") is True:
@@ -367,7 +368,17 @@ class SDKOptions:
             pin (``pgw.sdk.draft_models``); the provider is not involved; ``draft_pack_path`` replaces it) or
             ``"tree"`` (the same draft model proposing a token tree: its top-2 at the first position, then greedy
             chains, ``spec_rows - 1`` nodes verified in one pass with tree attention on this machine; the longest
-            path the target itself samples is kept; same fixed rows per pass, same exactness).
+            path the target itself samples is kept; same fixed rows per pass, same exactness) or ``"engine"``
+            (**recommended**: the speculation engine, ``pgw.engine.spec_engine``. Prompt lookup, the draft head
+            and, with ``engine_draft_model``, the local draft model each propose candidates; they are ranked by
+            estimated acceptance and every pass verifies the token tree of ``spec_rows - 1`` nodes with the
+            highest estimate: a chain through a quoted span or a copied line, a wide first level where the next
+            token is open. The shape stays on this machine: the provider gets ``spec_rows`` rows per pass as for
+            any other mode, and this machine's work per pass depends on ``spec_rows`` only).
+        engine_draft_model: With ``speculation="engine"``: also run the local draft model (as ``"draft"`` does:
+            ``draft_engine`` / ``draft_pack_path``; ``spec_rows - 1`` draft steps per pass on this machine)
+            [``PGW_ENGINE_DRAFT_MODEL``]. Default off: the head and the lookup cost about a millisecond per
+            pass, the draft model tens of milliseconds.
         spec_rows: Rows per verify pass with ``speculation`` (2-8; default 3: up to 2 drafts per pass).
         draft_head_path: Your own draft head file for ``speculation="draft_head"`` (default: the pinned head
             shipped for the model).
@@ -464,8 +475,9 @@ class SDKOptions:
     model_fingerprints: dict[str, str] = field(default_factory=dict)
     usage_reports: bool = True
     max_concurrent: int = 8
-    speculation: Literal["off", "lookup", "draft_head", "draft", "tree"] = "off"
+    speculation: Literal["off", "lookup", "draft_head", "draft", "tree", "engine"] = "off"
     spec_rows: int = 3
+    engine_draft_model: bool = False
     draft_head_path: Path | None = None
     draft_pack_path: Path | None = None
     draft_engine: Literal["auto", "llamacpp", "torch"] = "auto"
@@ -528,6 +540,9 @@ class SDKOptions:
         spec = os.environ.get("PGW_SPECULATION", "").strip()
         if spec:
             base["speculation"] = spec
+        edm = os.environ.get("PGW_ENGINE_DRAFT_MODEL", "").strip().lower()
+        if edm:
+            base["engine_draft_model"] = edm in ("1", "true", "yes", "on")
         sch = os.environ.get("PGW_SCHEDULE", "").strip()
         if sch:
             base["schedule"] = sch
@@ -619,16 +634,20 @@ class SDKOptions:
             raise ValueError("speculation must be one of " + ", ".join(repr(m) for m in SPECULATION_MODES))
         if not 2 <= int(self.spec_rows) <= 8:
             raise ValueError("spec_rows must be between 2 and 8")
-        if self.draft_head_path is not None and self.speculation != "draft_head":
-            raise ValueError("draft_head_path is used only with speculation='draft_head'")
+        if self.draft_head_path is not None and self.speculation not in ("draft_head", "engine"):
+            raise ValueError("draft_head_path is used only with speculation='draft_head' or 'engine'")
+        if self.engine_draft_model and self.speculation != "engine":
+            raise ValueError("engine_draft_model is used only with speculation='engine'")
         if self.speculation == "tree" and int(self.spec_rows) < 3:
             raise ValueError("speculation='tree' needs spec_rows >= 3 (a tree of at least 2 draft nodes)")
         if self.draft_engine not in ("auto", "llamacpp", "torch"):
             raise ValueError("draft_engine must be 'auto', 'llamacpp' or 'torch'")
         if self.draft_engine == "llamacpp" and self.draft_pack_path is not None:
             raise ValueError("draft_pack_path is a pgw pack: use draft_engine='torch' or 'auto' with it")
-        if self.draft_pack_path is not None and self.speculation not in DRAFT_MODEL_MODES:
-            raise ValueError("draft_pack_path is used only with speculation='draft' or 'tree'")
+        if self.draft_pack_path is not None and self.speculation not in DRAFT_MODEL_MODES and not (
+                self.speculation == "engine" and self.engine_draft_model):
+            raise ValueError("draft_pack_path is used only with speculation='draft' or 'tree' (or 'engine' with "
+                             "engine_draft_model)")
         if not 0.0 <= float(self.spec_pass_gap_ms) <= 1000.0:
             raise ValueError("spec_pass_gap_ms must be between 0 and 1000")
         if not 1.0 <= float(self.factory_stall_s) <= 86400.0:
@@ -657,6 +676,9 @@ class SDKOptions:
             raise ValueError("routing_refresh_s must be between 10 and 86400 seconds")
         if self.kv_cache not in ("exact", "bf16", "int8"):
             raise ValueError("kv_cache must be 'exact', 'bf16' or 'int8'")
+        if self.kv_cache == "int8" and self.speculation == "engine":
+            raise ValueError("kv_cache='int8' has no token-tree attention: use speculation='draft_head', 'draft' or "
+                             "'lookup' with it, or kv_cache='exact' / 'bf16'")
         if self.mask_box is not None:
             from pgw.core.errors import ConfigError
             from pgw.maskbox.common import PairingString

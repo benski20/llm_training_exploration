@@ -60,7 +60,7 @@ def chat_schedule(schedule: str | None, prefix_cache: str, factory_weights: str 
               help="stream: keep no int8 weights on disk (less disk, a little more network) [PGW_FACTORY_WEIGHTS]")
 @click.option("--prefix-cache", type=click.Choice(["auto", "on", "off"]), default="auto", show_default=True,
               help="Reuse earlier turns' KV state (on: the provider can tell a turn continued an earlier one)")
-@click.option("--speculation", type=click.Choice(["off", "draft_head", "lookup"]), default=None,
+@click.option("--speculation", type=click.Choice(["off", "engine", "draft_head", "lookup"]), default=None,
               help="Strict speculative decoding (same answers; fewer round trips per token) [PGW_SPECULATION]")
 @click.option("--schedule", type=click.Choice(["standard", "fused", "auto"]), default=None,
               help="Round trips per token: standard, fused (half the round trips; slightly different answers) or "

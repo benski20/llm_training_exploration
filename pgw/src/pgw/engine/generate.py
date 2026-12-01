@@ -128,6 +128,7 @@ class _SeqState:
     fill: list[int] = field(default_factory=list)  # filler rows after the drafts (padding or masked fillers)
     pad: int = 0  # trailing rows of this pass sent as padding (random payload, no masks; pad-capable models)
     rows: int = 0  # rows of this pass (fixed mode, after the prefill pass)
+    tpar: list[int] | None = None  # dynamic-tree pass: the parent node per row (private; node 0: -1)
     passes: int = 0  # target passes (provider-visible) this sequence took part in, prefill and dummies included
     dummy: bool = False  # this pass is a strict-mode dummy pass (no output)
     conv: str | None = None  # conversation key (strict mode queues a follow-up turn behind the dummy passes)
@@ -304,6 +305,10 @@ class DraftJob:
     #: Tree speculation: the public topology; ``out`` then holds one token per draft node (node order, ``-1``
     #: for none) instead of a chain.
     tree: TreeTopology | None = None
+    #: Filled by a drafter with ``dynamic_tree`` (:mod:`pgw.engine.spec_engine`): the parent node of each of
+    #: the ``k`` draft nodes in ``out`` (node 0 is the pending token, draft node ``i`` is ``out[i - 1]``; a
+    #: parent comes before its children). A private shape: it never leaves the gateway.
+    parents: list[int] | None = None
     #: Drafters with ``uses_features``: the target's final hidden state (after the final norm) at the row that
     #: produced the pending token (the last accepted node of the previous pass; the prompt's last row after
     #: the prefill). Plaintext on the gateway, which computes the residual stream between round trips.
@@ -1548,6 +1553,16 @@ class Generator:
             if sched is not None and not getattr(sched, "supports_tree", False):
                 raise ConfigError("spec_tree needs the standard layer schedule or a schedule with tree attention")
             self.spec_tree = topo
+        #: The drafter picks a private tree shape per pass (``pgw.engine.spec_engine.LayeredDrafter``): every
+        #: R-row pass is then a tree pass with shape-independent attention work (``tree_uniform``).
+        self._dyn_tree = bool(getattr(self._drafter, "dynamic_tree", False)) and self.spec_rows is not None
+        if self._dyn_tree:
+            if self.spec_tree is not None:
+                raise ConfigError("a dynamic-tree drafter picks the tree: spec_tree is not combined with it")
+            sched = getattr(model, "schedule", None)
+            if sched is not None and not getattr(sched, "supports_tree", False):
+                raise ConfigError("the speculation engine needs the standard layer schedule or a schedule with "
+                                  "tree attention")
         #: The drafter reads the target's final hidden state (``FeatureHeadDrafter``).
         self._features = bool(getattr(self._drafter, "uses_features", False)) and self.spec_rows is not None
         tv_fill = self._target_vocab if self._target_vocab is not None else getattr(model, "vocab_size", None)
@@ -2274,8 +2289,10 @@ class Generator:
                     self.spec_stats["draft_calls"] += 1
                     self.spec_stats["draft_ms"] += ms
         proposals = {id(st): job.out for st, job in zip(owners, jobs, strict=True)}
+        shapes = {id(st): job.parents for st, job in zip(owners, jobs, strict=True)}
         tv = self._target_vocab
         for st in batch:
+            st.tpar = None
             if not st.passes or st.rows <= 1:
                 if st.dummy and self._pad_ok:
                     st.pad = st.rows
@@ -2283,6 +2300,12 @@ class Generator:
             prop = [int(t) for t in proposals.get(id(st), [])][:k]
             cut = next((j for j, t in enumerate(prop) if t < 0 or (tv is not None and t >= tv)), len(prop))
             prop = prop[:cut]
+            if self._dyn_tree and rows == self.spec_rows:  # every R-row pass is a tree pass (dummies too)
+                par = shapes.get(id(st)) or []
+                ok = len(par) >= len(prop) and all(0 <= int(p) <= j for j, p in enumerate(par[: len(prop)]))
+                if not ok:  # a broken shape: filler rows only
+                    prop = []
+                st.tpar = [-1] + [int(p) for p in par[: len(prop)]] + [0] * (k - len(prop))
             if st.dummy:
                 n_real = 0
             elif self._pad_ok:  # drafts take masks, padding does not: only charged credit, never past the budget
@@ -2361,11 +2384,15 @@ class Generator:
         ids = st.pending + st.drafts + st.fill
         n = len(ids)
         tree = list(self.spec_tree.parents) if self.spec_tree is not None and n == self.spec_tree.size else None
+        private = st.tpar is not None and len(st.tpar) == n
+        if private:
+            tree = st.tpar
         tail = 0 if tree is not None else n - 1  # tree rows are computed one path at a time anyway
         if self._pad_ok:  # one wire item per linear, however many of the rows are real
             return SequenceInput(ids, st.cache, st.session, last_logits=n, serial_tail=tail,
-                                 pad_rows=st.pad, fixed_item=True, tree_parents=tree)
-        return SequenceInput(ids, st.cache, st.session, last_logits=n, serial_tail=tail, tree_parents=tree)
+                                 pad_rows=st.pad, fixed_item=True, tree_parents=tree, tree_uniform=private)
+        return SequenceInput(ids, st.cache, st.session, last_logits=n, serial_tail=tail, tree_parents=tree,
+                             tree_uniform=private)
 
     def _dummy_samples(self, st: _SeqState, logits: Any, start: int, rows: int) -> None:
         """Sample rows ``start..rows-1`` with a throw-away fork of the request's sampler: the same work
@@ -2407,7 +2434,13 @@ class Generator:
         events: list[TokenEvent] = []
         i = 0
         topo = self.spec_tree if self.spec_tree is not None and rows == self.spec_tree.size else None
-        if topo is not None:  # walk the tree: keep the child whose token is the target's own sample
+        kids: Sequence[Sequence[int]] | None = topo.children if topo is not None else None
+        if st.tpar is not None and len(st.tpar) == rows:  # this pass's private shape
+            grown: list[list[int]] = [[] for _ in range(rows)]
+            for c in range(1, rows):
+                grown[st.tpar[c]].append(c)
+            kids = grown
+        if kids is not None:  # walk the tree: keep the child whose token is the target's own sample
             path = [0]
             while True:
                 st.cache.set_length(base + len(path))
@@ -2415,7 +2448,7 @@ class Generator:
                 if st.done:
                     break
                 y = st.generated[-1]
-                nxt = next((c for c in topo.children[path[-1]] if c <= len(drafts) and drafts[c - 1] == y), None)
+                nxt = next((c for c in kids[path[-1]] if c <= len(drafts) and drafts[c - 1] == y), None)
                 if nxt is None:
                     break
                 path.append(nxt)

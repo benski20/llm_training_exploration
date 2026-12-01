@@ -231,3 +231,66 @@ def test_draft_head(spec: dict[str, Any], provider: Provider, tmp_path: Path) ->
         assert speed["spec_rows"] == ROWS and speed["drafter_stats"]["steps"] > 0
     finally:
         c.close()
+
+
+def test_engine_options() -> None:
+    from pgw.sdk.engine import Engine
+    from pgw.sdk.options import SDKOptions
+
+    SDKOptions(speculation="engine", spec_rows=6).validate()
+    SDKOptions(speculation="engine", draft_head_path=Path("/h.pt"), engine_draft_model=True).validate()
+    with pytest.raises(ValueError, match="engine_draft_model"):
+        SDKOptions(speculation="draft_head", engine_draft_model=True).validate()
+    with pytest.raises(ValueError, match="kv_cache"):
+        SDKOptions(speculation="engine", kv_cache="int8").validate()
+    eng = SimpleNamespace(options=SDKOptions(speculation="engine", spec_rows=6, draft_head_path=Path("/h.pt")))
+    kw = Engine._spec_config(eng)  # type: ignore[arg-type]
+    assert kw["spec_engine"] is True and kw["spec_rows"] == 6 and kw["spec_strict_passes"] is True
+    assert kw["draft_head_path"] == Path("/h.pt") and kw["spec_lookup"] == 8 and "spec_tree" not in kw
+    assert "draft_backend" not in kw and "spec_mask_rows" not in kw  # masked filler rows, as every mode
+    bare = SimpleNamespace(options=SDKOptions(speculation="engine"))  # a model without a shipped head: lookup only
+    kw = Engine._spec_config(bare, "some-model")  # type: ignore[arg-type]
+    assert kw["spec_engine"] is True and "draft_head_path" not in kw
+
+
+def test_engine_mode(spec: dict[str, Any], provider: Provider, tmp_path: Path) -> None:
+    """``speculation = "engine"`` (lookup + a head file, dynamic trees): bit-identical answers, greedy, sampled and
+    streamed; and the provider meters exactly the trips, rows and bytes of the same request under
+    ``speculation = "lookup"`` with the same ``spec_rows``: the tree never shows."""
+    from tests.engine.test_tree_spec import _head_file
+
+    head = tmp_path / "head.pt"
+    _head_file(_runtime(spec["client"]).model, head)
+    body = {**GREEDY, "max_tokens": 12}
+    lookup = spec["client"]
+    _drain(lookup)
+    u0 = _usage(provider)
+    lookup.chat.completions.create(model=MODEL, messages=PROMPT, **body)
+    _drain(lookup)
+    u1 = _usage(provider)
+    c = _client(provider, provider.new_key("spec-engine"), tmp_path / "client", speculation="engine",
+                draft_head_path=head)
+    try:
+        for b in (GREEDY, SAMPLED):
+            r = c.chat.completions.create(model=MODEL, messages=PROMPT, **b)
+            ref = _reference(provider.pack_dir, b)
+            assert r.choices[0].message.content == ref["choices"][0]["message"]["content"]
+            assert r.to_dict()["choices"][0]["logprobs"]["content"] == ref["choices"][0]["logprobs"]["content"]
+            chunks = list(c.chat.completions.create(model=MODEL, messages=PROMPT, stream=True, **b))
+            assert "".join(ch.choices[0].delta.content or "" for ch in chunks if ch.choices) == \
+                ref["choices"][0]["message"]["content"]
+        rt = _runtime(c)
+        _drain(c)
+        u2 = _usage(provider)
+        r = c.chat.completions.create(model=MODEL, messages=PROMPT, **body)
+        _drain(c)
+        u3 = _usage(provider)
+        assert r.choices[0].message.content == _reference(provider.pack_dir, body)["choices"][0]["message"]["content"]
+        speed = rt.status()["speed"]
+        assert speed["spec_rows"] == ROWS and speed["drafter_stats"]["steps"] > 0
+        assert c.status()["models"][MODEL]["native"]["prime_check"] is True
+        view_lookup = tuple(b - a for a, b in zip(u0, u1, strict=True))
+        view_engine = tuple(b - a for a, b in zip(u2, u3, strict=True))
+        assert view_engine == view_lookup and view_lookup[0] > 0, (view_lookup, view_engine)
+    finally:
+        c.close()

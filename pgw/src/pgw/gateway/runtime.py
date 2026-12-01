@@ -1274,7 +1274,7 @@ class ModelRuntime:
                 spec["drafter"] = PipelinedDrafter(
                     self.draft_model, post_steps=c.spec_pipeline_steps,
                     target_vocab=getattr(self.model.arch, "vocab_size", None))
-            elif c.draft_head_path is not None:
+            elif c.draft_head_path is not None and not c.spec_engine:
                 spec["drafter"] = self._load_draft_head()
             source = None
             if c.draft_gguf_path is not None:
@@ -1285,11 +1285,27 @@ class ModelRuntime:
                 from pgw.engine.draft_source import SourceDrafter
 
                 spec["drafter"] = SourceDrafter(source, target_vocab=getattr(self.model.arch, "vocab_size", None))
+            if c.spec_engine:  # every source that is set, merged per tree node (pgw.engine.spec_engine)
+                from pgw.engine.generate import BuiltinDrafter
+                from pgw.engine.spec_engine import LayeredDrafter
+
+                tv = getattr(self.model.arch, "vocab_size", None)
+                chain = spec.pop("drafter", None)
+                if chain is None and self.draft_model is not None:
+                    chain = BuiltinDrafter(self.draft_model, target_vocab=tv)
+                head = self._load_draft_head(lookup=False) if c.draft_head_path is not None else None
+                spec["drafter"] = LayeredDrafter(head, chain, lookup=int(c.spec_lookup),
+                                                 lookup_min_n=1,  # the calibration ranks short matches low
+                                                 target_vocab=tv)
+                spec["spec_tree"] = None
+                log.info("model %s: speculation engine (sources: %s; %d rows per pass)", self.name,
+                         ", ".join(n for n, on in (("lookup", c.spec_lookup > 0), ("draft head", head is not None),
+                                                   ("draft model", chain is not None)) if on), c.spec_rows)
         #: the pipelined drafter (``spec_pipeline_steps``), for its counters in the admin speed status
         self.spec_drafter = spec.get("drafter")
         self.generator = Generator(
             self.model, tokenizer, max_batch=c.max_concurrent_sessions, batching=True,
-            draft=self.draft_model, spec_tokens=c.spec_tokens, lookup=c.spec_lookup,
+            draft=self.draft_model, spec_tokens=c.spec_tokens, lookup=0 if c.spec_engine else c.spec_lookup,
             lookup_min_n=c.spec_lookup_min_n,
             spec_min_tokens=c.spec_min_tokens, draft_confidence=c.spec_confidence,
             spec_max_batch=c.spec_max_batch,  # plan interface C3 (per-model GatewayModelConfig)
@@ -1368,7 +1384,7 @@ class ModelRuntime:
                  getattr(c.draft_gguf_path, "name", c.draft_gguf_path), threads)
         return src
 
-    def _load_draft_head(self) -> Any:
+    def _load_draft_head(self, lookup: bool = True) -> Any:
         """The target-feature draft head (``draft_backend = 'feature_head'``): plaintext, local to the gateway;
         it reads the target's final hidden state the gateway computes anyway and the embedding table it holds
         for the embedding lookup. int8 weights on the native kernel when available (else float32)."""
@@ -1383,7 +1399,8 @@ class ModelRuntime:
         head = FeatureHeadDrafter.from_file(
             path, emb if emb.dtype == torch.float32 else emb.to(torch.float32),
             target_vocab=getattr(model.arch, "vocab_size", None), kernel="auto", ring=self.ring,
-            lookup=int(self.config.spec_lookup), lookup_min_n=int(self.config.spec_lookup_min_n))
+            lookup=int(self.config.spec_lookup) if lookup else 0,
+            lookup_min_n=int(self.config.spec_lookup_min_n))
         log.info("model %s: strict speculation with draft head %s (%s kernel, %.1f MB per draft step int8)",
                  self.name, path, head.kernel, head.nbytes_per_step() / 1e6)
         return head
@@ -1995,11 +2012,11 @@ class ModelRuntime:
 
     def _speculation_status(self) -> dict[str, Any]:
         """Speculative decoding in effect (public configuration only): ``mode`` is ``"off"``, ``"lookup"``
-        (prompt lookup), ``"draft_head"`` or ``"draft_model"``; ``strict`` when every pass sends a fixed row count."""
+        (prompt lookup), ``"draft_head"``, ``"draft_model"`` or ``"engine"`` (the speculation engine); ``strict`` when every pass sends a fixed row count."""
         c = self.config
         if not c.speculates:
             return {"mode": "off"}
-        mode = ("draft_head" if c.draft_head_path is not None else
+        mode = ("engine" if c.spec_engine else "draft_head" if c.draft_head_path is not None else
                 "draft_model" if c.draft_pack_path is not None else "lookup")
         return {"mode": mode, "tokens": int(c.spec_tokens), "strict": c.spec_rows is not None,
                 "rows": int(c.spec_rows) if c.spec_rows is not None else None}

@@ -46,6 +46,7 @@ SETUP_MODEL_OPTION_KEYS: frozenset[str] = frozenset({
     "fused2_local_qkv0",
     "batch_lm_head", "engine_pingpong", "max_concurrent_sessions", "draft_pack_path", "draft_device",
     "draft_backend", "spec_pipeline_steps", "head_mode", "draft_head_path", "spec_tree", "draft_gguf_path",
+    "spec_engine",
     # public fused2 tables precomputed from the same pack (base fingerprint checked at load; the lane fingerprint
     # binds w8 / hmul to the service's): a deployment's cache of the derivation, not a check or privacy setting
     "fused2_weights_path",
@@ -331,6 +332,17 @@ class GatewayModelConfig(BaseModel):
         "Needs spec_rows, spec_strict_passes and a tree drafter: draft_pack_path without spec_lookup, or the draft "
         "head (draft_head_path). Works on the standard and the fused2 / variant schedules. None (default) = a chain",
     )
+    spec_engine: bool = Field(
+        False, description="The speculation engine (pgw.engine.spec_engine): every draft source that is set "
+        "(spec_lookup = the longest suffix matched, from 1 token up; draft_head_path, and a draft model: draft_pack_path or "
+        "draft_gguf_path) proposes candidates per tree node, ranked by estimated acceptance, and each pass verifies "
+        "the dynamic token tree of spec_rows - 1 nodes with the highest estimated acceptance. The tree shape "
+        "follows the text and stays on the gateway: tree attention is computed here, the provider gets spec_rows "
+        "rows per pass as for a chain, and the gateway's work per pass depends on spec_rows only. Needs spec_rows "
+        "and spec_strict_passes; not with spec_tree or spec_pipeline_steps. With it, draft_backend names the draft "
+        "model's backend (not 'feature_head') and the sources combine freely. Outputs bit-identical to plain "
+        "decoding",
+    )
     spec_mask_rows: float | None = Field(
         None, ge=1, le=8, description="Padded strict speculation with a public mask charge (L3; needs spec_rows and "
         "spec_strict_passes): filler rows and dummy passes are padding rows (ChaCha20 ring elements like a mask's r, "
@@ -549,21 +561,33 @@ class GatewayModelConfig(BaseModel):
                                  "(and no spec_lookup)")
             if self.spec_pipeline_steps > self.spec_rows - 1:
                 raise ValueError(f"model {self.name!r}: spec_pipeline_steps must be at most spec_rows - 1")
-        if (self.draft_backend == "feature_head") != (self.draft_head_path is not None):
+        if self.spec_engine:
+            if self.spec_rows is None or not self.spec_strict_passes:
+                raise ValueError(f"model {self.name!r}: spec_engine needs spec_rows and spec_strict_passes")
+            if self.spec_tree is not None or self.spec_pipeline_steps is not None:
+                raise ValueError(f"model {self.name!r}: spec_engine picks its own tree every pass: not with "
+                                 "spec_tree or spec_pipeline_steps")
+            if self.draft_backend == "feature_head":
+                raise ValueError(f"model {self.name!r}: with spec_engine, draft_backend names the draft model's "
+                                 "backend; the head is draft_head_path alone")
+            if self.draft_pack_path is not None and self.draft_gguf_path is not None:
+                raise ValueError(f"model {self.name!r}: spec_engine takes one draft model (draft_pack_path or "
+                                 "draft_gguf_path)")
+        elif (self.draft_backend == "feature_head") != (self.draft_head_path is not None):
             raise ValueError(f"model {self.name!r}: draft_backend = 'feature_head' and draft_head_path go together")
         if (self.draft_backend == "llamacpp") != (self.draft_gguf_path is not None):
             raise ValueError(f"model {self.name!r}: draft_backend = 'llamacpp' and draft_gguf_path go together")
         if self.draft_gguf_path is not None:
             if self.spec_rows is None or not self.spec_strict_passes:
                 raise ValueError(f"model {self.name!r}: draft_gguf_path needs spec_rows and spec_strict_passes")
-            if (self.draft_pack_path is not None or self.draft_head_path is not None
-                    or self.spec_pipeline_steps is not None or self.spec_lookup > 0):
+            if not self.spec_engine and (self.draft_pack_path is not None or self.draft_head_path is not None
+                                         or self.spec_pipeline_steps is not None or self.spec_lookup > 0):
                 raise ValueError(f"model {self.name!r}: draft_gguf_path excludes draft_pack_path, draft_head_path, "
                                  "spec_lookup and spec_pipeline_steps")
         if self.draft_head_path is not None:
             if self.spec_rows is None or not self.spec_strict_passes:
                 raise ValueError(f"model {self.name!r}: draft_head_path needs spec_rows and spec_strict_passes")
-            if self.draft_pack_path is not None or self.spec_pipeline_steps is not None:
+            if not self.spec_engine and (self.draft_pack_path is not None or self.spec_pipeline_steps is not None):
                 raise ValueError(f"model {self.name!r}: draft_head_path excludes draft_pack_path and "
                                  "spec_pipeline_steps (spec_lookup combines: a full-chain lookup match replaces "
                                  "the head's drafts)")
