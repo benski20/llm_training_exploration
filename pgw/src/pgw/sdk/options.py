@@ -133,7 +133,9 @@ def resolve_mask_scheme(scheme: str, factory_weights: str = "pack", fused: bool 
       provider, no network, no hint), except with ``factory_weights="stream"``, which keeps no int8 weights at rest
       and therefore needs ``"pks-v3"``;
     * fused schedule (model variants such as ``qwen2.5-7b-instruct-fast``, ``schedule="fused"``): ``"pks-v3"``, as
-      before. Plain fused masks exist (``mask_scheme="plain"``: K56 pair masks from the shared fused tables), but the
+      before. Plain fused masks exist (``mask_scheme="plain"``: K56 pair masks from the shared fused tables). On a
+      CPU with AMX they are int8 products on the tables themselves (7 per mask against 4 on the standard schedule, no
+      float copy; ``benchmarks/results/fused-32b-20261201``); elsewhere the
       local K56 generator keeps float copies of every fused linear (6.4 GB peak at 0.5B, about 18x its int8 weights;
       beyond a laptop's memory at 7B) and made 3-7.5 slots/s at 0.5B on 3 cores, about 4-20x fewer than plain
       masks on the standard schedule (``benchmarks/plain_laptop_bench.py``)."""

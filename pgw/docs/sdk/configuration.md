@@ -236,7 +236,9 @@ of 3.3 / 6.2 MB). On a consumer link the bytes often cost more than the round tr
 limit; `"auto"` weighs both. Mask generation
 for the fused schedule costs more client and service CPU per token (the `pks-v3` factory makes each 56-bit mask from
 3-4 ordinary 32-bit products), and its first use builds a second one-time mask hint. `mask_scheme="auto"` keeps
-`pks-v3` on the fused schedule: plain fused masks (`mask_scheme="plain"`) work, but the local 56-bit generator holds
+`pks-v3` on the fused schedule. Plain fused masks (`mask_scheme="plain"`) work and need no one-time mask setup: on a
+CPU with AMX they are made with int8 products on the shared fused tables (7 per mask where the standard schedule
+needs 4, no extra memory; `benchmarks/results/fused-32b-20261201`); on other CPUs the local 56-bit generator holds
 float copies of every fused linear (6.4 GB peak at 0.5B, beyond a laptop at 7B) and made 3-7.5 mask slots/s at 0.5B
 on 3 cores, 4-20x fewer than plain masks on the standard schedule. The service must offer it:
 `client.status()["models"][model]` shows `schedule` and, with `"auto"`, the decision.
