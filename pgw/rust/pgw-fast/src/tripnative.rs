@@ -54,6 +54,12 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     Ok(())
 }
 
+/// Cumulative ns inside [`TripTicket::finish_core`]: `[the prime check's output half, unmask + rescale]`, then
+/// the finishes whose `W r` was copied out of the chunk first, all finishes, and those that unmasked several
+/// runs of rows straight out of their chunks (rows spanning two chunks of the store)
+/// (process-wide, for benchmarks; timing only).
+pub(crate) static FIN_NS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
 fn verr(msg: impl Into<String>) -> PyErr {
     PyValueError::new_err(msg.into())
 }
@@ -1234,6 +1240,26 @@ impl TripTicket {
         let prime_u = if prime && mode != FinishMode::Submitted { u } else { None };
         let sx = std::mem::take(&mut self.sx);
         let direct = self.direct && segs.len() == 1;
+        FIN_NS[2].fetch_add(u64::from(!self.direct), std::sync::atomic::Ordering::Relaxed);
+        FIN_NS[4].fetch_add(u64::from(self.direct && segs.len() > 1), std::sync::atomic::Ordering::Relaxed);
+        FIN_NS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if self.direct && segs.len() > 1 {
+            // the rows span several chunks of the store: each run of rows is unmasked straight out of its
+            // chunk (the same kernels on the same values as one buffer holding the rows back to back)
+            let res = Self::finish_runs(&segs, ys, &sx, &rhs, prime_u, check, sc, bs, k, m, c, bound, threads, split, os);
+            let mut sx = sx;
+            wipe(&mut sx);
+            wipe(&mut rhs);
+            drop(segs);
+            self.done = true;
+            return match res {
+                Ok((status, bad)) => Ok((status, bad, pending)),
+                Err(()) => {
+                    drop(pending);
+                    Err(FinishErr::Internal)
+                }
+            };
+        }
         let res = WR_SCRATCH.with(|cell| {
             let mut scratch = cell.borrow_mut();
             let n_el = rows * m;
@@ -1267,6 +1293,7 @@ impl TripTicket {
             };
             let args = FinishArgs { y_hat: ys, wr: wrb, sx: &sx, scale: sc, bias: bs, k, bound, check };
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let tq0 = std::time::Instant::now();
                 if let Some(us) = prime_u {
                     let wsrc = if direct {
                         // SAFETY: the same n_el aligned u32 words WrBuf reads below; nothing writes
@@ -1286,7 +1313,11 @@ impl TripTicket {
                         return (st, bad);
                     }
                 }
-                finish_into(&args, &mut *os, threads)
+                let tq1 = std::time::Instant::now();
+                let out = finish_into(&args, &mut *os, threads);
+                FIN_NS[0].fetch_add((tq1 - tq0).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                FIN_NS[1].fetch_add(tq1.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                out
             }));
             if r.is_err() {
                 wipe(&mut *os);
@@ -1312,6 +1343,96 @@ impl TripTicket {
     }
 }
 
+
+impl TripTicket {
+    /// The finish of a trip whose `W r` rows lie in several chunks (`segs`, in row order; K = 32, aligned
+    /// words): the prime check's output half per run of rows (verdict as over all rows: range first, then the
+    /// number of failing rows), then one fused unmask over the runs. On any failure every `W r` row and the
+    /// outputs are zeroed (fail closed). `Err`: a kernel panicked (everything zeroed).
+    #[allow(clippy::too_many_arguments)]
+    fn finish_runs(
+        segs: &[Seg],
+        ys: &[u8],
+        sx: &[f64],
+        rhs: &[u64],
+        prime_u: Option<Src<'_>>,
+        check: CheckMode<'_>,
+        sc: &[f32],
+        bs: Option<&[f32]>,
+        k: u32,
+        m: usize,
+        c: usize,
+        bound: u64,
+        threads: usize,
+        split: usize,
+        os: &mut [f32],
+    ) -> Result<(u8, usize), ()> {
+        let nb = 4usize;
+        // (W r buffer, first row, rows) per run
+        let mut runs: Vec<(WrBuf, usize, usize)> = Vec::with_capacity(segs.len());
+        let mut row0 = 0usize;
+        for sg in segs {
+            // SAFETY: the ticket's rows of the held chunk, 4-byte aligned u32 words (K = 32), read and
+            // zeroed only by this call.
+            let wb = unsafe { WrBuf::new(sg.hold.ptr.add(sg.elem_off * 4), sg.rows * m, false, true) };
+            runs.push((wb, row0, sg.rows));
+            row0 += sg.rows;
+        }
+        let wipe_wr = |runs: &[(WrBuf, usize, usize)]| {
+            for (wb, _, _) in runs {
+                wb.wipe_all();
+            }
+        };
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let tq0 = std::time::Instant::now();
+            if let Some(us) = prime_u {
+                let (mut range, mut bad_rows) = (false, 0usize);
+                for (sg, (_, r0, n)) in segs.iter().zip(&runs) {
+                    // SAFETY: the same aligned u32 words the run's WrBuf reads below; nothing writes them
+                    // until this read-only view is gone.
+                    let wsrc = Src::U32(unsafe {
+                        std::slice::from_raw_parts(sg.hold.ptr.add(sg.elem_off * 4).cast::<u32>(), n * m)
+                    });
+                    let (st, bad) = check_iface::prime_output(&ys[r0 * m * nb..(r0 + n) * m * nb], wsrc, us,
+                                                              &rhs[r0 * c..(r0 + n) * c], c, m, k, bound, split);
+                    match st {
+                        crate::finish::STATUS_OK => {}
+                        crate::finish::STATUS_RANGE => range = true,
+                        crate::finish::STATUS_FREIVALDS => bad_rows += bad,
+                        other => {
+                            // the check vectors verify nothing (or an unknown status): never unmasked
+                            wipe_wr(&runs);
+                            wipe(&mut *os);
+                            return (other, bad);
+                        }
+                    }
+                }
+                if range || bad_rows > 0 {
+                    wipe_wr(&runs);
+                    wipe(&mut *os);
+                    return if range { (crate::finish::STATUS_RANGE, 0) } else { (crate::finish::STATUS_FREIVALDS, bad_rows) };
+                }
+            }
+            let tq1 = std::time::Instant::now();
+            let (wb0, _, n0) = runs[0];
+            let args = FinishArgs { y_hat: &ys[..n0 * m * nb], wr: wb0, sx: &sx[..n0], scale: sc, bias: bs, k, bound, check };
+            let more: Vec<(&[u8], WrBuf, &[f64])> =
+                runs[1..].iter().map(|&(wb, r0, n)| (&ys[r0 * m * nb..(r0 + n) * m * nb], wb, &sx[r0..r0 + n])).collect();
+            let out = crate::trip::finish_into_parts(&args, &more, &mut *os, threads);
+            FIN_NS[0].fetch_add((tq1 - tq0).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            FIN_NS[1].fetch_add(tq1.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            out
+        }));
+        match r {
+            Ok(v) => Ok(v),
+            Err(_) => {
+                wipe(&mut *os);
+                wipe_wr(&runs);
+                Err(())
+            }
+        }
+    }
+}
 
 // ---- several leases in one call (a trip of several answers, PGW_TRIP_NATIVE_MULTI) -------------------
 

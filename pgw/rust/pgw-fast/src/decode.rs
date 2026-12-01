@@ -38,11 +38,14 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(pyo3::wrap_pyfunction!(decode_phase_ns, m)?)?;
     // DecodeDriver.run takes flag bit 3 (hold a prepared trip; code 8) and resumes it on the next run
     m.add("DECODE_HOLD", 1u32)?;
+    // DecodeDriver.set_tree: tree attention inside the driver
+    m.add("DECODE_TREE", 1u32)?;
     Ok(())
 }
 
 /// Cumulative ns of the driver's local phases per linear slot of a layer (qkv, o, gate_up, down):
-/// `[prepare x4, finish x4, float ops x4, trips x4]` (process-wide counters for benchmarks; timing only).
+/// `[prepare x4, finish x4, float ops x4, trips x4]`, then of every finish `[prime check, unmask + rescale]`
+/// (process-wide counters for benchmarks; timing only).
 static PHASE_NS: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::AtomicU64::new(0) }; 16];
 
 fn phase_add(i: usize, v: u64) {
@@ -55,6 +58,7 @@ fn phase_add(i: usize, v: u64) {
 fn decode_phase_ns(reset: bool) -> Vec<u64> {
     PHASE_NS
         .iter()
+        .chain(crate::tripnative::FIN_NS.iter())
         .map(|a| if reset { a.swap(0, std::sync::atomic::Ordering::Relaxed) } else { a.load(std::sync::atomic::Ordering::Relaxed) })
         .collect()
 }
@@ -122,6 +126,71 @@ struct Pass {
     keys: Vec<u64>,
     /// A trip prepared and held (``F_HOLD``): its payload is `payload`.
     held: Option<Held>,
+    /// Tree attention plan of the pass ([`DecodeDriver::set_tree`]); `None`: a causal chain.
+    tree: Option<TreePlan>,
+}
+
+/// The token-tree plan of a pass (`pgw.engine.model._Tree`: a function of the parent array only). The
+/// tree's nodes live in cache positions `base..base + n_old + t` in node order (`n_old` from earlier
+/// passes, then this pass's rows). `chains`: `(lo, hi, depth, ancestors)` per run of new rows `lo..hi`
+/// where each row's parent is the row before it; `ancestors` are the tree nodes (region indices) copied
+/// into positions `base..` before the run is attended at `base + depth`.
+struct TreePlan {
+    base: usize,
+    n_old: usize,
+    chains: Vec<(usize, usize, usize, Vec<usize>)>,
+}
+
+/// Tree attention of one layer, exactly `TransformerModel._tree_attend_native`: per chain the ancestors'
+/// keys and values are copied into `base..`, the chain's rows run as [`rope_attend`] at `base + depth`
+/// (each row on its own over positions `[0, pos]`: one-row decoding of its root-to-node path), and at the
+/// end the tree's nodes are stored in node order from `base`. `kl`, `vl`: this layer's cache.
+#[allow(clippy::too_many_arguments)]
+fn tree_attend<T: crate::attn::Kv>(
+    tr: &TreePlan,
+    ys: &[f32],
+    cos: &[f32],
+    sin: &[f32],
+    kl: &mut [T],
+    vl: &mut [T],
+    t: usize,
+    dm: Dims,
+    os: &mut [f32],
+    attn_threads: usize,
+    block: usize,
+) {
+    let Dims { nh, kvh, hd, .. } = dm;
+    let ycols = (nh + 2 * kvh) * hd;
+    let stride = kvh * hd;
+    let (b, n_old) = (tr.base, tr.n_old);
+    let total = n_old + t;
+    // the nodes' keys and values in node order (zeros for rows not yet computed: a uniform plan copies them)
+    let zero = T::from_f32(0.0);
+    let mut bk = vec![zero; total * stride];
+    let mut bv = vec![zero; total * stride];
+    bk[..n_old * stride].copy_from_slice(&kl[b * stride..(b + n_old) * stride]);
+    bv[..n_old * stride].copy_from_slice(&vl[b * stride..(b + n_old) * stride]);
+    for (lo, hi, d0, anc) in &tr.chains {
+        let (lo, hi, d0) = (*lo, *hi, *d0);
+        for (i, &a) in anc.iter().enumerate() {
+            kl[(b + i) * stride..(b + i + 1) * stride].copy_from_slice(&bk[a * stride..(a + 1) * stride]);
+            vl[(b + i) * stride..(b + i + 1) * stride].copy_from_slice(&bv[a * stride..(a + 1) * stride]);
+        }
+        let p0 = b + d0;
+        let rows = hi - lo;
+        let threads = auto_threads(rows, p0, attn_threads);
+        rope_attend(&ys[lo * ycols..hi * ycols], &cos[lo * hd..hi * hd], &sin[lo * hd..hi * hd], kl, vl, rows, p0, dm,
+                    &mut os[lo * nh * hd..hi * nh * hd], threads, block);
+        bk[(n_old + lo) * stride..(n_old + hi) * stride].copy_from_slice(&kl[p0 * stride..(p0 + rows) * stride]);
+        bv[(n_old + lo) * stride..(n_old + hi) * stride].copy_from_slice(&vl[p0 * stride..(p0 + rows) * stride]);
+    }
+    kl[b * stride..(b + total) * stride].copy_from_slice(&bk);
+    vl[b * stride..(b + total) * stride].copy_from_slice(&bv);
+    // the scratch held plaintext keys and values
+    bk.fill(zero);
+    bv.fill(zero);
+    std::hint::black_box(&bk);
+    std::hint::black_box(&bv);
 }
 
 /// A prepared trip kept in the driver between two runs (inline noise statistics): the ticket (rows taken,
@@ -145,6 +214,7 @@ impl Pass {
         wipe(&mut self.y);
         wipe(&mut self.reply);
         wipe(&mut self.payload);
+        self.tree = None;
         self.active = false;
     }
 }
@@ -252,9 +322,14 @@ impl DecodeDriver {
                     let kl = &mut kc[l * lsz..(l + 1) * lsz];
                     let vl = &mut vc[l * lsz..(l + 1) * lsz];
                     let dm = Dims { nh, kvh, hd, scale: cfg.attn_scale };
-                    let threads = auto_threads(t, p.start, cfg.attn_threads);
-                    rope_attend(&p.y[..t * ycols], cos, sin, kl, vl, t, p.start, dm, &mut p.x[..t * nh * hd], threads,
-                                cfg.attn_block);
+                    if let Some(tr) = p.tree.as_ref() {
+                        tree_attend(tr, &p.y[..t * ycols], cos, sin, kl, vl, t, dm, &mut p.x[..t * nh * hd],
+                                    cfg.attn_threads, cfg.attn_block);
+                    } else {
+                        let threads = auto_threads(t, p.start, cfg.attn_threads);
+                        rope_attend(&p.y[..t * ycols], cos, sin, kl, vl, t, p.start, dm, &mut p.x[..t * nh * hd],
+                                    threads, cfg.attn_block);
+                    }
                 }
             }
             1 => {
@@ -1141,6 +1216,35 @@ impl DecodeDriver {
             }
         }
         p.active = true;
+        Ok(())
+    }
+
+    /// Tree attention for the pass just begun (``pgw.engine.model._Tree``): the tree's nodes live in cache
+    /// positions ``base..base + n_old + t`` (``base + n_old`` is the pass's ``start``); ``chains``:
+    /// ``[(lo, hi, depth, ancestors)]`` covering the rows ``0..t`` in order. Cleared when the pass ends.
+    fn set_tree(&mut self, base: usize, n_old: usize, chains: Vec<(usize, usize, usize, Vec<usize>)>) -> PyResult<()> {
+        let p = &mut self.pass;
+        if !p.active {
+            return Err(verr("no pass in progress (begin first)"));
+        }
+        let t = p.t;
+        let total = n_old + t;
+        if base + n_old != p.start {
+            return Err(verr("tree: base + n_old must be the pass's start"));
+        }
+        let mut next = 0usize;
+        for (lo, hi, d0, anc) in &chains {
+            if *lo != next || hi <= lo || *hi > t || d0 + (hi - lo) > total || anc.len() > total
+                || anc.iter().any(|&a| a >= total)
+            {
+                return Err(verr("tree: chains must cover the rows in order, inside the tree's region"));
+            }
+            next = *hi;
+        }
+        if next != t {
+            return Err(verr("tree: chains must cover every row"));
+        }
+        p.tree = Some(TreePlan { base, n_old, chains });
         Ok(())
     }
 
