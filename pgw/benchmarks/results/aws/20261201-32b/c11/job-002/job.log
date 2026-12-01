@@ -1,0 +1,24 @@
+link: host 3.14.6.133:8443 path /platform/signup (code not shown)
+link host replaced by 172.31.24.41:8443
+[chat_check     0.0s] installing: pip install --no-input --progress-bar off playwright (up to 900s)
+[chat_check     3.0s] installing: playwright install --with-deps chromium (up to 897s)
+[chat_check    33.0s]   still installing (867s left)
+[chat_check    37.1s] PASS 1_sign_up_in_browser: https://172.31.24.41:8443/platform/keys
+[chat_check    37.2s] PASS 2_api_key_created: 0.4 s from the link to the key
+[chat_check    37.3s] PASS 3_quickstart_shows_one_command_and_region: 'pip install pgw-sdk && pgw setup'; Run it on a server in the region of this service
+[chat_check    37.4s] PASS no_secret_in_any_url
+[chat_check    37.4s] PASS no_page_errors
+[chat_check   149.2s] PASS 4_pgw_setup: exit 0, 6/6 steps, key typed at the prompt and stored 0600: True, 112 s
+[chat_check   149.2s]     [1/6] machine: 8 CPU(s), AMX, 15.3 GiB memory, 70.2 GiB free disk at /var/lib/pgw-onboard/work/cache
+[chat_check   149.2s]     [2/6] link to 172.31.24.41:8443: round trip 0.35 ms, download 3830 Mbit/s, upload 4680 Mbit/s
+[chat_check   149.2s]     [3/6] model qwen2.5-7b-instruct: public data verified (fingerprint f7c6fb4f5f8f, 10.92 GB on disk, 28 layers, 7.07 GB of int8 weights)
+[chat_check   149.2s]     [4/6] masks: plain (made on this machine), 1 worker(s) x 2 thread(s), stock target 528 slots (3.26 GB; limited by memory: 15 GB RAM, 10 GB model); local masks give 15.6 of 21.4 slots/s needed; provider-assisted masks would give 38.0 but are not allowed
+[chat_check   149.2s]     [5/6] initial stock: 608 mask slots ready (43 s)
+[chat_check   149.2s]     [6/6] expected: about 12.5 tokens/s sustained per answer, limited by the mask supply (modelled, not measured: link 17.1 tokens/s; masks 15.6 slots/s for 21.4 needed)
+[chat_check   161.7s] PASS 4b_pgw_setup_again_plain_output: exit 0, 12 s, 10 lines
+[chat_check   178.9s] PASS 5_chat_call_answers: 3 tokens in 8.95 s (first call, start-up included: 0.3 tokens/s), every result verified
+[chat_check   183.9s] PASS 6_status_shows_mask_stock: 564 slots in stock, method plain, 1 x 2
+[chat_check   183.9s] PASS 7_no_secret_in_any_output
+[chat_check   183.9s] onboarding check: PASS (results: /opt/pgw-jobs/job-002-result/onboarding/results.json)
+onboarding flow: rc 0
+the key binds clients to: https://172.31.24.41:8443

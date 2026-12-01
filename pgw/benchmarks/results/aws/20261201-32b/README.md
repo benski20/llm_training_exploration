@@ -7,14 +7,16 @@ Start: 5.17 tokens/s the night before ([20261201-useast2-7b](../20261201-useast2
 
 **Results (speculation off, one stream, bit-identical):**
 
-* **32B: 7.52 tokens/s on chat** with the mask factory idle during the answer (132.9 ms per token = GPU 40.0 + lane
-  56.2 + client 39.3; second pair, c7i client); 7.17 with the factory running on the first pair (139.4 = 40.1 + 53.4 +
-  46.5; c8i client); 6.5-6.7 on the edit prompt; 7.82 on the edit prompt with the engine at 2 rows. Start: 5.17.
+* **32B: 7.67 tokens/s on chat** on the evening's head (130.4 ms per token = GPU 40.9 + lane 52.9 + client 36.7; third
+  pair, c7i client); 7.52 at 17:30 with the mask factory idle (132.9 = 40.0 + 56.2 + 39.3); 7.17 at midday on the
+  first pair (139.4 = 40.1 + 53.4 + 46.5; c8i client); 6.5-6.7 on the edit prompt; 7.82 on the edit prompt with the
+  engine at 2 rows. Start: 5.17.
   **The 15-20 target was not reached at 32B**: the GPU part is the L40S's memory rate (40 ms) and the card that would
   move it (g7e.2xlarge, RTX PRO 6000 Blackwell) had no capacity all day.
 * **14B: 15.36 tokens/s on chat** with the factory idle (65.1 ms = GPU 15.2 + lane 28.4 + client 22.3) and 15.43 on
   the edit prompt with the engine at 2 rows; 8.96 on chat when the factory runs beside the decode.
-* **7B: 23.50 tokens/s on chat** (was 20.0-21.2) with the two NIC settings found today.
+* **7B: 26.1 tokens/s on chat** on the evening's head (38.3 ms = GPU 8.3 + lane 18.9 + client 11.1); 23.50 at midday
+  with the two NIC settings found today (was 20.0-21.2).
 
 What moved the numbers: the same-zone profile's thread split (client 79 -> 52 ms at 32B), NIC interrupt coalescing
 off or socket busy polling on both instances (lane -12 ms per 32B token, -5.6 at 7B), an AMX mask kernel with a fused
@@ -115,6 +117,62 @@ root). Both were reported and fixed later that day; the fix was not re-tested he
 ENA allowance counters (`ethtool -S`): provider 2,684 inbound / 0 outbound bandwidth events and 392,439 packet-rate
 events after its model download, unchanged over two 32B decode stages; client +20,375 inbound bandwidth events during
 one chat + edit stage (about 1.5 % of the reply packets). Shaping, where there is any, is at the client's NIC.
+
+## The third pair (18:42 UTC onwards, us-east-2b): heads bfcdc84 and e40fc1f
+
+g6e.xlarge + c7i.8xlarge again (no c8i.8xlarge in 2b), a worse path than the second pair's (one flow 4.96 Gbit/s,
+64-byte round trip 0.09 ms). `PGW_PROFILE=same-zone` on the client unless noted; the provider's own helper set its
+NIC options (no manual tune). Speculation off, chat prompt, 64 tokens x 3, bit-identical (`c5/`, `g4/`).
+
+| model, run | tokens/s | ms/token = GPU + lane + client |
+|---|---|---|
+| 32B, bfcdc84, `PGW_MASK_YIELD=0`, factory producing | 7.66 (7.49-7.69) | 130.5 = 40.9 + 53.4 + 38.2 |
+| 32B, yield on (default) | **7.67** (7.37-7.75) | 130.4 = 40.9 + 52.9 + 36.7 |
+| 32B, yield on, `PGW_TRIP_SPLIT=0` | 7.35 (7.08-7.43) | 136.0 = 40.7 + 53.9 + 43.5 |
+| 32B, yield on, `PGW_TRIP_PRIME_ONE_PASS=0` | 7.34 (7.19-7.35) | 136.3 = 41.1 + 58.5 + 38.1 |
+| 14B, bfcdc84, 40 GB store (factory producing throughout), yield off | 14.08 (13.56-14.14) | 71.0 = 15.6 + 34.2 + 21.4 |
+| 14B, the same, yield on | 14.62 (14.05-15.25) | 68.4 = 15.5 + 33.2 + 19.9 |
+| 14B, 600-token answer starting at 250 slots (overcommit), yield on | 12.05 | 83.0 = 15.6 + 39.9 + 27.5 |
+| 7B, provider e40fc1f, client bfcdc84 (older than the provider) | **26.12** (25.89-27.08) | 38.3 = 8.3 + 18.9 + 11.1 |
+| 7B, client e40fc1f | 25.71 (24.44-26.59) | 38.9 = 8.3 + 19.2 + 12.2 |
+| 7B, client 06c08ff (two heads older) | 23.97 (23.85-25.55) | 41.7 = 8.3 + 18.8 + 14.0 |
+
+* On these heads the factory beside the decode no longer costs the client what it did on 06c08ff: yield on against
+  off is 1.5 ms at both sizes. The automatic trip split is worth 6.8 ms per 32B token; the one-pass prime check
+  shows in the lane part (its work sits inside the wait for the reply).
+* An older client against a newer provider stays on the native lane (113 lane trips per pass, lane "open").
+* **The same 14B runs with the standard profile** (my mistake: this client had no `pgw sdk setup` and no
+  `PGW_PROFILE`; `c5/job-010..022`): 13.82 / 13.37 with the factory producing and 11.49 / 10.44 with it held: with
+  no idle-state hold, a paused factory lets the machine go idle and the lane rises by 10-20 ms. Customers without
+  the idle hold lose speed when the factory yields.
+* `PGW_DECODE_PROFILE=1` at 32B (`c5/job-023`): 132.6 ms per pass = lane 94.8 + client 37.8 (native local 23.7,
+  driver before run 5.7, after run 4.0, noise statistics 3.6); its `native_ms` and `lane_channel_ms` blocks were
+  all zero in this build.
+* The provider helper on a 4-vCPU instance now sets adaptive-rx off and busy polling 50 by itself; its log line
+  "interrupt coalescing: not changed (the ethtool program is not installed)" is wrong (it was changed).
+
+## The customer launch (one-click template): what was proved on real servers
+
+`deploy/aws/customer/` (`c6/`..`c12/`). Provider: the third pair's L40S with 7B and the platform on.
+
+| test | result |
+|---|---|
+| `runinstances_test.sh` on a kit client with `/opt/pgw` from the bundle | bootstrap.sh 97 s, 11 of 11 checks pass |
+| the same on a fresh Ubuntu 24.04 server with a wheel link | **failed**: `/opt/pgw/bin/pgw: Permission denied` (venv root-only under the caller's umask 077). Fixed: bootstrap.sh sets `umask 022` |
+| fresh Amazon Linux 2023 and Ubuntu 24.04 after that fix | **failed**: `Error: No module named 'fastapi'` (the wheel was installed without its `gateway` extra). Fixed: `pip install "${WHEEL}[gateway]"` |
+| both servers after both fixes | AL2023: 118 s, 11 / 11; Ubuntu: 114 s, 11 / 11 |
+| a brand-new AL2023 server, one pass | **164 s from the start of bootstrap.sh to READY, 11 / 11** |
+| a brand-new AL2023 server with a key made through the sign-up flow (headless browser, Keys page) | 186 s, 11 / 11; the key "binds clients to" the provider's private address |
+
+The release wheel: a wheel built on Ubuntu 24.04 needs `GLIBC_2.38` for `pgw_fast` and does not load on Amazon
+Linux 2023 (glibc 2.34): `ImportError: /lib64/libc.so.6: version 'GLIBC_2.38' not found`. `build_wheel.sh` builds it
+on Amazon Linux 2023 and fails when an extension needs more than 2.34: `pgw_sdk-0.1.0-cp311-abi3-linux_x86_64.whl`,
+23,352,930 bytes, sha256 `23ee8758f6facf6026916e7cbc5df4f4187c02811a60540dff02d477f6b33f2f` (CPython 3.11-3.13;
+91 s with a warm toolchain). Two builds of the same source differ in their hash (not reproducible bit for bit).
+
+Not run: the CloudFormation stack itself (Secrets Manager through the instance role, CloudWatch agent, the signal,
+the load balancer and its health check, the Auto Scaling group). The session could not add the two inbound rules
+the launch needs on the provider's security group (refused by its permission system); they are the owner's step 0.
 
 ## What ran
 
