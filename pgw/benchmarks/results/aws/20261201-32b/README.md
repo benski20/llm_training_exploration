@@ -5,10 +5,21 @@ measurement-only preview (`PGW_SDK_PREVIEW_MODELS=qwen2.5-32b-instruct`), standa
 token), client library on a CPU instance in the **same zone and subnet** as the GPU instance, no placement group.
 Start: 5.17 tokens/s the night before ([20261201-useast2-7b](../20261201-useast2-7b/README.md)). Target: 15-20.
 
-**Result so far: 7.17 tokens/s on chat, 6.54-6.73 on the edit prompt (speculation off, bit-identical), 7.82 on the
-edit prompt with the engine at 2 rows.** Per token at 7.17: 139.4 ms = GPU 40.1 + lane 53.4 + client 46.5.
-The target was not reached. The GPU part is the L40S's memory rate and did not move; the card that would move it
-(g7e.2xlarge, RTX PRO 6000 Blackwell) had no capacity all day.
+**Results (speculation off, one stream, bit-identical):**
+
+* **32B: 7.52 tokens/s on chat** with the mask factory idle during the answer (132.9 ms per token = GPU 40.0 + lane
+  56.2 + client 39.3; second pair, c7i client); 7.17 with the factory running on the first pair (139.4 = 40.1 + 53.4 +
+  46.5; c8i client); 6.5-6.7 on the edit prompt; 7.82 on the edit prompt with the engine at 2 rows. Start: 5.17.
+  **The 15-20 target was not reached at 32B**: the GPU part is the L40S's memory rate (40 ms) and the card that would
+  move it (g7e.2xlarge, RTX PRO 6000 Blackwell) had no capacity all day.
+* **14B: 15.36 tokens/s on chat** with the factory idle (65.1 ms = GPU 15.2 + lane 28.4 + client 22.3) and 15.43 on
+  the edit prompt with the engine at 2 rows; 8.96 on chat when the factory runs beside the decode.
+* **7B: 23.50 tokens/s on chat** (was 20.0-21.2) with the two NIC settings found today.
+
+What moved the numbers: the same-zone profile's thread split (client 79 -> 52 ms at 32B), NIC interrupt coalescing
+off or socket busy polling on both instances (lane -12 ms per 32B token, -5.6 at 7B), an AMX mask kernel with a fused
+check (live supply 5.3 -> 18.6 slots/s), and keeping the mask factory from running beside the decode (client -10 ms
+at 32B, -43 ms at 14B).
 
 | step (speculation off, one stream, 64 tokens x 3 runs, median) | chat tokens/s | ms/token = GPU + lane + client | edit tokens/s | ms/token = GPU + lane + client |
 |---|---|---|---|---|
@@ -39,11 +50,77 @@ same-zone profile, speculation off):
 | ENA defaults | 21.19 (20.82-21.33) | 47.2 = 8.2 + 23.8 + 15.6 | 20.17 (19.38-20.41) | 49.6 = 8.1 + 24.5 + 17.1 |
 | coalescing off + busy polling | **23.50** (22.04-23.87) | 42.5 = 8.1 + 18.2 + 16.5 | 21.90 (21.03-22.77) | 45.7 = 8.4 + 20.4 + 17.0 |
 
+## The second pair (16:41-18:07 UTC, us-east-2b): newest code, 32B and 14B
+
+After the first L40S was given up for a g7e attempt (see "Not done") the next GPU instance to launch was another
+g6e.xlarge, in us-east-2b, where no c8i.8xlarge was available: **the client was a c7i.8xlarge** (Xeon Platinum 8488C,
+Sapphire Rapids, 12.5 Gbit), a slower CPU than the morning's c8i (at 7B the night before: client 28 against 22 ms).
+One connection carried 9.53 Gbit/s on this pair (4.96 in the morning), 64-byte round trip 0.06-0.07 ms. Coalescing off
+and busy polling on both ends (the client by its automatic profile, the provider by hand). Code: main with 06c08ff
+unless noted. `c3/`, `g2/`.
+
+| run (32B unless noted; speculation off unless noted) | prompt | tokens/s | tokens/pass | ms/pass = GPU + lane + client |
+|---|---|---|---|---|
+| right after `pgw sdk setup`: mask store grown to 40 GB beside 33 GB of model files on 61 GB | chat | 4.66 | 1.00 | 214.6 = 39.8 + 45.9 + 130.6 |
+| the same | edit | 5.78 | 1.00 | 173.0 = 39.9 + 51.8 + 81.6 |
+| sessions deleted, 12 GB store, factory producing beside the decode (11 slots/s) | chat | 6.75 (6.68-6.89) | 1.00 | 148.1 = 40.7 + 57.8 + 49.8 |
+| the same | edit | 6.52 (6.32-6.58) | 1.00 | 153.3 = 40.4 + 64.0 + 51.3 |
+| `PGW_NOISE_DEFER_SAMPLED=0` | chat | 6.61 (6.20-6.78) | 1.00 | 151.4 = 40.6 + 60.0 + 50.5 |
+| the same | edit | 6.33 (6.20-6.40) | 1.00 | 158.0 = 39.9 + 58.9 + 59.0 |
+| **factory mostly idle** (stock pre-filled, store budget below the stock, `PGW_MASK_AUTOSCALE=0`) | chat | **7.52** (7.37-7.59) | 1.00 | 132.9 = 40.0 + 56.2 + 39.3 |
+| `PGW_MASK_THREADS=8` + `PGW_TRIP_SPLIT=2` (factory idle in the measured runs) | chat | 7.19 (7.01-7.55) | 1.00 | 139.1 = 40.4 + 57.3 + 41.9 |
+| engine, 20 GB store with 900+ slots, factory refilling | edit, off | 5.97 (5.18-6.76) | 1.00 | 167.4 = 39.7 + 59.2 + 71.3 |
+| | edit, 2 rows | 6.71 (6.46-6.87) | 1.85 | 276.0 = 54.2 + 102.7 + 118.1 |
+| | edit, 3 rows | 5.99 (5.59-6.16) | 2.42 | 404.4 = 57.5 + 125.2 + 222.1 |
+| **14B**, factory refilling a 12 GB store | chat | 8.96 (7.27-9.17) | 1.00 | 111.5 = 15.4 + 30.2 + 65.8 |
+| 14B, the same | edit | 7.98 (7.88-8.01) | 1.00 | 125.3 = 15.5 + 33.4 + 76.3 |
+| **14B, factory idle** | chat | **15.36** (14.90-15.40) | 1.00 | 65.1 = 15.2 + 28.4 + 22.3 |
+| 14B, engine 2 rows | edit | **15.43** (13.14-16.05) | 1.85 | 120.1 = 23.2 + 44.0 + 52.0 |
+| 14B, engine 3 rows | edit | 14.64 (14.49-16.63) | 2.42 | 165.5 = 24.4 + 58.0 + 82.7 |
+| 14B, engine 2 / 3 rows | chat | 5.82 / 6.84 | 1.00 | 171.9 / 146.1 |
+
+* **The mask factory beside the decode costs the client memory bandwidth**: 10.5 ms per 32B token (49.8 -> 39.3; the
+  factory still ran for a third of that "idle" window) and 43 ms per 14B token (65.8 -> 22.3). Every decode phase is
+  about 20 % slower with it running. The product needs to hold the factory back while a request is in flight.
+* **A mask store that does not fit beside the model files halves the rate** (the page-cache trap of the night
+  before): a session first opened by `pgw sdk setup` took a 2,112-slot target (40.6 GB) whatever store size the later
+  client asked for. Fixed size used afterwards: 12 GB.
+* More decode cores and `PGW_TRIP_SPLIT=2` do not shorten the wide single-row loops (quantize, mask and pack 160-200
+  us per layer; prime check 106-114 us).
+* With supply no longer the limit, speculation at 32B gives +12 % at 2 rows on the edit prompt on this client and
+  nothing at 3; the long first-token time (17-24 s) is the prompt pass at several rows, not mask starvation.
+* Answers were identical across builds and settings (digest of tokens and log-probabilities: chat `5bda856edc15c572`,
+  edit `1fecb96d78f89c0f` in every 32B run on this pair).
+* 14B: provider pack `d4afbe77ff07ee3e` (equal to the client's pin), ready 7 minutes after its start, 14.8 GB of GPU
+  memory, 79 us of device time per trip; client first use 139.7 s. Served through `deploy/aws/aws_job.py`, which adds
+  the client's pin to the provider's model table at boot (the table does not list 14B).
+
+Client phases from the native decode driver over the measured runs (`pgw_fast.decode_phase_ns`; us per trip of that
+linear, prompt passes of those runs included), 32B chat:
+
+| | qkv prepare / finish / float | o | gate_up | down | prime check, unmask + rescale per layer | quantize + mask + pack per layer |
+|---|---|---|---|---|---|---|
+| factory producing | 26.5 / 20.6 / 67.2 | 27.1 / 12.8 / 3.4 | 24.5 / 115.1 / 57.8 | 131.5 / 15.7 / 4.2 | 131.9, 101.1 | 199.4 |
+| factory mostly idle | 20.2 / 16.2 / 53.0 | 20.7 / 10.2 / 2.9 | 19.0 / 91.7 / 46.6 | 103.7 / 11.9 / 3.4 | 113.7, 86.3 | 160.3 |
+
+`benchmarks/decode_cpu_bench.py --preset 32b-thin` (64 layers of one-eighth width; `c2/job-008`) reports 18.7 us of
+native work per trip and 12.99 ms of client per token: the live widths cost 6-10 times more per trip.
+
+Automatic profile (main with 35aee03) on real ENA cards (`c3/job-002`, `g2/job-004`, `g2/job-005`):
+`pgw sdk setup --verbose` names the three settings; while a client runs the card really has adaptive-rx off, rx-usecs
+0, tx-usecs 0 and busy_read = busy_poll = 50; **after the client exits they are not restored**; **the provider on a
+4-vCPU instance applies nothing** ("latency profile: not applied (4 CPU(s) is fewer than 8)", and the service is not
+root). Both were reported and fixed later that day; the fix was not re-tested here.
+
+ENA allowance counters (`ethtool -S`): provider 2,684 inbound / 0 outbound bandwidth events and 392,439 packet-rate
+events after its model download, unchanged over two 32B decode stages; client +20,375 inbound bandwidth events during
+one chat + edit stage (about 1.5 % of the reply packets). Shaping, where there is any, is at the client's NIC.
+
 ## What ran
 
 | | |
 |---|---|
-| when (UTC) | 12:24 - (see "Dollars") |
+| when (UTC) | first pair 12:24-15:09 (this table), second pair 16:41-18:07 (its own section above) |
 | region / zone | us-east-2 / us-east-2a (use2-az1), default VPC, one subnet, a security group that admits only its own members, no placement group |
 | GPU instance | **g6e.xlarge**: 1 x NVIDIA L40S 48 GB, 4 vCPU AMD EPYC 7R13, 32 GB; driver 620.70.06, Deep Learning Base OSS Nvidia Driver GPU AMI (Ubuntu 24.04) 20261120, kernel 7.0.0-1018-aws, torch 2.15.0+cu132 |
 | GPU instance wanted | g7e.2xlarge (1 x RTX PRO 6000 Blackwell 96 GB, 8 vCPU, 64 GB, 50 Gbit): `InsufficientInstanceCapacity` in us-east-2a, b and c from 11:56 to 12:23 (every 45 s) and again from 15:16; g6e.2xlarge had none either. The G quota (8 vCPUs) cannot hold an L40S and a g7e attempt at once |
@@ -176,7 +253,12 @@ When the factory produces during a run (the edit prompt uses more slots) the cli
 ## Mask supply
 
 * A slot is 19.2 MB (19.3 MB on disk). One stream at 7 tokens/s needs 7 slots/s plus the prompt.
-* Idle supply of this client with the profile's 12 threads: **5.33 slots/s** (128-slot segments every 24.0 s), the
+* Live factory with the AMX kernel and fused check (second pair, c7i, 12 threads, idle client; `c3/job-019`,
+  `c3/job-022`): **18.6 slots/s** when the start chose the native kernel ("128 slots in 6.87s; rng 0.33, gemm 3.75,
+  check 0.50, write 3.34"), 12.3 when it chose torch int8 (10.43 s; gemm 5.51, check 2.28, write 3.26): on this CPU
+  the start-up gate still flipped between the two, and the int8 path has no fused check. Write is now half a segment
+  on the gp3 volume; `PGW_MASKSTORE_EARLY_WRITEBACK=1` showed no gain in the live write time.
+* Before the kernel work (first pair, c8i), idle supply with the profile's 12 threads: **5.33 slots/s** (128-slot segments every 24.0 s), the
   same with `PGW_MASK_AUTOSCALE=0` (5.31-5.39) and on main with 9f7fb1a (5.33). With all 31 threads: 6.2. The stock
   fell by 100-350 slots in every 5-minute decode stage: **supply bounds a long answer** at these speeds, and
   speculation more so.
@@ -219,21 +301,21 @@ Segment path without a model (`benchmarks/factory_segment_bench.py --layers 4`, 
 | the same, store on the EBS volume (`c1/job-100`) | 25.8 | 23.2 | 22.6 |
 
 At 12 threads a segment went from 6.9 s (rng 0.34 + gemm 2.98 + check 3.46 + write 1.18) to 4.4 s (0.27 + 2.39 + 1.68 +
-1.04); more than 12 threads no longer helps, and on EBS the write (1.9 s) is as large as the check. **The live
-factory rate with these changes was not measured** (no GPU instance after 15:09, see below): 5.33 slots/s is the
-last live number.
+1.04); more than 12 threads no longer helps, and on EBS the write (1.9 s) is as large as the check. On the final head (fused check; `c2/job-004..007`): 30.9 / 37.6 / 36.1 slots/s in memory at 12 / 16 / 24 threads,
+27.4 / 28.1 / 29.4 on EBS, 30.6 / 32.5 / 33.0 on EBS with early writeback. Live: 18.6 slots/s (above).
 
 ## Not done, not tested
 
 * **The RTX PRO 6000 (g7e.2xlarge): no capacity at any time** it was tried (11:56-12:23 and 15:16 onwards, zones a,
   b, c, every 25-45 s; always `InsufficientInstanceCapacity`, never a quota error). Its kernel tuning, memory rate and
   every 32B number on it: not measured.
-* **After 15:09 UTC there was no GPU instance at all.** The L40S was terminated for the g7e attempt (the G quota was
-  8 vCPUs then) and neither it nor any other type (g6e.xlarge, 2xlarge, 4xlarge, g7e.2xlarge, 4xlarge) had capacity
-  afterwards. Not measured because of that: the automatic NIC settings of the same-zone profile (35aee03) on real ENA
-  cards; the live factory rate with the AMX kernel and the one-pass check; the client share after the int8 gate
-  change; the engine on the edit prompt with a full mask stock; Qwen2.5-14B; the row split over two or four
-  providers; ENA allowance counters during a decode.
+* **From 15:09 to 16:41 UTC there was no GPU instance at all.** The first L40S was terminated for the g7e attempt
+  (the G quota was 8 vCPUs then) and no type had capacity until a g6e.xlarge launched in us-east-2b at 16:41. That
+  one was released at 18:07 for the owner's 7B test kit, the only other use of the account's GPU capacity.
+* Not measured for lack of GPU time: 32B on the newest head with `PGW_DECODE_PROFILE=1`; the lane's streaming writes
+  (d9684cb); the factory-yield build; a network-optimised client (c7in / c6in); a g6e.2xlarge provider; the row split
+  over two or four providers; the fixes to the automatic profile and the store size guard; 32B and 14B on a c8i
+  client with the newest code (the second pair's client was a c7i).
 * A mask box instance: not launched (the kernel work made the local factory 5 times faster in the segment bench).
 * The provider's few-row kernel presets at 32B shapes; speculation on the chat prompt; more than one stream.
 * `decode_cpu_bench.py` at 32B shapes does not match the live client and was not fixed.
@@ -244,5 +326,6 @@ On-demand prices, us-east-2 (third-party mirrors of the AWS list: aws-pricing.co
 g7e.2xlarge $3.3631/h, g7e.4xlarge $3.9982, g6e.4xlarge $3.0042, g6e.2xlarge $2.2421, g6e.xlarge $1.861,
 c8i.8xlarge $1.4994.
 
-Spent by the tool's record: see the last line of this section (g6e.xlarge 12:24-15:09, c8i.8xlarge 12:24-16:17; EBS
-gp3 and S3 add well under $1). Cap: $40, raised to $60 during the day.
+Spent by the tool's record at 18:15 UTC: **about $15.9** (g6e.xlarge 12:24-15:09 and 16:41-18:07, c8i.8xlarge
+12:24-16:17 and 16:28-16:43, c7i.8xlarge from 16:49; EBS gp3 and S3 add well under $1). Cap: $40, raised to $60
+during the day.

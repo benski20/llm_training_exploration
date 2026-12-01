@@ -128,6 +128,21 @@ on a new `PEER` after the split's run (`AFTER=` / `DONE=`) and run `bench.sh` ag
 
 Things learned the hard way:
 
+* **`--var` values reach the job single-quoted**: `$` and `$(...)` in a `CMD` for `jobs/sh.sh` are expanded when the
+  command runs on the instance, not when the variable is exported.
+* **Both instances need `jobs/tune.sh --var 'WHAT=cstate coalesce busypoll'`** (or the client's automatic profile
+  and the provider's own step): interrupt coalescing off or busy polling takes 75 us off every multi-segment
+  exchange (32B: 12 ms per token). `WHAT=enadefaults` puts the ENA defaults back without touching the idle-state
+  holder.
+* **Never terminate a working GPU instance to try for another type**: capacity may not come back (90 minutes
+  without any GPU type on 2026-12-01). Launch the second beside it (`PGW_AWS_MAX_GPU=2`), and keep RunInstances
+  polling to one call per 30 seconds for the whole account (the API throttles: `RequestLimitExceeded`).
+* A client whose mask store and model files do not fit its memory together loses half its speed; give `bench.sh` a
+  `STORE_GB` that fits (32B on 64 GB: 12) and delete old sessions before a provider restart (each restart makes a new
+  key and a new store).
+* Commands that change the state file take a lock (`~/.pgw/aws/state-<owner>.lock`), so a capacity retry loop can run
+  beside a session that queues jobs.
+
 * **Peer objects are plain names in one bucket: never reuse a `peer-NN`.** A marker written with `jobs/mark.sh` or
   `DONE=` under a name that a later `provider.sh` publishes its connection file to makes the client job start at
   once with the marker as its "connection file" (it fails with a JSON error and the queue runs on).
@@ -171,3 +186,7 @@ sandbox cannot SSH); `jobs/demo.sh` was run on a client and its endpoint answere
 | `jobs/setup.sh`, `update.sh`, `tune.sh`, `provider.sh`, `bench.sh` | instances | install, new bundle, low-latency settings, provider, client measurement |
 | `jobs/linkserve.sh`, `linkclient.sh`, `linkquick.sh`, `lanebench_serve.sh`, `lanebench_client.sh` | instances | link tests and the lane path test without the model |
 | `jobs/profile.sh`, `cpubench.sh`, `demo.sh`, `sh.sh`, `mark.sh`, `waitfor.sh` | instances | py-spy sample of a live client, client CPU bench, the demo services, one command, markers |
+| `jobs/gpubench.sh`, `kernelbench.sh`, `pybench.sh` | instances | the GPU alone at a model's shapes (`provider_trip_anatomy.py --preset 7b\|32b`), the mask kernel bench, any client-only benchmark script |
+| `jobs/maskrate.sh`, `maskprofile.sh`, `factorylog.sh`, `mask_rate.py` | client instance | idle mask supply (slots/s, MB per slot), py-spy of the factory process, what the factory logged (starts, scaling, segments) |
+| `jobs/nettoggle.sh`, `xchg_probe.py` | both instances | one kernel / NIC / socket setting per time slot on both ends on a shared clock, around a plain-TCP exchange probe and optionally the lane path test |
+| `jobs/profilecheck.sh` | client instance | what `pgw sdk setup --verbose` says and whether the automatic profile's NIC settings really change (and come back) |
