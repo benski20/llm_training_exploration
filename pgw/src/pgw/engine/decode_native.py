@@ -74,6 +74,7 @@ class NativeDecode:
             self.drv.set_layer(layer, norms[0][layer], norms[1][layer])
         self.lids = [lid for layer in range(L) for lid in model._lids[layer]]
         self.metas = [backend._meta.get(lid) for lid in self.lids]
+        self.keys = [lid.key for lid in self.lids]
         noise = backend.noise_monitor
         self.dup_hist = None
         if noise is not None and hasattr(noise, "native_dup_history") and hasattr(noise, "packed_dup_params"):
@@ -285,6 +286,13 @@ class NativeDecode:
         held = self._held
         self._held = None
         native_hold = inline_stats and self.native_hold
+        # the attached lease of a linear serves the trip when MaskedBackend._trip_lease_for would hand it back
+        # unchanged: verified under the current soundness policy, not the step-start linear (whose every trip
+        # goes through the window's ``ensure``) and with the rows left. Everything else goes through it.
+        keys = self.keys
+        lease_sound = be._lease_sound
+        step_key = res.trip_step_key
+        sound = (float(be.min_soundness_bits), len(be._sound_ok))
         for idx in range(first, end):
             lid, meta = self.lids[idx], self.metas[idx]
             if held is not None and held[0] == idx:
@@ -293,7 +301,11 @@ class NativeDecode:
                 leases.append(held[1])
                 flags.append(left.pop(idx) & ~(2 | 8))
                 continue
-            lease = be._trip_lease_for(res, leases_map, lid, meta, t, ahead=self.lease_ahead)
+            key = keys[idx]
+            lease = leases_map.get(key)
+            if lease is None or key == step_key or lease_sound.get(id(lease)) != sound or not lease.ready(t):
+                lease = be._trip_lease_for(res, leases_map, lid, meta, t, ahead=self.lease_ahead)
+                sound = (float(be.min_soundness_bits), len(be._sound_ok))
             if lease is None:  # this trip takes the ordinary path (after the driver ran the ones before it)
                 no_lease = idx
                 end = idx

@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import abc
 import asyncio
+import collections
 import contextlib
 import inspect
 import json
@@ -1164,6 +1165,10 @@ class MaskedBackend(LinearBackend):
         self._ahead_pool: Any = None
         self._ahead_lock = threading.Lock()
         self._ahead_jobs: set[tuple[int, str]] = set()
+        #: Jobs not yet taken by the lease-ahead thread, in submission order, and whether its drain is queued
+        #: or running (:meth:`_lease_ahead_drain`: one hand-over to the thread per burst of renewals).
+        self._ahead_queue: collections.deque[tuple[Any, ...]] = collections.deque()
+        self._ahead_running = False
         self._closing = False
         #: :meth:`_local_lean_one` constants per linear key (:attr:`trip_fast`).
         self._local_lean: dict[str, tuple[Any, ...]] = {}
@@ -1978,21 +1983,44 @@ class MaskedBackend(LinearBackend):
         ``MaskReservation.lease_ahead``): rows the session already holds, attached only at its first row under
         the same ``tag`` (the soundness policy, checked there without recording), else zeroed. Timing only."""
         rk = (id(res), lid.key)
+        if rk in self._ahead_jobs:  # (a set lookup: the common case at a part boundary's second look)
+            return
+        verify = self._sound_verifier(lid, meta.in_features, record=False) if self.min_soundness_bits > 0 else None
+        job = (res, lid, t, verify, float(meta.wnorm or 0.0), bool(self.prime_check), tag, rk)
         with self._ahead_lock:
             if rk in self._ahead_jobs or self._closing:
                 return
             self._ahead_jobs.add(rk)
+            self._ahead_queue.append(job)
+            if self._ahead_running:
+                return  # the running drain takes it: one hand-over to the thread per burst, jobs in order
+            self._ahead_running = True
             pool = self._ahead_pool
             if pool is None:
                 from concurrent.futures import ThreadPoolExecutor
 
                 pool = self._ahead_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pgw-lease-ahead")
-        n = meta.in_features
-        verify = self._sound_verifier(lid, n, record=False) if self.min_soundness_bits > 0 else None
-        wnorm = float(meta.wnorm or 0.0)
-        prime_ok = bool(self.prime_check)
+        try:
+            pool.submit(self._lease_ahead_drain)
+        except RuntimeError:  # shut down (closing)
+            with self._ahead_lock:
+                self._lease_ahead_drop_locked()
 
-        def run() -> None:
+    def _lease_ahead_drop_locked(self) -> None:
+        """Forget the queued lease-ahead jobs (closing): nothing was prepared for them (lock held)."""
+        for job in self._ahead_queue:
+            self._ahead_jobs.discard(job[-1])
+        self._ahead_queue.clear()
+        self._ahead_running = False
+
+    def _lease_ahead_drain(self) -> None:
+        """The lease-ahead thread: run the queued jobs in submission order until none is left."""
+        while True:
+            with self._ahead_lock:
+                if self._closing or not self._ahead_queue:
+                    self._lease_ahead_drop_locked()
+                    return
+                res, lid, t, verify, wnorm, prime_ok, tag, rk = self._ahead_queue.popleft()
             try:
                 res.lease_ahead(lid, t, verify, wnorm, prime_ok=prime_ok, tag=tag)
             except Exception as exc:  # the lease path meets any error again and raises it there
@@ -2000,12 +2028,6 @@ class MaskedBackend(LinearBackend):
             finally:
                 with self._ahead_lock:
                     self._ahead_jobs.discard(rk)
-
-        try:
-            pool.submit(run)
-        except RuntimeError:  # shut down (closing)
-            with self._ahead_lock:
-                self._ahead_jobs.discard(rk)
 
     def _prepare_trip_lease(self, call: LinearCall) -> _Prepared | None:
         """:meth:`_prepare_trip_one` as one native call (:attr:`trip_native`), or ``None`` (no row taken,
