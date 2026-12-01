@@ -340,6 +340,11 @@ impl GraphExecutor {
         )
     }
 
+    /// Launch prefetches on a helper thread (`true`) or on the calling connection thread (default).
+    pub fn set_prefetch_threaded(&self, on: bool) {
+        self.prefetch.set_threaded(on);
+    }
+
     /// Number of registered prefetch graphs.
     pub fn prefetch_len(&self) -> usize {
         self.prefetch.len()

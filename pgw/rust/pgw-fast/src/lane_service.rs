@@ -548,6 +548,11 @@ impl PyLaneService {
         unsafe { self.graphs.register_prefetch(model, linear, device, exec, stream) }.map_err(PyRuntimeError::new_err)
     }
 
+    /// Launch prefetches on a helper thread (`True`) instead of the connection's own thread (default).
+    fn set_prefetch_threaded(&self, on: bool) {
+        self.graphs.set_prefetch_threaded(on);
+    }
+
     #[getter]
     fn prefetch_count(&self) -> usize {
         self.graphs.prefetch_len()

@@ -1086,6 +1086,9 @@ def capture_prefetch(mgr: LaneManager, device: torch.device, items: list[tuple[i
     cap_mb = _prefetch_mb()
     if not cap_mb or not hasattr(mgr.svc, "register_prefetch") or not items:
         return
+    if _flag("PGW_SERVICE_LANE_PREFETCH_THREAD") and hasattr(mgr.svc, "set_prefetch_threaded"):
+        # default: the connection's own thread launches the prefetch after it wrote the reply; 1: a helper thread
+        mgr.svc.set_prefetch_threaded(True)
     from pgw.core.triton_gemv import ring_gemv, self_check
 
     try:
