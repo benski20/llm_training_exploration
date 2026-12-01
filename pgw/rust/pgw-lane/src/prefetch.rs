@@ -26,6 +26,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::Instant;
 
 use crate::exec::DeviceLock;
 use crate::sync::{MutexExt, RwLockExt};
@@ -36,6 +37,10 @@ pub trait Launch: Send + Sync {
     fn launch(&self, spec: &PrefetchSpec) -> Result<(), String>;
     /// Wait until everything launched for `spec` has finished (before its graph is forgotten).
     fn wait(&self, spec: &PrefetchSpec);
+    /// True while something launched for `spec` is still running (statistics only).
+    fn running(&self, _spec: &PrefetchSpec) -> bool {
+        false
+    }
 }
 
 /// One registered prefetch graph. The pointers belong to torch objects the Python side keeps alive
@@ -71,25 +76,35 @@ pub struct PrefetchStats {
     pub predicted: AtomicU64,
     /// Trips seen.
     pub trips: AtomicU64,
+    /// Trips that started while the last prefetch was still running on the device.
+    pub overlapped: AtomicU64,
+    /// Nanoseconds from a request for a prefetch to its launch call returning (summed over launches).
+    pub launch_ns: AtomicU64,
 }
 
 struct Shared {
     graphs: RwLock<HashMap<(u32, u32), (PrefetchSpec, Arc<DeviceLock>)>>,
     stats: PrefetchStats,
+    /// The prefetch launched last (for the overlap statistic).
+    last: Mutex<Option<PrefetchSpec>>,
 }
 
 /// See the module docs.
 pub struct Prefetcher {
     shared: Arc<Shared>,
     pred: Mutex<Predictor>,
-    tx: Mutex<Option<Sender<(u32, u32)>>>,
+    tx: Mutex<Option<Sender<(u32, u32, Instant)>>>,
     launcher: Mutex<Option<Arc<dyn Launch>>>,
 }
 
 impl Default for Prefetcher {
     fn default() -> Self {
         Prefetcher {
-            shared: Arc::new(Shared { graphs: RwLock::new(HashMap::new()), stats: PrefetchStats::default() }),
+            shared: Arc::new(Shared {
+                graphs: RwLock::new(HashMap::new()),
+                stats: PrefetchStats::default(),
+                last: Mutex::new(None),
+            }),
             pred: Mutex::new(Predictor::default()),
             tx: Mutex::new(None),
             launcher: Mutex::new(None),
@@ -103,21 +118,23 @@ fn tenant_hash(tenant: &str) -> u64 {
     h.finish()
 }
 
-fn worker(shared: Arc<Shared>, launcher: Arc<dyn Launch>, rx: Receiver<(u32, u32)>) {
-    while let Ok(mut key) = rx.recv() {
+fn worker(shared: Arc<Shared>, launcher: Arc<dyn Launch>, rx: Receiver<(u32, u32, Instant)>) {
+    while let Ok(mut req) = rx.recv() {
         // only the newest request matters: older ones were for trips that have come and gone
         while let Ok(newer) = rx.try_recv() {
             shared.stats.skipped_stale.fetch_add(1, Ordering::Relaxed);
-            key = newer;
+            req = newer;
         }
         let graphs = shared.graphs.pread();
-        let Some((spec, lock)) = graphs.get(&key) else { continue };
+        let Some((spec, lock)) = graphs.get(&(req.0, req.1)) else { continue };
         if lock.locked() {
             shared.stats.skipped_busy.fetch_add(1, Ordering::Relaxed);
             continue;
         }
         if launcher.launch(spec).is_ok() {
             shared.stats.launched.fetch_add(1, Ordering::Relaxed);
+            shared.stats.launch_ns.fetch_add(req.2.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            *shared.last.plock() = Some(spec.clone());
         }
     }
 }
@@ -175,6 +192,21 @@ impl Prefetcher {
             }
         }
         *self.pred.plock() = Predictor::default();
+        *self.shared.last.plock() = None;
+    }
+
+    /// A trip is about to launch: count it if the last prefetch is still running (statistics only; one
+    /// stream query).
+    pub fn trip_start(&self) {
+        if self.tx.plock().is_none() {
+            return;
+        }
+        let last = self.shared.last.plock().clone();
+        if let (Some(spec), Some(l)) = (last, self.launcher.plock().as_ref()) {
+            if l.running(&spec) {
+                self.shared.stats.overlapped.fetch_add(1, Ordering::Relaxed);
+            }
+        }
     }
 
     /// Record that `tenant` called `(model, linear)` and return the linear predicted next (learned:
@@ -197,12 +229,12 @@ impl Prefetcher {
         let tx = self.tx.plock();
         let Some(tx) = tx.as_ref() else { return }; // nothing registered: no prediction state either
         if let Some(next) = self.observe(tenant, model, linear) {
-            let _ = tx.send((model, next));
+            let _ = tx.send((model, next, Instant::now()));
         }
     }
 
-    /// `(launched, skipped_busy, skipped_stale, predicted, trips)`.
-    pub fn stats(&self) -> (u64, u64, u64, u64, u64) {
+    /// `(launched, skipped_busy, skipped_stale, predicted, trips, overlapped, launch_ns)`.
+    pub fn stats(&self) -> (u64, u64, u64, u64, u64, u64, u64) {
         let s = &self.shared.stats;
         (
             s.launched.load(Ordering::Relaxed),
@@ -210,6 +242,8 @@ impl Prefetcher {
             s.skipped_stale.load(Ordering::Relaxed),
             s.predicted.load(Ordering::Relaxed),
             s.trips.load(Ordering::Relaxed),
+            s.overlapped.load(Ordering::Relaxed),
+            s.launch_ns.load(Ordering::Relaxed),
         )
     }
 }
@@ -217,7 +251,7 @@ impl Prefetcher {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     #[derive(Default)]
     struct Rec {
@@ -261,7 +295,7 @@ mod tests {
         assert_eq!(p.observe("a", 0, 2), Some(3));
         // another model has its own table
         assert_eq!(p.observe("a", 1, 2), None);
-        let (_, _, _, predicted, trips) = p.stats();
+        let (_, _, _, predicted, trips, ..) = p.stats();
         assert_eq!((predicted, trips), (2, 9));
     }
 

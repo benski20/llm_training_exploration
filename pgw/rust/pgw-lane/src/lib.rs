@@ -83,7 +83,14 @@ mod tests {
             }
             Ok(Done { queue_us: 0, compute_us: 1, backend: "fake" })
         }
+
+        fn after_reply(&self, tenant: &str, model: u32, linear: u32, backend: &'static str) {
+            AFTER.lock().unwrap().push((tenant.to_owned(), model, linear, backend));
+        }
     }
+
+    /// Every `after_reply` the listener made on a [`Fake`] (tests filter by their tenant).
+    static AFTER: std::sync::Mutex<Vec<(String, u32, u32, &'static str)>> = std::sync::Mutex::new(Vec::new());
 
     fn model() -> ModelEntry {
         ModelEntry {
@@ -175,7 +182,7 @@ mod tests {
     #[test]
     fn open_call_and_reuse() {
         let (s, fake, _d) = start(Limits::default(), 8, Duration::ZERO);
-        let (mut c, r) = open(&s, "t1");
+        let (mut c, r) = open(&s, "t-reuse");
         assert_eq!(r.status, Status::Ok);
         for id in 1..5u8 {
             let (h, body) = call(&mut c, 0, 2, 4, id);
@@ -186,10 +193,19 @@ mod tests {
         assert_eq!((h.status, body.len()), (Status::Ok, 20));
         assert_eq!(fake.calls.load(Ordering::SeqCst), 5);
         let st = s.shared().stats.drain();
-        assert_eq!(st.requests[&("t1".to_owned(), "ok")].count, 5);
-        assert_eq!(st.rows[&("t1".to_owned(), "qkv".to_owned())], 8);
+        assert_eq!(st.requests[&("t-reuse".to_owned(), "ok")].count, 5);
+        assert_eq!(st.rows[&("t-reuse".to_owned(), "qkv".to_owned())], 8);
         assert_eq!(st.connections, (1, 0));
         assert_eq!(s.shared().admission.inflight(), 0);
+        // the executor is told about every OK reply, after it was written, in order
+        let seen = || -> Vec<(u32, u32, &'static str)> {
+            AFTER.lock().unwrap().iter().filter(|e| e.0 == "t-reuse").map(|e| (e.1, e.2, e.3)).collect()
+        };
+        let t0 = std::time::Instant::now();
+        while seen().len() < 5 && t0.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(seen(), [(0, 0, "fake"), (0, 0, "fake"), (0, 0, "fake"), (0, 0, "fake"), (0, 1, "fake")]);
     }
 
     #[test]

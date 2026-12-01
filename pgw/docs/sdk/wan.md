@@ -250,6 +250,22 @@ path the lane adds 30 us (TLS on both ends, framing, checks) to a 718 us plain e
 The benchmark also runs between two machines (`--serve-remote` on the provider's side, `--remote` on yours) to get
 this split for a real path without the model or a GPU.
 
+### The provider's time per round trip (L40S, 2026-12-01)
+
+On this link the GPU's share of a token is no longer small next to the network's. Measured on an L40S
+(`benchmarks/results/aws/20261201-provider/README.md`), a one-row round trip of the 7B is bound by how fast the
+int8 weight streams from the GPU's memory (about 0.7 TB/s; 7.07 GB per token), not by launch overhead: every weight
+is cold when its round trip comes, because 233 MB per layer pass through a cache of tens of MB. Two provider-side
+settings change that; neither changes a byte on the wire or anything on your side:
+
+| provider setting | what it does | measured |
+|---|---|---|
+| `PGW_SERVICE_LANE_PREFETCH=1` (off by default) | after each reply is written, the provider reads the first 80 MB of the *next* round trip's weight into the GPU's cache while the GPU waits for you (the order of a model's linears is public and fixed; the read touches public weights only) | provider time per round trip 119 -> 78 us, 13.5 -> 8.7 ms per token; answers identical |
+| launch configurations for the L40S (built in, automatic) | one-row and 2-4-row kernels tuned on the device with the weight in cache | see the results file |
+
+Meant for a GPU that serves few sessions at a time: a prefetch is skipped while the GPU is busy, and a wrong
+guess (two interleaved sessions of one account) costs one useless read. GPUs with a small cache gain nothing.
+
 ## QUIC / UDP lane: verdict
 
 Evaluated with a quinn 0.11 prototype of the lane's traffic (`rust/tools/quicbench`: one long-lived

@@ -20,7 +20,7 @@ use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -231,6 +231,35 @@ pub struct Shared {
     generations: Mutex<HashMap<String, u64>>,
     shutdown: AtomicBool,
     connections: AtomicUsize,
+    /// Where the listener's own time per OK single call goes (monotonic sums, nanoseconds).
+    pub timing: TripTiming,
+}
+
+/// Sums over OK single calls (format-1 frames), nanoseconds: the provider's side of a round trip around
+/// the executor. `gap`: from the end of a connection's previous call to the next request header (the
+/// client's work and the network, as seen here).
+#[derive(Default)]
+pub struct TripTiming {
+    /// Calls counted.
+    pub calls: AtomicU64,
+    /// Header read to body read.
+    pub body_ns: AtomicU64,
+    /// Body read to reply ready (admission, executor, counters).
+    pub exec_ns: AtomicU64,
+    /// Writing the reply.
+    pub write_ns: AtomicU64,
+    /// After the reply (the executor's `after_reply` hook).
+    pub after_ns: AtomicU64,
+    /// Idle time before the request (previous call's end to this header), calls after the first.
+    pub gap_ns: AtomicU64,
+}
+
+impl TripTiming {
+    /// `(calls, body_ns, exec_ns, write_ns, after_ns, gap_ns)`.
+    pub fn snapshot(&self) -> (u64, u64, u64, u64, u64, u64) {
+        let l = |a: &AtomicU64| a.load(Ordering::Relaxed);
+        (l(&self.calls), l(&self.body_ns), l(&self.exec_ns), l(&self.write_ns), l(&self.after_ns), l(&self.gap_ns))
+    }
 }
 
 impl Shared {
@@ -623,12 +652,15 @@ trait Frames {
     fn multi(&self) -> bool;
 }
 
-/// The socket transport (`zero_copy`: replies are written straight from the executor's buffer with a
-/// non-blocking `writev`; a remainder the socket does not take at once is copied and sent after).
+/// The socket transport (`zero_copy`: replies are taken straight from the executor's buffer. UDS: a
+/// non-blocking `writev`; a remainder the socket does not take at once is copied and sent after. TLS:
+/// the reply is encrypted from the executor's buffer into the connection's records, which are written
+/// to the socket after the executor returns; the socket is never touched under the device lock).
 struct SockFrames<'a> {
     io: &'a mut Io,
     zero_copy: bool,
     pending: Vec<u8>,
+    tls_queued: bool,
 }
 
 impl Frames for SockFrames<'_> {
@@ -644,16 +676,18 @@ impl Frames for SockFrames<'_> {
     }
 
     fn direct(&self) -> bool {
-        self.zero_copy && matches!(self.io, Io::Uds(_))
+        self.zero_copy
     }
 
     fn reply_direct(&mut self, h: &ReplyHeader, body: &[u8]) -> std::io::Result<()> {
         let hb = h.encode();
         self.pending.clear();
-        let Io::Uds(s) = &mut *self.io else {
-            self.pending.extend_from_slice(&hb);
-            self.pending.extend_from_slice(body);
-            return Ok(());
+        let s = match &mut *self.io {
+            Io::Uds(s) => s,
+            Io::Tls(t) => {
+                self.tls_queued = true;
+                return t.queue(&hb, body);
+            }
         };
         let total = hb.len() + body.len();
         let mut sent = 0usize;
@@ -690,6 +724,12 @@ impl Frames for SockFrames<'_> {
     }
 
     fn finish(&mut self) -> std::io::Result<()> {
+        if self.tls_queued {
+            self.tls_queued = false;
+            if let Io::Tls(t) = &mut *self.io {
+                return t.flush_tls();
+            }
+        }
         if self.pending.is_empty() {
             return Ok(());
         }
@@ -860,6 +900,7 @@ fn handle_call<F: Frames>(
     if !f.body(&mut sc.body, sh, cfg) {
         return false;
     }
+    let t_body = Instant::now();
     let out_len = (h.rows as u64 * lin.m as u64 * bpe) as usize;
     let cap = cfg.deadline_cap_ms.max(1);
     let ms = if h.deadline_ms == 0 { cap } else { h.deadline_ms.min(cap) };
@@ -944,11 +985,20 @@ fn handle_call<F: Frames>(
                 d.compute_us as f64 * 1e-6,
             );
             sh.stats.request(&conn.tenant, Status::Ok.name(), received.elapsed().as_secs_f64());
+            let t_ready = Instant::now();
             let ok = f.reply(&rh, &sc.out).is_ok();
+            let t_written = Instant::now();
             if let (true, Some(ex)) = (ok, &ex) {
                 // after the reply is on its way: the device idles until this session's next trip
                 ex.after_reply(&conn.tenant, conn.model_id, h.linear, d.backend);
             }
+            let t = &sh.timing;
+            let ns = |a: Instant, b: Instant| b.saturating_duration_since(a).as_nanos() as u64;
+            t.calls.fetch_add(1, Ordering::Relaxed);
+            t.body_ns.fetch_add(ns(received, t_body), Ordering::Relaxed);
+            t.exec_ns.fetch_add(ns(t_body, t_ready), Ordering::Relaxed);
+            t.write_ns.fetch_add(ns(t_ready, t_written), Ordering::Relaxed);
+            t.after_ns.fetch_add(ns(t_written, Instant::now()), Ordering::Relaxed);
             ok
         }
         Err(r) => {
@@ -1180,6 +1230,7 @@ fn shm_caps(model: &ModelEntry) -> Option<(usize, usize)> {
 fn serve_calls(s: &mut Io, sh: &Arc<Shared>, cfg: &ServerConfig, conn: Conn) {
     let mut sc = Scratch::default();
     let mut hb = [0u8; REQUEST_HEADER_LEN];
+    let mut idle_from: Option<Instant> = None;
     loop {
         if !cfg.read_spin.is_zero() {
             s.spin_readable(cfg.read_spin, sh);
@@ -1188,6 +1239,9 @@ fn serve_calls(s: &mut Io, sh: &Arc<Shared>, cfg: &ServerConfig, conn: Conn) {
             return;
         }
         let received = Instant::now();
+        if let Some(t) = idle_from {
+            sh.timing.gap_ns.fetch_add(received.saturating_duration_since(t).as_nanos() as u64, Ordering::Relaxed);
+        }
         let h = match RequestHeader::parse(&hb) {
             Ok(h) => h,
             Err((st, id)) => {
@@ -1227,10 +1281,11 @@ fn serve_calls(s: &mut Io, sh: &Arc<Shared>, cfg: &ServerConfig, conn: Conn) {
                 }
             }
         }
-        let mut f = SockFrames { io: &mut *s, zero_copy: cfg.zero_copy, pending: Vec::new() };
+        let mut f = SockFrames { io: &mut *s, zero_copy: cfg.zero_copy, pending: Vec::new(), tls_queued: false };
         if !handle_call(&mut f, sh, cfg, &conn, h, received, &mut sc) {
             return;
         }
+        idle_from = Some(Instant::now());
     }
 }
 
@@ -1323,6 +1378,7 @@ impl LaneServer {
             generations: Mutex::new(HashMap::new()),
             shutdown: AtomicBool::new(false),
             connections: AtomicUsize::new(0),
+            timing: TripTiming::default(),
         });
         let conns: Arc<Mutex<Vec<JoinHandle<()>>>> = Arc::new(Mutex::new(Vec::new()));
         let (sh, c2, cfg2) = (shared.clone(), conns.clone(), cfg.clone());

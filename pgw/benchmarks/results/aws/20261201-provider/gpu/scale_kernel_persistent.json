@@ -1,0 +1,386 @@
+{
+ "gpus": [
+  "NVIDIA L40S"
+ ],
+ "torch": "2.15.0+cu132",
+ "runs": [
+  {
+   "preset": "7b",
+   "tp": 1,
+   "build_s": 13.8,
+   "shapes": {
+    "qkv": [
+     4608,
+     3584
+    ],
+    "o": [
+     3584,
+     3584
+    ],
+    "gate_up": [
+     37888,
+     3584
+    ],
+    "down": [
+     3584,
+     18944
+    ]
+   },
+   "rows": {
+    "1": {
+     "floor_us": {
+      "qkv": 74.99839782714844,
+      "o": 57.733120918273926,
+      "gate_up": 191.52896881103516,
+      "down": 57.054080963134766
+     },
+     "kernel": {
+      "qkv": {
+       "mean_us": 311.24,
+       "p50_us": 308.45,
+       "p90_us": 344.78,
+       "n": 300
+      },
+      "o": {
+       "mean_us": 312.02,
+       "p50_us": 308.27,
+       "p90_us": 350.78,
+       "n": 300
+      },
+      "gate_up": {
+       "mean_us": 466.9,
+       "p50_us": 464.52,
+       "p90_us": 498.91,
+       "n": 300
+      },
+      "down": {
+       "mean_us": 361.66,
+       "p50_us": 362.25,
+       "p90_us": 398.69,
+       "n": 300
+      },
+      "trip_mean_us": 362.95,
+      "mismatches": 0,
+      "overhead_trip_mean_us": 267.62
+     },
+     "device_us": {
+      "qkv": 0.51,
+      "o": 0.41,
+      "gate_up": 0.41,
+      "down": 0.51
+     },
+     "persistent": {
+      "qkv": {
+       "mean_us": 295.52,
+       "p50_us": 294.92,
+       "p90_us": 298.84,
+       "n": 300
+      },
+      "o": {
+       "mean_us": 273.51,
+       "p50_us": 272.23,
+       "p90_us": 277.47,
+       "n": 300
+      },
+      "gate_up": {
+       "mean_us": 1023.86,
+       "p50_us": 1024.02,
+       "p90_us": 1038.57,
+       "n": 300
+      },
+      "down": {
+       "mean_us": 355.08,
+       "p50_us": 353.86,
+       "p90_us": 358.3,
+       "n": 300
+      },
+      "trip_mean_us": 486.99,
+      "mismatches": 0,
+      "overhead_trip_mean_us": 391.66
+     },
+     "floor_trip_mean_us": 95.33
+    },
+    "2": {
+     "floor_us": {
+      "qkv": 68.61055850982666,
+      "o": 86.0159969329834,
+      "gate_up": 209.57183837890625,
+      "down": 65.41312217712402
+     },
+     "kernel": {
+      "qkv": {
+       "mean_us": 370.09,
+       "p50_us": 384.23,
+       "p90_us": 440.84,
+       "n": 300
+      },
+      "o": {
+       "mean_us": 367.06,
+       "p50_us": 380.44,
+       "p90_us": 437.72,
+       "n": 300
+      },
+      "gate_up": {
+       "mean_us": 548.86,
+       "p50_us": 560.24,
+       "p90_us": 602.88,
+       "n": 300
+      },
+      "down": {
+       "mean_us": 428.65,
+       "p50_us": 439.58,
+       "p90_us": 485.77,
+       "n": 300
+      },
+      "trip_mean_us": 428.66,
+      "mismatches": 0,
+      "overhead_trip_mean_us": 321.26
+     },
+     "device_us": {
+      "qkv": 0.87,
+      "o": 0.41,
+      "gate_up": 0.41,
+      "down": 1.33
+     },
+     "persistent": {
+      "qkv": {
+       "mean_us": 475.57,
+       "p50_us": 475.34,
+       "p90_us": 480.98,
+       "n": 300
+      },
+      "o": {
+       "mean_us": 416.66,
+       "p50_us": 416.7,
+       "p90_us": 420.81,
+       "n": 300
+      },
+      "gate_up": {
+       "mean_us": 2523.2,
+       "p50_us": 2522.03,
+       "p90_us": 2552.11,
+       "n": 300
+      },
+      "down": {
+       "mean_us": 503.48,
+       "p50_us": 503.15,
+       "p90_us": 508.19,
+       "n": 300
+      },
+      "trip_mean_us": 979.73,
+      "mismatches": 0,
+      "overhead_trip_mean_us": 872.33
+     },
+     "floor_trip_mean_us": 107.4
+    },
+    "3": {
+     "floor_us": {
+      "qkv": 57.50783920288086,
+      "o": 58.02048206329346,
+      "gate_up": 210.5356788635254,
+      "down": 65.84512233734131
+     },
+     "kernel": {
+      "qkv": {
+       "mean_us": 392.69,
+       "p50_us": 392.3,
+       "p90_us": 423.51,
+       "n": 300
+      },
+      "o": {
+       "mean_us": 394.15,
+       "p50_us": 393.12,
+       "p90_us": 425.98,
+       "n": 300
+      },
+      "gate_up": {
+       "mean_us": 594.87,
+       "p50_us": 591.43,
+       "p90_us": 631.34,
+       "n": 300
+      },
+      "down": {
+       "mean_us": 461.14,
+       "p50_us": 460.42,
+       "p90_us": 491.55,
+       "n": 300
+      },
+      "trip_mean_us": 460.71,
+      "mismatches": 0,
+      "overhead_trip_mean_us": 362.73
+     },
+     "device_us": {
+      "qkv": 0.46,
+      "o": 0.41,
+      "gate_up": 0.46,
+      "down": 0.41
+     },
+     "persistent": {
+      "qkv": {
+       "mean_us": 617.26,
+       "p50_us": 615.58,
+       "p90_us": 624.7,
+       "n": 300
+      },
+      "o": {
+       "mean_us": 518.28,
+       "p50_us": 517.44,
+       "p90_us": 524.32,
+       "n": 300
+      },
+      "gate_up": {
+       "mean_us": 3179.65,
+       "p50_us": 3176.81,
+       "p90_us": 3227.78,
+       "n": 300
+      },
+      "down": {
+       "mean_us": 627.99,
+       "p50_us": 624.87,
+       "p90_us": 641.81,
+       "n": 300
+      },
+      "trip_mean_us": 1235.8,
+      "mismatches": 0,
+      "overhead_trip_mean_us": 1137.82
+     },
+     "floor_trip_mean_us": 97.98
+    },
+    "4": {
+     "floor_us": {
+      "qkv": 59.105281829833984,
+      "o": 58.511362075805664,
+      "gate_up": 210.1433563232422,
+      "down": 92.83583641052246
+     },
+     "kernel": {
+      "qkv": {
+       "mean_us": 399.27,
+       "p50_us": 394.85,
+       "p90_us": 434.26,
+       "n": 300
+      },
+      "o": {
+       "mean_us": 396.87,
+       "p50_us": 394.26,
+       "p90_us": 430.38,
+       "n": 300
+      },
+      "gate_up": {
+       "mean_us": 621.64,
+       "p50_us": 618.99,
+       "p90_us": 657.54,
+       "n": 300
+      },
+      "down": {
+       "mean_us": 468.07,
+       "p50_us": 465.07,
+       "p90_us": 501.49,
+       "n": 300
+      },
+      "trip_mean_us": 471.46,
+      "mismatches": 0,
+      "overhead_trip_mean_us": 366.31
+     },
+     "device_us": {
+      "qkv": 0.41,
+      "o": 0.41,
+      "gate_up": 0.87,
+      "down": 0.46
+     },
+     "persistent": {
+      "qkv": {
+       "mean_us": 742.93,
+       "p50_us": 740.95,
+       "p90_us": 760.9,
+       "n": 300
+      },
+      "o": {
+       "mean_us": 633.23,
+       "p50_us": 627.73,
+       "p90_us": 635.67,
+       "n": 300
+      },
+      "gate_up": {
+       "mean_us": 3419.55,
+       "p50_us": 3418.88,
+       "p90_us": 3482.44,
+       "n": 300
+      },
+      "down": {
+       "mean_us": 772.92,
+       "p50_us": 770.97,
+       "p90_us": 783.77,
+       "n": 300
+      },
+      "trip_mean_us": 1392.16,
+      "mismatches": 0,
+      "overhead_trip_mean_us": 1287.01
+     },
+     "floor_trip_mean_us": 105.15
+    },
+    "6": {
+     "floor_us": {
+      "qkv": 83.86560440063477,
+      "o": 81.48991584777832,
+      "gate_up": 210.7596778869629,
+      "down": 73.44128131866455
+     },
+     "kernel": {
+      "qkv": {
+       "mean_us": 407.85,
+       "p50_us": 401.66,
+       "p90_us": 439.61,
+       "n": 300
+      },
+      "o": {
+       "mean_us": 407.81,
+       "p50_us": 407.44,
+       "p90_us": 438.97,
+       "n": 300
+      },
+      "gate_up": {
+       "mean_us": 673.42,
+       "p50_us": 675.33,
+       "p90_us": 704.53,
+       "n": 300
+      },
+      "down": {
+       "mean_us": 487.24,
+       "p50_us": 486.94,
+       "p90_us": 521.67,
+       "n": 300
+      },
+      "trip_mean_us": 494.08,
+      "mismatches": 0,
+      "overhead_trip_mean_us": 381.69
+     },
+     "device_us": {
+      "qkv": 1.02,
+      "o": 0.36,
+      "gate_up": 0.46,
+      "down": 0.82
+     },
+     "floor_trip_mean_us": 112.39
+    }
+   },
+   "graph_report": {
+    "captured": 0,
+    "checked": 0,
+    "disabled": "capture failed: AttributeError: '_Mgr' object has no attribute '_f2slots'",
+    "skipped": {},
+    "s": 0.0,
+    "tuning": {}
+   },
+   "persistent_report": {
+    "groups": 1,
+    "checked": 4,
+    "disabled": null,
+    "s": 1.5,
+    "grid": [
+     142
+    ]
+   }
+  }
+ ]
+}
