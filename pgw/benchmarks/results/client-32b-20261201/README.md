@@ -120,3 +120,48 @@ wait now also prefetches the layer's keys and values (up to the lane's 4 MB limi
 * A native lease manager: with renewals off the decode thread the per-trip lease lookup left in Python is about
   8 us per trip in the bench (timers included); the window's `ensure` costs 0.16-0.28 ms per token. Not done.
 * Not measured: anything on the c8i or against a real provider; 2 or more rows; the fused schedule; `kv_cache="bf16"`.
+
+## 6. Second round, the same day: what the client does per trip whatever the width
+
+Same machine, same bench. Two shapes: `--preset 32b --layers 2` (full widths: the native work per trip) and the
+new `--preset 32b-thin --layers 64` (257 round trips per token at an eighth of the widths: mask leases, the Python
+around the driver, noise sampling at the real trip count); `7b` / `7b-thin --layers 28` likewise. `--chunked` is the
+client library's reservation mode. Before = b39f52c, after = 294ca58, interleaved runs, ranges over the rounds.
+
+    PGW_BENCH_VOCAB=8192 PYTHONPATH=src python benchmarks/decode_cpu_bench.py --preset 32b --layers 2 --local off \
+        --masked-head --float-ops native --lane-proc --native-env --prime --wnorm-frac 0.3 --tokens 64 --repeat 3 \
+        --service-delay-ms 0.2 --window 8 --window-ahead --chunked --breakdown --workdir /dev/shm/pgw-dec --json out.json
+    # trip count: --preset 32b-thin --layers 64 --tokens 48 --repeat 2
+
+| shape | measure | before | after |
+|---|---|---|---|
+| 32B trip count (thin, 64 layers) | client per token | 27.9-28.5 ms | 15.1-16.3 ms |
+| | driver calls per run | 3754-3816 | 241-249 |
+| | native work per trip | 40-45 us | 27-29 us |
+| | pad helper thread CPU per token | 2.7-3.4 ms | none |
+| 32B widths, 2 layers | native work per trip | 153-157 us | 140-144 us |
+| | qkv float work per layer (attention, about 40 tokens of context) | 99-131 us | 52-54 us |
+| | driver calls per run | 456 | 295 |
+| 7B trip count (thin, 28 layers) | client per token | 12.8 ms | 7.9 ms |
+| 7B widths, 2 layers | native work per trip | 116.8 us | 88.9 us |
+
+What changed (each exact: same rows, payload bytes, draws, checks, statistics, logits):
+
+| commit | change | switch |
+|---|---|---|
+| bed56ad | the CPU count is asked once, not at every layer's attention (`available_parallelism` reads cgroup files: 40-50 us per layer) | |
+| 306be7d, 0fd2619 | the next trip's pad is derived by the decode thread inside the trip's wait, after the request has left; a decode no longer wakes the pad helper thread | `PGW_TRIP_R_WAIT=0` |
+| 73eea49 | attached leases are taken from the reservation's table without a Python call per trip; lease-ahead jobs are handed over once per burst | |
+| 0fd2619 | a lease keeps the check-vector words it validated at creation (no array look-up per trip and call) | |
+| bdfb8cd | a sampled trip whose statistics close no window of the noise monitor (so cannot alarm) stays in the driver call; its statistics run right after the call. A trip that closes a window is held as before | `PGW_NOISE_DEFER_SAMPLED=0` |
+
+At 32B widths about one sampled trip in six closes the statistical window (65536 values) and is still held.
+
+Not what this bench measures: the client's share of the lane. Its stub provider waits with `time.sleep(0.2 ms)`,
+which takes about 0.28 ms here, so `lane_us_per_trip` minus the delay is the stub's overshoot, not lane work; use
+`lane_token_bench.py --model 32b` for the lane.
+
+Found and left: `rust/pgw-fast/src/writer.rs` `thread_count` asks for the CPU count once per sealed linear in the
+mask factory (the same 40-50 us). The first decode pass of a request builds one lease per linear on the decode
+thread (257 at 32B); preparing them during the prompt pass is not done. Splitting the wide kernels over idle cores
+(`PGW_TRIP_SPLIT=2` with `PGW_POOL_ACTIVE_SPIN_US`) remains unmeasured on a machine with idle cores.
