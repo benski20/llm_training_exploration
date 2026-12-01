@@ -15,7 +15,7 @@ python deploy/aws/awsrun.py demo-down                            # DOWN (prints 
 **What you see.** `demo-up` starts a GPU server (the provider: Qwen2.5-7B, cryptographic mode, with the platform)
 and, in the same zone, a 32-CPU server set up exactly as a customer's: it signs up with a real sign-up link in a
 browser, creates an API key, runs `pgw setup`, asks a first question and runs `pgw status`. Progress lines appear
-as each stage finishes; after **about MEASURED_READY minutes** it prints each onboarding step with PASS or FAIL
+as each stage finishes; after **about 12 minutes** (25 at worst; longer if AWS has no free GPU server at that moment) it prints each onboarding step with PASS or FAIL
 and then `READY` with:
 
 - **PGW Chat:** a link `https://<address>/#token=...`. Open it in your browser. The browser warns once about the
@@ -33,7 +33,7 @@ The same text, with your token, is saved in `~/.pgw/aws/demo-<owner>.txt` (reada
 `python deploy/aws/awsrun.py demo-status` shows at any time whether it is up, the minutes left and a speed test.
 
 **Speed to expect:** about 19 to 21 tokens per second on a chat answer (7B, speculation off), after a first token
-within about a second. MEASURED_SPEED
+within about a second. Tonight this kit gave 19 to 21 through the API and 19 to 20 in PGW Chat on 64-token answers.
 
 **Cost:** about $3.36 an hour while it is up ($1.86 GPU server + $1.50 client server). Both servers switch
 themselves off after 120 minutes even if you forget `demo-down`: at most about $7.
@@ -86,6 +86,8 @@ resources with both tags, so two people can use one account. Instead of the thre
 
 - *"no GPU capacity"*: the region has no free `g6e.xlarge` right now. `demo-up` keeps trying for 15 minutes
   (`--capacity-wait-min`); nothing is running or billed while it does.
+- *`AuthFailure` from AWS at the very start*: seen once tonight, gone on the next try with the same values: run
+  the command again.
 - *A stage prints FAILED*: the line names the log to read (`awsrun.py log <role> <n>`). The instances stay up for
   inspection until their watchdogs fire; `demo-down` stops the cost at once.
 - *The browser cannot connect*: your address changed, or you launched without `--allow-cidr`: run `demo-open`.
@@ -94,4 +96,68 @@ resources with both tags, so two people can use one account. Instead of the thre
 
 ### Measured on 2026-12-01
 
-MEASURED_DETAILS
+Two full runs with owner `kit-eng` in us-east-2b, both taken down again with `demo-down` (0 instances, 0 security
+groups, 0 volumes, bucket deleted). Speeds are tokens per second while the answer streams (after the first
+token), 64-token answers, speculation off.
+
+| | run 1 (09:16 UTC) | run 2 (10:04 UTC, one command, nothing touched) |
+|---|---|---|
+| `demo-up` to `READY` | not clean: 4.2 min waiting for a free GPU server, then a bug in the kit (fixed, below) | **11.9 min** |
+| provider ready (software, model packed, platform up) | 7.9 min after launch | 8.2 min |
+| onboarding flow | all steps PASS | all steps PASS |
+| OpenAI endpoint | 18.7 / 17.0 / 18.6 | 19.7 / 21.4 / 19.1 |
+| PGW Chat (its API, what the page calls) | 17.5 / 18.0 / 19.4 | 18.9 / 20.4 / 20.1 |
+| PGW Chat in a headless browser (the page's own figure) | 17 | 19 |
+| first token | 0.9 to 1.1 s | 0.9 to 1.0 s |
+| `pgw setup` said | "Expect about 10.6 tokens per second" | "Expect about 18.2 tokens per second" (after the fix below) |
+
+The onboarding flow, step by step (run 2; run 1 within a few seconds of it):
+
+| step | result | time |
+|---|---|---|
+| sign up in a headless browser with the sign-up link | PASS | 0.2 s (after a 27 s browser install) |
+| create an API key | PASS | 0.1 s (0.4 s from the link to the key) |
+| quickstart shows the model, the region and the three commands | PASS | 0.1 s |
+| `pgw setup --model qwen2.5-7b-instruct` | PASS, 6 of 6 steps | 84 s (11 GB of model data, first masks 25 s) |
+| the same command again | PASS | 10 s |
+| first chat call through the library | PASS, every result verified | 17 s for the process, 8.7 s for the call |
+| `pgw status` | PASS | 1.3 s |
+| no secret in any URL or output | PASS | |
+
+`pgw setup` printed (run 2):
+
+```text
+Machine: 32 CPUs, 62 GB memory.
+Connection: 0.12 ms to the service, same data centre. The fastest settings are on.
+Model: qwen2.5-7b-instruct downloaded and verified.
+Masks: ready, enough for about 1 answer; more are made in the background.
+Ready. Expect about 18.2 tokens per second.
+```
+
+`pgw status` printed:
+
+```text
+Speed: about 18.2 tokens per second expected (no answer yet).
+Masks: enough for about 1 answer.
+Everything is healthy.
+```
+
+**The automatic profile chose the settings the benchmarks found best**, with nothing set by hand: same-zone
+profile, reply polling up to 4000 us, 12 mask factory threads pinned to CPUs 0-11,16-27, decoding on CPUs
+12-15,28-31, CPU idle states held (`pgw status --verbose` and the process affinities, in `profile.txt` of the
+results). No change to the profile was needed.
+
+Found and fixed on the way:
+
+- `pgw setup` measured the round trip before the CPUs were kept awake (0.33 to 0.38 ms) and so expected 10.6
+  tokens/s on a machine that then did 18. It now measures again with the CPUs awake (0.12 ms) and takes the speed
+  from the split measured on AWS (`pgw.sdk.sizing.same_zone_tok_s`): 18.2.
+- PGW Chat prints its link on stderr; the kit's front door looked in stdout (run 1's failure).
+- A GPU instance can take ten minutes to finish shutting down; `demo-down` now waits up to 20 minutes before it
+  deletes the security groups and verifies.
+
+Not tested: the path from a laptop on the internet. This build machine's outbound traffic is intercepted, so the
+public path was checked from the provider instance through its public address instead: before `demo-open` the
+port timed out; after `demo-open --allow-cidr <that address>/32` it answered with the pinned certificate, served
+PGW Chat's page and refused both APIs without the token (401). A real browser on a real laptop has not opened
+the page; the headless browser on the client instance has, through the same TLS port.

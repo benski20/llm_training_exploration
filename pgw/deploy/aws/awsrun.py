@@ -47,6 +47,7 @@ import io
 import json
 import os
 import secrets
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -770,6 +771,7 @@ def cmd_demo_up(args: argparse.Namespace) -> int:
     if any(tag_of(i, "PgwRole").startswith("demo-") for i in tagged_instances(ec2)):
         raise SystemExit("a test kit of this owner is already up: demo-status, or demo-down first")
     cmd_init(argparse.Namespace(placement_group=False))
+    shutil.rmtree(STATE_FILE.with_name(f"demo-{OWNER}-results"), ignore_errors=True)  # an earlier kit's results
     st = load_state()
     door = _client_sg(ec2, st)
     st["demo"] = {"port": args.port, "model": args.model, "t0": t0, "allow": []}
@@ -829,7 +831,7 @@ def cmd_demo_up(args: argparse.Namespace) -> int:
                       jobs=jobs)
     save_state(st)
     cost = kit_cost_per_hour([st["roles"][g]["type"], args.client_type])
-    print(f"\ntest kit starting in {az}: about 25 minutes until it answers (software, model, sign-up, first masks).\n"
+    print(f"\ntest kit starting in {az}: about 12 to 15 minutes until it answers (software, model, sign-up, masks).\n"
           f"It costs about ${cost:.2f} an hour and terminates itself {args.ttl_min} minutes from now whatever happens.")
     if args.no_wait:
         print("  python deploy/aws/awsrun.py demo-status    # progress; prints how to reach it once it is ready\n"
@@ -979,8 +981,8 @@ def cmd_demo_status(args: argparse.Namespace) -> int:
               + (f"{r['streaming_tokens_per_s']} tokens/s while streaming, first token after {r['first_token_s']} s"
                  if r.get("ok") else f"failed ({r.get('error') or r.get('status')})"))
         return 0 if r.get("ok") and h.get("api") and h.get("chat") else 1
-    print(f"from here the port does not answer ({h.get('error')}): not opened to this machine's address. "
-          "Checking on the instance instead ...")
+    print(f"from here the port does not answer as the kit ({h.get('error')}): it is not opened to this machine's "
+          "address, or something between answers in its place. Checking on the instance instead ...")
     cmd_job(_job_ns(demo["c"], "demo_status.sh", MODEL=demo["model"], PORT=str(port)))
     st = load_state()
     n = st["roles"][demo["c"]]["jobs"]
