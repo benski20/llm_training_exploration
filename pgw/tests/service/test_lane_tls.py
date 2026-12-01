@@ -175,8 +175,19 @@ async def test_tls_lane_is_bit_identical_to_the_stream_path(tiny_pack_dir: Path,
             ch.close()
 
 
+@pytest.fixture(params=["0", "16384", None], ids=["whole", "stream16k", "stream-default"])
+def stream_env(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> str | None:
+    """``PGW_LANE_TLS_STREAM`` for both ends (read when a connection is made): a long message sealed whole and
+    then written, or written chunk by chunk while it is sealed. The same records either way."""
+    if request.param is None:
+        monkeypatch.delenv("PGW_LANE_TLS_STREAM", raising=False)
+    else:
+        monkeypatch.setenv("PGW_LANE_TLS_STREAM", request.param)
+    return request.param
+
+
 @pytest.mark.parametrize("spin_us", [0, 2000])
-def test_tls_lane_large_replies_arrive_intact(pki: dict[str, Any], spin_us: int) -> None:
+def test_tls_lane_large_replies_arrive_intact(pki: dict[str, Any], spin_us: int, stream_env: str | None) -> None:
     """Replies of many TLS records (up to ~1.9 MB: several batched ``recv`` calls of the client, records split
     across them) arrive byte for byte, in order, back to back on one connection, with the spin poll and with the
     blocking wait; the bytes after a reply (none here) never leak into the next one."""
@@ -223,7 +234,7 @@ def test_tls_lane_large_replies_arrive_intact(pki: dict[str, Any], spin_us: int)
         svc.stop(2.0)
 
 
-def test_tls_lane_zero_copy_replies_arrive_intact(pki: dict[str, Any]) -> None:
+def test_tls_lane_zero_copy_replies_arrive_intact(pki: dict[str, Any], stream_env: str | None) -> None:
     """``zero_copy`` on the TLS lane: a reply is encrypted straight from the executor's buffer and sent after
     the executor returns. Replies of one record and of many (1.9 MB), back to back on one connection, arrive
     whole and in order, and the service counts every one."""
@@ -255,7 +266,8 @@ def test_tls_lane_zero_copy_replies_arrive_intact(pki: dict[str, Any]) -> None:
 
 
 @pytest.mark.parametrize(("read_spin_us", "spin_auto_us"), [(0, 0), (2000, 4000)])
-def test_tls_lane_large_requests_arrive_intact(pki: dict[str, Any], read_spin_us: int, spin_auto_us: int) -> None:
+def test_tls_lane_large_requests_arrive_intact(pki: dict[str, Any], read_spin_us: int, spin_auto_us: int,
+                                               stream_env: str | None) -> None:
     """Requests of many TLS records (30 KB to ~1.9 MB: the provider's batched ``recv`` calls, records split
     across them and across its 256 KB buffer) reach the executor byte for byte, back to back on one connection:
     with the blocking reads, and with the provider's read spin (the body polled while it arrives) against a
@@ -299,6 +311,76 @@ def test_tls_lane_large_requests_arrive_intact(pki: dict[str, Any], read_spin_us
             assert 0 <= stats["body_blocked"] <= stats["trips"]
         finally:
             ch.close()
+    finally:
+        svc.stop(2.0)
+
+
+@pytest.mark.parametrize("zero_copy", [False, True])
+def test_tls_lane_streamed_replies_to_a_slow_reader(pki: dict[str, Any], zero_copy: bool,
+                                                    monkeypatch: pytest.MonkeyPatch) -> None:
+    """A streamed reply (``PGW_LANE_TLS_STREAM``) to a peer that reads late, through another TLS stack (Python's
+    ``ssl``): the provider writes the first records while it seals the rest; once the socket takes no more
+    (a small receive buffer, nobody reading) the zero-copy path only seals and the rest leaves after the
+    executor returns. Every reply arrives whole, in order and with the bytes the executor made."""
+    import hashlib
+    import ssl
+    import time
+
+    from pgw.service.lane import REPLY_HEADER, encode_call, encode_open
+
+    monkeypatch.setenv("PGW_LANE_TLS_STREAM", "16384")
+    widths = [(64, 262144), (64, 896)]  # 8 rows: an 8 MB reply, more than a socket's buffers hold
+
+    def want(linear: int, rows: int, body: bytes) -> bytes:
+        if zero_copy:
+            return bytes(rows * widths[linear][1] * 4)  # the stand-in device answers zeros from its buffer
+        seed = hashlib.sha256(bytes([linear, rows]) + body).digest()
+        out = bytearray()
+        i = 0
+        while len(out) < rows * widths[linear][1] * 4:
+            out += hashlib.sha256(seed + i.to_bytes(4, "little")).digest()
+            i += 1
+        return bytes(out[: rows * widths[linear][1] * 4])
+
+    def execute(_model: int, linear: int, _ring: int, rows: int, body: bytes, _tenant: str, _left: float) -> bytes:
+        return want(linear, rows, bytes(body))
+
+    kw: dict[str, Any] = {"zero_copy": True, "bench_stub_us": [5, 1]} if zero_copy else {"executor": execute}
+    svc = fast.LaneService("", max_rows=8, tls_addr="127.0.0.1:0", tls_cert_pem=pki["server_pem"],
+                           tls_key_pem=pki["server_key"], **kw)
+    try:
+        svc.set_model(0, [(n, m, kind) for (n, m), kind in zip(widths, ("gate_up", "o"), strict=True)],
+                      [("K32A12C27", 4)])
+        ticket = secrets.token_bytes(32)
+        svc.add_ticket(ticket, "t", 0, 60.0, None)
+        ctx = ssl.create_default_context(cadata=pki["ca_pem"].decode())
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+        ctx.set_alpn_protocols(["pgw-lane/1"])
+        raw = socket.socket()
+        raw.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 16384)  # before connect: the window stays small
+        raw.settimeout(20)
+        raw.connect(("127.0.0.1", int(svc.port)))
+        with ctx.wrap_socket(raw, server_hostname="127.0.0.1") as s:
+            def read(n: int) -> bytes:
+                out = bytearray()
+                while len(out) < n:
+                    part = s.recv(min(n - len(out), 1 << 16))
+                    assert part, "the lane closed the connection"
+                    out += part
+                return bytes(out)
+
+            s.sendall(encode_open(ticket))
+            assert REPLY_HEADER.unpack(read(REPLY_HEADER.size))[2] == 0
+            for k, (li, rows) in enumerate([(0, 8), (1, 1), (0, 8), (0, 3), (1, 8), (0, 1)]):
+                n, m = widths[li]
+                body = secrets.token_bytes(rows * n * 4)
+                rid = secrets.token_bytes(16)
+                s.sendall(encode_call(rid, li, rows, 0, body))
+                if k % 2 == 0:
+                    time.sleep(0.3)  # the reply (up to 8 MB) meets a full socket
+                _magic, _ver, status, got_rid, _q, _cu, _retry, blen = REPLY_HEADER.unpack(read(REPLY_HEADER.size))
+                assert (status, got_rid, blen) == (0, rid, rows * m * 4), k
+                assert read(blen) == want(li, rows, body), k
     finally:
         svc.stop(2.0)
 
