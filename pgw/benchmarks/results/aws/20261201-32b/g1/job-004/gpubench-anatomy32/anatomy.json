@@ -1,0 +1,411 @@
+{
+ "gpu": "NVIDIA L40S",
+ "torch": "2.15.0+cu132",
+ "rows": [
+  1
+ ],
+ "anatomy": [
+  {
+   "linear": "qkv",
+   "m": 7168,
+   "n": 5120,
+   "rows": 1,
+   "config": "GemvConfig(block_r=1, block_m=16, block_n=1024, split_k=6, num_warps=4, dot=False, stream=False)",
+   "full": {
+    "mean_us": 43.7,
+    "p50_us": 43.4,
+    "p90_us": 46.4
+   },
+   "no_zero": {
+    "mean_us": 48.7,
+    "p50_us": 43.1,
+    "p90_us": 66.5
+   },
+   "gemv": {
+    "mean_us": 33.6,
+    "p50_us": 30.1,
+    "p90_us": 42.2
+   },
+   "h2d_gemv": {
+    "mean_us": 38.2,
+    "p50_us": 34.5,
+    "p90_us": 50.1
+   },
+   "gemv_d2h": {
+    "mean_us": 39.3,
+    "p50_us": 35.9,
+    "p90_us": 50.1
+   },
+   "copies": {
+    "mean_us": 30.5,
+    "p50_us": 27.6,
+    "p90_us": 40.9
+   },
+   "empty": {
+    "mean_us": 14.4,
+    "p50_us": 10.6,
+    "p90_us": 25.3
+   }
+  },
+  {
+   "linear": "o",
+   "m": 5120,
+   "n": 5120,
+   "rows": 1,
+   "config": "GemvConfig(block_r=1, block_m=16, block_n=1024, split_k=8, num_warps=4, dot=False, stream=False)",
+   "full": {
+    "mean_us": 41.4,
+    "p50_us": 37.1,
+    "p90_us": 52.3
+   },
+   "no_zero": {
+    "mean_us": 41.7,
+    "p50_us": 37.7,
+    "p90_us": 52.9
+   },
+   "gemv": {
+    "mean_us": 28.4,
+    "p50_us": 25.6,
+    "p90_us": 37.5
+   },
+   "h2d_gemv": {
+    "mean_us": 34.9,
+    "p50_us": 31.4,
+    "p90_us": 43.5
+   },
+   "gemv_d2h": {
+    "mean_us": 36.9,
+    "p50_us": 34.3,
+    "p90_us": 45.7
+   },
+   "copies": {
+    "mean_us": 30.2,
+    "p50_us": 26.9,
+    "p90_us": 40.2
+   },
+   "empty": {
+    "mean_us": 13.5,
+    "p50_us": 10.6,
+    "p90_us": 24.8
+   }
+  },
+  {
+   "linear": "gate_up",
+   "m": 55296,
+   "n": 5120,
+   "rows": 1,
+   "config": "GemvConfig(block_r=1, block_m=32, block_n=1024, split_k=2, num_warps=4, dot=False, stream=False)",
+   "full": {
+    "mean_us": 444.2,
+    "p50_us": 443.4,
+    "p90_us": 451.4
+   },
+   "no_zero": {
+    "mean_us": 447.0,
+    "p50_us": 445.4,
+    "p90_us": 456.5
+   },
+   "gemv": {
+    "mean_us": 417.8,
+    "p50_us": 416.0,
+    "p90_us": 425.5
+   },
+   "h2d_gemv": {
+    "mean_us": 423.5,
+    "p50_us": 421.3,
+    "p90_us": 434.5
+   },
+   "gemv_d2h": {
+    "mean_us": 441.3,
+    "p50_us": 440.3,
+    "p90_us": 448.6
+   },
+   "copies": {
+    "mean_us": 53.5,
+    "p50_us": 51.8,
+    "p90_us": 63.6
+   },
+   "empty": {
+    "mean_us": 24.9,
+    "p50_us": 23.2,
+    "p90_us": 35.1
+   }
+  },
+  {
+   "linear": "down",
+   "m": 5120,
+   "n": 27648,
+   "rows": 1,
+   "config": "GemvConfig(block_r=1, block_m=16, block_n=1024, split_k=8, num_warps=4, dot=False, stream=False)",
+   "full": {
+    "mean_us": 241.9,
+    "p50_us": 241.3,
+    "p90_us": 245.4
+   },
+   "no_zero": {
+    "mean_us": 241.8,
+    "p50_us": 241.1,
+    "p90_us": 246.4
+   },
+   "gemv": {
+    "mean_us": 217.6,
+    "p50_us": 217.4,
+    "p90_us": 220.1
+   },
+   "h2d_gemv": {
+    "mean_us": 237.2,
+    "p50_us": 236.4,
+    "p90_us": 240.0
+   },
+   "gemv_d2h": {
+    "mean_us": 225.2,
+    "p50_us": 225.2,
+    "p90_us": 228.4
+   },
+   "copies": {
+    "mean_us": 38.6,
+    "p50_us": 38.0,
+    "p90_us": 41.4
+   },
+   "empty": {
+    "mean_us": 19.9,
+    "p50_us": 19.8,
+    "p90_us": 21.7
+   }
+  },
+  {
+   "linear": "head",
+   "m": 152064,
+   "n": 5120,
+   "rows": 1,
+   "config": "GemvConfig(block_r=1, block_m=32, block_n=1024, split_k=1, num_warps=4, dot=False, stream=False)",
+   "full": {
+    "mean_us": 1156.1,
+    "p50_us": 1155.1,
+    "p90_us": 1161.6
+   },
+   "no_zero": {
+    "mean_us": 1152.3,
+    "p50_us": 1152.1,
+    "p90_us": 1158.8
+   },
+   "gemv": {
+    "mean_us": 1098.8,
+    "p50_us": 1097.5,
+    "p90_us": 1103.7
+   },
+   "h2d_gemv": {
+    "mean_us": 1102.3,
+    "p50_us": 1101.2,
+    "p90_us": 1105.3
+   },
+   "gemv_d2h": {
+    "mean_us": 1151.4,
+    "p50_us": 1149.2,
+    "p90_us": 1167.2
+   },
+   "copies": {
+    "mean_us": 113.1,
+    "p50_us": 109.2,
+    "p90_us": 132.6
+   },
+   "empty": {
+    "mean_us": 45.8,
+    "p50_us": 44.5,
+    "p90_us": 60.8
+   }
+  }
+ ],
+ "sweep": [
+  {
+   "linear": "qkv",
+   "m": 7168,
+   "n": 5120,
+   "nw": 5120,
+   "rows": 1,
+   "service_us": 17.36,
+   "best_us": 12.54,
+   "service_config": "GemvConfig(block_r=1, block_m=16, block_n=1024, split_k=6, num_warps=4, dot=False, stream=False)",
+   "best_config": "GemvConfig(block_r=1, block_m=64, block_n=128, split_k=4, num_warps=4, dot=False, stream=True)",
+   "gb_per_s": 2925.7,
+   "top": [
+    [
+     "GemvConfig(block_r=1, block_m=64, block_n=128, split_k=4, num_warps=4, dot=False, stream=True)",
+     13.21
+    ],
+    [
+     "GemvConfig(block_r=1, block_m=16, block_n=256, split_k=2, num_warps=4, dot=False, stream=True)",
+     14.03
+    ],
+    [
+     "GemvConfig(block_r=1, block_m=16, block_n=256, split_k=1, num_warps=8, dot=False, stream=True)",
+     14.34
+    ],
+    [
+     "GemvConfig(block_r=1, block_m=32, block_n=256, split_k=4, num_warps=4, dot=False, stream=True)",
+     14.85
+    ],
+    [
+     "GemvConfig(block_r=1, block_m=64, block_n=256, split_k=8, num_warps=8, dot=False, stream=True)",
+     14.95
+    ],
+    [
+     "GemvConfig(block_r=1, block_m=8, block_n=2048, split_k=1, num_warps=4, dot=False, stream=False)",
+     15.05
+    ]
+   ]
+  },
+  {
+   "linear": "o",
+   "m": 5120,
+   "n": 5120,
+   "nw": 5120,
+   "rows": 1,
+   "service_us": 13.67,
+   "best_us": 10.91,
+   "service_config": "GemvConfig(block_r=1, block_m=16, block_n=1024, split_k=8, num_warps=4, dot=False, stream=False)",
+   "best_config": "GemvConfig(block_r=1, block_m=64, block_n=128, split_k=4, num_warps=4, dot=False, stream=True)",
+   "gb_per_s": 2403.8,
+   "top": [
+    [
+     "GemvConfig(block_r=1, block_m=64, block_n=128, split_k=4, num_warps=4, dot=False, stream=True)",
+     11.26
+    ],
+    [
+     "GemvConfig(block_r=1, block_m=16, block_n=256, split_k=2, num_warps=4, dot=False, stream=True)",
+     11.96
+    ],
+    [
+     "GemvConfig(block_r=1, block_m=64, block_n=256, split_k=8, num_warps=8, dot=False, stream=True)",
+     11.98
+    ],
+    [
+     "GemvConfig(block_r=1, block_m=32, block_n=256, split_k=2, num_warps=8, dot=False, stream=True)",
+     12.39
+    ],
+    [
+     "GemvConfig(block_r=1, block_m=8, block_n=256, split_k=1, num_warps=4, dot=False, stream=True)",
+     12.49
+    ],
+    [
+     "GemvConfig(block_r=1, block_m=32, block_n=64, split_k=8, num_warps=4, dot=False, stream=True)",
+     12.49
+    ]
+   ]
+  },
+  {
+   "linear": "gate_up",
+   "m": 55296,
+   "n": 5120,
+   "nw": 5120,
+   "rows": 1,
+   "service_us": 383.64,
+   "best_us": 376.52,
+   "service_config": "GemvConfig(block_r=1, block_m=32, block_n=1024, split_k=2, num_warps=4, dot=False, stream=False)",
+   "best_config": "GemvConfig(block_r=1, block_m=4, block_n=1024, split_k=8, num_warps=4, dot=False, stream=False)",
+   "gb_per_s": 751.9,
+   "top": [
+    [
+     "GemvConfig(block_r=1, block_m=4, block_n=1024, split_k=8, num_warps=4, dot=False, stream=False)",
+     377.34
+    ],
+    [
+     "GemvConfig(block_r=1, block_m=4, block_n=1024, split_k=1, num_warps=4, dot=False, stream=False)",
+     377.86
+    ],
+    [
+     "GemvConfig(block_r=1, block_m=8, block_n=1024, split_k=1, num_warps=8, dot=False, stream=False)",
+     378.56
+    ],
+    [
+     "GemvConfig(block_r=1, block_m=8, block_n=1024, split_k=8, num_warps=8, dot=False, stream=False)",
+     378.57
+    ],
+    [
+     "GemvConfig(block_r=1, block_m=4, block_n=2048, split_k=2, num_warps=8, dot=False, stream=False)",
+     378.78
+    ],
+    [
+     "GemvConfig(block_r=1, block_m=4, block_n=1024, split_k=4, num_warps=8, dot=False, stream=False)",
+     379.29
+    ]
+   ]
+  },
+  {
+   "linear": "down",
+   "m": 5120,
+   "n": 27648,
+   "nw": 27648,
+   "rows": 1,
+   "service_us": 192.77,
+   "best_us": 190.05,
+   "service_config": "GemvConfig(block_r=1, block_m=16, block_n=1024, split_k=8, num_warps=4, dot=False, stream=False)",
+   "best_config": "GemvConfig(block_r=1, block_m=4, block_n=1024, split_k=8, num_warps=4, dot=False, stream=False)",
+   "gb_per_s": 744.8,
+   "top": [
+    [
+     "GemvConfig(block_r=1, block_m=4, block_n=1024, split_k=8, num_warps=4, dot=False, stream=False)",
+     190.57
+    ],
+    [
+     "GemvConfig(block_r=1, block_m=8, block_n=1024, split_k=8, num_warps=8, dot=False, stream=False)",
+     191.08
+    ],
+    [
+     "GemvConfig(block_r=1, block_m=8, block_n=1024, split_k=1, num_warps=8, dot=False, stream=False)",
+     191.39
+    ],
+    [
+     "GemvConfig(block_r=1, block_m=4, block_n=2048, split_k=2, num_warps=8, dot=False, stream=False)",
+     191.88
+    ],
+    [
+     "GemvConfig(block_r=1, block_m=4, block_n=1024, split_k=4, num_warps=8, dot=False, stream=False)",
+     192.1
+    ],
+    [
+     "GemvConfig(block_r=1, block_m=8, block_n=2048, split_k=1, num_warps=4, dot=False, stream=False)",
+     192.51
+    ]
+   ]
+  },
+  {
+   "linear": "head",
+   "m": 152064,
+   "n": 5120,
+   "nw": 5120,
+   "rows": 1,
+   "service_us": 1044.48,
+   "best_us": 1032.45,
+   "service_config": "GemvConfig(block_r=1, block_m=32, block_n=1024, split_k=1, num_warps=4, dot=False, stream=False)",
+   "best_config": "GemvConfig(block_r=1, block_m=4, block_n=1024, split_k=1, num_warps=4, dot=False, stream=False)",
+   "gb_per_s": 754.1,
+   "top": [
+    [
+     "GemvConfig(block_r=1, block_m=4, block_n=1024, split_k=1, num_warps=4, dot=False, stream=False)",
+     1032.81
+    ],
+    [
+     "GemvConfig(block_r=1, block_m=8, block_n=1024, split_k=1, num_warps=8, dot=False, stream=False)",
+     1034.13
+    ],
+    [
+     "GemvConfig(block_r=1, block_m=4, block_n=2048, split_k=2, num_warps=8, dot=False, stream=False)",
+     1038.03
+    ],
+    [
+     "GemvConfig(block_r=1, block_m=16, block_n=2048, split_k=1, num_warps=8, dot=False, stream=False)",
+     1038.75
+    ],
+    [
+     "GemvConfig(block_r=1, block_m=8, block_n=2048, split_k=1, num_warps=4, dot=False, stream=False)",
+     1039.97
+    ],
+    [
+     "GemvConfig(block_r=1, block_m=4, block_n=1024, split_k=4, num_warps=8, dot=False, stream=False)",
+     1041.31
+    ]
+   ]
+  }
+ ]
+}

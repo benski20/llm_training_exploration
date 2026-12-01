@@ -1,0 +1,20 @@
+{
+ "boot": {
+  "service_url": "https://172.31.31.224:8443",
+  "ca_sha256": "869b2c6c3607396906fb79109301a70c7f46848e096e17f17c20c3eafd35f44f",
+  "models": [
+   "qwen2.5-14b-instruct"
+  ],
+  "variants": {},
+  "lane_port": 8444,
+  "started_at": 1796147663.8420415,
+  "stop_at": null,
+  "pod_id": null
+ },
+ "fingerprint": "d4afbe77ff07ee3e0b9fc2f1c2074930e2f8acfd358b73d3e4cdc5329c34c0b4",
+ "service_env": {
+  "PGW_SERVICE_LANE_READ_SPIN_US": "1000",
+  "PGW_SERVICE_LANE_PREFETCH": "1",
+  "PGW_SERVICE_LANE_ZERO_COPY": "1"
+ }
+}

@@ -1,0 +1,58 @@
+{
+ "stages": {
+  "setup": {
+   "warmup_s": 358.8,
+   "first_answer_s": 416.6,
+   "first_ttft_s": 56.7,
+   "cpu": {
+    "client_cpu_ms_per_token": 275897.86,
+    "factory_cpu_ms_per_token": 0.0,
+    "box_cores_busy": 2.33,
+    "wall_s": 416.98
+   },
+   "lane": "open",
+   "native": {
+    "trip_engine": true,
+    "trip_native": true,
+    "decode_native": true,
+    "prime_check": true
+   },
+   "masked_head": true,
+   "scheme": null
+  }
+ },
+ "errors": [],
+ "notes": [
+  "qwen2.5-32b-instruct: measurement-only preview (PGW_SDK_PREVIEW_MODELS); the provider's pack is verified against the baked pin"
+ ],
+ "model": "qwen2.5-32b-instruct",
+ "host_cpus": 32,
+ "args": {
+  "model": "qwen2.5-32b-instruct",
+  "spec": "off",
+  "spec_rows": 3,
+  "draft_head": null,
+  "tokens": 64,
+  "prompts": "chat,edit",
+  "runs": 3,
+  "conc": "1",
+  "conc_tokens": 64,
+  "mask_store_gb": 16.0,
+  "max_fill_slots": 3000,
+  "fill_timeout": 1800.0,
+  "mask_workers": 0,
+  "mask_threads": 0,
+  "admission": "entitled",
+  "mask_scheme": "plain",
+  "preview": true,
+  "prefix_turns": 4,
+  "prefix_tokens": 16,
+  "cache": "/workspace/pgw-client",
+  "out": "/opt/pgw-jobs/job-004-result/sdk-setup",
+  "stages": "setup",
+  "smoke": false,
+  "pack": null
+ },
+ "started": 1796129195.4884236,
+ "finished": 1796129613.381202
+}

@@ -1,0 +1,133 @@
+== before
+2: enp39s0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 9001 qdisc mq state UP mode DEFAULT group default qlen 1000
+qdisc mq 8004: root 
+qdisc fq_codel 0: parent 8004:8 limit 10240p flows 1024 quantum 9015 target 5ms interval 100ms memory_limit 32Mb ecn drop_batch 64 
+qdisc fq_codel 0: parent 8004:7 limit 10240p flows 1024 quantum 9015 target 5ms interval 100ms memory_limit 32Mb ecn drop_batch 64 
+qdisc fq_codel 0: parent 8004:6 limit 10240p flows 1024 quantum 9015 target 5ms interval 100ms memory_limit 32Mb ecn drop_batch 64 
+qdisc fq_codel 0: parent 8004:5 limit 10240p flows 1024 quantum 9015 target 5ms interval 100ms memory_limit 32Mb ecn drop_batch 64 
+qdisc fq_codel 0: parent 8004:4 limit 10240p flows 1024 quantum 9015 target 5ms interval 100ms memory_limit 32Mb ecn drop_batch 64 
+Adaptive RX: on  TX: n/a
+rx-usecs:	0
+rx-usecs-irq:	n/a
+tx-usecs:	0
+tx-usecs-irq:	n/a
+rx-usecs-low:	n/a
+tx-usecs-low:	n/a
+rx-usecs-high:	n/a
+tx-usecs-high:	n/a
+tcp-segmentation-offload: off
+generic-segmentation-offload: on
+generic-receive-offload: on
+large-receive-offload: off [fixed]
+net.ipv4.tcp_slow_start_after_idle = 1
+net.ipv4.tcp_congestion_control = cubic
+net.core.busy_read = 0
+net.core.busy_poll = 0
+net.ipv4.tcp_autocorking = 1
+net.core.default_qdisc = fq_codel
+net.ipv4.tcp_limit_output_bytes = 1048576
+net.core.rps_sock_flow_entries = 0
+default via 172.31.0.1 proto dhcp src 172.31.11.58 metric 100 
+172.31.0.0/20 proto kernel scope link src 172.31.11.58 metric 100 
+172.31.0.1 proto dhcp scope link src 172.31.11.58 metric 100 
+172.31.0.2 proto dhcp scope link src 172.31.11.58 metric 100 
+Current hardware settings:
+RX:		n/a
+TX:		n/a
+Other:		n/a
+Combined:	8
+--- 172.31.8.159 ping statistics ---
+3 packets transmitted, 3 received, 0% packet loss, time 2082ms
+rtt min/avg/max/mdev = 0.186/0.201/0.226/0.017 ms
+base/ping                  64:64=84
+base/pinggap               64:64=99
+base/x20                   20480:25600=112
+base/x20stub               20480:25600=112
+base/x20gap                20480:25600=169
+base/trip                  20480:25600=132
+coal/ping                  64:64=73
+coal/pinggap               64:64=98
+coal/x20                   20480:25600=112
+coal/x20stub               20480:25600=109
+coal/x20gap                20480:25600=149
+coal/trip                  20480:25600=124
+base/ping                  64:64=79
+base/pinggap               64:64=104
+base/x20                   20480:25600=118
+base/x20stub               20480:25600=115
+base/x20gap                20480:25600=158
+base/trip                  20480:25600=135
+busy/ping                  64:64=83
+busy/pinggap               64:64=96
+busy/x20                   20480:25600=100
+busy/x20stub               20480:25600=127
+busy/x20gap                20480:25600=121
+busy/trip                  20480:25600=134
+base/ping                  64:64=72
+base/pinggap               64:64=95
+base/x20                   20480:25600=114
+base/x20stub               20480:25600=118
+base/x20gap                20480:25600=131
+base/trip                  20480:25600=160
+coal+busy/ping             64:64=78
+coal+busy/pinggap          64:64=112
+coal+busy/x20              20480:25600=120
+coal+busy/x20stub          20480:25600=107
+coal+busy/x20gap           20480:25600=115
+coal+busy/trip             20480:25600=116
+base/ping                  64:64=78
+base/pinggap               64:64=94
+base/x20                   20480:25600=112
+base/x20stub               20480:25600=106
+base/x20gap                20480:25600=146
+base/trip                  20480:25600=162
+s_busypoll/ping            64:64=130
+s_busypoll/pinggap         64:64=96
+s_busypoll/x20             20480:25600=110
+s_busypoll/x20stub         20480:25600=130
+s_busypoll/x20gap          20480:25600=168
+s_busypoll/trip            20480:25600=163
+base/ping                  64:64=76
+base/pinggap               64:64=102
+base/x20                   20480:25600=107
+base/x20stub               20480:25600=121
+base/x20gap                20480:25600=151
+base/trip                  20480:25600=195
+ssai/ping                  64:64=79
+ssai/pinggap               64:64=117
+ssai/x20                   20480:25600=115
+ssai/x20stub               20480:25600=115
+ssai/x20gap                20480:25600=159
+ssai/trip                  20480:25600=389
+base/ping                  64:64=77
+base/pinggap               64:64=98
+base/x20                   20480:25600=111
+base/x20stub               20480:25600=117
+base/x20gap                20480:25600=127
+base/trip                  20480:25600=155
+s_sockbuf/ping             64:64=80
+s_sockbuf/pinggap          64:64=101
+s_sockbuf/x20              20480:25600=112
+s_sockbuf/x20stub          20480:25600=113
+s_sockbuf/x20gap           20480:25600=149
+s_sockbuf/trip             20480:25600=135
+base/ping                  64:64=81
+base/pinggap               64:64=99
+base/x20                   20480:25600=112
+base/x20stub               20480:25600=117
+base/x20gap                20480:25600=179
+base/trip                  20480:25600=169
+s_srvnospin/ping           64:64=73
+s_srvnospin/pinggap        64:64=98
+s_srvnospin/x20            20480:25600=131
+s_srvnospin/x20stub        20480:25600=115
+s_srvnospin/x20gap         20480:25600=113
+s_srvnospin/trip           20480:25600=130
+base/ping                  64:64=83
+base/pinggap               64:64=103
+base/x20                   20480:25600=116
+base/x20stub               20480:25600=119
+base/x20gap                20480:25600=163
+base/trip                  20480:25600=130
+settings restored
+90

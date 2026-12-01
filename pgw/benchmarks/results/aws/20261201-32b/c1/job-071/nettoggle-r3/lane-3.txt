@@ -1,0 +1,13 @@
+Traceback (most recent call last):
+  File "/opt/pgw-src/bundle-07/benchmarks/lane_token_bench.py", line 665, in <module>
+    main()
+  File "/opt/pgw-src/bundle-07/benchmarks/lane_token_bench.py", line 616, in main
+    r = _remote_run(args) if link == "remote" else _one_run(args, link)
+        ^^^^^^^^^^^^^^^^^
+  File "/opt/pgw-src/bundle-07/benchmarks/lane_token_bench.py", line 447, in _remote_run
+    res[mode] = _measure(args, mode, int(bundle["port"] if mode == "tls" else bundle["plain_port"]), td,
+                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/pgw-src/bundle-07/benchmarks/lane_token_bench.py", line 368, in _measure
+    ch = fast.TripChannel.connect_service_tls(host, port, "127.0.0.1", (td / "ca.pem").read_bytes(),
+         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+ConnectionRefusedError: lane hello refused (status 2)

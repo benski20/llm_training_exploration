@@ -1,0 +1,40 @@
+    },
+    "plain": {
+     "trip_us": 421.9,
+     "token_ms": 108.43,
+     "kind_us": {
+      "qkv": 357.3,
+      "o": 354.2,
+      "gate_up": 448.0,
+      "down": 402.8,
+      "lm_head": 651.6
+     }
+    },
+    "ping": {
+     "trip_us": 93.8,
+     "token_ms": 24.11,
+     "kind_us": {
+      "qkv": 85.5,
+      "o": 85.4,
+      "gate_up": 85.1,
+      "down": 85.2,
+      "lm_head": 82.4
+     }
+    }
+   },
+   "split_us": {
+    "gpu_us": 158.3,
+    "round_trip_us": 93.8,
+    "bytes_us": 170.1,
+    "lane_beyond_plain_us": 2.3,
+    "client_gap_us": 308.0,
+    "trip_us": 732.2,
+    "plain_trip_us": 421.9
+   },
+   "tokens_per_s": 5.31,
+   "link": {
+    "host": "(the provider)"
+   }
+  }
+ }
+}

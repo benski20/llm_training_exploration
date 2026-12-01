@@ -1,0 +1,5 @@
+py-spy> Sampling process 200 times a second for 25 seconds. Press Control-C to exit.
+
+py-spy> 2.14s behind in sampling, results may be inaccurate. Try reducing the sampling rate
+py-spy> Wrote raw flamegraph data to '/opt/pgw-jobs/job-038-result/maskprofile-profile12/pyspy-1.raw'. Samples: 1937 Errors: 4
+py-spy> You can use the flamegraph.pl script from https://github.com/brendangregg/flamegraph to generate a SVG

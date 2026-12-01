@@ -124,6 +124,33 @@ def _cpu_delta(a: dict[str, float], b: dict[str, float], tokens: int) -> dict[st
             "box_cores_busy": round(box, 2), "wall_s": round(wall, 2)}
 
 
+def _phases() -> dict[str, Any]:
+    """Read and reset the native decode driver's phase counters (``pgw_fast.decode_phase_ns``; as
+    ``benchmarks/decode_cpu_bench.py`` reports them): us per trip of each linear kind in prepare / finish / float
+    work, and the finish and prepare splits per layer. Empty without the native driver."""
+    try:
+        import pgw_fast
+
+        ph = pgw_fast.decode_phase_ns(True)
+    except Exception:
+        return {}
+    out: dict[str, Any] = {}
+    for i, kind in enumerate(("qkv", "o", "gate_up", "down")):
+        nt = max(1, ph[12 + i])
+        if ph[12 + i]:
+            out[kind] = {"trips": ph[12 + i], "prepare_us": round(ph[i] / 1e3 / nt, 1),
+                         "finish_us": round(ph[4 + i] / 1e3 / nt, 1), "float_us": round(ph[8 + i] / 1e3 / nt, 1)}
+    if len(ph) >= 18 and sum(ph[12:16]):
+        nl = max(1, ph[12])
+        out["finish_split_us_per_layer"] = {"prime_check": round(ph[16] / 1e3 / nl, 1),
+                                            "unmask_rescale": round(ph[17] / 1e3 / nl, 1)}
+        if len(ph) >= 27:
+            out["prepare_split_us_per_layer"] = {
+                "scan_and_rows": round(ph[21] / 1e3 / nl, 1), "derive_r": round(ph[22] / 1e3 / nl, 1),
+                "quantize_mask_pack": round(ph[23] / 1e3 / nl, 1), "fingerprints": round(ph[24] / 1e3 / nl, 1)}
+    return out
+
+
 def make_client(args: argparse.Namespace, **over: Any) -> Any:
     from pgw import OpenAI
 
@@ -289,6 +316,7 @@ def _spec_body(args: argparse.Namespace, mode: str, refs: dict[str, Any], c: Any
             sb, stock_b = spec_now(), _stock(c, args.model)
             ref = refs.setdefault(kind, lp)
             if i == 0:
+                _phases()  # the native decode driver's per-phase counters: the measured runs only
                 continue
             n_dec = max(1, len(times) - 2)
             dec = {k: d[k] - prompt_d.get(k, 0.0) for k in d}
@@ -315,6 +343,8 @@ def _spec_body(args: argparse.Namespace, mode: str, refs: dict[str, Any], c: Any
                 **{f"{k}_ms_per_pass": round(v, 2) for k, v in br.items()},
                 "lane_trips_per_pass": round(trips_pass, 2),
                 "lane_blocked_frac": round(dec.get("ch_blocked", 0.0) / ch_trips, 3),
+                "lane_striped_up_frac": round(dec.get("ch_striped_up", 0.0) / ch_trips, 3),
+                "lane_striped_down_frac": round(dec.get("ch_striped_down", 0.0) / ch_trips, 3),
                 "tokens_per_pass": round(tpp, 2),
                 "draft_ms_per_token": round((sb.get("draft_ms", 0.0) - sa.get("draft_ms", 0.0)) / n_dec, 2),
                 "stock_before": stock_a, "stock_after": stock_b,
@@ -331,8 +361,12 @@ def _spec_body(args: argparse.Namespace, mode: str, refs: dict[str, Any], c: Any
         out[kind] = {"runs": runs, "summary": {k: statistics.median(r[k] for r in runs) for k in runs[0]
                                                if isinstance(runs[0][k], int | float) and not isinstance(
                                                    runs[0][k], bool)} if runs else {},
-                     "bit_identical_to_off": all(r["bit_identical_to_off"] for r in runs)}
+                     "bit_identical_to_off": all(r["bit_identical_to_off"] for r in runs),
+                     # the reference answer's tokens and log-probabilities: equal across runs of different builds
+                     "answer_sha256": hashlib.sha256(repr(refs.get(kind)).encode()).hexdigest()[:16],
+                     "decode_native_phases_us_per_trip": _phases()}
         log(f"spec {mode} {kind}: {out[kind]['summary']}")
+        log(f"  answer {out[kind]['answer_sha256']}; phases {out[kind]['decode_native_phases_us_per_trip']}")
     with contextlib.suppress(Exception):
         out["spec_stats"] = rt.status().get("speed", {}).get("spec_stats")
     out["stock_after"] = _stock(c, args.model)

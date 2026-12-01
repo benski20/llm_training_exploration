@@ -1,0 +1,16 @@
+name, driver_version, memory.used [MiB], memory.total [MiB], utilization.gpu [%]
+NVIDIA L40S, 620.70.06, 32217 MiB, 46068 MiB, 0 %
+/opt/pgw/lib/python3.12/site-packages/triton/knobs.py:504: UserWarning: TRITON_DEFAULT_FP_FUSION is unset: defaulting to FP fusion ENABLED for backward compatibility in Triton 3.9. The default will change to DISABLED in Triton 3.10; set TRITON_DEFAULT_FP_FUSION=1 to keep fusion enabled or =0 to adopt the new default early and silence this warning.
+  warn_once(FP_FUSION_DEFAULT_WARNING)
+device cuda:0 (NVIDIA L40S), torch 2.15.0+cu132
+qkv      rows=1: full 43  no_zero 43  gemv 30  h2d_gemv 34  gemv_d2h 36  copies 28  empty 11   (p50 us; GemvConfig(block_r=1, block_m=16, block_n=1024, split_k=6, num_warps=4, dot=False, stream=False))
+o        rows=1: full 37  no_zero 38  gemv 26  h2d_gemv 31  gemv_d2h 34  copies 27  empty 11   (p50 us; GemvConfig(block_r=1, block_m=16, block_n=1024, split_k=8, num_warps=4, dot=False, stream=False))
+gate_up  rows=1: full 443  no_zero 445  gemv 416  h2d_gemv 421  gemv_d2h 440  copies 52  empty 23   (p50 us; GemvConfig(block_r=1, block_m=32, block_n=1024, split_k=2, num_warps=4, dot=False, stream=False))
+down     rows=1: full 241  no_zero 241  gemv 217  h2d_gemv 236  gemv_d2h 225  copies 38  empty 20   (p50 us; GemvConfig(block_r=1, block_m=16, block_n=1024, split_k=8, num_warps=4, dot=False, stream=False))
+head     rows=1: full 1155  no_zero 1152  gemv 1098  h2d_gemv 1101  gemv_d2h 1149  copies 109  empty 44   (p50 us; GemvConfig(block_r=1, block_m=32, block_n=1024, split_k=1, num_warps=4, dot=False, stream=False))
+qkv      7168x5120 rows=1: service    17.4 us  best    12.5 us (2926 GB/s)  GemvConfig(block_r=1, block_m=16, block_n=1024, split_k=6, num_warps=4, dot=False, stream=False) -> GemvConfig(block_r=1, block_m=64, block_n=128, split_k=4, num_warps=4, dot=False, stream=True)
+o        5120x5120 rows=1: service    13.7 us  best    10.9 us (2404 GB/s)  GemvConfig(block_r=1, block_m=16, block_n=1024, split_k=8, num_warps=4, dot=False, stream=False) -> GemvConfig(block_r=1, block_m=64, block_n=128, split_k=4, num_warps=4, dot=False, stream=True)
+gate_up  55296x5120 rows=1: service   383.6 us  best   376.5 us ( 752 GB/s)  GemvConfig(block_r=1, block_m=32, block_n=1024, split_k=2, num_warps=4, dot=False, stream=False) -> GemvConfig(block_r=1, block_m=4, block_n=1024, split_k=8, num_warps=4, dot=False, stream=False)
+down     5120x27648 rows=1: service   192.8 us  best   190.1 us ( 745 GB/s)  GemvConfig(block_r=1, block_m=16, block_n=1024, split_k=8, num_warps=4, dot=False, stream=False) -> GemvConfig(block_r=1, block_m=4, block_n=1024, split_k=8, num_warps=4, dot=False, stream=False)
+head     152064x5120 rows=1: service  1044.5 us  best  1032.4 us ( 754 GB/s)  GemvConfig(block_r=1, block_m=32, block_n=1024, split_k=1, num_warps=4, dot=False, stream=False) -> GemvConfig(block_r=1, block_m=4, block_n=1024, split_k=1, num_warps=4, dot=False, stream=False)
+wrote 2 rules for 'NVIDIA L40S' to /opt/pgw-jobs/job-004-result/gpubench-anatomy32/table.json

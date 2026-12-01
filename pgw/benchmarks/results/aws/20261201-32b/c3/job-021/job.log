@@ -1,0 +1,12 @@
+[  46.0 s] stock 0 -> 32
+[  50.0 s] stock 32 -> 96
+[  56.0 s] stock 96 -> 224
+[  63.0 s] stock 224 -> 352
+[  70.1 s] stock 352 -> 480
+[  77.1 s] stock 480 -> 608
+[  84.1 s] stock 608 -> 736
+{"model": "qwen2.5-32b-instruct", "seconds": 85.0, "stock_start": 0, "stock_end": 736, "steps": [[46.0, 32], [50.0, 96], [56.0, 224], [63.0, 352], [70.1, 480], [77.1, 608], [84.1, 736]], "cpus": 32, "mask_threads": "default", "mask_box": false, "slots_per_s": 18.48, "mb_per_slot_on_disk": 22.69}
+               total        used        free      shared  buff/cache   available
+Mem:              61           2          14           0          46          59
+33G	/workspace/pgw-client/c/models
+14G	/workspace/pgw-client/c/sessions

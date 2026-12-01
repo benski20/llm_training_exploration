@@ -1,0 +1,64 @@
+== before
+2: enp39s0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 9001 qdisc mq state UP mode DEFAULT group default qlen 1000
+qdisc mq 8004: root 
+qdisc fq_codel 0: parent 8004:8 limit 10240p flows 1024 quantum 9015 target 5ms interval 100ms memory_limit 32Mb ecn drop_batch 64 
+qdisc fq_codel 0: parent 8004:7 limit 10240p flows 1024 quantum 9015 target 5ms interval 100ms memory_limit 32Mb ecn drop_batch 64 
+qdisc fq_codel 0: parent 8004:6 limit 10240p flows 1024 quantum 9015 target 5ms interval 100ms memory_limit 32Mb ecn drop_batch 64 
+qdisc fq_codel 0: parent 8004:5 limit 10240p flows 1024 quantum 9015 target 5ms interval 100ms memory_limit 32Mb ecn drop_batch 64 
+qdisc fq_codel 0: parent 8004:4 limit 10240p flows 1024 quantum 9015 target 5ms interval 100ms memory_limit 32Mb ecn drop_batch 64 
+Adaptive RX: on  TX: n/a
+rx-usecs:	20
+rx-usecs-irq:	n/a
+tx-usecs:	64
+tx-usecs-irq:	n/a
+rx-usecs-low:	n/a
+tx-usecs-low:	n/a
+rx-usecs-high:	n/a
+tx-usecs-high:	n/a
+tcp-segmentation-offload: off
+generic-segmentation-offload: on
+generic-receive-offload: on
+large-receive-offload: off [fixed]
+net.ipv4.tcp_slow_start_after_idle = 1
+net.ipv4.tcp_congestion_control = cubic
+net.core.busy_read = 0
+net.core.busy_poll = 0
+net.ipv4.tcp_autocorking = 1
+net.core.default_qdisc = fq_codel
+net.ipv4.tcp_limit_output_bytes = 4194304
+net.core.rps_sock_flow_entries = 0
+default via 172.31.0.1 proto dhcp src 172.31.11.58 metric 100 
+172.31.0.0/20 proto kernel scope link src 172.31.11.58 metric 100 
+172.31.0.1 proto dhcp scope link src 172.31.11.58 metric 100 
+172.31.0.2 proto dhcp scope link src 172.31.11.58 metric 100 
+Current hardware settings:
+RX:		n/a
+TX:		n/a
+Other:		n/a
+Combined:	8
+--- 172.31.8.159 ping statistics ---
+3 packets transmitted, 3 received, 0% packet loss, time 2024ms
+rtt min/avg/max/mdev = 0.183/0.206/0.239/0.023 ms
+base/trip                  20480:25600=128
+lane base: 
+idle check base: 0.00 % of all CPUs busy at rest
+busy/trip                  20480:25600=117
+lane busy: 
+idle check busy: 0.00 % of all CPUs busy at rest
+coal/trip                  20480:25600=131
+lane coal: 
+idle check coal: 0.00 % of all CPUs busy at rest
+coal+busy/trip             20480:25600=137
+lane coal+busy: 
+idle check coal+busy: 0.00 % of all CPUs busy at rest
+coal+busy20/trip           20480:25600=138
+lane coal+busy20: 
+idle check coal+busy20: 0.00 % of all CPUs busy at rest
+coal+busy100/trip          20480:25600=131
+lane coal+busy100: 
+idle check coal+busy100: 0.00 % of all CPUs busy at rest
+base/trip                  20480:25600=157
+lane base: 
+idle check base: 0.01 % of all CPUs busy at rest
+settings restored
+7

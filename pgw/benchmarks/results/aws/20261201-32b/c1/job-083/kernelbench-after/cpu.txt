@@ -1,0 +1,4 @@
+CPU(s):                                  32
+Model name:                              Intel(R) Xeon(R) 6975P-C
+BIOS Model name:                         Intel(R) Xeon(R) 6975P-C  CPU @ 2.7GHz
+amx_int8 amx_tile avx512_vnni avx512f avx_vnni 

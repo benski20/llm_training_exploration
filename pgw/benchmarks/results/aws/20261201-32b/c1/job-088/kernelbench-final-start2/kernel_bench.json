@@ -1,0 +1,40 @@
+{
+ "cpu": {
+  "machine": "x86_64",
+  "cpus": 32,
+  "torch": "2.15.0+cpu",
+  "model": "Intel(R) Xeon(R) 6975P-C",
+  "flags": [
+   "amx_bf16",
+   "amx_int8",
+   "amx_tile",
+   "avx2",
+   "avx512_vnni",
+   "avx512f",
+   "avx_vnni"
+  ]
+ },
+ "auto": "cpu_native",
+ "rows": [
+  {
+   "shape": "32b",
+   "backend": "auto",
+   "resolved": "cpu_native",
+   "threads": 12,
+   "slots": 128,
+   "seconds": 0.04092389200013713,
+   "gmac_s": 1525.05640274368,
+   "slots_s": 48.871207068802214
+  },
+  {
+   "shape": "32b",
+   "backend": "auto",
+   "resolved": "cpu_native",
+   "threads": 24,
+   "slots": 128,
+   "seconds": 0.035747568999795476,
+   "gmac_s": 1745.88776988883,
+   "slots_s": 55.947860398883144
+  }
+ ]
+}

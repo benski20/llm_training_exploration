@@ -38,6 +38,8 @@ import torch
 
 SHAPES_7B = {"qkv": (4608, 3584), "o": (3584, 3584), "gate_up": (37888, 3584), "down": (3584, 18944),
              "head": (152064, 3584)}
+SHAPES_32B = {"qkv": (7168, 5120), "o": (5120, 5120), "gate_up": (55296, 5120), "down": (5120, 27648),
+              "head": (152064, 5120)}
 
 
 def sweep_configs(rows: int, m: int) -> list[Any]:
@@ -109,7 +111,7 @@ def run_sweep(dev: torch.device, shapes: dict[str, tuple[int, int]], rows_list: 
                         "best_us": round(t_best, 2), "service_config": str(base), "best_config": str(best),
                         "gb_per_s": round(gbs, 1), "top": top})
             if best != base and t_best * 1.03 < t_base:
-                rules.append(TableRule(rows, best, (m, m), (nw, nw), f"7B {lin}: {t_base:.1f} -> {t_best:.1f} us"))
+                rules.append(TableRule(rows, best, (m, m), (nw, nw), f"{lin} {m}x{n}: {t_base:.1f} -> {t_best:.1f} us"))
         torch.cuda.empty_cache()
     return res, rules
 
@@ -312,6 +314,7 @@ def main() -> int:
     ap.add_argument("--caps-mb", default="0,64,80,96")
     ap.add_argument("--emit-table", default="")
     ap.add_argument("--json", default="")
+    ap.add_argument("--preset", default="7b", choices=["7b", "32b"], help="linear shapes (Qwen2.5-7B or -32B)")
     args = ap.parse_args()
     from pgw.core.triton_gemv import device_name, self_check, table_to_json
 
@@ -321,7 +324,7 @@ def main() -> int:
         return 1
     name = device_name(dev)
     rows_list = [int(r) for r in args.rows.split(",")]
-    shapes = {k: SHAPES_7B[k] for k in args.linears.split(",")}
+    shapes = {k: (SHAPES_32B if args.preset == "32b" else SHAPES_7B)[k] for k in args.linears.split(",")}
     out: dict[str, Any] = {"gpu": name, "torch": torch.__version__, "rows": rows_list}
     print(f"device {dev} ({name}), torch {torch.__version__}")
     if args.anatomy:

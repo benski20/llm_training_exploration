@@ -1,0 +1,135 @@
+decoding detected after 63 s (rc 0)
+py-spy rc 0
+errors: []
+spec_off                 chat  tok/s   5.57 (5.57-5.57) tok/pass 1.00 ms/pass 179.4 device 40.5 lane 79.6 client 59.3 queue 0.0 dev_us/trip 158 trip_us 468 trips/pass 257 draft_ms/tok 0.0 ttft 6369 stock 700->684 identical True
+samples 16913
+
+== thread (1211589): pgw-engine-plain_0: 14510 samples (86 % of all)
+ leaf:
+   50.2 %  recv (libc.so.6)
+    5.8 %  std::thread::local::LocalKey$LT$T$GT$::with::h1b103c10424f3c5f (pgw_fast.abi3.so)
+    3.4 %  0x756e32898e31 (libc.so.6)
+    3.1 %  pgw_fast::attn::simd::scores_512::h6c797a00067ebb3a (pgw_fast.abi3.so)
+    2.8 %  pgw_fast::attn::simd::values_512::_$u7b$$u7b$closure$u7d$$u7d$::he9479703b58c0333 (pgw_fast.abi3.so)
+    2.6 %  pgw_fast::finish::work_avx512::h24dc50ca0a019be7 (pgw_fast.abi3.so)
+    2.4 %  pgw_fast::layer::silu_rows::avx512::hc93328bb4cd78824 (pgw_fast.abi3.so)
+    2.2 %  writev (libc.so.6)
+    1.8 %  pgw_fast::trip::quant512::quant_widths::hf2fdd732983f8f63 (pgw_fast.abi3.so)
+    1.7 %  pgw_fast::prime::dot_avx512::hcdd041ee07a3cf14 (pgw_fast.abi3.so)
+    1.6 %  0x756e329a1efa (libc.so.6)
+    1.2 %  aws_lc_0_47_0_aes_gcm_decrypt_avx512 (pgw_fast.abi3.so)
+    1.1 %  pgw_fast::trip::quant512::mask_pack::h9bcb325a58f0bbb4 (pgw_fast.abi3.so)
+    0.8 %  pgw_fast::prime::output_half::hdc76ff3ed04a478f (pgw_fast.abi3.so)
+    0.7 %  sched_yield (libc.so.6)
+    0.7 %  pgw_fast::trip::prepare_row_fast::h0a7174901f587a51 (pgw_fast.abi3.so)
+    0.6 %  open64 (libc.so.6)
+    0.5 %  aws_lc_0_47_0_aes_gcm_encrypt_avx512 (pgw_fast.abi3.so)
+    0.4 %  core::ptr::drop_in_place$LT$core..option..Option$LT$zeroize..Zeroizing$LT$alloc..vec..Vec$LT$i64$GT$$GT$$GT$$G
+    0.4 %  pgw_fast::trip::prepare_block_avx512::h63592c7a519c47aa (pgw_fast.abi3.so)
+    0.4 %  std::thread::local::LocalKey$LT$T$GT$::with::h4c2fe22b614648cd (pgw_fast.abi3.so)
+    0.4 %  pgw_fast::noise::corr_row_fast::h91957cb1aebec36a (pgw_fast.abi3.so)
+ inclusive:
+  100.0 %  Thread._bootstrap_inner (threading.py:1073)
+  100.0 %  Thread.run (threading.py:1010)
+  100.0 %  Thread._bootstrap (threading.py:1030)
+   99.8 %  0x756e32929e8c (libc.so.6)
+   99.8 %  0x756e3289cb64 (libc.so.6)
+   97.4 %  _worker (concurrent/futures/thread.py:92)
+   97.4 %  _WorkItem.run (concurrent/futures/thread.py:58)
+   93.4 %  TransformerModel._step (pgw/engine/model.py:1149)
+   93.4 %  TransformerModel._advance_local (pgw/engine/model.py:1188)
+   93.4 %  TransformerModel._advance (pgw/engine/model.py:1841)
+   92.9 %  TransformerModel.forward_batch (pgw/engine/model.py:1785)
+   92.7 %  TransformerModel._steps (pgw/engine/model.py:1284)
+   92.6 %  NativeDecode.run (pgw/engine/decode_native.py:249)
+   90.0 %  pyo3::impl_::trampoline::trampoline::h9edbd3bfc3bfbbca (pgw_fast.abi3.so)
+   86.0 %  NativeDecode._call (pgw/engine/decode_native.py:348)
+   85.9 %  pgw_fast::decode::_$LT$impl$u20$pyo3..impl_..pyclass..PyMethods$LT$pgw_fast..decode..DecodeDriver$GT$$u20$for$
+   85.9 %  pgw_fast::decode::DecodeDriver::__pymethod_run__::ha0f8991736b27ead (pgw_fast.abi3.so)
+   85.9 %  pgw_fast::decode::DecodeDriver::run::h78bbb4caa18e35f3 (pgw_fast.abi3.so)
+   85.2 %  pyo3::marker::Python::allow_threads::h8a089e317dce24c9 (pgw_fast.abi3.so)
+   85.1 %  pgw_fast::decode::run_loop::hb441588327c1c671 (pgw_fast.abi3.so)
+   62.6 %  pgw_fast::lane::chan::TripChannel::trip_raw::hfcb53a8122470985 (pgw_fast.abi3.so)
+   62.6 %  pgw_fast::lane::chan::Channel::trip::hcff63c7d56e27ebf (pgw_fast.abi3.so)
+   53.2 %  pgw_fast::lane::chan::Channel::read_hybrid::h801cc32c4fba20a5 (pgw_fast.abi3.so)
+   53.1 %  pgw_fast::lane::chan::TlsConn::read_plain::h42b31adcbaaea445 (pgw_fast.abi3.so)
+   50.3 %  recv (libc.so.6)
+    8.4 %  pgw_fast::decode::DecodeDriver::after_trip::h689662eb16035f66 (pgw_fast.abi3.so)
+    7.1 %  pgw_fast::attn::rope_attend::h2ef549326755b75c (pgw_fast.abi3.so)
+    7.0 %  pgw_fast::tripnative::TripLease::prepare_core::hf1920e2b7f0cbc61 (pgw_fast.abi3.so)
+    6.9 %  pgw_fast::attn::attend_rows_budget::hceb8e78031236ca8 (pgw_fast.abi3.so)
+    6.8 %  std::thread::local::LocalKey$LT$T$GT$::with::hf74f616b796a6fd0 (pgw_fast.abi3.so)
+    6.1 %  pgw_fast::tripnative::TripTicket::finish_core::hed6ec19381be6024 (pgw_fast.abi3.so)
+    6.0 %  std::thread::local::LocalKey$LT$T$GT$::with::h4c2fe22b614648cd (pgw_fast.abi3.so)
+    5.8 %  std::thread::local::LocalKey$LT$T$GT$::with::h1b103c10424f3c5f (pgw_fast.abi3.so)
+    5.7 %  std::thread::local::LocalKey$LT$T$GT$::with::hc529e79494561f83 (pgw_fast.abi3.so)
+    5.3 %  pgw_fast::trip::prepare_into_field::hbbd270afad4fbfb1 (pgw_fast.abi3.so)
+    5.2 %  pgw_fast::trip::prepare_rows::h510bf65165b8e5bf (pgw_fast.abi3.so)
+
+== thread (1211605): pgw-wr-ahead_0: 753 samples (4 % of all)
+ leaf:
+   45.3 %  0x756e32898e31 (libc.so.6)
+   16.1 %  pread64 (libc.so.6)
+   11.7 %  0x756e329a1efa (libc.so.6)
+   11.0 %  aws_lc_0_47_0_aes_gcm_decrypt_avx512 (pgw_fast.abi3.so)
+    5.6 %  pgw_fast::writer::scrub_stack::h4bfc70336921337d (pgw_fast.abi3.so)
+    1.1 %  _open_chunk (pgw/maskstore/store.py:1513)
+    1.1 %  _worker (concurrent/futures/thread.py:94)
+    0.7 %  _open_chunk (pgw/maskstore/store.py:1515)
+    0.5 %  _open_chunks (pgw/maskstore/store.py:1535)
+    0.5 %  sem_post (libc.so.6)
+    0.5 %  pthread_cond_signal (libc.so.6)
+    0.4 %  mprotect (libc.so.6)
+    0.4 %  Future.set_result (concurrent/futures/_base.py:542)
+    0.3 %  0x756e328ac82d (libc.so.6)
+    0.3 %  _open_chunks (pgw/maskstore/store.py:1536)
+    0.3 %  chunk_aad (pgw/maskstore/format.py:339)
+    0.3 %  Condition.__enter__ (threading.py:300)
+    0.3 %  0x756e329a1efc (libc.so.6)
+    0.3 %  Condition.notify (threading.py:404)
+    0.3 %  Future.set_result (concurrent/futures/_base.py:547)
+    0.1 %  pthread_mutex_unlock (libc.so.6)
+    0.1 %  0x756e328abde4 (libc.so.6)
+ inclusive:
+  100.0 %  Thread._bootstrap_inner (threading.py:1073)
+Exception ignored in: <_io.TextIOWrapper name='<stdout>' mode='w' encoding='utf-8'>
+BrokenPipeError: [Errno 32] Broken pipe
+disk nvme0n1 over the ~21 s sample: read 117 MB, written 15130 MB, busy 14546 ms
+some avg10=1.81 avg60=3.51 avg300=3.54 total=83835894
+full avg10=1.81 avg60=3.49 avg300=3.49 total=83141949
+MemFree:         1855588 kB
+MemAvailable:   56554652 kB
+Cached:         53750600 kB
+Dirty:              1776 kB
+Writeback:             0 kB
+WritebackTmp:          0 kB
+1211578 root      20   0   18.2g   7.7g   3.0g S   0.0  12.4   0:00.00 python
+1211579 root      20   0   18.2g   7.7g   3.0g S   0.0  12.4   0:00.00 python
+1211580 root      20   0   18.2g   7.7g   3.0g S   0.0  12.4   0:00.00 python
+1211581 root      20   0   18.2g   7.7g   3.0g S   0.0  12.4   0:00.00 python
+1211582 root      20   0   18.2g   7.7g   3.0g S   0.0  12.4   0:00.00 python
+1211583 root      20   0   18.2g   7.7g   3.0g S   0.0  12.4   0:00.00 python
+1211584 root      20   0   18.2g   7.7g   3.0g S   0.0  12.4   0:00.00 python
+1211585 root      20   0   18.2g   7.7g   3.0g S   0.0  12.4   0:00.00 python
+1211586 root      20   0   18.2g   7.7g   3.0g S   0.0  12.4   0:00.00 python
+1211587 root      20   0   18.2g   7.7g   3.0g S   0.0  12.4   0:00.00 python
+1211588 root      20   0   18.2g   7.7g   3.0g S   0.0  12.4   0:00.00 python
+1211590 root      20   0   18.2g   7.7g   3.0g S   0.0  12.4   0:00.10 python
+1211592 root      20   0   18.2g   7.7g   3.0g S   0.0  12.4   0:00.06 python
+1211594 root      20   0   18.2g   7.7g   3.0g S   0.0  12.4   0:00.06 python
+1211595 root      20   0   18.2g   7.7g   3.0g S   0.0  12.4   0:00.06 python
+1211598 root      20   0   18.2g   7.7g   3.0g S   0.0  12.4   0:00.06 python
+1211602 root      20   0   18.2g   7.7g   3.0g S   0.0  12.4   0:00.06 python
+1211663 root      20   0   18.2g   7.7g   3.0g S   0.0  12.4   0:00.49 python
+1211817 root      20   0   18.2g   7.7g   3.0g S   0.0  12.4   0:00.50 python
+1211818 root      20   0   18.2g   7.7g   3.0g S   0.0  12.4   0:00.42 python
+1211985 root      20   0   18.2g   7.7g   3.0g S   0.0  12.4   0:00.40 python
+1212171 root      20   0   18.2g   7.7g   3.0g S   0.0  12.4   0:00.45 python
+1212648 root      20   0   18.2g   7.7g   3.0g S   0.0  12.4   0:00.32 python
+1212762 root      20   0   18.2g   7.7g   3.0g S   0.0  12.4   0:00.29 python
+1212972 root      20   0   18.2g   7.7g   3.0g S   0.0  12.4   0:00.28 python
+1213472 root      20   0   18.2g   7.7g   3.0g S   0.0  12.4   0:00.26 python
+1214304 root      20   0   18.2g   7.7g   3.0g S   0.0  12.4   0:00.26 python
+1214395 root      20   0   18.2g   7.7g   3.0g S   0.0  12.4   0:00.34 python
+1214447 root      20   0   18.2g   7.7g   3.0g S   0.0  12.4   0:00.30 python
+1215270 root      20   0   18.2g   7.7g   3.0g S   0.0  12.4   0:00.21 python

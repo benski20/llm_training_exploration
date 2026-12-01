@@ -1,0 +1,87 @@
+{"run": 0, "link": "remote", "tls": 449.1, "plain": 382.5, "ping": 76.6}
+{"run": 1, "link": "remote", "tls": 399.6, "plain": 384.5, "ping": 66.1}
+{"run": 2, "link": "remote", "tls": 383.2, "plain": 370.6, "ping": 66.7}
+{"run": 3, "link": "remote", "tls": 412.6, "plain": 437.0, "ping": 72.4}
+{"run": 4, "link": "remote", "tls": 362.6, "plain": 357.7, "ping": 68.5}
+{
+ "label": "b3-4stripes",
+ "rows": 1,
+ "trips": 257,
+ "stub_us": 158,
+ "stripes": 4,
+ "sockbuf": 0,
+ "lane_stripes": 4,
+ "stripe_threshold": 0,
+ "gap_us": 308.0,
+ "read_spin_us": 1000,
+ "spin_us": 50,
+ "spin_auto_us": 4000,
+ "repeat": 5,
+ "tokens": 12,
+ "mean_up_bytes": 42920,
+ "mean_down_bytes": 74787,
+ "env": {
+  "PGW_LANE_BENCH_MODEL": "32b"
+ },
+ "loadavg_1m": [
+  0.5,
+  0.72
+ ],
+ "links": {
+  "remote": {
+   "median": {
+    "tls": {
+     "trip_us": 399.6,
+     "token_ms": 102.69,
+     "kind_us": {
+      "qkv": 351.8,
+      "o": 284.7,
+      "gate_up": 477.4,
+      "down": 392.4,
+      "lm_head": 766.6
+     },
+     "compute_us": 158.1,
+     "blocked_frac": 0.025,
+     "body_blocked_frac": 0.001,
+     "striped_up_frac": 0.249,
+     "striped_down_frac": 0.502
+    },
+    "plain": {
+     "trip_us": 382.5,
+     "token_ms": 98.3,
+     "kind_us": {
+      "qkv": 352.3,
+      "o": 351.7,
+      "gate_up": 418.1,
+      "down": 360.7,
+      "lm_head": 549.9
+     }
+    },
+    "ping": {
+     "trip_us": 68.5,
+     "token_ms": 17.62,
+     "kind_us": {
+      "qkv": 67.8,
+      "o": 68.1,
+      "gate_up": 67.7,
+      "down": 68.0,
+      "lm_head": 68.7
+     }
+    }
+   },
+   "split_us": {
+    "gpu_us": 158.1,
+    "round_trip_us": 68.5,
+    "bytes_us": 156.0,
+    "lane_beyond_plain_us": 17.1,
+    "client_gap_us": 308.0,
+    "trip_us": 707.6,
+    "plain_trip_us": 382.5
+   },
+   "tokens_per_s": 5.5,
+   "link": {
+    "host": "(the provider)"
+   }
+  }
+ }
+}

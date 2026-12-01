@@ -1,0 +1,38 @@
+cpu: Intel(R) Xeon(R) 6975P-C; 32 cpus; amx_bf16 amx_int8 amx_tile avx2 avx512_vnni avx512f avx_vnni; torch 2.15.0+cpu
+native kernel: isa amx
+  [pgw.factory.kernels] native plain-mask kernel ok (isa amx)
+  [pgw.core.ringmm] CPU int8 GEMM (torch._int_mm) 0.015 ms vs float64 0.020 ms on 8 rows x (512 x 1024): not 2x faster at this size
+  [pgw.core.ringmm] CPU int8 GEMM (torch._int_mm) 0.042 ms vs float64 0.172 ms on 8 rows x (1024 x 4096): int8 GEMMs are used where no native kernel is
+  [pgw.factory.kernels] plain-mask K32 product (128 rows, 8192 x 4096 weight, 24 threads): native (pgw_pks.ringmm_wrap32, isa amx) 3.8 ms = 1143 GMAC/s, cpu_int8 3.7 ms = 1153 GMAC/s: using cpu_native
+  [pgw.factory.kernels] factory backend: cpu_native (pgw_pks.ringmm_wrap32, isa amx)
+auto backend at K32: cpu_native (pgw_pks.ringmm_wrap32, isa amx)
+
+32b: hidden 5120, mlp 27648, 64 layers, 31.2 GMAC per slot; timing q, k, v, o, gate, up, down (488 MMAC per slot)
+  backend                  threads  slots  seconds   GMAC/s  /thread  slots/s
+  auto                          12    128    0.056   1112.3     92.7    35.64
+  auto                          24    128    0.040   1545.6     64.4    49.53
+  auto                          12    256    0.101   1231.7    102.6    39.47
+  auto                          24    256    0.075   1655.5     69.0    53.05
+  cpu_native                    12    128    0.055   1126.6     93.9    36.10
+  cpu_native                    24    128    0.040   1562.8     65.1    50.08
+  cpu_native                    12    256    0.109   1148.3     95.7    36.80
+  cpu_native                    24    256    0.075   1656.3     69.0    53.08
+  cpu_int8                      12    128    0.045   1396.0    116.3    44.73
+  cpu_int8                      24    128    0.047   1316.0     54.8    42.17
+  cpu_int8                      12    256    0.190    658.5     54.9    21.10
+  cpu_int8                      24    256    0.128    971.5     40.5    31.13
+
+7b: hidden 3584, mlp 18944, 28 layers, 6.5 GMAC per slot; timing q, k, v, o, gate, up, down (233 MMAC per slot)
+  backend                  threads  slots  seconds   GMAC/s  /thread  slots/s
+  auto                          12    128    0.023   1284.5    107.0   196.85
+  auto                          24    128    0.023   1310.4     54.6   200.83
+  auto                          12    256    0.052   1149.9     95.8   176.22
+  auto                          24    256    0.040   1477.0     61.5   226.34
+  cpu_native                    12    128    0.020   1499.3    124.9   229.76
+  cpu_native                    24    128    0.023   1310.1     54.6   200.77
+  cpu_native                    12    256    0.052   1146.7     95.6   175.73
+  cpu_native                    24    256    0.040   1494.7     62.3   229.07
+  cpu_int8                      12    128    0.024   1248.9    104.1   191.39
+  cpu_int8                      24    128    0.026   1167.1     48.6   178.85
+  cpu_int8                      12    256    0.087    682.3     56.9   104.55
+  cpu_int8                      24    256    0.079    756.8     31.5   115.98

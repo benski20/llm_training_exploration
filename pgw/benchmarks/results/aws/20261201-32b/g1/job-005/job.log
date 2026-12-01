@@ -1,0 +1,17 @@
+name, driver_version, memory.used [MiB], memory.total [MiB], utilization.gpu [%]
+NVIDIA L40S, 620.70.06, 32217 MiB, 46068 MiB, 29 %
+/opt/pgw/lib/python3.12/site-packages/triton/knobs.py:504: UserWarning: TRITON_DEFAULT_FP_FUSION is unset: defaulting to FP fusion ENABLED for backward compatibility in Triton 3.9. The default will change to DISABLED in Triton 3.10; set TRITON_DEFAULT_FP_FUSION=1 to keep fusion enabled or =0 to adopt the new default early and silence this warning.
+  warn_once(FP_FUSION_DEFAULT_WARNING)
+device cuda:0 (NVIDIA L40S), torch 2.15.0+cu132
+rows=1 gap=300us prefetch    off: qkv 87/87  o 70/70  gate_up 442/442  down 242/241  head 1144/1144   layer 841 us (mean/p50), mismatches 0
+rows=1 gap=300us prefetch  whole: qkv 49/49  o 44/43  gate_up 512/512  down 241/241  head 1881/1880   layer 846 us (mean/p50), mismatches 0
+rows=1 gap=300us prefetch  80 MB: qkv 48/49  o 44/43  gate_up 385/384  down 183/182  head 1051/1050   layer 660 us (mean/p50), mismatches 0
+rows=1 gap=300us prefetch 160 MB: qkv 48/48  o 44/44  gate_up 439/439  down 241/241  head 1133/1132   layer 773 us (mean/p50), mismatches 0
+rows=1 gap=300us prefetch 240 MB: qkv 48/48  o 45/43  gate_up 454/454  down 241/241  head 1160/1160   layer 788 us (mean/p50), mismatches 0
+rows=1 gap=300us prefetch 320 MB: qkv 48/49  o 45/44  gate_up 511/511  down 241/241  head 1268/1268   layer 845 us (mean/p50), mismatches 0
+rows=1 gap=600us prefetch    off: qkv 87/87  o 74/73  gate_up 442/442  down 245/243  head 1148/1148   layer 848 us (mean/p50), mismatches 0
+rows=1 gap=600us prefetch  whole: qkv 51/51  o 47/48  gate_up 445/444  down 243/243  head 1578/1578   layer 786 us (mean/p50), mismatches 0
+rows=1 gap=600us prefetch  80 MB: qkv 50/51  o 47/48  gate_up 388/387  down 186/185  head 1054/1054   layer 671 us (mean/p50), mismatches 0
+rows=1 gap=600us prefetch 160 MB: qkv 50/50  o 47/47  gate_up 442/442  down 243/242  head 1136/1134   layer 782 us (mean/p50), mismatches 0
+rows=1 gap=600us prefetch 240 MB: qkv 49/49  o 46/46  gate_up 443/442  down 243/243  head 1148/1148   layer 780 us (mean/p50), mismatches 0
+rows=1 gap=600us prefetch 320 MB: qkv 50/49  o 45/45  gate_up 444/443  down 242/242  head 1150/1149   layer 781 us (mean/p50), mismatches 0

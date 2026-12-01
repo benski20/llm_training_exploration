@@ -1,0 +1,94 @@
+{
+ "model": "qwen2.5-32b-instruct",
+ "seconds": 120.0,
+ "stock_start": 862,
+ "stock_end": 862,
+ "steps": [],
+ "cpus": 32,
+ "mask_threads": "default",
+ "mask_box": false,
+ "status": {
+  "masked_head": true,
+  "ring": "K32A12C27",
+  "schedule": "standard",
+  "schedule_decision": {
+   "requested": "standard",
+   "schedule": "standard",
+   "reason": "requested",
+   "link": null,
+   "est_ms_standard": null,
+   "est_ms_fused": null,
+   "fused_served": false,
+   "decided_at": 1796131096.9033635
+  },
+  "masks_available": 862,
+  "factory": {
+   "owner": true,
+   "running": true,
+   "starts": 1,
+   "consecutive_failures": 0,
+   "last_child_error": null,
+   "workers": 1,
+   "threads": 16,
+   "scheme": "plain",
+   "replans": 0,
+   "factory_weights": "pack",
+   "target_slots": 832,
+   "low_water_slots": 704,
+   "totals": {
+    "7bdaee50418ed8753b4429321e5b081369b16b9cb84063b76b3948abdfc5acb5/K32A12C27": {
+     "seconds": 299.7292690519994,
+     "segments": 13,
+     "slots": 1504
+    }
+   },
+   "provider_integrity_failures": 0,
+   "last_run_at": 1796131081.3050785,
+   "last_error": null,
+   "halted": false,
+   "throughput": {
+    "7bdaee50418ed8753b4429321e5b081369b16b9cb84063b76b3948abdfc5acb5/K32A12C27": 5.3505308390078925
+   },
+   "disk_limited": null,
+   "in_progress": null,
+   "nudges": 0,
+   "health": {
+    "phase": "idle",
+    "setup": null,
+    "segment": null,
+    "stalled": null,
+    "segment_s": 23.9,
+    "progress_at": 1796131081.3050785,
+    "failing_for_s": null,
+    "last_error": null,
+    "provider": {
+     "reachable": null,
+     "down_for_s": null,
+     "error": null,
+     "checked_ok_at": null
+    },
+    "stall_s": 120.0,
+    "updated_at": 1796131229.4432185,
+    "maskgen": null,
+    "maskgen_stall_s": 30.0
+   }
+  },
+  "mask_supply": {
+   "scheme": "plain",
+   "workers": 1,
+   "threads": 16,
+   "stock_slots": 862,
+   "target_slots": 832,
+   "production_slots_per_s": 0.0,
+   "demand_slots_per_s": 0.0,
+   "segment_slots_per_s": 5.35,
+   "requests_waiting_for_masks": 0,
+   "short": false,
+   "autoscale": true,
+   "assist": "off",
+   "scale_steps": 0,
+   "updated_at": 1796131224.694608,
+   "warning": null
+  }
+ }
+}

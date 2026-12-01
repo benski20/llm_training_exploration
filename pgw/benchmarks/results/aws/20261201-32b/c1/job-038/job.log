@@ -1,0 +1,92 @@
+client 1298369, children: 1298450 
+    PID NLWP %CPU   RSS COMMAND
+1298369   80  199 6744484 /opt/pgw/bin/python deploy/aws/mask_rate.py --model qwen2.5-32b-instruct --cache /workspace/pgw-client --seconds 100 --mask-store-gb 16 --preview --json /opt/pgw-jobs/job-038
+1298450   56  857 28565444 /opt/pgw/bin/python -m pgw.sdk._factory_child
+[  38.0 s] stock 684 -> 812
+[  65.0 s] stock 812 -> 940
+{"model": "qwen2.5-32b-instruct", "seconds": 100.0, "stock_start": 684, "stock_end": 940, "steps": [[38.0, 812], [65.0, 940]], "cpus": 32, "mask_threads": "default", "mask_box": false, "slots_per_s": 4.74, "mb_per_slot_on_disk": 19.31}
+samples 1937
+
+== thread (1298450): MainThread: 1617 samples (83 % of all)
+ leaf:
+   23.4 %  c10::function_ref<void (char**, long const*, long, long)>::callback_fn<at::native::AVX2::VectorizedLoop2d<at::
+   17.7 %  c10::function_ref<void (char**, long const*, long, long)>::callback_fn<at::TensorIteratorBase::loop_2d_from_1d
+    8.4 %  munmap (libc.so.6)
+    5.1 %  syscall (libc.so.6)
+    4.4 %  0x7fe7b4fa1efa (libc.so.6)
+    3.6 %  at::native::AVX2::round_kernel(at::TensorIteratorBase&)::{lambda()#1}::operator()() const::{lambda()#1}::opera
+    2.8 %  0x7fe793a1e02a (libgomp.so.1)
+    2.6 %  0x7fe7b4539e89 (libcrypto.so.3)
+    2.5 %  at::native::AVX2::vectorized_reduction<at::native::(anonymous namespace)::and_kernel_impl(at::TensorIterator&)
+    2.1 %  0x7fe7b4f29e7d (libc.so.6)
+    1.2 %  brk (libc.so.6)
+    1.1 %  0x7fe7b4e98e31 (libc.so.6)
+    1.0 %  c10::function_ref<void (char**, long const*, long, long)>::callback_fn<at::native::AVX2::binary_kernel_reduce_
+    0.8 %  0x7fe7b453a11a (libcrypto.so.3)
+    0.7 %  0x7fe7b453a0c3 (libcrypto.so.3)
+    0.6 %  0x7fe7b453a13d (libcrypto.so.3)
+    0.6 %  0x7fe7b453a14a (libcrypto.so.3)
+    0.6 %  ULONG_matmul (numpy/_core/_multiarray_umath.cpython-312-x86_64-linux-gnu.so)
+    0.5 %  0x7fe7b4539fc2 (libcrypto.so.3)
+    0.4 %  0x7fe7b453a106 (libcrypto.so.3)
+    0.4 %  ChaCha20_16x (cryptography/hazmat/bindings/_rust.abi3.so)
+    0.4 %  _aligned_contig_cast_long_to_ulong (numpy/_core/_multiarray_umath.cpython-312-x86_64-linux-gnu.so)
+ inclusive:
+  136.9 %  c10::impl::wrap_kernel_functor_unboxed_<c10::impl::detail::WrapFunctionIntoFunctor_<c10::CompileTimeFunctionPo
+  100.0 %  main (pgw/sdk/_factory_child.py:68)
+  100.0 %  FactoryScheduler.run_once (pgw/factory/scheduler.py:823)
+  100.0 %  main.<locals>.run (pgw/sdk/_factory_child.py:66)
+  100.0 %  _run_factory (pgw/factory/cli.py:265)
+  100.0 %  _handle_errors.<locals>.wrapper (pgw/factory/cli.py:41)
+  100.0 %  FactoryScheduler.run_forever (pgw/factory/scheduler.py:871)
+  100.0 %  _run_code (<frozen runpy>:88)
+  100.0 %  <module> (pgw/sdk/_factory_child.py:72)
+  100.0 %  _run_module_as_main (<frozen runpy>:198)
+   99.7 %  FactoryScheduler._produce (pgw/factory/scheduler.py:777)
+   99.6 %  MaskGenerator.generate_into_store (pgw/factory/generator.py:1146)
+   98.4 %  MaskGenerator._generate_segment (pgw/factory/generator.py:1207)
+   98.3 %  0x7fe7b4e2a1ca (libc.so.6)
+   98.2 %  MaskGenerator._drive (pgw/factory/generator.py:1282)
+   77.3 %  WeightStreamer.iter_device_weights (pgw/factory/streaming.py:143)
+   77.3 %  MaskGenerator.generate (pgw/factory/generator.py:894)
+   77.2 %  WeightStreamer._host_weight (pgw/factory/streaming.py:98)
+   75.6 %  MaskedHeadPack.load_linear (pgw/modelpack/masked_head.py:208)
+   60.8 %  MaskedHeadPack._head (pgw/modelpack/masked_head.py:190)
+   60.8 %  quantize_head (pgw/modelpack/masked_head.py:80)
+   48.8 %  at::TensorIteratorBase::for_each (libtorch_cpu.so)
+   48.5 %  GOMP_parallel (libgomp.so.1)
+   45.8 %  at::TensorIteratorBase::serial_for_each (libtorch_cpu.so)
+   44.7 %  at::internal::invoke_parallel<at::parallel_for<at::TensorIteratorBase::for_each(c10::function_ref<void (char**
+   23.4 %  c10::function_ref<void (char**, long const*, long, long)>::callback_fn<at::native::AVX2::VectorizedLoop2d<at::
+   21.4 %  c10::function_ref<void (char**, long const*, long, long)>::callback_fn<at::TensorIteratorBase::loop_2d_from_1d
+   18.7 %  quantize_weight_rows (pgw/core/ring.py:192)
+   17.1 %  quantize_weight_rows (pgw/core/ring.py:188)
+   15.2 %  at::native::copy_impl (libtorch_cpu.so)
+   15.2 %  at::_ops::copy_::call (libtorch_cpu.so)
+   15.2 %  at::native::copy_ (libtorch_cpu.so)
+   14.8 %  tensor_sha256 (pgw/modelpack/st_io.py:96)
+1298484 root      39  19   37.7g  31.4g  30.6g R  21.4  50.9   0:03.22 python
+1298486 root      39  19   37.7g  31.4g  30.6g R  21.4  50.9   0:03.22 python
+1298487 root      39  19   37.7g  31.4g  30.6g R  21.4  50.9   0:03.22 python
+1298488 root      39  19   37.7g  31.4g  30.6g R  21.4  50.9   0:03.23 python
+1298481 root      39  19   37.7g  31.4g  30.6g R  21.2  50.9   0:03.21 python
+1298483 root      39  19   37.7g  31.4g  30.6g R  21.2  50.9   0:03.21 python
+1298485 root      39  19   37.7g  31.4g  30.6g R  21.2  50.9   0:03.22 python
+1298489 root      39  19   37.7g  31.4g  30.6g R  21.2  50.9   0:03.22 python
+1298594 root      39  19   37.7g  31.4g  30.6g S   2.2  50.9   0:01.47 python
+1298697 root      39  19   37.7g  31.4g  30.6g S   2.2  50.9   0:01.51 python
+1298698 root      39  19   37.7g  31.4g  30.6g S   2.2  50.9   0:01.48 python
+1298705 root      39  19   37.7g  31.4g  30.6g S   2.2  50.9   0:01.47 python
+1298696 root      39  19   37.7g  31.4g  30.6g S   2.0  50.9   0:01.47 python
+1298700 root      39  19   37.7g  31.4g  30.6g S   2.0  50.9   0:01.47 python
+1298702 root      39  19   37.7g  31.4g  30.6g S   2.0  50.9   0:01.49 python
+1298703 root      39  19   37.7g  31.4g  30.6g S   2.0  50.9   0:01.48 python
+1298704 root      39  19   37.7g  31.4g  30.6g S   2.0  50.9   0:01.47 python
+1298699 root      39  19   37.7g  31.4g  30.6g S   1.8  50.9   0:01.47 python
+1298701 root      39  19   37.7g  31.4g  30.6g S   1.8  50.9   0:01.47 python
+1298706 root      39  19   37.7g  31.4g  30.6g S   1.8  50.9   0:01.49 python
+1298452 root      20   0   37.7g  31.4g  30.6g S   0.2  50.9   0:00.10 python
+1298453 root      20   0   37.7g  31.4g  30.6g S   0.2  50.9   0:00.10 python
+1298454 root      20   0   37.7g  31.4g  30.6g S   0.2  50.9   0:00.10 python
+1298455 root      20   0   37.7g  31.4g  30.6g S   0.2  50.9   0:00.10 python
+1298456 root      20   0   37.7g  31.4g  30.6g S   0.2  50.9   0:00.10 python

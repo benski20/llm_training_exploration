@@ -1,0 +1,35 @@
+== before setup (17:03:35) device enp39s0
+Adaptive RX: on  TX: n/a
+rx-usecs:	20
+tx-usecs:	64
+net.core.busy_read = 0
+net.core.busy_poll = 0
+pgw sdk setup rc 0
+2:[2/6] link to 172.31.31.224:8443: round trip 0.35 ms, download 6333 Mbit/s, upload 7797 Mbit/s
+3:      round trip with the CPUs kept awake, as the client runs: 0.12 ms (first measurement 0.35 ms); the expected speed uses it
+4:      placement: round trip 0.12 ms: same data centre as the service (this machine: zone use2-az2)
+105:      idle states: CPU idle states: can be held at 0 (/dev/cpu_dma_latency is writable)
+106:      interrupt coalescing: can be turned off on enp39s0 (the client does it at start)
+107:      busy polling: can be set to 50 us (the client does it at start)
+108:      profile: same-zone server (round trip 0.35 ms, 32 CPUs): mask factory 12 thread(s) on CPUs 0-11,16-27, decoding on CPUs 12-15,28-31; reply polling up to 4000 us; applied by the client at start (PGW_PROFILE=off turns it off)
+121:2026-12-01 17:10:01,843 INFO pgw.sdk.profile: performance profile: standard (pgw setup has not measured this link)
+128:2026-12-01 17:10:08,004 WARNING pgw.gateway.runtime: no mask slots available for model qwen2.5-32b-instruct (7bdaee50418e K32A12C27)
+== after setup (17:10:58) device enp39s0
+Adaptive RX: on  TX: n/a
+rx-usecs:	20
+tx-usecs:	64
+net.core.busy_read = 0
+net.core.busy_poll = 0
+== while a client runs (17:11:28) device enp39s0
+Adaptive RX: off  TX: n/a
+rx-usecs:	0
+tx-usecs:	0
+net.core.busy_read = 50
+net.core.busy_poll = 50
+client rc 0
+== after the client stopped (17:11:54) device enp39s0
+Adaptive RX: off  TX: n/a
+rx-usecs:	0
+tx-usecs:	0
+net.core.busy_read = 50
+net.core.busy_poll = 50

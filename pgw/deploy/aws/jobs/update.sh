@@ -8,6 +8,10 @@ python3 "$PGW_AGENT" get "$BUNDLE" "/opt/pgw-src/$BUNDLE.tgz"
 rm -rf "/opt/pgw-src/$BUNDLE" && mkdir "/opt/pgw-src/$BUNDLE"
 tar xzf "/opt/pgw-src/$BUNDLE.tgz" -C "/opt/pgw-src/$BUNDLE" && rm "/opt/pgw-src/$BUNDLE.tgz"
 cd "/opt/pgw-src/$BUNDLE"
+# aws-lc-sys (the lane's TLS) builds C code
+if ! command -v cc >/dev/null || ! command -v cmake >/dev/null; then
+  DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 install -y -qq --no-install-recommends gcc cmake make >/dev/null || echo "gcc / cmake not installed"
+fi
 if [ -d "$old/rust/target" ]; then mv "$old/rust/target" rust/target; fi
 pip install -q --no-deps --no-build-isolation .
 (cd rust && PYO3_PYTHON=/opt/pgw/bin/python cargo build -q --release --locked -p pgw-fast -p pgw-ntt -p pgw-pks)
@@ -18,4 +22,5 @@ for m in pgw_fast pgw_ntt pgw_pks; do
     cp "rust/target/release/lib$m.so" "$site/$m.abi3.so.new" && mv -f "$site/$m.abi3.so.new" "$site/$m.abi3.so"
 done
 ln -sfn "/opt/pgw-src/$BUNDLE" /opt/pgw-src/current
+/opt/pgw/bin/python -c 'import pgw_fast; print("lane TLS crypto:", getattr(pgw_fast, "lane_tls_crypto", lambda: "n/a")())'
 echo "update complete: $BUNDLE"

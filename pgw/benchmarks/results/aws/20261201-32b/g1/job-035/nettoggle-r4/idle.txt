@@ -1,0 +1,6 @@
+idle check base: 0.59 % of all CPUs busy at rest
+idle check busy: 0.59 % of all CPUs busy at rest
+idle check coal: 0.42 % of all CPUs busy at rest
+idle check coal+busy: 0.42 % of all CPUs busy at rest
+idle check coal+busy100: 0.42 % of all CPUs busy at rest
+idle check base: 0.51 % of all CPUs busy at rest

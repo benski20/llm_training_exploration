@@ -1,0 +1,21 @@
+ "rtt_p90_ms": 0.516,
+ "rtt_p99_ms": 0.587,
+ "rtt_min_ms": 0.215,
+ "per_token_floor_ms_at_26_trips": 9.6
+}
+100 packets transmitted, 100 received, 0% packet loss, time 5049ms
+rtt min/avg/max/mdev = 0.205/0.287/0.372/0.028 ms
+netprobe-1.json {'down_mbit': 9533.0, 'up_mbit': 9526.8, 'down4_mbit': 11909.8, 'up4_mbit': 12225.9, 'token_ms_7b': 16.4} {'rtt_64B': (0.06, 0.07), 'mean_trip_7b': (0.112, 0.255), 'down_7b': (0.358, 0.594), 'gate_up_7b': (0.284, 0.429)}
+netprobe-2.json {'down_mbit': 9530.6, 'up_mbit': 9530.8, 'down4_mbit': 12254.9, 'up4_mbit': 12330.8, 'token_ms_7b': 33.2} {'rtt_64B': (0.059, 0.071), 'mean_trip_7b': (0.259, 0.43), 'down_7b': (0.328, 0.574), 'gate_up_7b': (0.14, 0.158)}
+iperf3-down-P1.json 9.53 Gbit/s, retransmits 0
+iperf3-down-P4.json 12.41 Gbit/s, retransmits 164
+iperf3-up-P1.json 9.53 Gbit/s, retransmits 0
+iperf3-up-P4.json 12.41 Gbit/s, retransmits 0
+[17:12:49] stage spec off
+[17:14:14] spec off chat: {'ms_per_token': 214.61, 'ms_per_pass': 214.61, 'device_ms_per_pass': 39.84, 'provider_queue_ms_per_pass': -0.97, 'lane_ms_per_pass': 45.86, 'client_ms_per_pass': 130.56, 'lane_trips_per_pass': 257.0, 'lane_blocked_frac': 0.01, 'lane_striped_up_frac': 0.0, 'lane_striped_down_frac': 0.0, 'tokens_per_pass': 1.0, 'draft_ms_per_token': 0.0, 'stock_before': 1056, 'stock_after': 1200, 'ttft_ms': 5632.6, 'decode_tok_s': 4.66, 'decode_ms_per_token_p50': 131.94, 'trips_per_token': 257.0, 'rows_per_trip': 1.0, 'provider_compute_us': 155.0, 'lane_trip_us': 329.7, 'lane_wait_beyond_compute_us': 75.7, 'client_cpu_ms_per_token': 276.32, 'factory_cpu_ms_per_token': 0.0, 'box_cores_busy': 6.68, 'wall_s': 19.15}
+[17:16:58] spec off edit: {'ms_per_token': 172.97, 'ms_per_pass': 172.97, 'device_ms_per_pass': 39.89, 'provider_queue_ms_per_pass': -0.0, 'lane_ms_per_pass': 51.75, 'client_ms_per_pass': 81.56, 'lane_trips_per_pass': 257.0, 'lane_blocked_frac': 0.011, 'lane_striped_up_frac': 0.0, 'lane_striped_down_frac': 0.0, 'tokens_per_pass': 1.0, 'draft_ms_per_token': 0.0, 'stock_before': 2068, 'stock_after': 2121, 'ttft_ms': 21010.0, 'decode_tok_s': 5.78, 'decode_ms_per_token_p50': 137.71, 'trips_per_token': 257.0, 'rows_per_trip': 1.0, 'provider_compute_us': 155.2, 'lane_trip_us': 356.6, 'lane_wait_beyond_compute_us': 75.7, 'client_cpu_ms_per_token': 434.99, 'factory_cpu_ms_per_token': 0.0, 'box_cores_busy': 4.38, 'wall_s': 31.56}
+[17:17:04] results in /opt/pgw-jobs/job-003-result/sdk-final-auto-profile/results.json
+bench rc 0 (124: stopped at the 2400 s limit)
+errors: []
+spec_off                 chat  tok/s   4.66 (4.60-4.78) tok/pass 1.00 ms/pass 214.6 device 39.8 lane 45.9 client 130.6 queue -1.0 dev_us/trip 155 trip_us 330 trips/pass 257 draft_ms/tok 0.0 ttft 5633 stock 1120->2174 identical True
+spec_off                 edit  tok/s   5.78 (5.65-5.98) tok/pass 1.00 ms/pass 173.0 device 39.9 lane 51.8 client 81.6 queue -0.0 dev_us/trip 155 trip_us 357 trips/pass 257 draft_ms/tok 0.0 ttft 21010 stock 1120->2174 identical True

@@ -1,0 +1,70 @@
+cpus 32; torch 2.15.0+cpu; native kernel isa amx; fused checks (default)
+32b: 4 of 64 layers, 1.82 GiB of int8 weights (file; made in 6.9s), ring K32A8, 128 slots per segment, store file under /workspace/segbench-work/pgw-segbench-dqv98u1n
+  [pgw.factory.kernels] native plain-mask kernel ok (isa amx)
+  [pgw.core.ringmm] CPU int8 GEMM (torch._int_mm) 0.014 ms vs float64 0.017 ms on 8 rows x (512 x 1024): not 2x faster at this size
+  [pgw.core.ringmm] CPU int8 GEMM (torch._int_mm) 0.042 ms vs float64 0.180 ms on 8 rows x (1024 x 4096): int8 GEMMs are used where no native kernel is
+  [pgw.factory.kernels] plain-mask K32 product (128 rows, 8192 x 4096 weight, 24 threads): native (pgw_pks.ringmm_wrap32, isa amx) 4.0 ms = 1083 GMAC/s, cpu_int8 4.0 ms = 1085 GMAC/s: using cpu_native
+  [pgw.factory.kernels] factory backend: cpu_native (pgw_pks.ringmm_wrap32, isa amx)
+  [pgw.factory.streaming] weight streamer: 0/16 linears resident (0.0 MiB of 1860.0 MiB) on cpu
+  [pgw.factory.generator] mask generator for synthetic-32b-4 (30a64f8625d6) ring K32A8 on cpu/cpu_native, 16 linears, 1.16 MB/slot
+backend cpu_native (pgw_pks.ringmm_wrap32, isa amx), check field p31, checks 1, self-check rows 8, 18.6 MB per slot (model)
+  [pgw.maskstore.keys] created KEK file /workspace/segbench-work/pgw-segbench-dqv98u1n/kek-12 (kek_id df3794dd3b14ae5e)
+  [pgw.maskstore.store] initialised new mask store 11d89f7b at /workspace/segbench-work/pgw-segbench-dqv98u1n/store-12
+  [pgw.maskstore.store] rollback protection: HMAC journal only (PGW_MASKSTORE_COUNTER=none). The journal lives at /workspace/segbench-work/pgw-segbench-dqv98u1n/store-12/generation.journal; restoring a snapshot of the whole volume (database + journal) is not detectable. Configure a counter on separate storage for production
+  [pgw.maskstore.store] opened mask store /workspace/segbench-work/pgw-segbench-dqv98u1n/store-12 (store 11d89f7b, generation 0)
+
+threads 12
+  [pgw.maskstore.store] committed segment 4e1df8173cf348db80262173452cba8d: 30a64f8625d6 K32A8, 128 slots, 149.6 MB
+  [pgw.maskstore.store] mask inventory low: 30a64f8625d6 K32A8 has 128 slots (< 4096)
+  [pgw.factory.generator] segment 4e1df8173cf348db80262173452cba8d: 30a64f8625d6 K32A8, 128 slots in 0.31s (413.8 slots/s = 1,489,524/h; rng 0.02s [native], gemm 0.24s, check 0.03s, write 0.15s, throttle 0.00s; chunk 256); check field p31
+  segment 0: 128 slots in 0.31s (413.8 slots/s = 1,489,524/h; rng 0.02s [native], gemm 0.24s, check 0.03s, write 0.15s, throttle 0.00s; chunk 256)
+  [pgw.maskstore.store] committed segment 85a8a4c2fc6547ee9adf90b11bc68980: 30a64f8625d6 K32A8, 128 slots, 149.6 MB
+  [pgw.factory.generator] segment 85a8a4c2fc6547ee9adf90b11bc68980: 30a64f8625d6 K32A8, 128 slots in 0.26s (483.7 slots/s = 1,741,168/h; rng 0.01s [native], gemm 0.19s, check 0.03s, write 0.13s, throttle 0.00s; chunk 256); check field p31
+  segment 1: 128 slots in 0.26s (483.7 slots/s = 1,741,168/h; rng 0.01s [native], gemm 0.19s, check 0.03s, write 0.13s, throttle 0.00s; chunk 256)
+  [pgw.maskstore.store] committed segment 584b9976b9214d3884c04166ebecc318: 30a64f8625d6 K32A8, 128 slots, 149.6 MB
+  [pgw.factory.generator] segment 584b9976b9214d3884c04166ebecc318: 30a64f8625d6 K32A8, 128 slots in 0.26s (495.3 slots/s = 1,783,249/h; rng 0.01s [native], gemm 0.19s, check 0.03s, write 0.13s, throttle 0.00s; chunk 256); check field p31
+  segment 2: 128 slots in 0.26s (495.3 slots/s = 1,783,249/h; rng 0.01s [native], gemm 0.19s, check 0.03s, write 0.13s, throttle 0.00s; chunk 256)
+  whole model (64 layers, median of segments 1..): segment 4.18s = rng 0.22 + gemm 3.04 + check 0.47 + write 2.10 (rng and write overlap the products)
+  kernel alone 2.54s; inside the gemm timer besides the kernel 0.50s; segment besides the kernel 1.64s
+  check vectors: fused; W r buffers kept for reuse: 13 MB
+  RESULT threads=12 slots_per_s=30.59 kernel_only_slots_per_s=50.38 non_kernel_s=1.64
+  [pgw.maskstore.keys] created KEK file /workspace/segbench-work/pgw-segbench-dqv98u1n/kek-16 (kek_id 0ce8fb3b300fb7cb)
+  [pgw.maskstore.store] initialised new mask store 8b48cae5 at /workspace/segbench-work/pgw-segbench-dqv98u1n/store-16
+  [pgw.maskstore.store] rollback protection: HMAC journal only (PGW_MASKSTORE_COUNTER=none). The journal lives at /workspace/segbench-work/pgw-segbench-dqv98u1n/store-16/generation.journal; restoring a snapshot of the whole volume (database + journal) is not detectable. Configure a counter on separate storage for production
+  [pgw.maskstore.store] opened mask store /workspace/segbench-work/pgw-segbench-dqv98u1n/store-16 (store 8b48cae5, generation 0)
+
+threads 16
+  [pgw.maskstore.store] committed segment bb6832a89c0541bfb7dca5ac15676b80: 30a64f8625d6 K32A8, 128 slots, 149.6 MB
+  [pgw.maskstore.store] mask inventory low: 30a64f8625d6 K32A8 has 128 slots (< 4096)
+  [pgw.factory.generator] segment bb6832a89c0541bfb7dca5ac15676b80: 30a64f8625d6 K32A8, 128 slots in 0.26s (488.2 slots/s = 1,757,619/h; rng 0.01s [native], gemm 0.19s, check 0.03s, write 0.13s, throttle 0.00s; chunk 256); check field p31
+  segment 0: 128 slots in 0.26s (488.2 slots/s = 1,757,619/h; rng 0.01s [native], gemm 0.19s, check 0.03s, write 0.13s, throttle 0.00s; chunk 256)
+  [pgw.maskstore.store] committed segment fe481d8f4371459da716b7b8a4e92f86: 30a64f8625d6 K32A8, 128 slots, 149.6 MB
+  [pgw.factory.generator] segment fe481d8f4371459da716b7b8a4e92f86: 30a64f8625d6 K32A8, 128 slots in 0.24s (525.4 slots/s = 1,891,592/h; rng 0.03s [native], gemm 0.17s, check 0.03s, write 0.15s, throttle 0.00s; chunk 256); check field p31
+  segment 1: 128 slots in 0.24s (525.4 slots/s = 1,891,592/h; rng 0.03s [native], gemm 0.17s, check 0.03s, write 0.15s, throttle 0.00s; chunk 256)
+  [pgw.maskstore.store] committed segment ca2d5d0016a3408482960fc665ae3c78: 30a64f8625d6 K32A8, 128 slots, 149.6 MB
+  [pgw.factory.generator] segment ca2d5d0016a3408482960fc665ae3c78: 30a64f8625d6 K32A8, 128 slots in 0.25s (514.8 slots/s = 1,853,237/h; rng 0.03s [native], gemm 0.17s, check 0.03s, write 0.14s, throttle 0.00s; chunk 256); check field p31
+  segment 2: 128 slots in 0.25s (514.8 slots/s = 1,853,237/h; rng 0.03s [native], gemm 0.17s, check 0.03s, write 0.14s, throttle 0.00s; chunk 256)
+  whole model (64 layers, median of segments 1..): segment 3.94s = rng 0.46 + gemm 2.76 + check 0.47 + write 2.32 (rng and write overlap the products)
+  kernel alone 2.03s; inside the gemm timer besides the kernel 0.73s; segment besides the kernel 1.91s
+  check vectors: fused; W r buffers kept for reuse: 13 MB
+  RESULT threads=16 slots_per_s=32.50 kernel_only_slots_per_s=62.98 non_kernel_s=1.91
+  [pgw.maskstore.keys] created KEK file /workspace/segbench-work/pgw-segbench-dqv98u1n/kek-24 (kek_id 6b5a5d469f6ff26a)
+  [pgw.maskstore.store] initialised new mask store 1529f975 at /workspace/segbench-work/pgw-segbench-dqv98u1n/store-24
+  [pgw.maskstore.store] rollback protection: HMAC journal only (PGW_MASKSTORE_COUNTER=none). The journal lives at /workspace/segbench-work/pgw-segbench-dqv98u1n/store-24/generation.journal; restoring a snapshot of the whole volume (database + journal) is not detectable. Configure a counter on separate storage for production
+  [pgw.maskstore.store] opened mask store /workspace/segbench-work/pgw-segbench-dqv98u1n/store-24 (store 1529f975, generation 0)
+
+threads 24
+  [pgw.maskstore.store] committed segment a037c416116e4e92815abbaa800f8b6f: 30a64f8625d6 K32A8, 128 slots, 149.6 MB
+  [pgw.maskstore.store] mask inventory low: 30a64f8625d6 K32A8 has 128 slots (< 4096)
+  [pgw.factory.generator] segment a037c416116e4e92815abbaa800f8b6f: 30a64f8625d6 K32A8, 128 slots in 0.24s (523.6 slots/s = 1,884,935/h; rng 0.02s [native], gemm 0.17s, check 0.03s, write 0.14s, throttle 0.00s; chunk 256); check field p31
+  segment 0: 128 slots in 0.24s (523.6 slots/s = 1,884,935/h; rng 0.02s [native], gemm 0.17s, check 0.03s, write 0.14s, throttle 0.00s; chunk 256)
+  [pgw.maskstore.store] committed segment 68cc9335004a4ec4a864d76f743c203b: 30a64f8625d6 K32A8, 128 slots, 149.6 MB
+  [pgw.factory.generator] segment 68cc9335004a4ec4a864d76f743c203b: 30a64f8625d6 K32A8, 128 slots in 0.25s (519.9 slots/s = 1,871,732/h; rng 0.02s [native], gemm 0.17s, check 0.03s, write 0.14s, throttle 0.00s; chunk 256); check field p31
+  segment 1: 128 slots in 0.25s (519.9 slots/s = 1,871,732/h; rng 0.02s [native], gemm 0.17s, check 0.03s, write 0.14s, throttle 0.00s; chunk 256)
+  [pgw.maskstore.store] committed segment 8e72dae3515b4f65a7c94ccfcb026534: 30a64f8625d6 K32A8, 128 slots, 149.6 MB
+  [pgw.factory.generator] segment 8e72dae3515b4f65a7c94ccfcb026534: 30a64f8625d6 K32A8, 128 slots in 0.24s (537.1 slots/s = 1,933,708/h; rng 0.02s [native], gemm 0.16s, check 0.03s, write 0.14s, throttle 0.00s; chunk 256); check field p31
+  segment 2: 128 slots in 0.24s (537.1 slots/s = 1,933,708/h; rng 0.02s [native], gemm 0.16s, check 0.03s, write 0.14s, throttle 0.00s; chunk 256)
+  whole model (64 layers, median of segments 1..): segment 3.88s = rng 0.30 + gemm 2.62 + check 0.50 + write 2.24 (rng and write overlap the products)
+  kernel alone 2.08s; inside the gemm timer besides the kernel 0.54s; segment besides the kernel 1.80s
+  check vectors: fused; W r buffers kept for reuse: 13 MB
+  RESULT threads=24 slots_per_s=33.02 kernel_only_slots_per_s=61.57 non_kernel_s=1.80

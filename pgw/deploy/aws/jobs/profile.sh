@@ -2,7 +2,8 @@
 # Where the client's time between trips goes: (1) benchmarks/decode_cpu_bench.py --lane-proc on this machine alone,
 # (2) a py-spy --native sample of the live client while it decodes against the provider of PEER, with disk and CPU
 # counters around it. Vars: PEER, MODEL, NAME, CACHE (default /workspace/pgw-client), TOKENS (800), DURATION (30 s), SPEC (off; e.g. engine:2) and STAGE (the log
-# line of the stage to sample, e.g. "stage spec engine rows 2"), CPU_BENCH (1), plus any PGW_*.
+# line of the stage to sample, e.g. "stage spec engine rows 2"), CPU_BENCH (1), PRESET / LAYERS (7b / 28: the shapes
+# of the CPU bench), EXTRA (more sdk_bench.py arguments, e.g. --preview), plus any PGW_*.
 set -uo pipefail
 cd /opt/pgw-src/current
 export PYTHONPATH=/opt/pgw-src/current/src:/opt/pgw-src/current
@@ -10,7 +11,7 @@ py=/opt/pgw/bin/python
 out="$PGW_JOB_RESULT_DIR/profile-$NAME"; mkdir -p "$out"
 /opt/pgw/bin/pip install -q py-spy pytest >/dev/null 2>&1 || echo "py-spy not installed"
 if [ "${CPU_BENCH:-1}" = 1 ]; then
-  timeout 400 $py benchmarks/decode_cpu_bench.py --preset 7b --layers 28 --tokens 32 --repeat 3 --lane-proc --masked-head \
+  timeout 400 $py benchmarks/decode_cpu_bench.py --preset "${PRESET:-7b}" --layers "${LAYERS:-28}" --tokens "${CPU_TOKENS:-32}" --repeat 3 --lane-proc --masked-head \
       --prime --breakdown --workdir /dev/shm/pgw-dec --json "$out/decode_cpu_bench.json" > "$out/decode_cpu_bench.txt" 2>&1
   echo "decode_cpu_bench rc $?"; tail -25 "$out/decode_cpu_bench.txt"
   rm -rf /dev/shm/pgw-dec
@@ -20,7 +21,7 @@ python3 "$PGW_AGENT" wait "$PEER" "$pf" 600 || exit 1
 export PGW_API_KEY="$($py -c 'import json,sys; print(json.load(open(sys.argv[1]))["key"])' "$pf")"
 $py deploy/aws/sdk_bench.py --model "$MODEL" --tokens "${TOKENS:-800}" --runs 1 --spec "${SPEC:-off}" --conc 1 --stages spec \
     --prompts chat --mask-scheme plain --mask-store-gb "${STORE_GB:-20}" --cache "${CACHE:-/workspace/pgw-client}" \
-    --out "$out/sdk" > "$out/bench.log" 2>&1 &
+    --out "$out/sdk" ${EXTRA:-} > "$out/bench.log" 2>&1 &
 bpid=$!
 for i in $(seq 900); do grep -q "${STAGE:-stage spec off}" "$out/bench.log" 2>/dev/null && break; sleep 1; done
 t0=$(date +%s); python3 deploy/aws/wait_decoding.py "$bpid" --hold 6 --timeout 900; i=$(( $(date +%s) - t0 ))

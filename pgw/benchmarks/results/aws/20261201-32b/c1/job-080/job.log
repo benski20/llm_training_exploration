@@ -1,0 +1,61 @@
+== before
+2: enp39s0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 9001 qdisc mq state UP mode DEFAULT group default qlen 1000
+qdisc mq 8004: root 
+qdisc fq_codel 0: parent 8004:8 limit 10240p flows 1024 quantum 9015 target 5ms interval 100ms memory_limit 32Mb ecn drop_batch 64 
+qdisc fq_codel 0: parent 8004:7 limit 10240p flows 1024 quantum 9015 target 5ms interval 100ms memory_limit 32Mb ecn drop_batch 64 
+qdisc fq_codel 0: parent 8004:6 limit 10240p flows 1024 quantum 9015 target 5ms interval 100ms memory_limit 32Mb ecn drop_batch 64 
+qdisc fq_codel 0: parent 8004:5 limit 10240p flows 1024 quantum 9015 target 5ms interval 100ms memory_limit 32Mb ecn drop_batch 64 
+qdisc fq_codel 0: parent 8004:4 limit 10240p flows 1024 quantum 9015 target 5ms interval 100ms memory_limit 32Mb ecn drop_batch 64 
+Adaptive RX: on  TX: n/a
+rx-usecs:	20
+rx-usecs-irq:	n/a
+tx-usecs:	64
+tx-usecs-irq:	n/a
+rx-usecs-low:	n/a
+tx-usecs-low:	n/a
+rx-usecs-high:	n/a
+tx-usecs-high:	n/a
+tcp-segmentation-offload: off
+generic-segmentation-offload: on
+generic-receive-offload: on
+large-receive-offload: off [fixed]
+net.ipv4.tcp_slow_start_after_idle = 1
+net.ipv4.tcp_congestion_control = cubic
+net.core.busy_read = 0
+net.core.busy_poll = 0
+net.ipv4.tcp_autocorking = 1
+net.core.default_qdisc = fq_codel
+net.ipv4.tcp_limit_output_bytes = 4194304
+net.core.rps_sock_flow_entries = 0
+default via 172.31.0.1 proto dhcp src 172.31.11.58 metric 100 
+172.31.0.0/20 proto kernel scope link src 172.31.11.58 metric 100 
+172.31.0.1 proto dhcp scope link src 172.31.11.58 metric 100 
+172.31.0.2 proto dhcp scope link src 172.31.11.58 metric 100 
+Current hardware settings:
+RX:		n/a
+TX:		n/a
+Other:		n/a
+Combined:	8
+--- 172.31.8.159 ping statistics ---
+3 packets transmitted, 3 received, 0% packet loss, time 2074ms
+rtt min/avg/max/mdev = 0.186/0.212/0.235/0.020 ms
+base/trip                  20480:25600=133
+lane base: "split_us": { "gpu_us": 158.1, "round_trip_us": 70.3, "bytes_us": 148.8, "lane_beyond_plain_us": 22.3, "client_gap_us": 308.0, "trip_us": 707.4, "plain_trip_us": 377.1 }, "tokens_per_s": 5.5
+idle check base: 0.00 % of all CPUs busy at rest
+busy/trip                  20480:25600=126
+lane busy: "split_us": { "gpu_us": 158.1, "round_trip_us": 66.5, "bytes_us": 73.6, "lane_beyond_plain_us": 59.5, "client_gap_us": 308.0, "trip_us": 665.6, "plain_trip_us": 298.1 }, "tokens_per_s": 5.85
+idle check busy: 0.00 % of all CPUs busy at rest
+coal/trip                  20480:25600=127
+lane coal: "split_us": { "gpu_us": 158.1, "round_trip_us": 70.8, "bytes_us": 75.4, "lane_beyond_plain_us": 44.4, "client_gap_us": 308.0, "trip_us": 656.6, "plain_trip_us": 304.2 }, "tokens_per_s": 5.93
+idle check coal: 0.01 % of all CPUs busy at rest
+coal+busy/trip             20480:25600=124
+lane coal+busy: "split_us": { "gpu_us": 158.1, "round_trip_us": 68.8, "bytes_us": 74.3, "lane_beyond_plain_us": 51.8, "client_gap_us": 308.0, "trip_us": 660.9, "plain_trip_us": 301.1 }, "tokens_per_s": 5.89
+idle check coal+busy: 0.01 % of all CPUs busy at rest
+coal+busy100/trip          20480:25600=140
+lane coal+busy100: "split_us": { "gpu_us": 158.1, "round_trip_us": 66.4, "bytes_us": 77.3, "lane_beyond_plain_us": 42.7, "client_gap_us": 308.0, "trip_us": 652.4, "plain_trip_us": 301.7 }, "tokens_per_s": 5.96
+idle check coal+busy100: 0.00 % of all CPUs busy at rest
+base/trip                  20480:25600=144
+lane base: "split_us": { "gpu_us": 158.1, "round_trip_us": 75.8, "bytes_us": 144.8, "lane_beyond_plain_us": 7.2, "client_gap_us": 308.0, "trip_us": 693.8, "plain_trip_us": 378.6 }, "tokens_per_s": 5.61
+idle check base: 0.00 % of all CPUs busy at rest
+settings restored
+6
