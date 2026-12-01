@@ -33,8 +33,8 @@ SHAPES: dict[str, tuple[int, int, int, int]] = {
     "32b": (5120, 27648, 1024, 64),
     "7b": (3584, 18944, 512, 28),
 }
-BACKENDS = ("auto", "cpu_int8", "cpu_native", "cpu_native:avx512vnni", "cpu_native:avxvnni", "cpu_native:avx2",
-            "cpu_f64")
+BACKENDS = ("auto", "cpu_int8", "cpu_native", "cpu_native:amx", "cpu_native:avx512vnni", "cpu_native:avxvnni",
+            "cpu_native:avx2", "cpu_f64")
 
 
 def layer_linears(hidden: int, mlp: int, kv: int) -> list[tuple[str, int, int]]:

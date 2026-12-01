@@ -22,7 +22,7 @@ if not hasattr(pgw_pks, "ringmm_wrap32"):  # pragma: no cover - an older build
 
 CPU = torch.device("cpu")
 K32 = RingParams.from_name("K32A12C27")
-ALL_ISAS = ("scalar", "avx2", "avxvnni", "avx512vnni")
+ALL_ISAS = ("scalar", "avx2", "avxvnni", "avx512vnni", "amx")
 #: the ISAs this CPU runs (``ringmm_isa`` caps a name at the CPU's best; keep the distinct ones)
 ISAS = sorted({pgw_pks.ringmm_isa(i) for i in ALL_ISAS}, key=ALL_ISAS.index)
 # odd shapes: rows not a multiple of 8/16, weight rows leaving every tile remainder and crossing the 192-row
@@ -83,6 +83,101 @@ def test_mixed_extremes_and_noncanonical_input() -> None:
     for isa in ISAS:
         assert np.array_equal(pgw_pks.ringmm_wrap32(r, w, 32, 4, isa), want), isa
         assert np.array_equal(pgw_pks.ringmm_wrap32(neg, w, 32, 1, isa), want), isa
+
+
+#: block sizes of the AMX path (steps of 64 inner positions, row blocks of r per L1 group, weight rows per
+#: accumulator block, rows of r per pass over the weight): tiny, uneven and larger than the operands
+AMX_BLOCKINGS = [("1", "1", "32", "16"), ("3", "2", "64", "48"), ("2", "5", "32", "1000"), ("100", "3", "96", "32")]
+
+
+@pytest.mark.skipif("amx" not in ISAS, reason="no AMX on this CPU")
+@pytest.mark.parametrize("blocking", AMX_BLOCKINGS)
+def test_amx_any_blocking_is_exact(monkeypatch: pytest.MonkeyPatch, blocking: tuple[str, str, str, str]) -> None:
+    """The AMX path gives the same integers whatever its cache blocking: every dimension split unevenly (several
+    passes over the rows of r, partial last tiles in rows, weight rows and inner positions), 1 and several threads."""
+    for name, v in zip(("KS", "SG", "JC", "SC"), blocking, strict=True):
+        monkeypatch.setenv(f"PGW_RINGMM_AMX_{name}", v)
+    gen = np.random.default_rng(31)
+    for b, m, n in [(1, 1, 1), (16, 32, 64), (17, 33, 65), (50, 70, 200), (33, 97, 449), (130, 31, 127)]:
+        r = gen.integers(0, 1 << 32, (b, n), dtype=np.int64)
+        r.flat[::5] = (1 << 32) - 1
+        r.flat[1::9] = 0x80808080
+        w = _weight(gen, m, n)
+        for k in (32, 27):
+            want = _exact(r, w, k)
+            for threads in (1, 3):
+                assert np.array_equal(pgw_pks.ringmm_wrap32(r, w, k, threads, "amx"), want), (b, m, n, k, threads)
+
+
+@pytest.mark.skipif("amx" not in ISAS, reason="no AMX on this CPU")
+def test_amx_default_blocking_many_rows_and_unaligned_weight() -> None:
+    """Default blocking at shapes that exercise it: more rows of r than one pass takes (530 > 512 with a 2 MiB
+    L2), several accumulator and inner blocks, and a weight whose rows are not cache-line aligned (a view one
+    byte into a buffer, an inner dimension that is not a multiple of 64: the kernel packs it, the result is the
+    same)."""
+    gen = np.random.default_rng(32)
+    b, m, n = 530, 2100, 1100
+    r = gen.integers(0, 1 << 32, (b, n), dtype=np.int64)
+    buf = np.zeros(m * n + 1, dtype=np.int8)
+    w = buf[1:].reshape(m, n)
+    w[:] = _weight(gen, m, n)
+    assert w.ctypes.data % 64 != np.ascontiguousarray(_weight(gen, 1, 64)).ctypes.data % 64 or w.ctypes.data % 64
+    want = np.asarray(pgw_pks.ringmm_wrap32(r, w, 32, 4, "avx2"))
+    idx = gen.integers(0, b, 12)
+    assert np.array_equal(want[idx], _exact(r[idx], w, 32))  # the comparison kernel against exact integers
+    for threads in (1, 4):
+        assert np.array_equal(pgw_pks.ringmm_wrap32(r, w, 32, threads, "amx"), want), threads
+    assert np.array_equal(pgw_pks.ringmm_wrap32(r, w, 27, 2, "amx"), want & ((1 << 27) - 1))
+
+
+def test_gate_times_a_wide_product(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+    """The native-versus-int8 gate times a production-sized pass (128 rows of r, a weight that leaves L2) and its
+    log line says what it measured: shape, threads, the native kernel's instruction set and both rates."""
+    import logging
+
+    from pgw.core.ringmm import cpu_int8_available
+
+    rows, m, n = kernels._GATE_SHAPE
+    assert rows == 128 and m * n >= (32 << 20) and n >= 4096
+    if not cpu_int8_available():
+        pytest.skip("CPU torch._int_mm is not available here")
+    monkeypatch.setattr(kernels, "_GATE_SHAPE", (16, 96, 128))  # the same code on a small product
+    kernels._native_beats_int8.cache_clear()
+    try:
+        with caplog.at_level(logging.INFO, logger="pgw.factory.kernels"):
+            assert kernels._native_beats_int8() in (True, False)
+        line = next(rec.getMessage() for rec in caplog.records if "plain-mask K32 product" in rec.getMessage())
+        assert "16 rows, 96 x 128 weight" in line and "GMAC/s" in line and "threads" in line
+        assert f"isa {pgw_pks.ringmm_isa('auto')}" in line
+    finally:
+        kernels._native_beats_int8.cache_clear()
+
+
+def test_environment_forces_the_backend(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``PGW_FACTORY_BACKEND`` replaces what ``auto`` resolves to on a CPU (not an explicit choice, not a wider ring
+    than the native kernel takes); an unknown or unavailable name is an error, not a silent fallback."""
+    from pgw.core import ConfigError
+
+    monkeypatch.setattr(kernels, "cpu_int8_fast", lambda: False)
+    monkeypatch.setenv(kernels.ENV_FACTORY_BACKEND, "cpu_f64")
+    assert resolve_backend(CPU, "auto", k=32) == "cpu_f64"
+    assert resolve_backend(CPU, "cpu_native") == "cpu_native"
+    monkeypatch.setenv(kernels.ENV_FACTORY_BACKEND, "cpu_native")
+    assert resolve_backend(CPU, "auto", k=32) == "cpu_native"
+    assert resolve_backend(CPU, "auto", k=40) == "cpu_f64"
+    monkeypatch.setenv(kernels.ENV_FACTORY_BACKEND, "auto")
+    assert resolve_backend(CPU, "auto", k=32) == "cpu_native"
+    monkeypatch.setenv(kernels.ENV_FACTORY_BACKEND, "gpu9")
+    with pytest.raises(ConfigError):
+        resolve_backend(CPU, "auto")
+    monkeypatch.setenv(kernels.ENV_FACTORY_BACKEND, "cuda_int8")
+    with pytest.raises(BackendUnavailableError):
+        resolve_backend(CPU, "auto")
+    monkeypatch.setenv(kernels.ENV_FACTORY_BACKEND, "cpu_native")
+    monkeypatch.setenv("PGW_RINGMM_NATIVE", "0")
+    native_ringmm_ok.cache_clear()
+    with pytest.raises(BackendUnavailableError):
+        resolve_backend(CPU, "auto")
 
 
 def test_bad_arguments() -> None:

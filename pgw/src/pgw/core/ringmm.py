@@ -202,45 +202,61 @@ def cpu_int8_fast() -> bool:
     Some CPUs (no VNNI/AMX, or a torch build without an optimized kernel) run ``torch._int_mm``
     through a slow reference loop that is orders of magnitude slower than a float64 GEMM. The int8
     path does about twice the multiplies of the float64 path (8-bit vs ~20-bit digits), so it is
-    kept only if it is at least 2x faster per call on a decode-sized product. The timing is cached
+    kept only if it is at least 2x faster per call: on a small decode-sized product (8 rows, 512 x 1024
+    weight), or else on a wide one (8 rows, 1024 x 4096 weight: the inner dimension of a large model). The
+    wide probe exists because the small one mostly times call overhead on machines with many threads: a
+    32-vCPU AMX Xeon measured 0.017 ms against 0.027 ms for float64 on it (1.6x: "slow") while its int8 GEMMs
+    are an order of magnitude faster than float64 at model widths. The timing is cached
     per process (``_cpu_int8_timing_ok.cache_clear()`` re-measures).
+
+    This gate picks between ``torch._int_mm`` and float64 GEMMs only. The plain mask factory prefers its native
+    kernel to both (:func:`pgw.factory.kernels.resolve_backend`).
     """
     return cpu_int8_available() and _cpu_int8_timing_ok()
+
+
+#: ``(rows, out_features, inner)`` of the two timing probes of :func:`cpu_int8_fast`.
+_TIMING_PROBES = ((8, 512, 1024), (8, 1024, 4096))
 
 
 @functools.cache
 def _cpu_int8_timing_ok() -> bool:
     import time
 
-    gen = torch.Generator().manual_seed(7)
-    a = torch.randint(-128, 128, (8, 1024), dtype=torch.int8, generator=gen)
-    w = torch.randint(-128, 128, (512, 1024), dtype=torch.int8, generator=gen)
-    af, wf = a.to(torch.float64), w.to(torch.float64).t().contiguous()
-
     def once(fn: Callable[[], object]) -> float:
         t0 = time.perf_counter()
         fn()
         return time.perf_counter() - t0
 
-    # interleaved, best of many: on a loaded machine a burst of other work during one side's few runs used to
-    # pick the float64 path for the whole process (plain prompt passes then ~10x slower at 128 rows)
-    i8: Callable[[], torch.Tensor]
-    f64: Callable[[], torch.Tensor]
-    i8, f64 = (lambda: torch._int_mm(a, w.t())), (lambda: af @ wf)
-    i8(), f64()
-    t_int8 = t_f64 = float("inf")
-    for rnd in range(4):  # a slow verdict is re-measured a little later (up to ~1 s once per process)
-        if rnd:
-            time.sleep(0.1)
-        for _ in range(15):
-            t_int8 = min(t_int8, once(i8))
-            t_f64 = min(t_f64, once(f64))
-        if t_int8 * 2.0 <= t_f64:
-            break
-    fast = t_int8 * 2.0 <= t_f64
-    log.info("CPU int8 GEMM %.3f ms vs float64 %.3f ms: %s", t_int8 * 1e3, t_f64 * 1e3,
-             "using cpu_int8" if fast else "int8 is slow on this CPU, using cpu_f64")
-    return fast
+    gen = torch.Generator().manual_seed(7)
+    for rows, m, n in _TIMING_PROBES:
+        a = torch.randint(-128, 128, (rows, n), dtype=torch.int8, generator=gen)
+        w = torch.randint(-128, 128, (m, n), dtype=torch.int8, generator=gen)
+        af, wf = a.to(torch.float64), w.to(torch.float64).t().contiguous()
+        # interleaved, best of many: on a loaded machine a burst of other work during one side's few runs used to
+        # pick the float64 path for the whole process (plain prompt passes then ~10x slower at 128 rows)
+        i8: Callable[[], torch.Tensor]
+        f64: Callable[[], torch.Tensor]
+        i8, f64 = (lambda a=a, w=w: torch._int_mm(a, w.t())), (lambda af=af, wf=wf: af @ wf)  # type: ignore[misc]
+        i8(), f64()
+        t_int8 = t_f64 = float("inf")
+        for rnd in range(4):  # a slow verdict is re-measured a little later (up to ~1 s once per process)
+            if rnd:
+                time.sleep(0.1)
+            for _ in range(15):
+                t_int8 = min(t_int8, once(i8))
+                t_f64 = min(t_f64, once(f64))
+            if t_int8 * 2.0 <= t_f64:
+                break
+        fast = t_int8 * 2.0 <= t_f64
+        log.info("CPU int8 GEMM (torch._int_mm) %.3f ms vs float64 %.3f ms on %d rows x (%d x %d): %s",
+                 t_int8 * 1e3, t_f64 * 1e3, rows, m, n,
+                 "int8 GEMMs are used where no native kernel is" if fast
+                 else "not 2x faster at this size" + ("" if (rows, m, n) != _TIMING_PROBES[-1]
+                                                      else ": float64 GEMMs are used where no native kernel is"))
+        if fast:
+            return True
+    return False
 
 
 def select_backend(device: torch.device | str, backend: Backend = "auto") -> str:

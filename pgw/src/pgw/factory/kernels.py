@@ -16,15 +16,26 @@ The factory computes ``W8 r mod 2^K`` for huge numbers of mask rows ``r``, so it
     selected after an exactness probe with adversarial (extreme-value) inputs passes
     (:func:`pgw.core.ringmm.cpu_int8_available`).
 ``cpu_native``
-    CPUs without an exact, fast ``torch._int_mm`` (no AMX: laptops with AVX2, AVX-VNNI or AVX-512 VNNI), ``K <= 32``:
-    the native kernel ``pgw_pks.ringmm_wrap32`` (``rust/pgw-pks/src/ringmm.rs``). ``r`` is split into two int16
-    limbs (``r = lo + 2^16 hi mod 2^32``) and both ``W8 lo`` and ``W8 hi`` are int16 pair dot products in wrapping
-    32-bit lanes (``vpmaddwd`` + ``vpaddd`` on AVX2, ``vpdpwssd`` with VNNI), i.e. arithmetic modulo ``2^32``, exact
-    for any ``K <= 32`` and any inner dimension (no saturation: every pair sum is below ``2^23``). Selected only
-    after its start-up exactness probe passes (:func:`native_ringmm_ok`: extreme operands, odd shapes, every tile
-    remainder, several threads, against integer references); ``K > 32`` rings use ``cpu_f64``. Measured on a
-    4-vCPU Xeon (7B shapes, 256 slots, 4 threads): 90-125 GMAC/s on AVX2, ~150 with AVX-VNNI, ~210 with AVX-512
-    VNNI, against 36-100 for the float64 path with AVX-512 BLAS (a laptop's AVX2 BLAS is half that).
+    The native kernel ``pgw_pks.ringmm_wrap32`` (``rust/pgw-pks/src/ringmm.rs``), ``K <= 32``: arithmetic modulo
+    ``2^32`` in wrapping 32-bit lanes, exact for any ``K <= 32`` and any inner dimension, on the best instruction
+    set of the CPU (:func:`describe_backend` names it; ``PGW_RINGMM_ISA`` caps it):
+
+    * ``amx`` (Xeons with AMX-INT8, Linux): ``r`` is read as its four unsigned bytes and each byte plane is
+      multiplied with ``W8`` in 16 x 64 tiles (``tdpbsud``: signed x unsigned bytes into int32, no saturation),
+      16384 byte products per instruction. Every tile is loaded from aligned, contiguous memory (``r`` packed once
+      per call, the weight one cache-sized block at a time) and the loops are blocked for L1 and L2 from the
+      CPU's cache sizes (``rust/pgw-pks/src/ringmm/amx.rs``). Measured on a 4-vCPU Sapphire Rapids at 32B shapes
+      (hidden 5120, MLP 27648), 128 rows of ``r``: about 230 GMAC/s on one thread and 650-900 on four, against 57
+      and 175 for the AVX-512 VNNI path below and 100 and 70-300 for ``cpu_int8`` (``torch._int_mm``, which also
+      uses AMX but spends as long again on digit planes, int64 products and thread hand-offs).
+    * ``avx512vnni`` / ``avxvnni`` / ``avx2`` (laptops, older servers): ``r`` is split into two int16 limbs
+      (``r = lo + 2^16 hi mod 2^32``) and both ``W8 lo`` and ``W8 hi`` are int16 pair dot products
+      (``vpmaddwd`` + ``vpaddd`` on AVX2, ``vpdpwssd`` with VNNI; no saturation: every pair sum is below ``2^23``).
+      Measured on a 4-vCPU Xeon (7B shapes, 256 slots, 4 threads): 90-125 GMAC/s on AVX2, ~150 with AVX-VNNI, ~210
+      with AVX-512 VNNI, against 36-100 for the float64 path with AVX-512 BLAS (a laptop's AVX2 BLAS is half that).
+
+    Selected only after its start-up exactness probe passes (:func:`native_ringmm_ok`: extreme operands, odd
+    shapes, every tile remainder, several threads, against integer references); ``K > 32`` rings use ``cpu_f64``.
 ``cpu_f64`` / ``cpu_f32``
     Fallbacks from :mod:`pgw.core.ringmm` (always exact, slower).
 
@@ -73,6 +84,7 @@ __all__ = [
     "RingKernel",
     "combine_digit_planes",
     "cpu_int8_available",
+    "describe_backend",
     "native_ringmm_ok",
     "prime_vecmat",
     "resolve_backend",
@@ -85,6 +97,11 @@ log = logging.getLogger(__name__)
 
 FactoryBackend = Literal["auto", "cuda_int8", "cpu_int8", "cpu_native", "cpu_f64", "cpu_f32"]
 FACTORY_BACKENDS: tuple[str, ...] = ("auto", "cuda_int8", "cpu_int8", "cpu_native", "cpu_f64", "cpu_f32")
+
+#: Environment override of the CPU backend ``auto`` resolves to (``cpu_native``, ``cpu_int8``, ``cpu_f64``, ...):
+#: for measurements and as a switch if a gate picks badly on some host. The backend's exactness probe still
+#: applies (an unavailable one raises). Every backend gives the same integers.
+ENV_FACTORY_BACKEND = "PGW_FACTORY_BACKEND"
 
 _CUDA_MIN_ROWS = 32
 #: Output/inner padding on CUDA (cuBLASLt int8 on T4 + CUDA 13 rejects dims that are not multiples of 32).
@@ -196,9 +213,10 @@ def resolve_device(device: str | torch.device) -> torch.device:
 def resolve_backend(device: torch.device, backend: str = "auto", k: int | None = None) -> str:
     """Pick the concrete kernel for ``device``.
 
-    ``auto`` on a CPU: ``cpu_int8`` where ``torch._int_mm`` is exact and fast (AMX) unless the native kernel is
-    measured faster (:func:`_native_beats_int8`), else ``cpu_native`` where it passed its probe and the ring fits it
-    (``k``, the ring width, ``<= 32``; ``None``: not known yet), else ``cpu_f64``.
+    ``auto`` on a CPU: ``cpu_native`` where the native kernel passed its probe and the ring fits it (``k``, the ring
+    width, ``<= 32``; ``None``: not known yet), unless ``torch._int_mm`` is exact, fast (:func:`cpu_int8_fast`) and
+    measured faster than it on a factory-sized product (:func:`_native_beats_int8`: no known CPU, since the native
+    kernel has an AMX path); else ``cpu_int8`` where that is exact and fast; else ``cpu_f64``.
 
     Raises:
         ConfigError: unknown backend name.
@@ -206,13 +224,27 @@ def resolve_backend(device: torch.device, backend: str = "auto", k: int | None =
     """
     if backend not in FACTORY_BACKENDS:
         raise ConfigError(f"unknown factory backend {backend!r}; choose one of {FACTORY_BACKENDS}")
+    if backend == "auto" and device.type == "cpu":
+        import os
+
+        forced = os.environ.get(ENV_FACTORY_BACKEND, "").strip().lower()
+        if forced and forced != "auto":
+            if forced not in FACTORY_BACKENDS:
+                raise ConfigError(f"{ENV_FACTORY_BACKEND}={forced!r}: choose one of {FACTORY_BACKENDS}")
+            if forced == "cpu_native" and k is not None and k > 32:
+                forced = "cpu_f64"  # the native kernel is modulo 2^32
+            log.info("factory backend forced by %s: %s (%s)", ENV_FACTORY_BACKEND, forced, describe_backend(forced))
+            backend = forced
     if backend == "auto":
         if device.type == "cuda":
             return "cuda_int8"
         native = (k is None or k <= 32) and native_ringmm_ok()
         if cpu_int8_fast() and not (native and _native_beats_int8()):
+            log.info("factory backend: cpu_int8 (%s)", describe_backend("cpu_int8"))
             return "cpu_int8"
-        return "cpu_native" if native else "cpu_f64"
+        chosen = "cpu_native" if native else "cpu_f64"
+        log.info("factory backend: %s (%s)", chosen, describe_backend(chosen))
+        return chosen
     if backend == "cuda_int8" and device.type != "cuda":
         raise BackendUnavailableError("cuda_int8 needs a CUDA device")
     if backend in ("cpu_int8", "cpu_native", "cpu_f64", "cpu_f32") and device.type != "cpu":
@@ -278,7 +310,8 @@ def native_ringmm_ok() -> bool:
                     log.warning("native plain-mask kernel (%s) is inexact on extreme inputs; not used", isa)
                     return False
         gen = np.random.default_rng(20261130)
-        for b, n, m in ((1, 1, 1), (37, 1029, 203), (17, 515, 31), (40, 64, 400)):
+        # the last shape has more rows of r than one pass of the AMX path takes with a 2 MiB L2
+        for b, n, m in ((1, 1, 1), (37, 1029, 203), (17, 515, 31), (40, 64, 400), (530, 67, 45)):
             r = gen.integers(0, 1 << 32, (b, n), dtype=np.int64)
             w = gen.integers(-128, 128, (m, n), dtype=np.int64).astype(np.int8)
             w.flat[::5] = -128
@@ -297,18 +330,38 @@ def native_ringmm_ok() -> bool:
         return False
 
 
+def describe_backend(backend: str) -> str:
+    """What ``backend`` runs on this host, for logs: the native kernel's instruction set (``cpu_native``), or the
+    library behind the others."""
+    if backend == "cpu_native":
+        nat = _native_ringmm()
+        if nat is None:
+            return "pgw_pks.ringmm_wrap32 not available"
+        return f"pgw_pks.ringmm_wrap32, isa {nat.ringmm_isa('auto')}"
+    if backend in ("cpu_int8", "cuda_int8"):
+        return "torch._int_mm digit GEMMs"
+    return "float GEMMs (BLAS)"
+
+
+#: The product :func:`_native_beats_int8` times: rows of ``r`` (a production segment's 128 slots) and a weight wide
+#: enough to leave L2 (32 MiB: the 32B model's MLP weights are 141 MiB). A 256 x (4096 x 3584) probe used to pick
+#: ``cpu_int8`` on AMX hosts where the native kernel was 1.8x faster at 32B shapes.
+_GATE_SHAPE = (128, 8192, 4096)
+
+
 @functools.cache
 def _native_beats_int8() -> bool:
-    """True if the native kernel computes a factory-shaped K32 product (256 rows, 4096 x 3584 weight) faster than the
+    """True if the native kernel computes a factory-shaped K32 product (:data:`_GATE_SHAPE`) faster than the
     ``cpu_int8`` digit GEMM path does (interleaved, best of several; cached per process). Both are exact, so this
-    only picks the faster one (``cpu_int8`` must win by 10%): an exact ``torch._int_mm`` without AMX (oneDNN
-    AVX-VNNI, measured) is 1.3-1.7x slower than the native kernel; AMX is ~1.5x faster (a 2048 x 1024 product tied
-    at one thread, so the inner dimension is the 7B one)."""
+    only picks the faster one (``cpu_int8`` must win by 10%). Measured: an exact ``torch._int_mm`` without AMX
+    (oneDNN AVX-VNNI) is 1.3-1.7x slower than the native kernel; with AMX on both sides the native kernel is 2-3x
+    faster (4-vCPU Sapphire Rapids, 7B and 32B shapes, 1 and 4 threads)."""
     import time
 
+    rows, m, n = _GATE_SHAPE
     gen = torch.Generator().manual_seed(11)
-    w = torch.randint(-128, 128, (4096, 3584), dtype=torch.int8, generator=gen)
-    r = torch.randint(0, 1 << 32, (256, 3584), dtype=torch.int64, generator=gen)
+    w = torch.randint(-128, 128, (m, n), dtype=torch.int8, generator=gen)
+    r = torch.randint(0, 1 << 32, (rows, n), dtype=torch.int64, generator=gen)
     ring = RingParams(32, 8)
     nat, i8 = RingKernel(w, "cpu_native"), RingKernel(w, "cpu_int8")
 
@@ -319,11 +372,13 @@ def _native_beats_int8() -> bool:
 
     once(nat), once(i8)
     t_nat = t_i8 = float("inf")
-    for _ in range(5):
+    for _ in range(4):
         t_nat, t_i8 = min(t_nat, once(nat)), min(t_i8, once(i8))
     faster = t_nat < 1.1 * t_i8  # near-ties go to the native kernel (noise on a shared CPU)
-    log.info("plain-mask K32 product: native %.2f ms vs cpu_int8 %.2f ms: using %s", t_nat * 1e3, t_i8 * 1e3,
-             "cpu_native" if faster else "cpu_int8")
+    gmac = rows * m * n / 1e9
+    log.info("plain-mask K32 product (%d rows, %d x %d weight, %d threads): native (%s) %.1f ms = %.0f GMAC/s, "
+             "cpu_int8 %.1f ms = %.0f GMAC/s: using %s", rows, m, n, _vecmat_threads(), describe_backend("cpu_native"),
+             t_nat * 1e3, gmac / t_nat, t_i8 * 1e3, gmac / t_i8, "cpu_native" if faster else "cpu_int8")
     return faster
 
 
