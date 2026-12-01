@@ -30,8 +30,8 @@ from pgw.core.ring import RingParams
 from pgw.core.settings import PGWSettings, TLSConfig
 
 __all__ = [
-    "PENDING_SPEED_SETTINGS", "SETUP_MODEL_OPTION_KEYS", "GatewayModelConfig", "GatewaySettings", "load_models_file",
-    "origin_of",
+    "PENDING_SPEED_SETTINGS", "SETUP_MODEL_OPTION_KEYS", "GatewayModelConfig", "GatewaySettings",
+    "RowProviderConfig", "load_models_file", "origin_of",
 ]
 
 log = logging.getLogger(__name__)
@@ -124,6 +124,54 @@ def network_path(url: str | None) -> str:
     return f"private {ip}" if ip.is_private else f"public {ip}"
 
 
+def _read_token_file(path: Path, where: str) -> SecretStr:
+    try:
+        text = Path(path).read_text(encoding="utf-8").strip()
+    except OSError as exc:
+        raise ConfigError(f"{where}: cannot read service_token_file ({exc.strerror or type(exc).__name__})") from exc
+    if not text or any(c.isspace() for c in text):
+        raise ConfigError(f"{where}: service_token_file must contain exactly one token")
+    return SecretStr(text)
+
+
+class RowProviderConfig(BaseModel):
+    """One further provider of a row split (:attr:`GatewayModelConfig.row_providers`): its own URL and its own
+    credentials (bearer token, pinned CA, client certificate). Nothing of one provider's is sent to another."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    service_url: str
+    service_token: SecretStr | None = None
+    service_token_file: Path | None = None
+    service_ca_file: Path | None = None
+    client_cert_file: Path | None = None
+    client_key_file: Path | None = None
+
+    @field_validator("service_url")
+    @classmethod
+    def _url(cls, v: str) -> str:
+        v = v.strip().rstrip("/")
+        try:
+            origin_of(v)
+        except ConfigError as exc:
+            raise ValueError(exc.message) from exc
+        return v
+
+    @model_validator(mode="after")
+    def _pairs(self) -> RowProviderConfig:
+        if (self.client_cert_file is None) != (self.client_key_file is None):
+            raise ValueError("client_cert_file and client_key_file must be set together")
+        if self.service_token is not None and self.service_token_file is not None:
+            raise ValueError("service_token and service_token_file are mutually exclusive")
+        return self
+
+    def resolved_service_token(self) -> SecretStr | None:
+        """The provider's bearer token (``service_token`` or the contents of ``service_token_file``)."""
+        if self.service_token_file is None:
+            return self.service_token
+        return _read_token_file(self.service_token_file, f"row provider {self.service_url}")
+
+
 class GatewayModelConfig(BaseModel):
     """One served model."""
 
@@ -214,6 +262,16 @@ class GatewayModelConfig(BaseModel):
     service_ca_file: Path | None = None
     client_cert_file: Path | None = None
     client_key_file: Path | None = None
+    row_providers: list[RowProviderConfig] = Field(
+        default_factory=list,
+        description="Row split (opt-in; docs/sdk/row-split.md): the further providers of this model, each with "
+        "its own URL and credentials. The service_url provider and these each hold one slice of the output rows "
+        "of every weight (PGW_SERVICE_ROW_SHARD=i/n on the providers; any order here: each announces its shard). "
+        "Every masked input is sent to all of them at the same time and the replies are put together in row "
+        "order, byte for byte the reply of one provider with the whole weights, so the masks, the integrity "
+        "check over the whole result and the outputs are unchanged. Each provider sees what a single provider "
+        "sees (the same masked inputs). Standard schedule only. Empty (default) = one provider",
+    )
     service_timeout_s: float = Field(60.0, gt=0, description="Budget per compute round trip incl. retries")
     service_max_retries: int = Field(3, ge=0)
     service_deadline_ms: int | None = Field(None, gt=0, description="Deadline sent with each compute request")
@@ -543,6 +601,14 @@ class GatewayModelConfig(BaseModel):
             raise ValueError("client_cert_file and client_key_file must be set together")
         if self.service_token is not None and self.service_token_file is not None:
             raise ValueError("service_token and service_token_file are mutually exclusive")
+        if self.row_providers:
+            if self.mode != "masked" or self.schedule != "standard":
+                raise ValueError(f"model {self.name!r}: row_providers needs masked mode and the standard schedule")
+            urls = [self.service_url, *(p.service_url for p in self.row_providers)]
+            if len(set(urls)) != len(urls):
+                raise ValueError(f"model {self.name!r}: a provider URL appears twice in the row split")
+            if len(urls) > 16:
+                raise ValueError(f"model {self.name!r}: a row split has at most 16 providers")
         _refuse_pending_speed_settings(self, PENDING_SPEED_SETTINGS, f"model {self.name!r}: ")
         if self.spec_strict_passes and self.spec_rows is None:
             raise ValueError(f"model {self.name!r}: spec_strict_passes needs spec_rows (a fixed row count per pass)")
@@ -707,15 +773,7 @@ class GatewayModelConfig(BaseModel):
         """
         if self.service_token_file is None:
             return self.service_token
-        try:
-            text = Path(self.service_token_file).read_text(encoding="utf-8").strip()
-        except OSError as exc:
-            raise ConfigError(
-                f"model {self.name!r}: cannot read service_token_file ({exc.strerror or type(exc).__name__})"
-            ) from exc
-        if not text or any(c.isspace() for c in text):
-            raise ConfigError(f"model {self.name!r}: service_token_file must contain exactly one token")
-        return SecretStr(text)
+        return _read_token_file(self.service_token_file, f"model {self.name!r}")
 
     @property
     def ring_params(self) -> RingParams:
@@ -1141,18 +1199,19 @@ class GatewaySettings(PGWSettings):
                         f"model {m.name!r}: freivalds_rate must be 1.0 in production (every response is checked)"
                     )
                 assert m.service_url is not None
-                scheme, host, _ = origin_of(m.service_url)
-                if scheme == "http" and not _is_loopback(host):
-                    if self.require_service_tls:
-                        raise ConfigError(
-                            f"model {m.name!r}: service_url must use https (plain http only to loopback)",
-                            details={"model": m.name},
+                for url in (m.service_url, *(p.service_url for p in m.row_providers)):
+                    scheme, host, _ = origin_of(url)
+                    if scheme == "http" and not _is_loopback(host):
+                        if self.require_service_tls:
+                            raise ConfigError(
+                                f"model {m.name!r}: service_url must use https (plain http only to loopback)",
+                                details={"model": m.name},
+                            )
+                        log.warning(
+                            "model %s: plain-http compute service on a non-loopback host "
+                            "(require_service_tls=false); only safe when the network layer (service mesh mTLS) "
+                            "encrypts and authenticates it", m.name,
                         )
-                    log.warning(
-                        "model %s: plain-http compute service on a non-loopback host (require_service_tls=false); "
-                        "only safe when the network layer (service mesh mTLS) encrypts and authenticates it",
-                        m.name,
-                    )
         if self.pack_verify != "full" and not self.allow_dev_modes:
             raise ConfigError("pack_verify must be 'full' in production (set allow_dev_modes for 'fingerprint')")
         if self.noise_monitor_required is False and not self.allow_dev_modes:
@@ -1171,6 +1230,7 @@ class GatewaySettings(PGWSettings):
         """Allowed outbound origins: configured service URLs plus ``egress_allowlist``."""
         models = self.all_models() if models is None else models
         out = {origin_of(m.service_url) for m in models if m.service_url}
+        out |= {origin_of(p.service_url) for m in models for p in m.row_providers}  # a row split's providers
         out |= {origin_of(o) for o in self.egress_allowlist}
         return frozenset(out)
 

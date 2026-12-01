@@ -78,6 +78,16 @@ class ServiceSettings(PGWSettings):
     placement: Literal["single", "by_layer"] = Field(
         "by_layer", description="How linears are spread over `devices` (contiguous layer ranges by bytes)"
     )
+    row_shard: str = Field(
+        "0/1",
+        description="Row split over several providers (opt-in): 'i/n' = this service loads only output-row "
+        "slice i of n of every int8 weight (boundaries from the row count and n alone, pgw.core.rowsplit) and "
+        "computes that slice of every product. A client sends each trip's masked input to all n providers and "
+        "puts the replies together in row order; it must name the shard it expects ('PGW-Row-Shard: i/n') on "
+        "every compute, stream and lane/open request, and a request naming another layout is refused. "
+        "Provider-assisted mask generation and the fused schedule are not served by a shard. '0/1' (default) = "
+        "the whole model",
+    )
     backend: Literal["auto", "cuda_int8", "cpu_int8", "cpu_f64", "cpu_f32"] = "auto"
     masked_head: Literal["off", "also", "only"] = Field(
         "off", description="The LM head as a masked linear (opt-in; pgw.engine.masked_head): 'off' (default); 'also' "
@@ -364,6 +374,13 @@ class ServiceSettings(PGWSettings):
             if w in ("on", "true", "yes"):
                 return 4
         return v
+
+    @field_validator("row_shard")
+    @classmethod
+    def _row_shard(cls, v: str) -> str:
+        from pgw.core.rowsplit import format_row_shard, parse_row_shard
+
+        return format_row_shard(parse_row_shard(v))
 
     @field_validator("rings")
     @classmethod

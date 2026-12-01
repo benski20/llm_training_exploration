@@ -630,43 +630,63 @@ class ModelRuntime:
 
         c = self.config
         assert c.service_url is not None
-        cc = ClientConfig(
-            base_url=c.service_url,
-            token=c.resolved_service_token(),
-            ca_file=c.service_ca_file,
-            client_cert_file=c.client_cert_file,
-            client_key_file=c.client_key_file,
-            request_timeout_s=c.service_timeout_s,
-            max_retries=c.service_max_retries,
-            max_connections=max(4, min(64, c.max_concurrent_sessions)),
-            user_agent="pgw-gateway/1",
-        )
-        inner = self._transport
-        real_network = inner is None
-        if inner is None:
-            verify = build_ssl_context(cc) if cc.uses_tls else True
-            limits = httpx.Limits(max_connections=cc.max_connections,
-                                  max_keepalive_connections=cc.max_keepalive_connections,
-                                  keepalive_expiry=cc.keepalive_expiry_s)
-            # one pool per event loop: the client runs calls on the engine's loop and on its private sync loop
-            inner = PerLoopTransport(lambda: httpx.AsyncHTTPTransport(http2=cc.http2, verify=verify, trust_env=False,
-                                                                      limits=limits))
         allowed = self.settings.egress_origins([c])
-        if origin_of(c.service_url) not in allowed:  # pragma: no cover - egress_origins includes it
-            raise ConfigError("service URL is not on the egress allowlist")
-        guard = EgressGuardTransport(inner, allowed)
-        # The compute stream connects only to service_url, which is on the egress allowlist (checked above).
-        client = ComputeClient(cc, transport=guard, on_attempt=self._on_service_attempt,
-                               stream_with_transport=real_network)
+
+        def base(p: Any) -> Any:
+            """The regular client of one provider (``c`` itself, or a further provider of a row split): its own
+            URL, token, pinned CA and client certificate."""
+            cc = ClientConfig(
+                base_url=p.service_url,
+                token=p.resolved_service_token(),
+                ca_file=p.service_ca_file,
+                client_cert_file=p.client_cert_file,
+                client_key_file=p.client_key_file,
+                request_timeout_s=c.service_timeout_s,
+                max_retries=c.service_max_retries,
+                max_connections=max(4, min(64, c.max_concurrent_sessions)),
+                user_agent="pgw-gateway/1",
+            )
+            inner = self._transport
+            real_network = inner is None
+            if inner is None:
+                verify = build_ssl_context(cc) if cc.uses_tls else True
+                limits = httpx.Limits(max_connections=cc.max_connections,
+                                      max_keepalive_connections=cc.max_keepalive_connections,
+                                      keepalive_expiry=cc.keepalive_expiry_s)
+                # one pool per event loop: the client runs calls on the engine's loop and on its private sync loop
+                inner = PerLoopTransport(lambda: httpx.AsyncHTTPTransport(http2=cc.http2, verify=verify,
+                                                                          trust_env=False, limits=limits))
+            if origin_of(p.service_url) not in allowed:  # pragma: no cover - egress_origins includes it
+                raise ConfigError("service URL is not on the egress allowlist")
+            guard = EgressGuardTransport(inner, allowed)
+            # The compute stream connects only to the provider's URL, which is on the egress allowlist.
+            return ComputeClient(cc, transport=guard, on_attempt=self._on_service_attempt,
+                                 stream_with_transport=real_network)
+
+        def lane_ports(p: Any) -> set[int]:
+            host = origin_of(p.service_url)[1]
+            return {port for (scheme, h, port) in allowed if scheme == "https" and h == host}
+
+        client = base(c)
+        # a row split (c.row_providers; pgw.wire.rowsplit): one client per provider, used as one
+        others = [base(p) for p in c.row_providers]
         if c.lane == "off" or self.fused2:  # fused2: pair items on its own lane channel (_open_fused2_lane)
             if self.fused2 and c.lane == "tls":
                 host = origin_of(c.service_url)[1]
                 self._f2_tcp_ports = {p for (scheme, h, p) in allowed if scheme == "https" and h == host}
+            if others:
+                from pgw.wire.rowsplit import RowSplitClient
+
+                return RowSplitClient([client, *others])
             return client
         if c.lane == "stream":
             from pgw.wire.sync_stream import build_sync_stream_client
 
             # The same WebSocket stream endpoint on service_url (on the egress allowlist, checked above).
+            if others:
+                from pgw.wire.rowsplit import RowSplitClient
+
+                return RowSplitClient([build_sync_stream_client(x) for x in (client, *others)])
             return build_sync_stream_client(client)
         from pgw.wire.service_lane import build_lane_client
 
@@ -678,13 +698,21 @@ class ModelRuntime:
             # Misses and failures go to the blocking stream lane (same endpoint as above), then the stream channel.
             # Egress: the ticket's port must be on the egress allowlist for the service host (https://host:port),
             # else the lane is not used and every call takes the stream lane.
-            host = origin_of(c.service_url)[1]
-            ports = {p for (scheme, h, p) in allowed if scheme == "https" and h == host}
+            ports = lane_ports(c)
+            if others:  # each provider's lane on that provider's host, on a port of that provider's ticket
+                return build_lane_client(
+                    build_sync_stream_client(client), transports=("tcp",), native=None,
+                    pool_wait_s=c.lane_pool_wait_s, tcp_ports=ports,
+                    row_clients=[build_sync_stream_client(x) for x in others],
+                    row_tcp_ports=[ports, *(lane_ports(p) for p in c.row_providers)])
             return build_lane_client(build_sync_stream_client(client), transports=("tcp",), native=None,
                                      pool_wait_s=c.lane_pool_wait_s, tcp_ports=ports)
 
         # The lane socket is local (UDS only; a TCP ticket is refused): the egress allowlist is unaffected.
         # lane_native (opt-in): the native TripChannel when the extension has it (None), else the Python channel
+        if others:  # the row split's lane groups native connections (one per provider)
+            return build_lane_client(client, uds_dir=str(c.lane_uds_dir) if c.lane_uds_dir is not None else None,
+                                     pool_wait_s=c.lane_pool_wait_s, native=None, row_clients=others)
         return build_lane_client(client, uds_dir=str(c.lane_uds_dir) if c.lane_uds_dir is not None else None,
                                  pool_wait_s=c.lane_pool_wait_s, native=None if c.lane_native else False)
 

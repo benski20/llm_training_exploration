@@ -398,6 +398,14 @@ class SDKOptions:
             it is unavailable); ``"torch"`` = the pgw draft pack only. Answers are the same either way.
         draft_pack_path: Your own draft model pack (a pgw pack directory of the target's tokenizer) for
             ``speculation="draft"`` / ``"tree"`` (default: the pinned Qwen2.5-0.5B-Instruct pack).
+        row_provider_keys: Row split over several providers (``docs/sdk/row-split.md``) [``PGW_ROW_PROVIDER_KEYS``:
+            the API keys of the further providers, comma-separated]. The provider of ``api_key`` and the provider
+            of each of these keys each hold one slice of the output rows of every weight; every masked input goes
+            to all of them at the same time and the replies are put together in row order: the same bytes one
+            provider with the whole weights returns, so answers, masks and the integrity check are unchanged, and
+            each provider sees exactly what a single provider sees. Each key carries its own provider's address
+            and CA pin; this installation enrolls with each provider separately and never sends one provider's
+            credentials to another. Standard schedule, plain masks. Default ``()``: one provider.
         lane_stripes: Carry each round trip's larger messages over this many TLS connections at once
             [``PGW_LANE_STRIPES``: ``on`` = 4, or 2 to 8]. Default 0: one connection. For networks that limit every
             single connection (a cloud network outside a placement group); used only when the provider offers it.
@@ -501,6 +509,7 @@ class SDKOptions:
     draft_engine: Literal["auto", "llamacpp", "torch"] = "auto"
     spec_pass_gap_ms: float = 8.0
     lane_stripes: int = 0
+    row_provider_keys: tuple[str, ...] = field(default=(), repr=False)
     log_level: str | None = None
     schedule: Literal["standard", "fused", "auto"] = "standard"
     schedule_auto_rtt_ms: float = 3.0
@@ -572,6 +581,9 @@ class SDKOptions:
             from pgw.wire.service_lane import lane_stripes_from_env
 
             base["lane_stripes"] = lane_stripes_from_env()
+        rpk = os.environ.get("PGW_ROW_PROVIDER_KEYS", "").strip()
+        if rpk:
+            base["row_provider_keys"] = tuple(k.strip() for k in rpk.replace(";", ",").split(",") if k.strip())
         rt = os.environ.get("PGW_ROUTING", "").strip()
         if rt:
             base["routing"] = rt
@@ -686,6 +698,14 @@ class SDKOptions:
                              "engine_draft_model)")
         if isinstance(self.lane_stripes, bool) or not 0 <= int(self.lane_stripes) <= 8:
             raise ValueError("lane_stripes must be between 0 and 8 (0 or 1: one connection)")
+        if isinstance(self.row_provider_keys, str) or len(tuple(self.row_provider_keys)) > 15:
+            raise ValueError("row_provider_keys is a tuple of at most 15 API keys (one per further provider)")
+        if self.row_provider_keys:
+            if self.schedule != "standard":
+                raise ValueError("row_provider_keys (a row split over several providers) needs schedule='standard'")
+            if self.mask_scheme not in ("auto", "plain"):
+                raise ValueError("row_provider_keys (a row split over several providers) needs mask_scheme='plain': "
+                                 "a provider holding a slice of the weights does not generate masks")
         if not 0.0 <= float(self.spec_pass_gap_ms) <= 1000.0:
             raise ValueError("spec_pass_gap_ms must be between 0 and 1000")
         if not 1.0 <= float(self.factory_stall_s) <= 86400.0:

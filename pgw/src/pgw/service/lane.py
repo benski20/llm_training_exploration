@@ -557,6 +557,11 @@ class LaneManager:
         """fused2 pair items (opt-in): entries the app state already holds (``state.fused2``) or the environment
         asks for (:func:`pgw.service.fused2_lane.load_fused2_entries`), each published as its own lane model."""
         entries = getattr(self.state, "fused2", None)
+        if getattr(self.state.registry, "row_shard", (0, 1))[1] > 1:
+            if entries:
+                log.warning("row shard %s: the fused schedule is not served by a shard of a row split",
+                            "/".join(str(x) for x in self.state.registry.row_shard))
+            entries = {}
         if entries is None:
             from pgw.service.fused2_lane import load_fused2_entries
 
@@ -639,6 +644,9 @@ class LaneManager:
             "fingerprint": t.fingerprint,
             "linears": list(t.linears),
             "rings": [r.name for r in t.rings],
+            # row split: the slice of the output rows this service holds (absent: the whole model)
+            **({"row_shard": list(rs)} if (rs := tuple(getattr(self.state.registry, "row_shard", (0, 1))))[1] > 1
+               else {}),
             "max_rows": int(self.settings.lane_max_rows),
             "deadline_cap_ms": int(min(self.settings.max_deadline_s or 120.0, 3600.0) * 1000),
             **self._multi_offer(),

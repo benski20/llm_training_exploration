@@ -879,6 +879,11 @@ mod chan {
             self.stats
         }
 
+        /// True for a service-lane (A1 frames) connection.
+        pub fn is_service(&self) -> bool {
+            self.framing == Framing::Service
+        }
+
         /// `"uds"`, `"shm"` or `"tls"` (`"closed"` once closed).
         pub fn transport(&self) -> &'static str {
             match (&self.conn, &self.shm) {
@@ -2098,14 +2103,17 @@ mod chan {
     /// One lane connection (see the module docs). Thread-safe: one trip at a time (a lock).
     #[pyclass(module = "pgw_fast", name = "TripChannel", frozen)]
     pub struct TripChannel {
-        inner: Mutex<Channel>,
+        inner: Arc<Mutex<Channel>>,
         max_rows: u16,
+        /// A row split (`TripChannel.row_group`): `inner` is shard 0's connection, the group holds the
+        /// further shards' ([`crate::rowgroup`]). `None`: one provider, as before.
+        group: Option<crate::rowgroup::RowGroup>,
     }
 
     impl TripChannel {
         fn wrap(ch: Channel) -> Self {
             let max_rows = ch.max_rows();
-            TripChannel { inner: Mutex::new(ch), max_rows }
+            TripChannel { inner: Arc::new(Mutex::new(ch)), max_rows, group: None }
         }
 
         /// One trip for crate callers (the native per-trip driver, `tripnative.rs`): [`Channel::trip`]
@@ -2117,6 +2125,9 @@ mod chan {
             out: &mut [u8],
             timeout: Duration,
         ) -> Result<(u8, u32), LaneError> {
+            if let Some(g) = &self.group {
+                return g.trip(&self.inner, h, body, out, timeout);
+            }
             self.inner.lock().unwrap_or_else(|p| p.into_inner()).trip(h, body, out, timeout)
         }
 
@@ -2139,6 +2150,9 @@ mod chan {
             out: &mut [u8],
             timeout: Duration,
         ) -> Result<(u8, u32), LaneError> {
+            if let Some(g) = &self.group {
+                return g.trip_multi(&self.inner, ring, items, request_id, deadline_ms, bodies, out, timeout);
+            }
             self.inner.lock().unwrap_or_else(|p| p.into_inner()).trip_multi(ring, items, request_id, deadline_ms,
                                                                              bodies, out, timeout)
         }
@@ -2308,10 +2322,7 @@ mod chan {
             let src: &[u8] = unsafe { std::slice::from_raw_parts(bb.buf_ptr().cast::<u8>(), blen) };
             let dst: &mut [u8] = unsafe { std::slice::from_raw_parts_mut(ob.buf_ptr().cast::<u8>(), olen) };
             let h = RequestHeader { ring, linear, rows, deadline_ms, body_len, request_id: rid };
-            let res = py.allow_threads(|| {
-                let mut ch = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-                ch.trip(&h, src, dst, to)
-            });
+            let res = py.allow_threads(|| self.trip_raw(&h, src, dst, to));
             drop(bb);
             drop(ob);
             res.map_err(to_py)
@@ -2369,10 +2380,7 @@ mod chan {
                 .collect();
             let dst: &mut [u8] = unsafe { std::slice::from_raw_parts_mut(ob.buf_ptr().cast::<u8>(), olen) };
             let items: Vec<(u32, u16)> = linears.into_iter().zip(rows).collect();
-            let res = py.allow_threads(|| {
-                let mut ch = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-                ch.trip_multi(ring, &items, rid, deadline_ms, &srcs, dst, to)
-            });
+            let res = py.allow_threads(|| self.trip_multi_raw(ring, &items, rid, deadline_ms, &srcs, dst, to));
             drop(srcs);
             drop(bufs);
             drop(ob);
@@ -2400,12 +2408,111 @@ mod chan {
 
         /// Close the connection (idempotent).
         fn close(&self, py: Python<'_>) {
-            py.allow_threads(|| self.inner.lock().unwrap_or_else(|p| p.into_inner()).close());
+            py.allow_threads(|| {
+                self.inner.lock().unwrap_or_else(|p| p.into_inner()).close();
+                if let Some(g) = &self.group {
+                    g.close(); // a row split ends as a whole
+                }
+            });
         }
 
         #[getter]
         fn closed(&self) -> bool {
             self.inner.try_lock().map(|c| c.closed()).unwrap_or(false)
+                || self.group.as_ref().is_some_and(crate::rowgroup::RowGroup::any_closed)
+        }
+
+        /// A row split over `channels` (2 to 16 service-lane connections, one per provider, in shard order;
+        /// each provider holds a contiguous slice of the output rows of every weight,
+        /// `PGW_SERVICE_ROW_SHARD`): one channel whose every trip is sent to all of them at the same time
+        /// (the same header and body to each) and whose reply is the shards' replies placed in row order
+        /// (`rust/pgw-fast/src/rowgroup.rs`). `out_features[l]` is the full output size of linear index `l`
+        /// and `ring_bytes[r]` the bytes per element of ring index `r` (the ticket's tables). The given
+        /// channels must not be used on their own afterwards (they share their connections with the group).
+        /// Any shard's failure fails the trip and closes every connection.
+        #[staticmethod]
+        fn row_group(
+            py: Python<'_>,
+            channels: Vec<PyRef<'_, TripChannel>>,
+            out_features: Vec<u32>,
+            ring_bytes: Vec<u8>,
+        ) -> PyResult<Self> {
+            if channels.len() < 2 {
+                return Err(PyValueError::new_err("a row split needs at least two channels"));
+            }
+            let mut inners = Vec::with_capacity(channels.len());
+            let mut max_rows = u16::MAX;
+            for c in &channels {
+                if c.group.is_some() {
+                    return Err(PyValueError::new_err("a row split cannot contain another row split"));
+                }
+                if inners.iter().any(|i| Arc::ptr_eq(i, &c.inner)) {
+                    return Err(PyValueError::new_err("a channel appears twice in the row split"));
+                }
+                let inner = c.inner.clone();
+                let ok = py.allow_threads(|| {
+                    let ch = inner.lock().unwrap_or_else(|p| p.into_inner());
+                    ch.is_service() && matches!(ch.transport(), "uds" | "tls")
+                });
+                if !ok {
+                    return Err(PyValueError::new_err(
+                        "a row split needs open service-lane connections on a socket (UDS or TLS, not shm)",
+                    ));
+                }
+                max_rows = max_rows.min(c.max_rows);
+                inners.push(inner);
+            }
+            let primary = inners.remove(0);
+            let group = crate::rowgroup::RowGroup::new(inners, &out_features, &ring_bytes)
+                .map_err(PyValueError::new_err)?;
+            Ok(TripChannel { inner: primary, max_rows, group: Some(group) })
+        }
+
+        /// Providers of this channel's row split (1: one provider).
+        #[getter]
+        fn row_shards(&self) -> usize {
+            self.group.as_ref().map_or(1, crate::rowgroup::RowGroup::shards)
+        }
+
+        /// `[(m0, m1), ...]` of every shard for linear index `linear` (a row split; else `[]`).
+        fn row_bounds(&self, linear: usize) -> Vec<(usize, usize)> {
+            self.group.as_ref().and_then(|g| g.bounds(linear)).map(<[_]>::to_vec).unwrap_or_default()
+        }
+
+        /// Per-shard counters of a row split, in shard order (one provider: one entry, the connection's):
+        /// `trips`, `trip_us` (this shard's call, request written to reply read; on a further shard it
+        /// includes handing the call to its thread), and the connection's own counters as `stats()`.
+        fn shard_stats<'py>(&self, py: Python<'py>) -> PyResult<Vec<Bound<'py, pyo3::types::PyDict>>> {
+            let mut chans = vec![self.inner.clone()];
+            if let Some(g) = &self.group {
+                chans.extend(g.peer_channels().cloned());
+            }
+            let sts: Vec<ChanStats> = py.allow_threads(|| {
+                chans.iter().map(|c| c.lock().unwrap_or_else(|p| p.into_inner()).stats()).collect()
+            });
+            let mut out = Vec::with_capacity(sts.len());
+            for (i, st) in sts.iter().enumerate() {
+                let d = pyo3::types::PyDict::new(py);
+                d.set_item("shard", i)?;
+                let (trips, ns) = match &self.group {
+                    Some(g) => {
+                        let c = &g.counters()[i];
+                        (c.trips.load(Ordering::SeqCst), c.trip_ns.load(Ordering::SeqCst))
+                    }
+                    None => (st.trips, st.trip_ns),
+                };
+                d.set_item("trips", trips)?;
+                d.set_item("trip_us", ns as f64 / 1e3)?;
+                d.set_item("wait_us", st.wait_ns as f64 / 1e3)?;
+                d.set_item("chan_trip_us", st.trip_ns as f64 / 1e3)?;
+                d.set_item("queue_us", st.queue_us)?;
+                d.set_item("compute_us", st.compute_us)?;
+                d.set_item("spin_hits", st.spin_hits)?;
+                d.set_item("blocked", st.blocked)?;
+                d.set_item("body_blocked", st.body_blocked)?;
+                out.push(d);
+            }
+            Ok(out)
         }
 
         /// Largest rows per trip this connection serves (from the hello ack).
@@ -2418,7 +2525,12 @@ mod chan {
         /// long, at most `cap_us` (0 = back to the fixed `spin_us`). Waiting only; the bytes are unchanged.
         fn set_spin_auto(&self, py: Python<'_>, cap_us: u64) {
             py.allow_threads(|| {
-                self.inner.lock().unwrap_or_else(|p| p.into_inner()).set_spin_auto(Duration::from_micros(cap_us))
+                self.inner.lock().unwrap_or_else(|p| p.into_inner()).set_spin_auto(Duration::from_micros(cap_us));
+                if let Some(g) = &self.group {
+                    for c in g.peer_channels() {
+                        c.lock().unwrap_or_else(|p| p.into_inner()).set_spin_auto(Duration::from_micros(cap_us));
+                    }
+                }
             });
         }
 
@@ -2428,6 +2540,9 @@ mod chan {
         #[pyo3(signature = (timeout_s = 5.0))]
         fn attach_shm(&self, py: Python<'_>, timeout_s: f64) -> PyResult<bool> {
             let to = secs(timeout_s)?;
+            if self.group.is_some() {
+                return Ok(false); // a row split stays on its sockets
+            }
             py.allow_threads(|| self.inner.lock().unwrap_or_else(|p| p.into_inner()).attach_shm(to)).map_err(to_py)
         }
 
@@ -2454,6 +2569,14 @@ mod chan {
             d.set_item("body_blocked", st.body_blocked)?;
             d.set_item("striped_up", st.striped_up)?;
             d.set_item("striped_down", st.striped_down)?;
+            if let Some(g) = &self.group {
+                // a row split: `trips` / `trip_us` of whole trips (every shard answered) and the time spent
+                // placing several-row replies; the other counters above are shard 0's connection
+                d.set_item("trips", g.trips.load(Ordering::SeqCst))?;
+                d.set_item("trip_us", g.trip_ns.load(Ordering::SeqCst) as f64 / 1e3)?;
+                d.set_item("row_shards", g.shards())?;
+                d.set_item("row_scatter_us", g.scatter_ns.load(Ordering::SeqCst) as f64 / 1e3)?;
+            }
             Ok(d)
         }
     }

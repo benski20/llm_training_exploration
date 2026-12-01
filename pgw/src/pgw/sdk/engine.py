@@ -549,15 +549,42 @@ class Engine:
                     timeout_s=min(60.0, self.options.timeout_s))
             return self.session
 
+    async def _ensure_row_sessions(self, name: str, fingerprint: str) -> None:
+        """A row split (``row_provider_keys``): enroll with every further provider (each over its own key's
+        pinned CA; one session directory per key) and check that each serves model ``name`` with the pack
+        ``fingerprint``. The sessions are kept for :meth:`_model_config`."""
+        keys = tuple(self.options.row_provider_keys)
+        if not keys:
+            return
+        from pgw.sdk.keys import parse_key
+
+        have: list[Session] | None = self.__dict__.get("_row_sessions")
+        if have is None:
+            parsed = [parse_key(k) for k in keys]
+            ids = [self.key.key_id_hex, *(k.key_id_hex for k in parsed)]
+            urls = [self.key.service_url, *(k.service_url for k in parsed)]
+            if len(set(ids)) != len(ids) or len(set(urls)) != len(urls):
+                raise ConfigError("row_provider_keys: every key must be of a different provider (and not api_key's)")
+            self.layout.ensure()
+            have = [await asyncio.to_thread(ensure_session, k, self.layout, transport=self._enroll_transport,
+                                            timeout_s=min(60.0, self.options.timeout_s)) for k in parsed]
+            self.__dict__["_row_sessions"] = have
+        for j, s in enumerate(have, start=1):
+            e = s.model_entry(name)
+            if e is None or str(e.get("fingerprint", "")).lower() != fingerprint:
+                raise NotFoundError(f"row split: provider {j + 1} of {len(have) + 1} does not serve model {name!r} "
+                                    "with the same weights as the first", details={"model": name})
+
     def _gateway_settings(self, session: Session) -> Any:
         from urllib.parse import urlsplit
 
         from pgw.gateway.config import GatewaySettings
 
         egress: list[str] = []
-        u = urlsplit(session.service_url)
-        if session.lane and u.scheme == "https" and u.hostname:
-            egress.append(f"https://{u.hostname}:{int(session.lane['port'])}")
+        for s in (session, *(self.__dict__.get("_row_sessions") or ())):  # a row split: every provider's lane
+            u = urlsplit(s.service_url)
+            if s.lane and u.scheme == "https" and u.hostname:
+                egress.append(f"https://{u.hostname}:{int(s.lane['port'])}")
         return GatewaySettings(
             models=[], models_file=None, maskstore_root=self.layout.masks_dir(self.key.key_id_hex),
             allow_dev_modes=False, allow_anonymous=False, audit_log_file=None,
@@ -972,6 +999,7 @@ class Engine:
                 raise self._store_error(exc) from exc
             self._start_gc()
             self._ensure_mask_box()
+        await self._ensure_row_sessions(h.name, prov.fingerprint)  # a row split: the further providers
         if self._settings is None:
             self._settings = self._gateway_settings(session)
         if h.schedule_decision is None:  # once per model and client: the reference never changes afterwards
@@ -1225,6 +1253,16 @@ class Engine:
                 kw["fused2_tables_cache_dir"] = self._tables_dir(prov)
         if o.kv_cache == "bf16":  # the native formulation with bfloat16 KV storage (native drivers kept)
             kw["float_ops"] = "native-bf16kv"
+        rows: list[Session] = self.__dict__.get("_row_sessions") or []
+        if rows:  # a row split (row_provider_keys): each further provider with its own session's credentials
+            if h.schedule == "fused":
+                raise NotFoundError("a row split over several providers runs the standard schedule only")
+            if lane == "tls" and not all(s.lane is not None and s.ca_file is not None
+                                         and s.service_url.startswith("https://") for s in rows):
+                kw["lane"] = "stream"  # a provider without the TCP+TLS lane: every provider's stream channel
+            kw["row_providers"] = [
+                {"service_url": s.service_url, "service_token_file": s.token_file, "service_ca_file": s.ca_file,
+                 "client_cert_file": s.client_cert_file, "client_key_file": s.client_key_file} for s in rows]
         kw.update(self._spec_config(h.name))
         return GatewayModelConfig(**kw)
 

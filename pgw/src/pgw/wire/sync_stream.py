@@ -70,7 +70,8 @@ class BlockingStreamChannel:
     Raises (constructor): OSError, ssl.SSLError, ConnectionError (the upgrade was refused).
     """
 
-    def __init__(self, config: Any, *, ssl_context: ssl.SSLContext | None = None, timeout_s: float = 5.0):
+    def __init__(self, config: Any, *, ssl_context: ssl.SSLContext | None = None, timeout_s: float = 5.0,
+                 row_shard: str | None = None):
         from websockets.client import ClientProtocol
         from websockets.uri import parse_uri
 
@@ -104,6 +105,10 @@ class BlockingStreamChannel:
             if token is not None:
                 req.headers["Authorization"] = f"Bearer {token.get_secret_value()}"
             req.headers["User-Agent"] = str(getattr(config, "user_agent", "pgw-wire/1"))
+            if row_shard:  # a row split: the shard this client expects the service to hold (pgw.wire.rowsplit)
+                from pgw.core.rowsplit import ROW_SHARD_HEADER
+
+                req.headers[ROW_SHARD_HEADER] = str(row_shard)
             proto.send_request(req)
             for chunk in proto.data_to_send():
                 sock.sendall(chunk)
@@ -291,7 +296,8 @@ class SyncStreamClient:
         if ch is not None:
             return ch
         try:
-            ch = BlockingStreamChannel(self._client.config, ssl_context=self._ssl(), timeout_s=self._connect_timeout_s)
+            ch = BlockingStreamChannel(self._client.config, ssl_context=self._ssl(), timeout_s=self._connect_timeout_s,
+                                       row_shard=getattr(self._client, "row_shard", None))
         except Exception as exc:
             with self._lock:
                 self._open -= 1
