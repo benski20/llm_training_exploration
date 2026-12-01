@@ -234,18 +234,18 @@ a millisecond and nothing above dominates it. `benchmarks/lane_token_bench.py` s
 trips at Qwen2.5-7B sizes (29.6 KB up and 54.6 KB down on average) through the real lane on both ends, with a
 stand-in for the GPU, and splits a round trip into device time, network round trip, the bytes on the wire and what
 the lane adds to a plain TCP exchange of the same bytes. On one 4-vCPU machine over an emulated 0.18 ms, 2 Gbit/s
-path the lane adds 35 us (TLS on both ends, framing, checks) to a 715 us plain exchange
+path the lane adds 30 us (TLS on both ends, framing, checks) to a 718 us plain exchange
 (`benchmarks/results/lane-20261201/README.md`). What was checked for this case:
 
 | item | finding | action |
 |---|---|---|
 | writes | one `writev` per request and per reply (a 609 KB reply included) | none needed |
 | provider reads | the TLS layer read a 30 KB request in 5 `recv` calls of at most 16 KB | **fixed**: one `recv` per request (records handed to TLS from memory, as the client already did) |
-| wake-ups inside a message | a reply the link delivers over 0.2-2.4 ms outlived the client's spin (50 us after the header): 25 % of the bodies ended in a blocking read; the provider read every body blocking | **fixed**: with the adaptive spin (`PGW_LANE_SPIN_AUTO_US`, on by default at 400) the client polls while a body's bytes keep arriving (at most the cap after the header); with `PGW_SERVICE_LANE_READ_SPIN_US` the provider does the same for a request's body. Timing only |
+| wake-ups inside a message | a reply the link delivers over 0.2-2.4 ms outlived the client's spin (50 us after the header) and ended in blocking reads; the provider read every body blocking | **fixed**: with the adaptive spin (`PGW_LANE_SPIN_AUTO_US`, on by default at 400) the client polls while a body's bytes keep arriving (at most the cap after the header: at the default cap the 30 % longest bodies still end blocking, at 4000 none); with `PGW_SERVICE_LANE_READ_SPIN_US` the provider does the same for a request's body. Timing only |
 | wake-ups between messages | the client blocks at once when a reply is expected later than the cap (400 us: always, on such a path); the provider blocks for the next request unless its read spin is set | on a machine with cores to spare set `PGW_LANE_SPIN_AUTO_US=4000` (client) and `PGW_SERVICE_LANE_READ_SPIN_US=1000` (provider): one busy core each while answering. On the test machine a wake-up costs next to nothing, so the gain there is zero; on hosts where a blocked thread wakes in 50-150 us it is that much twice per round trip |
-| receive windows | windows that do not grow (autotuning off) cost 80 us per round trip on a 10 Gbit/s path (the 152 KB and 608 KB replies need several window rounds); with autotuning, nothing | none in the lane; `--sockbuf` of the benchmark measures it on a path |
+| receive windows | windows that do not grow (autotuning off) cost 84 us per round trip on a 10 Gbit/s path (the 152 KB and 608 KB replies need several window rounds); with autotuning, nothing | none in the lane; `--sockbuf` of the benchmark measures it on a path |
 | congestion control | cubic and BBR within 1 % | none |
-| several connections per message | on a path that carries more over several connections than over one (modelled: 1.45 / 3.0 Gbit/s per connection, 2.6 / 3.9 together), two connections cut a plain exchange from 732 to 628 us; on a path with one shared limit, nothing | not in the lane (a protocol change). `--remote ... --stripes 2` of the benchmark measures a real path first |
+| several connections per message | on a path that carries more over several connections than over one (modelled: 1.45 / 3.0 Gbit/s per connection, 2.6 / 3.9 together), two connections cut a plain exchange from 761 to 630 us; on a path with one shared limit, 805 to 776 us | not in the lane (a protocol change). `--remote ... --stripes 2` of the benchmark measures a real path first |
 
 The benchmark also runs between two machines (`--serve-remote` on the provider's side, `--remote` on yours) to get
 this split for a real path without the model or a GPU.

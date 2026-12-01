@@ -1,0 +1,392 @@
+{
+ "what": "benchmarks/decode_cpu_bench.py --preset 7b --layers 2 --local off --masked-head --float-ops native --lane-proc --decrypt-ahead --prime --wnorm-frac 0.3 (PGW_BENCH_VOCAB=8192), the client library's native stack; 4 shared vCPUs",
+ "runs": {
+  "quiet": {
+   "wall_ms_per_token": 7.548,
+   "cpu_ms_per_token": 3.554,
+   "trips_per_token": 9.0,
+   "native": {
+    "calls": 458,
+    "trips": 2016,
+    "native_local_us_per_trip": 86.6,
+    "lane_us_per_trip": 512.0,
+    "run_thread_cpu_us_per_trip": 181.2
+   },
+   "phases_us_per_trip": {
+    "qkv": {
+     "trips": 378,
+     "prepare_us": 33.3,
+     "finish_us": 14.1,
+     "float_us": 25.2
+    },
+    "o": {
+     "trips": 378,
+     "prepare_us": 27.8,
+     "finish_us": 11.8,
+     "float_us": 2.2
+    },
+    "gate_up": {
+     "trips": 378,
+     "prepare_us": 25.9,
+     "finish_us": 53.7,
+     "float_us": 42.2
+    },
+    "down": {
+     "trips": 378,
+     "prepare_us": 91.2,
+     "finish_us": 12.1,
+     "float_us": 1.8
+    }
+   }
+  },
+  "quiet (second run)": {
+   "wall_ms_per_token": 7.019,
+   "cpu_ms_per_token": 3.793,
+   "trips_per_token": 9.0,
+   "native": {
+    "calls": 402,
+    "trips": 2016,
+    "native_local_us_per_trip": 84.9,
+    "lane_us_per_trip": 485.2,
+    "run_thread_cpu_us_per_trip": 192.5
+   },
+   "phases_us_per_trip": {
+    "qkv": {
+     "trips": 378,
+     "prepare_us": 33.1,
+     "finish_us": 14.1,
+     "float_us": 27.4
+    },
+    "o": {
+     "trips": 378,
+     "prepare_us": 27.5,
+     "finish_us": 10.5,
+     "float_us": 2.2
+    },
+    "gate_up": {
+     "trips": 378,
+     "prepare_us": 24.7,
+     "finish_us": 51.4,
+     "float_us": 41.7
+    },
+    "down": {
+     "trips": 378,
+     "prepare_us": 88.4,
+     "finish_us": 13.2,
+     "float_us": 2.2
+    }
+   }
+  },
+  "factory stand-in on 3 of 4 CPUs": {
+   "wall_ms_per_token": 7.056,
+   "cpu_ms_per_token": 3.466,
+   "trips_per_token": 9.0,
+   "native": {
+    "calls": 419,
+    "trips": 2016,
+    "native_local_us_per_trip": 95.6,
+    "lane_us_per_trip": 473.6,
+    "run_thread_cpu_us_per_trip": 160.8
+   },
+   "phases_us_per_trip": {
+    "qkv": {
+     "trips": 378,
+     "prepare_us": 46.0,
+     "finish_us": 15.3,
+     "float_us": 27.2
+    },
+    "o": {
+     "trips": 378,
+     "prepare_us": 30.3,
+     "finish_us": 12.1,
+     "float_us": 2.6
+    },
+    "gate_up": {
+     "trips": 378,
+     "prepare_us": 27.4,
+     "finish_us": 60.2,
+     "float_us": 41.2
+    },
+    "down": {
+     "trips": 378,
+     "prepare_us": 109.2,
+     "finish_us": 14.1,
+     "float_us": 2.3
+    }
+   }
+  },
+  "stand-in pinned to CPUs 1-3, decode to CPU 0": {
+   "wall_ms_per_token": 6.42,
+   "cpu_ms_per_token": 2.964,
+   "trips_per_token": 9.0,
+   "native": {
+    "calls": 432,
+    "trips": 2016,
+    "native_local_us_per_trip": 94.4,
+    "lane_us_per_trip": 452.0,
+    "run_thread_cpu_us_per_trip": 151.3
+   },
+   "phases_us_per_trip": {
+    "qkv": {
+     "trips": 378,
+     "prepare_us": 37.9,
+     "finish_us": 12.6,
+     "float_us": 25.1
+    },
+    "o": {
+     "trips": 378,
+     "prepare_us": 27.4,
+     "finish_us": 9.9,
+     "float_us": 1.9
+    },
+    "gate_up": {
+     "trips": 378,
+     "prepare_us": 27.0,
+     "finish_us": 54.8,
+     "float_us": 42.7
+    },
+    "down": {
+     "trips": 378,
+     "prepare_us": 104.9,
+     "finish_us": 11.2,
+     "float_us": 1.6
+    }
+   }
+  },
+  "factory stand-in on all 4 CPUs": {
+   "wall_ms_per_token": 11.575,
+   "cpu_ms_per_token": 4.419,
+   "trips_per_token": 9.0,
+   "native": {
+    "calls": 485,
+    "trips": 2016,
+    "native_local_us_per_trip": 129.5,
+    "lane_us_per_trip": 742.3,
+    "run_thread_cpu_us_per_trip": 224.1
+   },
+   "phases_us_per_trip": {
+    "qkv": {
+     "trips": 378,
+     "prepare_us": 90.7,
+     "finish_us": 17.3,
+     "float_us": 29.2
+    },
+    "o": {
+     "trips": 378,
+     "prepare_us": 76.9,
+     "finish_us": 14.0,
+     "float_us": 2.9
+    },
+    "gate_up": {
+     "trips": 378,
+     "prepare_us": 50.6,
+     "finish_us": 66.2,
+     "float_us": 44.6
+    },
+    "down": {
+     "trips": 378,
+     "prepare_us": 154.0,
+     "finish_us": 14.6,
+     "float_us": 2.0
+    }
+   }
+  },
+  "PGW_TRIP_SPLIT=3": {
+   "wall_ms_per_token": 7.106,
+   "cpu_ms_per_token": 4.697,
+   "trips_per_token": 9.0,
+   "native": {
+    "calls": 459,
+    "trips": 2016,
+    "native_local_us_per_trip": 101.6,
+    "lane_us_per_trip": 492.1,
+    "run_thread_cpu_us_per_trip": 207.9
+   },
+   "phases_us_per_trip": {
+    "qkv": {
+     "trips": 378,
+     "prepare_us": 33.7,
+     "finish_us": 13.9,
+     "float_us": 26.0
+    },
+    "o": {
+     "trips": 378,
+     "prepare_us": 27.2,
+     "finish_us": 10.4,
+     "float_us": 2.3
+    },
+    "gate_up": {
+     "trips": 378,
+     "prepare_us": 24.8,
+     "finish_us": 101.3,
+     "float_us": 41.4
+    },
+    "down": {
+     "trips": 378,
+     "prepare_us": 104.0,
+     "finish_us": 12.9,
+     "float_us": 2.3
+    }
+   }
+  },
+  "PGW_TRIP_SPLIT=2": {
+   "wall_ms_per_token": 7.071,
+   "cpu_ms_per_token": 4.674,
+   "trips_per_token": 9.0,
+   "native": {
+    "calls": 457,
+    "trips": 2016,
+    "native_local_us_per_trip": 100.8,
+    "lane_us_per_trip": 483.9,
+    "run_thread_cpu_us_per_trip": 207.2
+   },
+   "phases_us_per_trip": {
+    "qkv": {
+     "trips": 378,
+     "prepare_us": 33.6,
+     "finish_us": 13.8,
+     "float_us": 26.0
+    },
+    "o": {
+     "trips": 378,
+     "prepare_us": 26.7,
+     "finish_us": 10.4,
+     "float_us": 2.4
+    },
+    "gate_up": {
+     "trips": 378,
+     "prepare_us": 25.0,
+     "finish_us": 97.2,
+     "float_us": 42.2
+    },
+    "down": {
+     "trips": 378,
+     "prepare_us": 109.0,
+     "finish_us": 11.8,
+     "float_us": 2.3
+    }
+   }
+  },
+  "0.5 ms trips, leases inline": {
+   "wall_ms_per_token": 8.663,
+   "cpu_ms_per_token": 3.702,
+   "trips_per_token": 9.0,
+   "native": {
+    "calls": 662,
+    "trips": 3040,
+    "native_local_us_per_trip": 87.4,
+    "lane_us_per_trip": 683.4,
+    "run_thread_cpu_us_per_trip": 195.4
+   },
+   "phases_us_per_trip": {
+    "qkv": {
+     "trips": 570,
+     "prepare_us": 32.6,
+     "finish_us": 14.7,
+     "float_us": 31.9
+    },
+    "o": {
+     "trips": 570,
+     "prepare_us": 27.5,
+     "finish_us": 11.7,
+     "float_us": 2.5
+    },
+    "gate_up": {
+     "trips": 570,
+     "prepare_us": 25.3,
+     "finish_us": 54.0,
+     "float_us": 42.7
+    },
+    "down": {
+     "trips": 570,
+     "prepare_us": 87.4,
+     "finish_us": 13.6,
+     "float_us": 2.3
+    }
+   }
+  },
+  "0.5 ms trips, leases prepared ahead (not committed)": {
+   "wall_ms_per_token": 8.796,
+   "cpu_ms_per_token": 3.787,
+   "trips_per_token": 9.0,
+   "native": {
+    "calls": 650,
+    "trips": 3040,
+    "native_local_us_per_trip": 86.4,
+    "lane_us_per_trip": 683.0,
+    "run_thread_cpu_us_per_trip": 195.2
+   },
+   "phases_us_per_trip": {
+    "qkv": {
+     "trips": 570,
+     "prepare_us": 32.6,
+     "finish_us": 14.8,
+     "float_us": 32.3
+    },
+    "o": {
+     "trips": 570,
+     "prepare_us": 27.9,
+     "finish_us": 11.3,
+     "float_us": 2.2
+    },
+    "gate_up": {
+     "trips": 570,
+     "prepare_us": 25.4,
+     "finish_us": 51.4,
+     "float_us": 42.8
+    },
+    "down": {
+     "trips": 570,
+     "prepare_us": 90.5,
+     "finish_us": 14.3,
+     "float_us": 2.1
+    }
+   }
+  },
+  "per-trip path without the native driver (0.5 ms trips)": {
+   "wall_ms_per_token": 10.305,
+   "cpu_ms_per_token": 5.507,
+   "trips_per_token": 9.0,
+   "native": null,
+   "phases_us_per_trip": null
+  },
+  "native driver (0.5 ms trips)": {
+   "wall_ms_per_token": 9.365,
+   "cpu_ms_per_token": 4.408,
+   "trips_per_token": 9.0,
+   "native": {
+    "calls": 156,
+    "trips": 736,
+    "native_local_us_per_trip": 82.5,
+    "lane_us_per_trip": 680.7,
+    "run_thread_cpu_us_per_trip": 189.3
+   },
+   "phases_us_per_trip": {
+    "qkv": {
+     "trips": 138,
+     "prepare_us": 34.1,
+     "finish_us": 14.4,
+     "float_us": 18.2
+    },
+    "o": {
+     "trips": 138,
+     "prepare_us": 26.0,
+     "finish_us": 11.2,
+     "float_us": 2.1
+    },
+    "gate_up": {
+     "trips": 138,
+     "prepare_us": 24.7,
+     "finish_us": 52.4,
+     "float_us": 41.7
+    },
+    "down": {
+     "trips": 138,
+     "prepare_us": 93.1,
+     "finish_us": 13.4,
+     "float_us": 1.9
+    }
+   }
+  }
+ }
+}
