@@ -280,6 +280,9 @@ class LaneTicket:
     #: one item per call) and most rows per multi call. Not part of the A3 msgpack ticket.
     max_items: int = 0
     max_multi_rows: int = 0
+    #: Service TCP lane, striping (``rust/pgw-lane/src/stripe.rs``): most TLS connections one session's message
+    #: bodies may be carried over (0 = not offered: one connection). Not part of the A3 msgpack ticket.
+    stripes: int = 0
 
     def __repr__(self) -> str:  # the ticket is a credential: keep it out of logs and tracebacks
         return (f"LaneTicket(request_id={self.request_id!r}, lane_version={self.lane_version}, "

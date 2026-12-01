@@ -504,6 +504,13 @@ class LaneConfig(BaseModel):
     shm: bool = Field(False, description="Native service-lane UDS channel, opt-in: move each connection to a "
                       "shared-memory segment the service passes over the authenticated socket (same headers and "
                       "bodies; a service without it keeps the socket)")
+    stripes: int = Field(0, ge=0, le=8, description="Native service-lane TLS channel, opt-in (PGW_LANE_STRIPES): "
+                         "carry each lane session's message bodies over this many TLS connections at once (each "
+                         "verified against the same pinned CA, with the same client certificate) when the service's "
+                         "ticket offers it, for paths that limit each TCP connection. 0 or 1 = one connection. The "
+                         "message bytes are unchanged; how a body is cut depends on its length alone")
+    stripe_threshold: int = Field(0, ge=0, le=1 << 30, description="Striping: message bodies smaller than this "
+                                  "many bytes use one connection (PGW_LANE_STRIPE_THRESHOLD; 0 = the default, 24576)")
     connect_timeout_s: float = Field(2.0, gt=0)
     trip_timeout_s: float | None = Field(None, gt=0, description="Per-trip budget (None = the request's "
                                          "deadline_ms, else the client's request_timeout_s). A lane call that "
@@ -540,6 +547,10 @@ class LaneStats:
     #: lane-format-2 multi calls served (also counted in ``trips``) and the items they carried
     multi_trips: int = 0
     multi_items: int = 0
+    #: striping (TCP service lane, opt-in): lane sessions opened over several TLS connections, and how many
+    #: connections the latest such session uses
+    striped_channels: int = 0
+    stripe_connections: int = 0
 
     def _fallback(self, reason: str) -> None:
         self.fallbacks += 1
@@ -858,6 +869,10 @@ class LaneComputeClient:
         finally:
             secret[:] = bytes(len(secret))
         self.lane_stats.channels_opened += 1
+        conns = int(getattr(ch, "stripes", 1) or 1)
+        if conns > 1:
+            self.lane_stats.striped_channels += 1
+            self.lane_stats.stripe_connections = conns
         return ch, gen
 
     def _release(self, ch: Any, gen: int) -> None:
