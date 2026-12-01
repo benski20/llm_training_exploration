@@ -5,6 +5,8 @@ One real provider process (tiny model, TLS, accounts, provisioning, the console 
 1. the operator onboards the client with one command (``pgw service admin-token create --org ORG --create-org``);
 2. the client opens the platform link in headless Chromium (Playwright), is sent to the sign-in page, signs in with
    that token, follows "Create an API key", and copies the key from the one-time reveal;
+   the quickstart shows two steps on one screen, everything else under a closed "Details", and creates a key on
+   the page itself;
 3. the quickstart shows this provider's install, key, line-check, one-time setup and first-call steps for a model
    it serves;
 4. with that key and nothing else, ``pgw sdk doctor --online`` and ``pgw sdk netcheck`` (the quickstart's commands)
@@ -204,20 +206,53 @@ def test_client_onboards_through_the_platform(prov: Provider, sdk_pack_dir: Path
 
         page.goto(f"{prov.url}/platform/quickstart")
         html = page.content()
+        # two steps on one screen: the one line, the region line, the smallest call; nothing else is open
+        assert page.inner_text("#qs-command").strip() == "pip install pgw-sdk && pgw setup"
+        assert page.inner_text("#qs-region").startswith("Run it on a server in ")
+        assert f'model="{MODEL}"' in page.inner_text("#qs-first") and "from pgw import OpenAI" in page.inner_text(
+            "#qs-first")
+        assert page.is_visible("#qs-command") and page.is_visible("#qs-first")
+        assert not page.is_visible("#qs-model") and not page.is_visible("#qs-install")  # under Details, closed
+        box = page.locator("#qs-first").bounding_box()
+        assert box is not None and box["y"] + box["height"] < 900, "both steps fit one screen"
+        assert page.is_visible("#qs-details > summary") and page.locator("#qs-details[open]").count() == 0
+        # everything else is there, one click away
         for s in ("pip install pgw-sdk --extra-index-url https://download.pytorch.org/whl/cpu",
                   "export PGW_API_KEY=", "pgw sdk doctor --online", "pgw sdk netcheck",
-                  f"pgw sdk prepare --model {MODEL}", f'model="{MODEL}"', "from pgw import OpenAI",
-                  "same data center as our GPU service"):
+                  f"pgw sdk prepare --model {MODEL}", "same data center as our GPU service",
+                  "~/.local/state/pgw/api-key", "pgw logout"):
             assert s in html.replace("&quot;", '"'), s
         shot("04-quickstart")
+        page.click("#qs-details > summary")
+        assert page.is_visible("#qs-model") and page.is_visible("#qs-install")
+        shot("04b-quickstart-details")
+        # the other choice: no server yet (this service's region is not an AWS region: no button that does nothing)
+        page.click("label[for=qs-tab-need]")
+        assert page.is_visible("#qs-need") and not page.is_visible("#qs-have")
+        assert page.locator("#qs-launch").count() == 0
+        page.click("label[for=qs-tab-have]")
+        # a key without leaving the page: created and shown here once, with a copy button
+        submit("#qs-have button[type=submit]")
+        key2 = page.inner_text("#qs-key").strip()
+        assert re.fullmatch(r"pgw_live_\S+", key2) and key2 != key and page.is_visible('[data-copy="#qs-key"]')
+        shot("04c-quickstart-key")
+        page.goto(f"{prov.url}/platform/quickstart")
+        assert key2 not in page.content()  # shown once
 
         # phone and common laptop widths: nothing scrolls sideways
         for w, h in ((1366, 768), (1440, 900), (390, 844)):
             page.set_viewport_size({"width": w, "height": h})
-            for path in ("/platform/quickstart", "/platform/keys", "/platform/", "/platform/models"):
+            for path in ("/platform/quickstart", "/platform/quickstart?path=need", "/platform/keys", "/platform/",
+                         "/platform/models"):
                 page.goto(prov.url + path)
                 over = page.evaluate("document.documentElement.scrollWidth - document.documentElement.clientWidth")
                 assert over <= 0, (w, path, over)
+            page.goto(prov.url + "/platform/quickstart")
+            page.click("#qs-details > summary")  # the opened details do not scroll sideways either
+            over = page.evaluate("document.documentElement.scrollWidth - document.documentElement.clientWidth")
+            assert over <= 0, (w, "details", over)
+            box = page.locator("#qs-command").bounding_box()
+            assert box is not None and box["y"] < h, (w, "step 1 is on the first screen")
         shot("05-quickstart-phone")
         page.set_viewport_size({"width": 1280, "height": 900})
 
@@ -260,9 +295,9 @@ def test_client_onboards_through_the_platform(prov: Provider, sdk_pack_dir: Path
         browser.close()
 
     assert not errors, errors
-    assert not [u for u in urls if key in u or token in u]  # never in a URL
+    assert not [u for u in urls if key in u or key2 in u or token in u]  # never in a URL
     log = prov.tail(1 << 30)
-    assert key not in log and token not in log and "Onboarding-marker-91c2" not in log
+    assert key not in log and key2 not in log and token not in log and "Onboarding-marker-91c2" not in log
 
 
 def test_live_signup_script_makes_a_key(prov: Provider, tmp_path_factory: pytest.TempPathFactory) -> None:

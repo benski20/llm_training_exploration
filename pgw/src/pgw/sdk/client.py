@@ -200,7 +200,9 @@ class _Base:
         opts.validate()
         _configure_logging(opts.log_level)
         try:
-            self._key = parse_key(api_key if api_key is not None else os.environ.get("PGW_API_KEY"))
+            from pgw.sdk.credentials import resolve_key
+
+            self._key = parse_key(resolve_key(api_key, opts.state_dir))
         except PGWAPIError:
             raise
         except Exception as exc:

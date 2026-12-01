@@ -21,7 +21,7 @@ import click
 
 from pgw.core.cpus import available_cpus
 
-__all__ = ["doctor_report", "sdk_group", "setup_cmd", "status_cmd", "status_report", "supply_lines"]
+__all__ = ["doctor_report", "logout_cmd", "sdk_group", "setup_cmd", "status_cmd", "status_report", "supply_lines"]
 
 
 @click.group("sdk")
@@ -441,7 +441,16 @@ def doctor_report(cache_dir: Path | None = None, state_dir: Path | None = None, 
     free = shutil.disk_usage(probe).free
     checks.append(_check("disk", True if free >= 8 << 30 else None,
                          f"{free / 2**30:.1f} GiB free at {probe} (models and the mask stock need several GiB)"))
-    key_text = api_key if api_key is not None else os.environ.get("PGW_API_KEY")
+    key_text, stored = api_key, ""
+    if key_text is None:
+        from pgw.sdk.credentials import key_path, resolve_key
+
+        try:
+            key_text = resolve_key(None, state_dir)
+            if key_text and not os.environ.get("PGW_API_KEY", "").strip():
+                stored = f" (stored by pgw setup in {key_path(state_dir)})"
+        except Exception as exc:
+            checks.append(_check("stored api key", False, getattr(exc, "message", "unreadable")))
     key = None
     if key_text:
         from pgw.sdk.keys import parse_key
@@ -450,11 +459,12 @@ def doctor_report(cache_dir: Path | None = None, state_dir: Path | None = None, 
             key = parse_key(key_text)
             pin = f"pinned {key.ca_fingerprint_hex[:16]}..." if key.pinned else "not pinned"
             checks.append(_check("api key", True,
-                                 f"valid format: key id {key.key_id_hex}, provider {key.service_url}, CA {pin}"))
+                                 f"valid format: key id {key.key_id_hex}, provider {key.service_url}, CA {pin}"
+                                 + stored))
         except Exception as exc:
             checks.append(_check("api key", False, getattr(exc, "message", "invalid key")))
     else:
-        checks.append(_check("api key", None, "PGW_API_KEY not set (pass api_key= to the client)"))
+        checks.append(_check("api key", None, "none: run 'pgw setup' once, or set PGW_API_KEY"))
     if online and key is not None:
         from pgw.enroll.client import _fetch_pinned_ca
 
@@ -467,16 +477,28 @@ def doctor_report(cache_dir: Path | None = None, state_dir: Path | None = None, 
     return {"ok": all(c["status"] != "fail" for c in checks), "checks": checks}
 
 
+def _user_key(state_dir: Path | None = None) -> str:
+    """The API key of this user without asking: ``PGW_API_KEY``, else the one ``pgw setup`` stored (``""``: none).
+    Never printed."""
+    from pgw.sdk.credentials import resolve_key
+
+    try:
+        return (resolve_key(None, state_dir) or "").strip()
+    except Exception as exc:
+        raise click.ClickException(str(getattr(exc, "message", None) or type(exc).__name__)) from None
+
+
 def _key_endpoint() -> tuple[str, str | None]:
-    """``(service URL, pinned CA PEM or None)`` of ``PGW_API_KEY``: the CA is fetched from the provider and accepted
-    only when it matches the key's pin (nothing secret is sent; the key is never printed)."""
+    """``(service URL, pinned CA PEM or None)`` of the API key (``PGW_API_KEY``, else the stored one): the CA
+    is fetched from the provider and accepted only when it matches the key's pin (nothing secret is sent; the key
+    is never printed)."""
     from pgw.enroll.client import _fetch_pinned_ca
     from pgw.sdk.keys import parse_key
 
     try:
-        key = parse_key(os.environ.get("PGW_API_KEY"))
+        key = parse_key(_user_key())
     except Exception as exc:
-        raise click.UsageError(f"PGW_API_KEY: {getattr(exc, 'message', 'invalid key')}") from None
+        raise click.UsageError(f"API key: {getattr(exc, 'message', 'invalid key')}") from None
     try:
         pem = _fetch_pinned_ca(key, None, 15.0)  # type: ignore[arg-type]
     except Exception as exc:
@@ -501,12 +523,12 @@ def netcheck_cmd(url: str | None, seconds: float, ca_file: Path | None, as_json:
 
     base = url or env_base_url()
     ctx = ssl.create_default_context(cafile=str(ca_file)) if ca_file else None
-    if not base and os.environ.get("PGW_API_KEY"):
+    if not base and _user_key():
         base, pinned = _key_endpoint()
         if pinned is not None and ctx is None:
             ctx = ssl.create_default_context(cadata=pinned)  # the key's pinned CA only, no system trust store
     if not base:
-        raise click.UsageError("pass --url, or set PGW_API_KEY (or PGW_SERVICE_URL)")
+        raise click.UsageError("pass --url, or run 'pgw setup' once, or set PGW_API_KEY (or PGW_SERVICE_URL)")
     rep = line_check(base, seconds=seconds, ssl_context=ctx)
     click.echo(json.dumps(rep.as_dict(), indent=2) if as_json else format_report(rep))
 
@@ -659,10 +681,12 @@ def prepare_cmd(models: tuple[str, ...], cache_dir: Path | None, state_dir: Path
 # ---- setup ---------------------------------------------------------------------------------------------
 @sdk_group.command("setup")
 @click.option("--model", "model", default=None,
-              help="Model to set up (default: the only model your key serves; a faster variant such as "
-              "qwen2.5-7b-instruct-fast is never the default next to its base model: name it to opt in)")
+              help="Model to set up (default: the service's default model for your key: qwen2.5-7b-instruct when "
+              "served, else the first model that is not a variant; a faster variant such as "
+              "qwen2.5-7b-instruct-fast is never the default next to another model: name it to opt in)")
 @click.option("--api-key-file", type=click.Path(path_type=Path, exists=True, dir_okay=False), default=None,
-              help="File holding the API key (default: PGW_API_KEY, else a hidden prompt); the key is never printed")
+              help="File holding the API key (default: PGW_API_KEY, else the stored key, else a hidden prompt "
+              "whose answer is stored for later processes); the key is never printed")
 @click.option("--cache-dir", type=click.Path(path_type=Path), default=None,
               help="Default: PGW_CACHE_DIR or ~/.cache/pgw")
 @click.option("--state-dir", type=click.Path(path_type=Path), default=None, help="Default: PGW_STATE_DIR")
@@ -682,21 +706,35 @@ def prepare_cmd(models: tuple[str, ...], cache_dir: Path | None, state_dir: Path
 def setup_cmd(model: str | None, api_key_file: Path | None, cache_dir: Path | None, state_dir: Path | None,
               assist: bool | None, streams: int, stock_slots: int | None, stock_timeout: float | None,
               pins: tuple[str, ...], as_json: bool, verbose: bool) -> None:
-    """From an API key and a model to a machine ready for the first call: checks the machine, measures the link,
-    fetches and verifies the model, sizes and starts the mask supply, fills a first stock, and prints the expected
-    speed and the code to copy. Safe to run again. The key is read from PGW_API_KEY, --api-key-file or a hidden
-    prompt, and is never printed."""
+    """From an API key to a machine ready for the first call: checks the machine, measures the link, fetches and
+    verifies the model, sizes and starts the mask supply, fills a first stock, and prints the expected speed and
+    the code to copy. Safe to run again.
+
+    The key is read from PGW_API_KEY, --api-key-file, the key stored by an earlier run, or a hidden prompt, and
+    is never printed. A key typed at the prompt is checked against the service and stored for later processes of
+    this user (0600, in the private state directory); 'pgw logout' removes it."""
     from pgw.core.errors import PGWError
+    from pgw.sdk.keys import parse_key
     from pgw.sdk.options import SDKOptions
     from pgw.sdk.setup import run_setup
 
-    key_text = os.environ.get("PGW_API_KEY", "").strip()
+    _quiet_logs(verbose)
+    typed = False
     if api_key_file is not None:
         key_text = api_key_file.read_text(encoding="utf-8").strip()
+    else:
+        key_text = _user_key(state_dir)
     if not key_text:
         if not sys.stdin.isatty():
-            raise click.UsageError("set PGW_API_KEY or pass --api-key-file (the key is never printed)")
-        key_text = click.prompt("API key (pgw_live_...)", hide_input=True).strip()
+            raise click.ClickException("no API key: set PGW_API_KEY (or run 'pgw setup' in a terminal and paste "
+                                       "the key when it asks)")
+        key_text = "".join(click.prompt("Paste your API key", hide_input=True, err=True).split())
+        typed = True
+    try:
+        parse_key(key_text)
+    except Exception as exc:
+        raise click.ClickException(f"API key: {_scrub(str(getattr(exc, 'message', None) or 'invalid'), key_text)}"
+                                   ) from None
     fps: dict[str, str] = {}
     for p in pins:
         name, sep, fp = p.partition("=")
@@ -704,8 +742,19 @@ def setup_cmd(model: str | None, api_key_file: Path | None, cache_dir: Path | No
             raise click.BadParameter(f"--pin expects MODEL=FINGERPRINT, not {p!r}")
         fps[name.strip().lower()] = fp.strip().lower()
     opts = SDKOptions.from_env(cache_dir=cache_dir, state_dir=state_dir, model_fingerprints=fps or None)
-    if model is None:
-        model = _only_model(key_text, opts)
+    if model is None or typed:  # asks the service with the key: a wrong, revoked or foreign key stops here
+        served = _served_models(key_text, opts)
+        if model is None:
+            model = default_setup_model(served)
+    if typed:
+        from pgw.sdk.credentials import store_key
+
+        try:
+            where = store_key(key_text, opts.state_dir)
+        except Exception as exc:
+            raise click.ClickException(_scrub(str(getattr(exc, "message", None) or exc), key_text)) from None
+        click.echo(f"Key accepted and saved for this user ({where}, readable by you only; 'pgw logout' removes "
+                   "it).", err=True)
     last: dict[str, Any] = {"t": 0.0, "stage": ""}
 
     def progress(line: str) -> None:
@@ -744,14 +793,29 @@ def setup_cmd(model: str | None, api_key_file: Path | None, cache_dir: Path | No
         click.echo(f"Add to your environment: {line}")
 
 
+def _quiet_logs(verbose: bool) -> None:
+    """The default view of ``pgw setup`` is its few plain lines: the library's INFO and WARNING log lines (dozens,
+    on stderr) are kept for ``--verbose`` or an explicit ``--log-level`` / ``PGW_LOG_LEVEL``. What the customer
+    can act on is said by the setup itself, as a "Warning: ... Fix: ..." line."""
+    import logging
+
+    if verbose:
+        return
+    ctx = click.get_current_context(silent=True)
+    top = ctx.find_root() if ctx is not None else None
+    if top is None or top is ctx or "log_level" not in top.params:
+        return  # not started through `pgw` (tests calling the command directly): leave logging alone
+    if top.get_parameter_source("log_level") == click.core.ParameterSource.DEFAULT:
+        logging.getLogger().setLevel(logging.ERROR)
+
+
 def _scrub(text: str, secret: str) -> str:
     return text.replace(secret, "[API key]") if secret else text
 
 
-def _only_model(key_text: str, opts: Any) -> str:
-    """The model to set up when none was named: the only supported one the key serves. A model variant (such as
-    ``qwen2.5-7b-instruct-fast``) is never the default next to its base model: the base works out of the box, the
-    variant is an opt-in with a long first-use setup (``--model`` names it)."""
+def _served_models(key_text: str, opts: Any) -> list[str]:
+    """The supported models the service serves to this key, in the service's order. Asking is also the check of a
+    key: a wrong, revoked or expired one is refused here, with the service's reason."""
     from pgw.sdk.engine import Engine
     from pgw.sdk.keys import parse_key
     from pgw.sdk.options import SUPPORTED_MODELS
@@ -761,27 +825,49 @@ def _only_model(key_text: str, opts: Any) -> str:
     except Exception as exc:
         raise click.ClickException(_scrub(str(getattr(exc, "message", None) or exc), key_text)) from None
     try:
-        served = [m for m in eng.call(eng.list_models()) if m in SUPPORTED_MODELS]
+        return [str(m) for m in eng.call(eng.list_models()) if m in SUPPORTED_MODELS]
     except Exception as exc:
         raise click.ClickException(_scrub(str(getattr(exc, "message", None) or exc), key_text)) from None
     finally:
         eng.close()
-    return default_setup_model([str(m) for m in served])
+
+
+def _only_model(key_text: str, opts: Any) -> str:
+    """The model to use when none was named (:func:`default_setup_model` of what the key serves)."""
+    return default_setup_model(_served_models(key_text, opts))
 
 
 def default_setup_model(served: list[str]) -> str:
-    """The one model ``pgw setup`` takes without ``--model``: the only served model once the variants whose base
-    model is served too are left out; a usage error names the choice otherwise."""
-    from pgw.sdk.options import variant_base
+    """The model ``pgw setup`` takes without ``--model``: the service's default for the key
+    (:func:`pgw.sdk.options.default_model`, the rule the platform's quickstart page shows): ``qwen2.5-7b-instruct``
+    when served, else the first served model that is not a variant, else the first served one. A variant (such as
+    ``qwen2.5-7b-instruct-fast``) is an opt-in with a long first-use setup: ``--model`` names it."""
+    from pgw.sdk.options import default_model
 
-    bases = [m for m in served if variant_base(m) not in served]
-    pick = bases if len(bases) == 1 else served
-    if len(pick) != 1:
-        raise click.UsageError("pass --model: your key serves " + (", ".join(served) or "no supported model"))
+    pick = default_model(served)
+    if pick is None:
+        raise click.ClickException("your key serves no model this version of the library supports: upgrade "
+                                   "pgw-sdk, or ask us which models your key includes")
     if len(served) > 1:
-        click.echo(f"      {pick[0]} is set up (the default); also served, as an opt-in with a longer first-use "
-                   f"setup: {', '.join(m for m in served if m != pick[0])} (pgw setup --model NAME)", err=True)
-    return pick[0]
+        click.echo(f"      {pick} is set up (the default); also served: "
+                   f"{', '.join(m for m in served if m != pick)} (pgw setup --model NAME)", err=True)
+    return pick
+
+
+@sdk_group.command("logout")
+@click.option("--state-dir", type=click.Path(path_type=Path), default=None, help="Default: PGW_STATE_DIR")
+def logout_cmd(state_dir: Path | None) -> None:
+    """Remove the API key that 'pgw setup' stored for this user. Model data and masks stay; processes that get
+    the key from PGW_API_KEY are not affected."""
+    from pgw.sdk.credentials import key_path, remove_key
+
+    path = key_path(state_dir)
+    if remove_key(state_dir):
+        click.echo(f"The stored API key was removed ({path}).")
+    else:
+        click.echo(f"No stored API key ({path} does not exist).")
+    if os.environ.get("PGW_API_KEY", "").strip():
+        click.echo("PGW_API_KEY is still set in this shell's environment.")
 
 
 # ---- mask box ------------------------------------------------------------------------------------------
@@ -831,12 +917,12 @@ def join_mask_box_cmd(pairing: str | None, state_dir: Path | None, check: bool, 
 
 # ---- the OpenAI-compatible port and the idle-state helper -------------------------------------------------------
 @sdk_group.command("serve")
-@click.option("--model", default=None, help="Model used when a request names none (default: the only model your key "
-              "serves), prepared before the port opens")
+@click.option("--model", default=None, help="Model used when a request names none (default: as pgw setup, the "
+              "service's default model for your key), prepared before the port opens")
 @click.option("--host", default="127.0.0.1", show_default=True, help="Address to listen on")
 @click.option("--port", type=click.IntRange(min=0, max=65535), default=8000, show_default=True)
 @click.option("--api-key-file", type=click.Path(path_type=Path, exists=True, dir_okay=False), default=None,
-              help="File holding the API key (default: PGW_API_KEY); the key is never printed")
+              help="File holding the API key (default: PGW_API_KEY, else the key pgw setup stored); never printed")
 @click.option("--token-file", type=click.Path(path_type=Path, exists=True, dir_okay=False), default=None,
               help="File holding a bearer token every request must carry (default: none; restrict the port with "
               "your network)")
@@ -858,11 +944,12 @@ def serve_cmd(model: str | None, host: str, port: int, api_key_file: Path | None
     from pgw.sdk.serve import make_server
 
     apply_malloc_tuning()
-    key_text = os.environ.get("PGW_API_KEY", "").strip()
     if api_key_file is not None:
         key_text = api_key_file.read_text(encoding="utf-8").strip()
+    else:
+        key_text = _user_key(state_dir)
     if not key_text:
-        raise click.UsageError("set PGW_API_KEY or pass --api-key-file (the key is never printed)")
+        raise click.ClickException("no API key: run 'pgw setup' once, set PGW_API_KEY or pass --api-key-file")
     fps: dict[str, str] = {}
     for p in pins:
         pinned, sep, fp = p.partition("=")

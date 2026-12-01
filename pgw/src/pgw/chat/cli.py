@@ -102,12 +102,16 @@ def chat_command(model: str | None, port: int, no_browser: bool, no_history: boo
     else:
         from pgw.chat.backend import SDKBackend
         from pgw.sdk.client import OpenAI
+        from pgw.sdk.credentials import resolve_key
 
-        key = os.environ.get("PGW_API_KEY")
+        try:
+            key = resolve_key(None, Path(state_dir).expanduser() if state_dir is not None else None)
+        except Exception as exc:
+            raise click.ClickException(str(getattr(exc, "message", None) or type(exc).__name__)) from None
         if not key and sys.stdin.isatty():
             key = click.prompt("Your PGW key (pgw_...)", hide_input=True)
         if not key:
-            raise click.ClickException("set PGW_API_KEY to your key")
+            raise click.ClickException("no API key: run 'pgw setup' once, or set PGW_API_KEY")
         opts: dict[str, Any] = {"usage_reports": usage_reports,
                                 "prefix_cache": {"auto": "auto", "on": True, "off": False}[prefix_cache]}
         schedule = chat_schedule(schedule, prefix_cache, factory_weights)

@@ -189,6 +189,12 @@ _NON_FIELD_ENV = {
     "PGW_PLATFORM_OIDC",
     "PGW_PLATFORM_OIDC_ORG",
     "PGW_PLATFORM_PATH_PREFIX",
+    "PGW_PLATFORM_PACKAGE_URL",  # the quickstart: the install source and the AWS launch (PlatformSettings)
+    "PGW_PLATFORM_PACKAGE_SHA256",
+    "PGW_PLATFORM_PACKAGE_VERSION",
+    "PGW_PLATFORM_CUSTOMER_TEMPLATE_URL",
+    "PGW_PLATFORM_SERVICE_ZONE_ID",
+    "PGW_PLATFORM_PROVIDER_CIDR",
     "PGW_TRIP_FAST",  # native trip / decode stack switches the SDK sets (pgw.sdk.engine.NATIVE_ENV)
     "PGW_TRIP_NATIVE",
     "PGW_TRIP_DRIVER",

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import csv
 import io
+import re
 from collections import defaultdict
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -37,6 +38,7 @@ from pgw.platform.ui import (
     time_tag,
     utc,
 )
+from pgw.sdk.options import DEFAULT_MODEL, MODEL_VARIANTS, default_model
 
 __all__ = ["RANGES", "Ctx", "day_span"]
 
@@ -211,8 +213,9 @@ def overview(ctx: Ctx, *, rng: str, usage: Sequence[UsageRow], prev: Sequence[Us
     if not keys:
         first = (f'<a href="{e(ctx.url("/keys/new"))}">Create an API key</a>' if ctx.admin
                  else "Ask an admin of your organisation for an API key")
-        start = callout(f'{first}, then follow the <a href="{e(ctx.url("/quickstart"))}">quickstart</a>: install, '
-                        "one-time model setup and your first private request.", tone="info", title="Get started")
+        start = callout(f'{first}, then follow the <a href="{e(ctx.url("/quickstart"))}">quickstart</a>: one '
+                        "command on your server, then your first private request.", tone="info",
+                        title="Get started")
     return (head + notice + start + posture + stats + chart
             + f'<div class="grid-2 grid-wide-left">{recent_card}{top_card}</div>')
 
@@ -228,7 +231,6 @@ def keys_page(ctx: Ctx, *, keys: Sequence[SdkKey], created: CreatedKey | None = 
                      "created; PGW stores only a hash.", action) + welcome
     reveal = ""
     if created is not None:
-        snippet = f'export PGW_API_KEY="{created.secret}"'
         reveal = (
             '<section class="card reveal" aria-labelledby="reveal-title">'
             f'<div class="reveal-head">{icon("check", 16, "text-ok")}<div><h2 class="card-title" id="reveal-title">'
@@ -236,7 +238,8 @@ def keys_page(ctx: Ctx, *, keys: Sequence[SdkKey], created: CreatedKey | None = 
             'not be shown again.</p></div></div>'
             '<div class="secret"><code class="secret-value mono" id="new-key">'
             f'{e(created.secret)}</code>{copy_button("new-key", "Copy key", text=True)}</div>'
-            + code_block(snippet, lang="shell", block_id="new-key-env", title="Use it")
+            + '<p class="card-desc">Paste it when <code>pgw setup</code> asks (or, with a secret manager, set it '
+            'as <code>PGW_API_KEY</code>).</p>'
             + f'<div class="reveal-foot"><a class="btn btn-secondary btn-sm" href="{e(ctx.url("/keys"))}">Done</a>'
             f'<a class="btn btn-ghost btn-sm" href="{e(ctx.url("/quickstart"))}">Quickstart {icon("arrow-right", 12)}</a>'
             '</div></section>'
@@ -512,23 +515,57 @@ def models_page(ctx: Ctx, *, models: Sequence[ModelInfo]) -> str:
 # =====================================================================================================
 #: The model the quickstart uses when the provider serves it: the 7B itself (standard schedule, masks made on the
 #: customer's machine: it works out of the box next to this service). Its faster variant is an opt-in the page
-#: offers in the model picker, with its first-use setup time stated; it is the page's model only when the provider
-#: serves no other.
-DEFAULT_MODELS = ("qwen2.5-7b-instruct",)
+#: offers in the model picker (under Details), with its first-use setup time stated; it is the page's model only
+#: when the provider serves no other. The rule is ``pgw.sdk.options.default_model``: ``pgw setup`` without
+#: ``--model`` picks the same model.
+DEFAULT_MODELS = (DEFAULT_MODEL,)
 #: Model variants (``pgw.sdk.options.MODEL_VARIANTS``): opt-in, never the default next to another served model.
-VARIANT_MODELS = ("qwen2.5-7b-instruct-fast",)
-INSTALL = ("python3 -m venv .venv && . .venv/bin/activate\n"
-           "pip install --upgrade pip\n"
-           "pip install pgw-sdk --extra-index-url https://download.pytorch.org/whl/cpu\n"
-           "pgw doctor")
+VARIANT_MODELS = tuple(MODEL_VARIANTS)
+#: The package on the public index. Plain ``pip`` on Linux x86_64 installs PyTorch's default build, which works and
+#: is several GB larger than the CPU build; the smaller install is under Details.
+PACKAGE = "pgw-sdk"
+TORCH_CPU = "--extra-index-url https://download.pytorch.org/whl/cpu"
+#: ``pgw sdk serve`` listens here by default and prints ``ready: http://127.0.0.1:8000/v1``.
+SERVE_URL = "http://127.0.0.1:8000/v1"
+#: The launch template (``deploy/aws/customer``, version 2): the stack's name must start with ``pgw-ep-``; the
+#: models its ``Model`` parameter takes besides ``default``; its first-choice server (32 vCPUs) and the on-demand
+#: price ``docs/sdk/managed-endpoint.md`` records for it (us-east-2, 2026-12-01).
+AWS_STACK = "pgw-ep-endpoint"
+AWS_MODELS = ("qwen2.5-7b-instruct", "qwen2.5-14b-instruct", "qwen2.5-32b-instruct")
+AWS_SERVER = ("c8i.8xlarge", 32, "$1.50", "us-east-2", "2026-12-01")
+_AWS_REGION = re.compile(r"^(us|eu|ap|sa|ca|me|af|il|mx)(-gov)?-[a-z]+-\d$")
+
+
+@dataclass(frozen=True)
+class QuickstartConfig:
+    """What the provider configured for the quickstart (``PGW_PLATFORM_*``; all public, checked by
+    ``PlatformSettings.quickstart_config``): where the client package is installed from, and the launch of a
+    server in the customer's own AWS account."""
+
+    package_url: str | None = None
+    package_sha256: str | None = None
+    package_version: str | None = None
+    template_url: str | None = None
+    zone_id: str | None = None
+    provider_cidr: str | None = None
+
+    @property
+    def package(self) -> str:
+        """What ``pip install`` takes: the release's wheel address when configured, else the package's name."""
+        return self.package_url or PACKAGE
+
+    @property
+    def can_launch(self) -> bool:
+        """The launch button's conditions: the template's address, the zone, and a stated package source."""
+        source = bool(self.package_url and self.package_sha256) or bool(self.package_version and not self.package_url)
+        return bool(self.template_url and self.zone_id and source)
 
 
 def quickstart_model(models: Sequence[ModelInfo]) -> str:
     """The model id the quickstart's commands and code use: the 7B when served, else the first available model of
-    the catalogue that is not a variant, else the first available one."""
+    the catalogue that is not a variant, else the first available one (``pgw.sdk.options.default_model``)."""
     ids = [m.id for m in models if m.status != "unavailable"] or [m.id for m in models]
-    plain = [i for i in ids if i not in VARIANT_MODELS]
-    return next((m for m in DEFAULT_MODELS if m in ids), (plain or ids or list(DEFAULT_MODELS))[0])
+    return default_model(ids) or DEFAULT_MODEL
 
 
 #: First-use setup of the fused variant, as measured (``pgw.sdk.firstuse``; RunPod 2026-12-01, 16 vCPUs in the
@@ -554,102 +591,89 @@ def _setup_expectation(model: str) -> str:
             "then makes the masks itself from the public weights. A few minutes at most: the 7B takes 2 to 3.")
 
 
-def setup_commands(model: str) -> str:
-    """The three commands from an empty machine to one that is ready for the first call."""
-    return (INSTALL.splitlines()[2] + "\n"
-            "export PGW_API_KEY='pgw_live_…'   # paste your key\n"
-            f"pgw setup --model {model}")
+def setup_command(model: str, default: str, package: str = PACKAGE) -> str:
+    """The one line from an empty machine to one that is ready for the first call (``--model`` only when the
+    chosen model is not the one ``pgw setup`` picks by itself)."""
+    return f"pip install {package} && pgw setup" + ("" if model == default else f" --model {model}")
 
 
-def _three_commands(ctx: Ctx, model: str, models: Sequence[ModelInfo]) -> str:
-    """Choose a model, see the region, get a key, copy three commands."""
+def first_call(model: str) -> str:
+    """Step 2: the smallest call, as with the OpenAI SDK (the key comes from ``pgw setup`` or ``PGW_API_KEY``)."""
+    return ("from pgw import OpenAI\n\n"
+            "client = OpenAI()\n"
+            "reply = client.chat.completions.create(\n"
+            f'    model="{model}",\n'
+            '    messages=[{"role": "user", "content": "Say hello."}],\n'
+            ")\n"
+            "print(reply.choices[0].message.content)\n")
+
+
+def aws_launch_url(config: QuickstartConfig, region: str | None, model: str, default: str) -> str | None:
+    """The AWS console's stack form for the customer's own account, with the template, the region and every
+    parameter that is not secret filled in (``None``: the provider has not configured the launch, or the region is
+    not an AWS region). The API key is never part of it: the form has a hidden field for it."""
+    if not config.can_launch or not region or not _AWS_REGION.match(region):
+        return None
+    q = {"templateURL": config.template_url, "stackName": AWS_STACK, "param_ServiceZoneId": config.zone_id,
+         "param_Model": model if model != default and model in AWS_MODELS else "default",
+         "param_ProviderCidr": config.provider_cidr, "param_PackageVersion": config.package_version,
+         "param_PackageUrl": config.package_url, "param_PackageSha256": config.package_sha256}
+    query = urlencode({k: v for k, v in q.items() if v})
+    return f"https://console.aws.amazon.com/cloudformation/home?region={region}#/stacks/quickcreate?{query}"
+
+
+def _command(code: str, block_id: str, label: str) -> str:
+    """One large copyable command line."""
+    return (f'<div class="qs-cmd"><pre class="qs-cmd-pre" tabindex="0" aria-label="{e(label)}"><code id="{e(block_id)}">'
+            f'{e(code)}</code></pre>{copy_button(block_id, "Copy", text=True)}</div>')
+
+
+def _key_box(ctx: Ctx, *, created: CreatedKey | None, model: str | None, path: str, suffix: str, ask: str,
+             paste: str) -> str:
+    """The API key next to the step that asks for it: a button that creates one and shows it here, once."""
+    if created is not None:
+        kid = f"qs-key{suffix}"
+        return (f'<div class="qs-key" role="status"><p class="qs-key-note">{icon("check", 14, "text-ok")}'
+                f'<span><strong>Your API key.</strong> Copy it now: it is shown once. {paste}</span></p>'
+                f'<div class="secret"><code class="secret-value mono" id="{kid}">{e(created.secret)}</code>'
+                f'{copy_button(kid, "Copy key", text=True)}</div></div>')
+    if not ctx.admin:
+        return f'<p class="qs-note">{ask} Ask an admin of your organisation for one.</p>'
+    hidden = (f'<input type="hidden" name="path" value="{e(path)}">'
+              + (f'<input type="hidden" name="model" value="{e(model)}">' if model else ""))
+    return (f'<form class="qs-keyform" method="post" action="{e(ctx.url("/quickstart/key"))}">{_hidden_csrf(ctx)}{hidden}'
+            f'<span class="qs-note">{ask}</span>'
+            f'<button class="btn btn-secondary btn-sm" type="submit">{icon("key", 14)}Create API key</button></form>')
+
+
+def _step(n: int, title: str, body: str) -> str:
+    return (f'<section class="qs-step2"><h2 class="qs-h"><span class="step-n" aria-hidden="true">{n}</span>'
+            f'{e(title)}</h2>{body}</section>')
+
+
+def _details(ctx: Ctx, *, model: str, default: str, models: Sequence[ModelInfo], region: str, aws: bool,
+             opened: bool, config: QuickstartConfig) -> str:
+    """Everything that is not needed for the two steps, in one closed disclosure."""
     ids = [m.id for m in models if m.status != "unavailable"] or [model]
     options = "".join(f'<option value="{e(i)}"{" selected" if i == model else ""}>{e(i)}</option>' for i in ids)
-    picker = (f'<form class="filters" method="get" action="{e(ctx.url("/quickstart"))}">'
+    picker = (f'<form class="qs-pick" method="get" action="{e(ctx.url("/quickstart"))}">'
               '<label class="field-label" for="qs-model">Model</label>'
               f'<select class="input select" id="qs-model" name="model" data-autosubmit>{options}</select>'
               '<noscript><button class="btn btn-ghost btn-sm" type="submit">Show</button></noscript></form>')
-    region = e(ctx.org.region) if ctx.org.region else "this service's region"
-    where = (f'<p class="qs-step-text" id="qs-region"><strong>Region: {region}.</strong> Your key is bound to this '
-             "service and its region: run these commands on a server in the same cloud region. In another region "
-             "every answer is many times slower (the last step prints the speed to expect on your machine and "
-             "link).</p>")
-    key = (f'<a class="btn btn-primary btn-sm" href="{e(ctx.url("/keys/new"))}">Create an API key</a>' if ctx.admin
-           else "Ask an admin of your organisation for a key.")
-    body = (picker + where + f'<p class="qs-step-text">{key}</p>'
-            + code_block(setup_commands(model), lang="shell", block_id="qs-three", title="Terminal")
-            + '<p class="qs-step-text"><code>pgw setup</code> checks the machine, measures the line to this service, '
-            "downloads and verifies the model, sizes and starts the mask supply, and prints the code for the first "
-            "call. Run it again at any time; <code>pgw status</code> shows the mask supply afterwards. The steps "
-            "below are the same path one command at a time.</p>")
-    return card(body, title="Three commands", desc="From sign-up to a first private answer.")
-
-
-def quickstart_page(ctx: Ctx, *, models: Sequence[ModelInfo], has_keys: bool, model: str | None = None) -> str:
-    ids = {m.id for m in models}
-    model = model if model in ids else quickstart_model(models)
-    head = page_head("Quickstart", "From an empty machine to a first private completion. The PGW client is a drop-in "
-                     "for the OpenAI Python SDK: masking and result checks run inside your process.")
-    key_hint = (f'<a href="{e(ctx.url("/keys/new"))}">Create a key</a>' if ctx.admin
-                else "Ask an admin of your organisation for a key")
-    placement = callout(
-        "Run the process that imports <code>pgw</code> in the <strong>same data center as our GPU service</strong>. "
-        "Every generated token needs about a hundred round trips to it, so a machine in another region is many times "
-        "slower. Your users can be anywhere; only that process must be close. <code>pgw sdk netcheck</code> (step 3) "
-        "measures the line and tells you whether it is close enough.", tone="warn", title="Where to run it")
+    all_ids = {m.id for m in models}
     variant_note = ""
     if model in VARIANT_MODELS:
-        variant_note = (f" <code>{e(model)}</code> is an opt-in variant: about half the round trips per token, with "
+        variant_note = (f"<code>{e(model)}</code> is an opt-in variant: about half the round trips per token, with "
                         "slightly different answers than the original. " + FAST_SETUP_TEXT
-                        + (" <code>qwen2.5-7b-instruct</code>, the exact original model, works out of the box and "
-                           "is the default." if "qwen2.5-7b-instruct" in ids else ""))
-    elif any(v in ids for v in VARIANT_MODELS) and model in DEFAULT_MODELS:
-        v = next(v for v in VARIANT_MODELS if v in ids)
-        variant_note = (f" Opt-in: <code>{e(v)}</code> needs about half the round trips per token and gives slightly "
-                        "different answers. " + FAST_SETUP_TEXT + " Choose it in the model picker above when you "
-                        "want it.")
-    steps = [
-        ("Pick the machine",
-         "A CPU machine in our data center: Linux x86_64 or aarch64 (glibc 2.28 or newer) or macOS on Apple silicon, "
-         "Python 3.11 to 3.13. No GPU. For a 7B model plan 16 vCPUs, 32 GB of memory and 30 GB of free disk.", ""),
-        ("Install the client",
-         "In a virtual environment. The CPU build of PyTorch keeps the install to about 1.3 GB; on macOS "
-         "<code>pip install pgw-sdk</code> is enough. The package is <code>pgw-sdk</code> (the <code>pgw</code> "
-         "project on PyPI is unrelated). <code>pgw doctor</code> must report no <code>FAIL</code>.",
-         code_block(INSTALL, lang="shell", block_id="qs-install", title="Terminal")),
-        ("Set your key and check the line",
-         f"{key_hint}, then put it in the environment. Keep it out of code, URLs, logs and version control. The key "
-         "also tells the client where this service is and pins its certificate: there is no <code>base_url</code> to "
-         "set.",
-         code_block("export PGW_API_KEY='pgw_live_…'   # paste your key\n"
-                    "pgw sdk doctor --online             # checks the key and reaches this service\n"
-                    "pgw sdk netcheck                    # round-trip time to this service: is it close enough?",
-                    lang="shell", block_id="qs-key", title="Terminal")),
-        ("Prepare the model once",
-         _setup_expectation(model) + " Everything is cached: later starts take seconds. Run it before real traffic "
-         "(for example while you deploy); without it the first request waits for the setup. <code>pgw sdk status"
-         f"</code> shows the progress. <code>pgw setup --model {model}</code> does this step and the line check in "
-         "one go and sizes the mask supply for your machine.",
-         code_block(f"pgw sdk prepare --model {model}", lang="shell", block_id="qs-prepare", title="Terminal")),
-        ("Make the first call",
-         "Replace <code>from openai import OpenAI</code>; the rest of your code stays the same." + variant_note,
-         code_block("from pgw import OpenAI\n\n"
-                    "client = OpenAI()  # reads PGW_API_KEY\n"
-                    "resp = client.chat.completions.create(\n"
-                    f'    model="{model}",\n'
-                    '    messages=[{"role": "user", "content": "Say hello in one short sentence."}],\n'
-                    "    max_tokens=64,\n"
-                    ")\n"
-                    "print(resp.choices[0].message.content)\n",
-                    lang="python", block_id="qs-first", title="first_call.py")),
-    ]
-    step_html = "".join(
-        f'<li class="qs-step"><span class="step-n" aria-hidden="true">{i}</span><div class="qs-step-body">'
-        f'<h2 class="qs-step-title">{e(t)}</h2><p class="qs-step-text">{d}</p>{c}</div></li>'
-        for i, (t, d, c) in enumerate(steps, 1))
-    full = (
+                        + (f" <code>{e(DEFAULT_MODEL)}</code>, the exact original model, works out of the box and "
+                           "is the default." if DEFAULT_MODEL in all_ids else ""))
+    elif any(v in all_ids for v in VARIANT_MODELS) and model in DEFAULT_MODELS:
+        v = next(v for v in VARIANT_MODELS if v in all_ids)
+        variant_note = (f"Opt-in: <code>{e(v)}</code> needs about half the round trips per token and gives slightly "
+                        "different answers. " + FAST_SETUP_TEXT + " Choose it above when you want it.")
+    stream = (
         "from pgw import OpenAI\n\n"
-        "client = OpenAI()  # reads PGW_API_KEY; create one client per process and reuse it\n\n"
+        "client = OpenAI()  # create one client per process and reuse it\n\n"
         "stream = client.chat.completions.create(\n"
         f'    model="{model}",\n'
         '    messages=[{"role": "user", "content": "Summarise this contract in three bullet points."}],\n'
@@ -668,13 +692,186 @@ def quickstart_page(ctx: Ctx, *, models: Sequence[ModelInfo], has_keys: bool, mo
         f'<li>{icon("check", 14)}<span><strong>Nothing stored.</strong> The platform logs metadata only: time, key, '
         'model, token counts and timing.</span></li></ul>'
     )
-    keys_note = "" if has_keys else callout(f"You have no API keys yet. {key_hint} to run these steps.", tone="info")
-    return (head + keys_note + _three_commands(ctx, model, models) + placement + f'<div class="qs-layout"><ol class="qs-steps">{step_html}</ol>'
-            f'<aside class="qs-side">{card(how, title="How it works")}</aside></div>'
-            + card(code_block(full, lang="python", block_id="qs-full", title="example.py"),
-                   title="Streaming", desc="Works as with the OpenAI SDK; so do async clients "
-                   "(<code>from pgw import AsyncOpenAI</code>). Requests from one process share its client and are "
-                   "batched together."))
+    itype, vcpus, price, price_region, price_date = AWS_SERVER
+    template = e(ctx.url("/customer-template.yaml"))
+    install = ("python3 -m venv .venv && . .venv/bin/activate\n"
+               "pip install --upgrade pip\n"
+               f"pip install {config.package} {TORCH_CPU}\n"
+               "pgw setup")
+    source = ""
+    if config.package_url:
+        wheel = config.package_url.split("?", 1)[0].rsplit("/", 1)[-1]
+        tag = wheel[:-4].split("-")[-1] if wheel.count("-") >= 4 else ""
+        source = ("<p>The package is installed from the release file this service names"
+                  + (f" (the build for <code>{e(tag)}</code>)" if tag else "")
+                  + (f". Its SHA-256 is <code class=\"qs-hash\" id=\"qs-sha256\">{e(config.package_sha256)}</code>: "
+                     "<code>pip download --no-deps</code> the same address and compare with <code>sha256sum</code> "
+                     "when you want to check it before installing" if config.package_sha256 else "") + ".</p>")
+    sections: list[tuple[str, str]] = [
+        ("The server",
+         "<p>Linux x86_64 or aarch64 (glibc 2.28 or newer) or macOS on Apple silicon, Python 3.11 to 3.13, outbound "
+         "HTTPS. No GPU. For a 7B model plan 16 vCPUs, 32 GB of memory and 30 GB of free disk.</p>"),
+        ("Where to run it",
+         f"<p>In {region}, the same data center as our GPU service: every generated token needs about a hundred "
+         "round trips to it, so a machine in another region is many times slower. Your users can be anywhere; only "
+         "the process that imports <code>pgw</code> must be close. <code>pgw setup</code> measures the connection "
+         "and prints the speed to expect; <code>pgw sdk netcheck</code> measures it on its own.</p>"),
+        ("Model",
+         picker + (f"<p>{variant_note}</p>" if variant_note else "")
+         + f"<p><code>pgw setup</code> without <code>--model</code> sets up <code>{e(default)}</code>, the default "
+         "for your key; <code>pgw setup --model NAME</code> sets up another.</p>"),
+        ("What pgw setup does, and how long it takes",
+         "<p>It checks the machine, measures the connection to this service, downloads and verifies the model, sizes "
+         "and starts the mask supply, and prints the code for the first call. " + _setup_expectation(model)
+         + " Everything is cached: later starts take seconds. Run it before real traffic (for example while you "
+         "deploy); without it the first request waits for the setup. Run it again at any time; <code>pgw status"
+         "</code> shows the mask supply afterwards.</p>"),
+        ("Your API key",
+         "<p><code>pgw setup</code> asks for the key once (the input is hidden), checks it with this service and "
+         "saves it for your user in <code>~/.local/state/pgw/api-key</code>, readable by you only; <code>pgw logout"
+         "</code> removes it. With a secret manager, set the environment variable <code>PGW_API_KEY</code> instead: "
+         "it takes precedence and nothing is written to disk. Keep the key out of code, URLs, logs and version "
+         "control. The key also tells the client where this service is and pins its certificate: there is no "
+         "<code>base_url</code> to set.</p>"),
+        ("A smaller install, step by step",
+         "<p>In a virtual environment, with the CPU build of PyTorch: about 1.3 GB instead of the several GB that "
+         "plain <code>pip</code> installs on Linux (PGW uses no GPU on your side). On macOS the plain install is "
+         "already the small one. The package is <code>pgw-sdk</code> (the <code>pgw</code> project "
+         "on PyPI is unrelated).</p>" + source
+         + code_block(install, lang="shell", block_id="qs-install", title="Terminal")
+         + "<p>The same path one command at a time, when you want to see each step:</p>"
+         + code_block("pgw doctor                          # the installation: must report no FAIL\n"
+                      "export PGW_API_KEY='pgw_live_…'     # or let pgw setup ask for it\n"
+                      "pgw sdk doctor --online             # checks the key and reaches this service\n"
+                      "pgw sdk netcheck                    # round-trip time to this service: is it close enough?\n"
+                      f"pgw sdk prepare --model {model}  # downloads and verifies the model, first masks\n"
+                      "pgw sdk status                      # progress of a running setup",
+                      lang="shell", block_id="qs-manual", title="Terminal")),
+        ("Keep your code: the OpenAI-compatible port",
+         "<p><code>pgw sdk serve</code> serves the model on this machine at <code>" + e(SERVE_URL) + "</code> "
+         "(<code>--host</code> and <code>--port</code> change the address; it prints the one it uses). Prompts and "
+         "answers are plaintext on that port: keep it inside your own network, and add <code>--token-file</code> "
+         "to require a bearer token.</p>"),
+        ("Streaming and async",
+         "<p>As with the OpenAI SDK; so do async clients (<code>from pgw import AsyncOpenAI</code>). Requests from "
+         "one process share its client and are batched together.</p>"
+         + code_block(stream, lang="python", block_id="qs-full", title="example.py")),
+    ]
+    if aws:
+        sections.append((
+            "A server in your own AWS account",
+            f"<p>Our <a href=\"{template}\">launch template</a> (AWS CloudFormation) creates, in your account: your "
+            "API key and an access token for the endpoint as secrets in your Secrets Manager; one server "
+            f"({vcpus} CPUs; {itype} first, with four fallback types when AWS has none free) that runs the "
+            "OpenAI-compatible service, in the availability zone of our GPUs; a group that replaces the server when "
+            "it stops answering; an internal load balancer whose address stays the same; firewall rules that admit "
+            "your private network only, with no SSH; a role for the server that may read those two secrets and "
+            "write its own logs, nothing else; a log group in your CloudWatch; and a small network when you name "
+            "none.</p>"
+            "<p>We get no role, login or data access in your account: your prompts and answers are in plain text "
+            "only on that server. You pay AWS for what the stack runs: the server (on-demand "
+            f"{itype} in {price_region} on {price_date}: {price} an hour; check the current price for your "
+            "region), its disk, the load balancer, the two secrets, the logs and the network traffic between the "
+            "server and our service, which can be a real item at volume. Updates wait for your approval by "
+            "default. Deleting the stack removes all of it.</p>"
+            "<p>When the stack is complete, its Outputs tab shows <code>EndpointUrl</code> (your OpenAI client's "
+            "<code>base_url</code>), <code>AccessTokenSecret</code> (the secret that holds the endpoint's access "
+            "token, your client's <code>api_key</code>) and <code>TryIt</code>, a ready <code>curl</code> line."
+            "</p>"))
+    sections += [
+        ("How it works", how),
+        ("If something is off",
+         "<p><code>pgw setup</code> and <code>pgw status</code> say what to fix in one sentence each; <code>pgw "
+         "doctor</code> checks the installation, and <code>--verbose</code> on either shows every detail.</p>"),
+    ]
+    body = "".join(f'<section class="qs-d"><h3 class="qs-d-title">{e(t)}</h3>{b}</section>' for t, b in sections)
+    return (f'<details class="qs-details" id="qs-details"{" open" if opened else ""}><summary class="qs-summary">'
+            f'<span>Details</span><span class="qs-summary-hint">requirements, model '
+            f'choice, step by step, how it works</span></summary><div class="qs-details-body">{body}</div></details>')
+
+
+def quickstart_page(ctx: Ctx, *, models: Sequence[ModelInfo], has_keys: bool, model: str | None = None,
+                    config: QuickstartConfig | None = None, path: str | None = None,
+                    created: CreatedKey | None = None) -> str:
+    """Two steps on one screen, for a customer with a server and for one without; everything else under Details."""
+    config = config or QuickstartConfig()
+    ids = {m.id for m in models}
+    default = quickstart_model(models)
+    chosen = model in ids
+    model = model if model in ids and model is not None else default
+    path = "need" if path == "need" else "have"
+    region_name = ctx.org.region or ""
+    region = f"<strong>{e(region_name)}</strong>" if region_name else "the region of this service"
+    aws = bool(_AWS_REGION.match(region_name))
+    head = page_head("Quickstart", "Two steps to a first private answer.")
+    picked = model if chosen else None
+    one_line = setup_command(model, default, config.package)
+
+    # ---- I have a server ---------------------------------------------------------------------------
+    have1 = (
+        _command(one_line, "qs-command", "Command")
+        + f'<p class="qs-note" id="qs-region">Run it on a server in {region}, the same cloud region as this '
+        'service.</p>'
+        + _key_box(ctx, created=created, model=picked, path="have", suffix="",
+                   ask="<code>pgw setup</code> asks for your API key.",
+                   paste="Paste it when <code>pgw setup</code> asks.")
+    )
+    have2 = (
+        code_block(first_call(model), lang="python", block_id="qs-first", title="Python")
+        + '<p class="qs-note">The same interface as the OpenAI SDK: change one import. Or keep your code: run '
+        f'<code>pgw sdk serve</code> and set <code id="qs-base-url">base_url="{e(SERVE_URL)}"</code> in your OpenAI '
+        'client.</p>'
+    )
+    have = _step(1, "Run this on your server", have1) + _step(2, "Use it", have2)
+
+    # ---- I need a server ---------------------------------------------------------------------------
+    itype, vcpus, price, price_region, price_date = AWS_SERVER
+    launch = aws_launch_url(config, region_name, model, default)
+    if launch is not None:  # only when the provider turned it on: template address, zone and package source
+        need1 = (
+            f'<div class="qs-actions"><a class="btn btn-primary qs-launch" id="qs-launch" href="{e(launch)}" '
+            f'target="_blank" rel="noopener noreferrer">Launch in AWS{icon("arrow-right", 14)}</a></div>'
+            f'<p class="qs-note" id="qs-creates">Creates, in your own AWS account: one {vcpus}-CPU server next to '
+            'our GPUs, an internal address for it, and your API key as a secret in your Secrets Manager. We get no '
+            f'access. AWS bills you for it: about {price} an hour for the server (on-demand {itype} in '
+            f'{price_region} on {price_date}; check your region), plus disk, load balancer and data transfer.</p>'
+            + _key_box(ctx, created=created, model=picked, path="need", suffix="-aws",
+                       ask="The AWS form has one empty field: your API key.",
+                       paste="Paste it into the one empty field of the AWS form."))
+        need2 = (
+            code_block("from openai import OpenAI\n\n"
+                       'client = OpenAI(base_url="ENDPOINT_URL", api_key="ACCESS_TOKEN")\n'
+                       "reply = client.chat.completions.create(\n"
+                       f'    model="{model}",\n'
+                       '    messages=[{"role": "user", "content": "Say hello."}],\n'
+                       ")\n"
+                       "print(reply.choices[0].message.content)\n",
+                       lang="python", block_id="qs-aws-call", title="Python")
+            + '<p class="qs-note">Your existing OpenAI code with two values from the finished stack\'s Outputs tab: '
+            '<code>EndpointUrl</code>, and the access token in the secret that <code>AccessTokenSecret</code> names.'
+            '</p>')
+        need = _step(1, "Launch one in your AWS account", need1) + _step(2, "Use it", need2)
+    else:
+        need = _step(1, "Start a server next to this service",
+                     f'<p class="qs-lead">One Linux server in {region}, the same cloud region as this service: '
+                     '16 vCPUs, 32 GB of memory, 30 GB of free disk, Python 3.11 or newer. No GPU.</p>'
+                     '<p class="qs-note">It has to be in the same data center as this service: ask us which provider '
+                     'and zone that is when you are not sure.</p>') \
+            + _step(2, "Then run the one line", _command(one_line, "qs-command-need", "Command"))
+
+    def tab(key: str, label: str) -> str:
+        return (f'<input class="qs-tab-input sr-only" type="radio" name="qs-path" id="qs-tab-{key}"'
+                f'{" checked" if path == key else ""}>')
+
+    tabs = (tab("have", "") + tab("need", "")
+            + '<div class="qs-tabs"><label class="qs-tab" for="qs-tab-have">I have a server</label>'
+            '<label class="qs-tab" for="qs-tab-need">I need a server</label></div>')
+    main = (f'<div class="qs">{tabs}<div class="qs-panel" id="qs-have">{have}</div>'
+            f'<div class="qs-panel" id="qs-need">{need}</div></div>')
+    return (head + '<div class="qs-page">' + main
+            + _details(ctx, model=model, default=default, models=models, region=region, aws=aws,
+                       opened=chosen and created is None, config=config)
+            + "</div>")
 
 
 # =====================================================================================================
@@ -828,8 +1025,8 @@ def welcome_card(ctx: Ctx, *, token: str, org_name: str) -> str:
         f'<li><strong>Save the access token</strong> above in your password manager. You sign in with it at '
         f'<code>{e(ctx.url("/login"))}</code>.</li>'
         f'<li><a href="{e(ctx.url("/keys/new"))}">Create an API key</a> for your code (<code>pgw_…</code>).</li>'
-        f'<li>Follow the <a href="{e(ctx.url("/quickstart"))}">quickstart</a>: install the client, set the key and '
-        'make your first private call.</li></ol>'
+        f'<li>Follow the <a href="{e(ctx.url("/quickstart"))}">quickstart</a>: one command on your server, then '
+        'your first private call. You can create the key there too.</li></ol>'
     )
     return (
         '<section class="card reveal" aria-labelledby="welcome-title">'

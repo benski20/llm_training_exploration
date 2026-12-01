@@ -5,6 +5,21 @@ major version is 0, minor versions may change interfaces, and such changes are l
 
 ## Unreleased: automatic machine settings, a short setup, an AWS launch template
 
+* **Onboarding in two steps.** `pip install pgw-sdk && pgw setup`, then the code it prints. `pgw setup` without
+  `PGW_API_KEY` asks for the key at a hidden prompt, checks it with our service and stores it for your user
+  (`~/.local/state/pgw/api-key`, 0600 in a 0700 directory), so `OpenAI()`, `pgw sdk serve`, `pgw sdk doctor`,
+  `pgw sdk netcheck` and `pgw chat` find it without an `export`; `PGW_API_KEY` and `api_key=` still take
+  precedence, and `pgw logout` removes the stored key. Without a terminal and without a key it stops with one
+  line that names `PGW_API_KEY` (it used to print a usage text). Without `--model` it sets up the default model
+  of your key (`qwen2.5-7b-instruct` when served, else the first model that is not a variant) instead of asking
+  you to choose when several are served. Its default view no longer shows the library's log lines (`--verbose`
+  or `--log-level` brings them back). The developer platform's Quickstart page shows the same two steps, creates
+  the key on the page, and has a second tab for customers without a server: where the provider has turned it on,
+  a button that opens the AWS launch template's form with everything filled in except the API key. The page's
+  install line names the release file while `pgw-sdk` is not on the public package index (provider settings
+  `PGW_PLATFORM_PACKAGE_URL` and others, [CONTRACT](CONTRACT.md)). See [Onboarding](onboarding.md) and
+  [Security](security.md#where-the-api-key-is-kept).
+
 * **The mask factory yields to a running answer (on by default).** Making masks and decoding use the same
   memory: at Qwen2.5-32B on a 32-CPU client in our zone an answer ran at 6.75 tokens per second beside a
   producing mask factory and at 7.52 with the factory idle. Now, while a request decodes, the factory pauses as
@@ -105,8 +120,12 @@ major version is 0, minor versions may change interfaces, and such changes are l
   or on other machines of your network.
 * **New: `pgw sdk hold-idle [--install]`**: a small root helper that keeps the CPUs out of their deep idle states
   for every process of the machine.
-* **New: an AWS launch template** for the customer side (`deploy/aws/customer`): one stack, four choices. Not yet
-  launched for real.
+* **New: an AWS launch template** for the customer side (`deploy/aws/customer`). Version 2 is a managed private
+  endpoint in your own account ([Managed private endpoint](managed-endpoint.md)): one input (the API key, kept in
+  your Secrets Manager), the server chosen from the model with fallback types, placed by zone ID, behind an
+  internal load balancer, replaced when it fails, updated after your approval or on a schedule. **Changed** from
+  version 1: `Size`, `ApiKeySecretName`, `ApiKeyStore`, `MaskWorkers` and the mask box are gone; the outputs are
+  `EndpointUrl`, `TryIt`, `AccessTokenSecret`, `Logs`, `Servers`, `Model`. Not yet launched for real.
 * The provider applies the matching settings itself (`PGW_SERVICE_LATENCY_PROFILE`, default `auto`).
 * New environment variables: `PGW_PROFILE`, `PGW_IDLE_HOLD`, `PGW_PIN`.
 ## Unreleased: more rows per round for less of your CPU

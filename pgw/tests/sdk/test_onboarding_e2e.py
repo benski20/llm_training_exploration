@@ -1,5 +1,7 @@
-"""The whole onboarding, proven end to end on CPU: sign-up in a real (headless) browser, the API key, ``pgw setup``
-with that key, an OpenAI-compatible chat call through the SDK, and the status view showing the mask stock.
+"""The whole onboarding, proven end to end on CPU: sign-up in a real (headless) browser, the API key created on the
+Quickstart page, the one line's ``pgw setup`` in a terminal with that key typed at its hidden prompt, an
+OpenAI-compatible chat call through the SDK from a process with no key in its environment, and the status view
+showing the mask stock.
 
 It runs ``deploy/runpod/onboarding_check.py`` (the script for a real deployment) against a provider process on
 loopback serving the tiny model: the same steps, the link from a file, nothing secret in any output. The script's
@@ -23,7 +25,7 @@ from tests.sdk.conftest import MODEL, ROOT, Provider, start_provider, stop_provi
 
 pytestmark = [pytest.mark.slow, pytest.mark.e2e, pytest.mark.timeout(1800)]
 
-STEPS = ["1_sign_up_in_browser", "2_api_key_created", "3_quickstart_shows_model_region_three_commands",
+STEPS = ["1_sign_up_in_browser", "2_api_key_created", "3_quickstart_shows_one_command_and_region",
          "no_secret_in_any_url", "no_page_errors", "4_pgw_setup", "4b_pgw_setup_again_plain_output", "5_chat_call_answers", "6_status_shows_mask_stock",
          "7_no_secret_in_any_output"]
 
@@ -69,6 +71,10 @@ def test_sign_up_key_setup_first_answer_and_status(prov: Provider, sdk_pack_dir:
     assert p.returncode == 0 and res["ok"] and not failed, (failed, (p.stdout + p.stderr)[-3000:])
     assert list(res["checks"]) == STEPS
     assert len(res["setup_steps"]) == 6 and res["first_call"]["completion_tokens"] > 0
+    assert "key typed at the prompt and stored 0600: True" in res["checks"]["4_pgw_setup"]["detail"]
+    stored = out / "run" / "work" / "state" / "api-key"  # where the second process found it
+    assert stored.read_text().strip() == (out / "run" / "key").read_text().strip()
+    assert (stored.stat().st_mode & 0o777) == 0o600 and (stored.parent.stat().st_mode & 0o777) == 0o700
     assert res["first_call"]["mask_supply"]["stock_slots"] > 0  # the SDK's status() carries the same numbers
     key = (out / "run" / "key").read_text().strip()
     assert re.fullmatch(r"pgw_\S+", key) and ((out / "run" / "key").stat().st_mode & 0o777) == 0o600
