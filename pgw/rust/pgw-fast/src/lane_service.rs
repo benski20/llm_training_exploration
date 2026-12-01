@@ -540,6 +540,25 @@ impl PyLaneService {
         }
     }
 
+    /// Register the prefetch graph of `(model, linear)`: launched (never waited for) on its own stream
+    /// after a trip whose learned successor is `linear`, to warm the GPU cache with that weight. The
+    /// caller keeps the graph and stream alive until `clear_graphs()` returns.
+    fn register_prefetch(&self, model: u32, linear: u32, device: i32, exec: usize, stream: usize) -> PyResult<()> {
+        // SAFETY: the Python owner guarantees the pointers stay valid until `clear_graphs` (documented contract).
+        unsafe { self.graphs.register_prefetch(model, linear, device, exec, stream) }.map_err(PyRuntimeError::new_err)
+    }
+
+    #[getter]
+    fn prefetch_count(&self) -> usize {
+        self.graphs.prefetch_len()
+    }
+
+    /// `(launched, skipped_busy, skipped_stale, predicted, trips)`.
+    #[getter]
+    fn prefetch_stats(&self) -> (u64, u64, u64, u64, u64) {
+        self.graphs.prefetch_stats()
+    }
+
     fn disable_graphs(&self, reason: &str) {
         self.graphs.disable(reason);
     }

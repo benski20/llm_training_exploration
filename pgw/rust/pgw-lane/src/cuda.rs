@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 
 use crate::admission::Refusal;
 use crate::exec::{micros, Call, DeviceGuard, DeviceLock, Done, Executor, ReplySink};
+use crate::prefetch::{Launch, PrefetchSpec, Prefetcher};
 use crate::proto::Status;
 use crate::sync::{MutexExt, RwLockExt};
 
@@ -178,6 +179,72 @@ pub struct GraphExecutor {
     enabled: AtomicBool,
     spin_us: AtomicU64,
     disabled_reason: Mutex<Option<String>>,
+    /// Weight prefetch between trips (opt-in: nothing happens until a prefetch graph is registered).
+    prefetch: Prefetcher,
+}
+
+/// Launches prefetch graphs through the driver on the helper thread (its own context table: the
+/// thread is not tied to a [`GraphExecutor`] borrow).
+#[derive(Default)]
+struct CudaLaunch {
+    contexts: Mutex<HashMap<i32, usize>>,
+}
+
+impl CudaLaunch {
+    fn make_current(&self, d: &Driver, device: i32) -> Result<(), String> {
+        let ctx = {
+            let mut ctxs = self.contexts.plock();
+            match ctxs.get(&device) {
+                Some(&c) => c,
+                None => {
+                    let mut dev: CuDevice = 0;
+                    let mut ctx: CuContext = std::ptr::null_mut();
+                    // SAFETY: out-pointers to locals; the driver was initialised.
+                    unsafe {
+                        let rc = (d.device_get)(&mut dev, device);
+                        if rc != CUDA_SUCCESS {
+                            return Err(format!("cuDeviceGet({device}) failed ({rc})"));
+                        }
+                        let rc = (d.primary_ctx_retain)(&mut ctx, dev);
+                        if rc != CUDA_SUCCESS {
+                            return Err(format!("cuDevicePrimaryCtxRetain({device}) failed ({rc})"));
+                        }
+                    }
+                    ctxs.insert(device, ctx as usize);
+                    ctx as usize
+                }
+            }
+        };
+        // SAFETY: a retained primary context (never released while the process runs).
+        let rc = unsafe { (d.ctx_set_current)(ctx as CuContext) };
+        if rc != CUDA_SUCCESS {
+            return Err(format!("cuCtxSetCurrent failed ({rc})"));
+        }
+        Ok(())
+    }
+}
+
+impl Launch for CudaLaunch {
+    fn launch(&self, spec: &PrefetchSpec) -> Result<(), String> {
+        let d = driver()?;
+        self.make_current(d, spec.device)?;
+        // SAFETY: a registered live graph and stream (`GraphExecutor::register_prefetch` contract); the
+        // caller holds the prefetch table's read lock, so `clear` cannot have returned yet.
+        let rc = unsafe { (d.graph_launch)(spec.exec as CuGraphExec, spec.stream as CuStream) };
+        if rc != CUDA_SUCCESS {
+            return Err(format!("cuGraphLaunch (prefetch) failed ({rc})"));
+        }
+        Ok(())
+    }
+
+    fn wait(&self, spec: &PrefetchSpec) {
+        if let Ok(d) = driver() {
+            if self.make_current(d, spec.device).is_ok() {
+                // SAFETY: as above (the stream is still alive: `clear` has not returned).
+                unsafe { (d.stream_synchronize)(spec.stream as CuStream) };
+            }
+        }
+    }
 }
 
 impl Default for GraphExecutor {
@@ -189,6 +256,7 @@ impl Default for GraphExecutor {
             enabled: AtomicBool::new(true),
             spin_us: AtomicU64::new(50),
             disabled_reason: Mutex::new(None),
+            prefetch: Prefetcher::default(),
         }
     }
 }
@@ -239,6 +307,41 @@ impl GraphExecutor {
         Ok(())
     }
 
+    /// Register the prefetch graph of `(model, linear)` (see [`crate::prefetch`]): a graph on its own
+    /// stream that reads the linear's weight and writes only a scratch buffer.
+    ///
+    /// # Safety
+    /// `exec` and `stream` must be a live CUDA graph and stream that stay valid until
+    /// [`GraphExecutor::clear`] returns, and the graph must not touch any buffer a trip graph uses.
+    pub unsafe fn register_prefetch(
+        &self,
+        model: u32,
+        linear: u32,
+        device: i32,
+        exec: usize,
+        stream: usize,
+    ) -> Result<(), String> {
+        driver()?;
+        let lock = self.device_lock(device);
+        self.prefetch.register(
+            model,
+            linear,
+            PrefetchSpec { device, exec, stream },
+            lock,
+            Arc::new(CudaLaunch::default()),
+        )
+    }
+
+    /// Number of registered prefetch graphs.
+    pub fn prefetch_len(&self) -> usize {
+        self.prefetch.len()
+    }
+
+    /// Prefetch counters: `(launched, skipped_busy, skipped_stale, predicted, trips)`.
+    pub fn prefetch_stats(&self) -> (u64, u64, u64, u64, u64) {
+        self.prefetch.stats()
+    }
+
     /// Number of registered graphs.
     pub fn len(&self) -> usize {
         self.graphs.pread().len()
@@ -254,6 +357,7 @@ impl GraphExecutor {
         let locks: Vec<Arc<DeviceLock>> = self.locks.plock().values().cloned().collect();
         let guards: Vec<_> = locks.iter().map(|l| DeviceGuard::acquire(l, None)).collect();
         self.graphs.pwrite().clear();
+        self.prefetch.clear(); // waits for prefetches already launched
         drop(guards);
     }
 
@@ -540,6 +644,7 @@ impl Executor for GraphExecutor {
             self.disable("graph output length differs from the call's");
             return Err(Refusal::new(Status::Internal));
         }
+        self.prefetch.after_trip(call.tenant, call.model, call.linear);
         Ok(Done { queue_us, compute_us, backend: "lane_cuda_graph" })
     }
 
@@ -566,6 +671,7 @@ impl Executor for GraphExecutor {
             sink.deliver(Done { queue_us: q, compute_us: c, backend: "lane_cuda_graph" }, y);
         };
         let (queue_us, compute_us) = self.run_key_into(key, call.body, Dest::Sink(&mut f), Some(call.deadline))?;
+        self.prefetch.after_trip(call.tenant, call.model, call.linear);
         Ok((Done { queue_us, compute_us, backend: "lane_cuda_graph" }, delivered))
     }
 }
