@@ -32,7 +32,7 @@ import logging
 import os
 import threading
 import time
-from typing import Any, cast
+from typing import Any
 
 import numpy as np
 import torch
@@ -188,7 +188,17 @@ class NativeDecode:
             return 0, 0
         if not all(be._trip_self_check(m) for m in self.metas):
             return 0, 0
-        return cast("tuple[int, int]", be.prepare_pass_leases(res, self.lids, self.metas, t, deadline))
+        ready, ahead = be.prepare_pass_leases(res, self.lids, self.metas, t, deadline)
+        # the masked LM head's trip of the pass (made after the driver, by the per-trip path): its lease too. Its
+        # rows are the pass's logit rows (MaskedHead.steps); a lease of the head is a whole ``W r`` chunk
+        head = getattr(getattr(self.model, "head_mode", None), "lid", None)
+        if head is not None and be.trip_native and not (is_local is not None and is_local(head)):
+            hm = be._meta.get(head)
+            rows = int(s.last_logits) if s.last_logits > 0 else (t if s.all_logits else 1)
+            if hm is not None and 0 < rows <= int(be.max_rows_per_item) and be._trip_self_check(hm):
+                r2, a2 = be.prepare_pass_leases(res, [head], [hm], rows, deadline)
+                ready, ahead = ready + r2, ahead + a2
+        return int(ready), int(ahead)
 
     # ---- one pass -----------------------------------------------------------------------------------
     def run(self, st: Any) -> None:

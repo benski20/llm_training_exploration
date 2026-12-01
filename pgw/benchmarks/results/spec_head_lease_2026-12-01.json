@@ -1,0 +1,170 @@
+{
+ "what": "decode_cpu_bench.py --preset 0.5b --layers 8 --tokens 64 --repeat 3 --rows 2 --spec-mode tree --native-env --float-ops native --local off --lane-proc --window-ahead --masked-head --breakdown --pass-gap-ms 20 [--no-gap-prepare]; shared 4-vCPU machine, stub provider in another process; decode passes only. before_*: the head's 2-row call has no lease (ordinary per-trip path); after_*: it is leased (native per-trip path with the driver's lane call) and prepared in the gap",
+ "note": "one run each; differences below about 0.5 ms per pass are within this machine's noise",
+ "runs": {
+  "before_no_prepare": {
+   "pass_gap_ms": 20.0,
+   "gap_prepare": false,
+   "passes": 189,
+   "pass_ms_mean": 14.303,
+   "pass_ms_median": 12.926,
+   "pass_ms_p90": 20.368,
+   "pass_thread_cpu_ms_mean": 10.902,
+   "lease_ms_per_pass_inside_passes": 0.783,
+   "leases": {
+    "inline": 966,
+    "ahead": 0,
+    "ahead_used": 0,
+    "ahead_dropped": 0
+   },
+   "outputs_repeat_identical": true,
+   "breakdown_ms_per_token": {
+    "forward_total": {
+     "wall": 13.992,
+     "thread_cpu": 11.342,
+     "calls_per_token": 1.0
+    },
+    "stub_service": {
+     "wall": 0.94,
+     "thread_cpu": 0.529,
+     "calls_per_token": 0.98
+    },
+    "trip_finish.lm_head": {
+     "wall": 1.495,
+     "thread_cpu": 1.067,
+     "calls_per_token": 0.98
+    },
+    "trip_prepare.lm_head": {
+     "wall": 1.106,
+     "thread_cpu": 1.057,
+     "calls_per_token": 1.0
+    }
+   },
+   "wall_ms_per_token_median": 35.926,
+   "wall_ms_per_token_best": 34.942
+  },
+  "before_prepare": {
+   "pass_gap_ms": 20.0,
+   "gap_prepare": true,
+   "passes": 189,
+   "pass_ms_mean": 12.772,
+   "pass_ms_median": 12.4,
+   "pass_ms_p90": 15.319,
+   "pass_thread_cpu_ms_mean": 11.737,
+   "lease_ms_per_pass_inside_passes": 0.182,
+   "leases": {
+    "inline": 198,
+    "ahead": 768,
+    "ahead_used": 768,
+    "ahead_dropped": 0
+   },
+   "outputs_repeat_identical": true,
+   "breakdown_ms_per_token": {
+    "forward_total": {
+     "wall": 12.503,
+     "thread_cpu": 11.862,
+     "calls_per_token": 1.0
+    },
+    "stub_service": {
+     "wall": 0.705,
+     "thread_cpu": 0.607,
+     "calls_per_token": 0.98
+    },
+    "trip_finish.lm_head": {
+     "wall": 1.263,
+     "thread_cpu": 1.206,
+     "calls_per_token": 0.98
+    },
+    "trip_prepare.lm_head": {
+     "wall": 1.083,
+     "thread_cpu": 1.075,
+     "calls_per_token": 1.0
+    }
+   },
+   "wall_ms_per_token_median": 33.908,
+   "wall_ms_per_token_best": 33.638
+  },
+  "after_no_prepare": {
+   "pass_gap_ms": 20.0,
+   "gap_prepare": false,
+   "passes": 189,
+   "pass_ms_mean": 14.199,
+   "pass_ms_median": 13.549,
+   "pass_ms_p90": 18.951,
+   "pass_thread_cpu_ms_mean": 13.08,
+   "lease_ms_per_pass_inside_passes": 1.435,
+   "leases": {
+    "inline": 1134,
+    "ahead": 0,
+    "ahead_used": 0,
+    "ahead_dropped": 0
+   },
+   "outputs_repeat_identical": true,
+   "breakdown_ms_per_token": {
+    "forward_total": {
+     "wall": 14.425,
+     "thread_cpu": 13.664,
+     "calls_per_token": 1.0
+    },
+    "stub_service": {
+     "wall": 0.018,
+     "thread_cpu": 0.018,
+     "calls_per_token": 0.11
+    },
+    "trip_finish.lm_head": {
+     "wall": 0.288,
+     "thread_cpu": 0.26,
+     "calls_per_token": 0.11
+    },
+    "trip_prepare.lm_head": {
+     "wall": 1.201,
+     "thread_cpu": 1.102,
+     "calls_per_token": 1.0
+    }
+   },
+   "wall_ms_per_token_median": 35.75,
+   "wall_ms_per_token_best": 35.028
+  },
+  "after_prepare": {
+   "pass_gap_ms": 20.0,
+   "gap_prepare": true,
+   "passes": 189,
+   "pass_ms_mean": 12.238,
+   "pass_ms_median": 11.613,
+   "pass_ms_p90": 15.798,
+   "pass_thread_cpu_ms_mean": 11.188,
+   "lease_ms_per_pass_inside_passes": 0.159,
+   "leases": {
+    "inline": 222,
+    "ahead": 915,
+    "ahead_used": 912,
+    "ahead_dropped": 0
+   },
+   "outputs_repeat_identical": true,
+   "breakdown_ms_per_token": {
+    "forward_total": {
+     "wall": 11.991,
+     "thread_cpu": 11.33,
+     "calls_per_token": 1.0
+    },
+    "stub_service": {
+     "wall": 0.018,
+     "thread_cpu": 0.018,
+     "calls_per_token": 0.11
+    },
+    "trip_finish.lm_head": {
+     "wall": 0.283,
+     "thread_cpu": 0.248,
+     "calls_per_token": 0.11
+    },
+    "trip_prepare.lm_head": {
+     "wall": 0.373,
+     "thread_cpu": 0.371,
+     "calls_per_token": 1.0
+    }
+   },
+   "wall_ms_per_token_median": 33.229,
+   "wall_ms_per_token_best": 33.298
+  }
+ }
+}

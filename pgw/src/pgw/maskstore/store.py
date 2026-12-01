@@ -841,6 +841,12 @@ class MaskReservation:
         # most TRIP_LEASE_BYTES of W r (and TRIP_LEASE_ROWS rows), never past the extent
         row_bytes = lin.out_features * layout.bpe
         want = max(first, min(ext_left, TRIP_LEASE_ROWS, max(1, TRIP_LEASE_BYTES // max(1, row_bytes))))
+        if want < rows <= min(ext_left, TRIP_LEASE_ROWS):
+            # a call of a few rows wider than the byte bound (the masked LM head: one vocabulary-wide row is
+            # most of TRIP_LEASE_BYTES, and its chunks hold one row): the lease holds exactly the call's rows,
+            # the ``W r`` the ordinary path would decrypt for the same take, instead of sending every such call
+            # down the ordinary path
+            want = rows
         if max(want, first) < rows:
             return None
         chk = self._compact_locked(key, ei)
