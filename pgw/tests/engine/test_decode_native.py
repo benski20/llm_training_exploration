@@ -663,3 +663,42 @@ def test_leases_prepared_in_the_pass_gap(qwen_pack: InMemoryPack, store_template
     if chunked:  # the next part is reserved ahead: leases prepared ahead in a gap were attached
         assert counts["ahead"] > 0 and counts["ahead_used"] > 0
     assert counts["inline"] + counts["ahead_used"] == base_counts["inline"]  # the same leases, made earlier
+
+
+def test_call_wider_than_the_lease_byte_bound_is_leased(qwen_pack: InMemoryPack, store_template: Path,  # noqa: F811
+                                                        monkeypatch: pytest.MonkeyPatch) -> None:
+    """A call of a few rows whose rows are wider than the lease's byte bound and end in another chunk (the masked
+    LM head at 2+ rows: one vocabulary-wide row per chunk) gets a lease of exactly its rows instead of the
+    ordinary path. With the byte bound at its smallest, the 7-row verify pass that crosses a store chunk is
+    leased: logits equal the plain reference, payloads and noise statistics equal the default bound's, every
+    check passes, and leases never hold more than the call's rows or the rest of a chunk."""
+    from pgw.maskstore import store as store_mod
+
+    class Seven(hooks.SequenceInput):  # type: ignore[misc]
+        def __init__(self, ids: Any, *a: Any, **k: Any) -> None:
+            if k.get("serial_tail"):  # the scenario's verify pass: 7 rows from row 43 (chunks of 8 slots)
+                ids, k = [5, 6, 7, 8, 9, 10, 11], {**k, "last_logits": 7, "serial_tail": 6}
+            super().__init__(ids, *a, **k)
+
+    monkeypatch.setattr(hooks, "SequenceInput", Seven)
+    ref = _plain_native(qwen_pack)
+    base, base_sent, base_stats, _ = _run(qwen_pack, store_template, monkeypatch, True, windows=(64, 64))
+    _same(ref, base)
+    monkeypatch.setattr(store_mod, "TRIP_LEASE_BYTES", 1)
+    sizes: list[tuple[int, int]] = []
+    real_new = store_mod.MaskReservation._new_lease_locked
+
+    def spy_new(self: Any, key: str, start: int, rows: int, *a: Any, **k: Any) -> Any:
+        got = real_new(self, key, start, rows, *a, **k)
+        if got is not None:
+            sizes.append((rows, int(got[0].rows)))
+        return got
+
+    monkeypatch.setattr(store_mod.MaskReservation, "_new_lease_locked", spy_new)
+    out, sent, stats, (passes, snap) = _run(qwen_pack, store_template, monkeypatch, True, windows=(64, 64))
+    assert 7 in passes
+    _same(ref, out)
+    assert sent == base_sent and stats == base_stats
+    assert snap["integrity_failures"] == 0
+    assert (7, 7) in sizes  # the 7-row call across the chunk boundary: a lease of exactly its rows
+    assert all(got <= max(rows, 8) for rows, got in sizes)
