@@ -97,7 +97,8 @@ def _measure(args: argparse.Namespace, ports: list[int], tickets: list[str], td:
     outs = {m: bytearray(rows * m * BPE) for m in {m for _k, m, _n in lins}}
     ca = (td / "ca.pem").read_bytes()
     chans = [fast.TripChannel.connect_service_tls("127.0.0.1", p, "127.0.0.1", ca, bytes.fromhex(t), 10.0, 8,
-                                                  args.spin_us, None, None) for p, t in zip(ports, tickets, strict=True)]
+                                                  args.spin_us, None, None)
+             for p, t in zip(ports, tickets, strict=True)]
     ch = chans[0] if n == 1 else fast.TripChannel.row_group(chans, [m for _k, m, _n in lins], [BPE])
     if args.spin_auto_us:
         ch.set_spin_auto(args.spin_auto_us)
