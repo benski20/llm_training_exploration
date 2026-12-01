@@ -8,12 +8,14 @@ under the Apache 2.0 license (the 3B model has its own Qwen research license; ch
 | `qwen2.5-0.5b-instruct` | `Qwen/Qwen2.5-0.5B-Instruct` | 0.5 B | 24 | 97 |
 | `qwen2.5-1.5b-instruct` | `Qwen/Qwen2.5-1.5B-Instruct` | 1.5 B | 28 | 113 |
 | `qwen2.5-3b-instruct` | `Qwen/Qwen2.5-3B-Instruct` | 3 B | 36 | 145 |
-| **`qwen2.5-7b-instruct-fast`** (the default 7B) | `Qwen/Qwen2.5-7B-Instruct` + fitted tables | 7 B | 28 (7 of them one trip) | 50 (fused; 49 with layer 0 local) |
-| `qwen2.5-7b-instruct` (exact original) | `Qwen/Qwen2.5-7B-Instruct` | 7 B | 28 | 113 (57 fused; 56 with layer 0 local) |
+| **`qwen2.5-7b-instruct`** (the 7B; the default in the quickstart, the platform and `pgw setup`) | `Qwen/Qwen2.5-7B-Instruct` | 7 B | 28 | 113 (57 fused; 56 with layer 0 local) |
+| `qwen2.5-7b-instruct-fast` (opt-in variant) | `Qwen/Qwen2.5-7B-Instruct` + fitted tables | 7 B | 28 (7 of them one trip) | 50 (fused; 49 with layer 0 local) |
 
-The default 7B is the **variant** `qwen2.5-7b-instruct-fast`: faster, with slightly different answers than the
-original 7B (measured below; it ships below the usual quality bar by product decision). Pick
-`qwen2.5-7b-instruct` for the exact original model.
+The 7B to start with is `qwen2.5-7b-instruct`, the exact original model: on a server in our region it works out
+of the box (standard schedule, masks made on your machine, first use 2 to 3 minutes with the download). The
+**variant** `qwen2.5-7b-instruct-fast` is an opt-in: fewer round trips per token, slightly different answers than
+the original 7B (measured below; it is below the usual quality bar) and a long first-use setup
+([below](#first-use-setup-of-a-variant)). Until 2026-12-01 the variant was the default 7B; nothing was removed.
 
 Round trips per token are four per layer plus one for the masked LM head (when the service serves it, as ours
 does); strict speculation (`speculation=`) can yield several tokens per pass of these trips.
@@ -44,12 +46,38 @@ Measured quality of `qwen2.5-7b-instruct-fast` against the original 7B (the harn
 | round trips per pass (fused schedule) | 57 | 50 | -12 % |
 
 **This is below the release quality bar we apply to variants** (chat top-1 >= 0.95, MMLU within about 1 point,
-perplexity within about +3 %). It ships as the default 7B **by product decision**, for its speed; if you need the
-original model's answers, use `qwen2.5-7b-instruct`.
+perplexity within about +3 %). It ships **by product decision**, for its speed, as an opt-in; the default 7B is
+the original, `qwen2.5-7b-instruct`.
+
+### First-use setup of a variant
+
+| | `qwen2.5-7b-instruct` | `qwen2.5-7b-instruct-fast` |
+|---|---|---|
+| schedule, masks | standard; `plain` masks made on your machine | fused; `pks-v3` masks (provider-assisted, encrypted) |
+| one-time mask setup | none | fused tables, then the `pks-v3` setup |
+| first use, measured 2026-12-01 (16-vCPU server in our data center, `benchmarks/results/runpod/20261201-colo7b`) | 904 mask slots in stock 2.3 minutes after a cold start, download included | **not ready after 33 minutes** (download about 2 minutes, fused tables and connecting about 3, the `pks-v3` setup unfinished 28 minutes after it began) |
+| first use after the changes of 2026-12-01 | the same | about 8 minutes for the measured parts (download 2, tables 3, `pks-v3` setup 3.2 on 4 AMX cores with synthetic layers of the 7B's shapes: `benchmarks/results/fused_setup`), plus the first encrypted masks (never measured in a same-data-center run). **Not yet timed against a live service** |
+| GPU memory on our side | fits a 24 GB card | 48 GB (the service refuses the variant on a smaller card and says so in `/readyz` and in your client's error) |
+
+What changed for the variant's setup: `hint="auto"` now times our service's contribution on the first layer and
+your machine's own computation on the second and takes the faster for each further layer (the result is the same
+either way, and what comes from our service is checked as before); our service prepares its part with a fifth of
+the host work per block; your machine checks one block while it converts the previous one. `pgw setup` prints the
+first-use time of the model you chose, and `pgw status` shows the setup's progress and the time left.
+
+While a variant sets up, requests for the base model are answered as usual: they are separate models with separate
+masks. A request for the variant is never answered by the base model, because their answers differ.
 
 * The fused schedule is selected automatically (`schedule=` is ignored for a variant); the provider must serve
   the variant (`PGW_SERVICE_VARIANTS=<variant dir>`, next to `PGW_SERVICE_FUSED2_FROM_PACK` and
   `PGW_SERVICE_FUSED2_HEAD=on`); it is served from the same base pack, only the tables are extra.
+* The provider plans its GPU memory before it loads a variant: the base model with what it needs while serving,
+  plus the variant's tables, lane graphs and mask-generation copies (`python -m pgw.service.memplan --model
+  qwen2.5-7b --gpu rtx4090 --gpu l40s --fused-entries 2`). A variant that does not fit is not served
+  (`PGW_SERVICE_MEMPLAN=enforce`, the default): the service logs the plan, names the variant and the reason under
+  `refused` in `/readyz`, and a client asking for it gets `model_not_found` with that reason. The 7B's variant needs
+  a 48 GB card; on a 24 GB card the base model is served alone. `PGW_SERVICE_MEMPLAN=strict` refuses to start
+  instead; `warn` only logs.
 * A variant refuses, with a clear error, `speculation`, `masked_head="on"`, `prefix_cache=True`,
   `factory_weights="stream"`, `lane` other than `"auto"` and `native=False`. Use the base model for those.
 * The chat app lists a variant only when the provider serves it, labelled "faster, slightly different answers".
@@ -89,8 +117,8 @@ weights kept for background mask generation, and, with `pks-v3`, the one-time ma
 Masks: on the standard schedule (the base models) the default `mask_scheme="auto"` makes them on your machine from
 the public weights (`plain`; no setup, no network for masks). At 7B on 4 vCPUs that is about 30 mask slots/s with
 AMX and 3.6 with AVX2 only, one slot per token (`spec_rows` per round with speculation); more cores make more. The
-model variants (`-fast`, the fused schedule) keep `pks-v3`, whose one-time setup our service computes and your
-machine verifies (`hint="auto"`); with `mask_scheme="pks-v3"` on the standard schedule the setup is built on your
+model variants (`-fast`, the fused schedule) keep `pks-v3`, whose one-time setup comes from our service (verified
+by your machine) or from your machine itself, whichever it measures to be faster (`hint="auto"`); with `mask_scheme="pks-v3"` on the standard schedule the setup is built on your
 machine on first use (`hint="local"`): at 7B about 10-16 CPU-minutes with AMX or AVX-512 VNNI (1.5-2 CPU-hours on
 AVX2-only CPUs), once. `pgw sdk prepare` does the setup, or makes a ready stock of plain masks, ahead of time
 ([Configuration](configuration.md#preparing-a-model-ahead-of-time)).

@@ -180,8 +180,8 @@ def main(argv: list[str] | None = None) -> int:
     # 4. pgw setup
     t0 = time.perf_counter()
     try:
-        r = _run([sys.executable, "-m", "pgw.cli", "setup", "--model", args.model, "--api-key-file", str(key_file),
-                  *pins, *dirs], env, args.setup_timeout)
+        r = _run([sys.executable, "-m", "pgw.cli", "setup", "--verbose", "--model", args.model, "--api-key-file",
+                  str(key_file), *pins, *dirs], env, args.setup_timeout)
         outputs += [r.stdout, r.stderr]
         steps = [ln for ln in r.stdout.splitlines() if re.match(r"\[\d/6\] ", ln)]
         (out / "setup.txt").write_text(res.secrets.redact(r.stdout + "\n--- stderr ---\n" + r.stderr[-20000:]))
@@ -216,7 +216,7 @@ def main(argv: list[str] | None = None) -> int:
 
     # 6. the status view
     try:
-        s = _run([sys.executable, "-m", "pgw.cli", "status", *dirs], env, 120)
+        s = _run([sys.executable, "-m", "pgw.cli", "status", "--verbose", *dirs], env, 120)
         j = _run([sys.executable, "-m", "pgw.cli", "status", "--json", *dirs], env, 120)
         outputs += [s.stdout, s.stderr, j.stdout, j.stderr]
         (out / "status.txt").write_text(res.secrets.redact(s.stdout))

@@ -885,7 +885,7 @@ fn handle_call<F: Frames>(
                 };
                 sc.out.clear();
                 let ex = sh.executor.pread().clone();
-                let r = match ex {
+                let r = match &ex {
                     Some(ex) if f.direct() => {
                         let mut sink = Direct {
                             f: &mut *f,
@@ -908,11 +908,15 @@ fn handle_call<F: Frames>(
                 };
                 drop(admitted);
                 match r {
-                    Ok((_, true)) => {
+                    Ok((d, true)) => {
                         // replied from the executor's buffer; send what the socket did not take at once
-                        return direct_err.is_none() && f.finish().is_ok();
+                        let ok = direct_err.is_none() && f.finish().is_ok();
+                        if let (true, Some(ex)) = (ok, &ex) {
+                            ex.after_reply(&conn.tenant, conn.model_id, h.linear, d.backend);
+                        }
+                        return ok;
                     }
-                    Ok((d, false)) if sc.out.len() == out_len => Ok(d),
+                    Ok((d, false)) if sc.out.len() == out_len => Ok((d, ex)),
                     Ok(_) => Err(Refusal::new(Status::Internal)),
                     Err(e) => Err(e),
                 }
@@ -920,7 +924,7 @@ fn handle_call<F: Frames>(
         }
     };
     match reply {
-        Ok(d) => {
+        Ok((d, ex)) => {
             let rh = ReplyHeader {
                 status: Status::Ok,
                 request_id: id,
@@ -940,7 +944,12 @@ fn handle_call<F: Frames>(
                 d.compute_us as f64 * 1e-6,
             );
             sh.stats.request(&conn.tenant, Status::Ok.name(), received.elapsed().as_secs_f64());
-            f.reply(&rh, &sc.out).is_ok()
+            let ok = f.reply(&rh, &sc.out).is_ok();
+            if let (true, Some(ex)) = (ok, &ex) {
+                // after the reply is on its way: the device idles until this session's next trip
+                ex.after_reply(&conn.tenant, conn.model_id, h.linear, d.backend);
+            }
+            ok
         }
         Err(r) => {
             sh.stats.request(&conn.tenant, r.status.name(), received.elapsed().as_secs_f64());
@@ -1036,7 +1045,7 @@ fn handle_multi<F: Frames>(
         }
     };
     match reply {
-        Ok((queue_us, compute_us)) if sc.out.len() as u64 == out_len => {
+        Ok((queue_us, compute_us, backend)) if sc.out.len() as u64 == out_len => {
             let rh = ReplyHeader {
                 status: Status::Ok,
                 request_id: id,
@@ -1046,7 +1055,11 @@ fn handle_multi<F: Frames>(
                 body_len: out_len as u32,
             };
             sh.stats.request(&conn.tenant, Status::Ok.name(), received.elapsed().as_secs_f64());
-            f.reply(&rh, &sc.out).is_ok()
+            let ok = f.reply(&rh, &sc.out).is_ok();
+            if let (true, Some(last), Some(ex)) = (ok, items.last(), sh.executor.pread().clone()) {
+                ex.after_reply(&conn.tenant, conn.model_id, last.linear, backend);
+            }
+            ok
         }
         Ok(_) => {
             sh.stats.request(&conn.tenant, Status::Internal.name(), received.elapsed().as_secs_f64());
@@ -1067,7 +1080,7 @@ const PAIR_KIND: &str = "f2pair";
 /// linear (across item boundaries, and an item longer than a call is cut at row boundaries), each call at
 /// most `merge_rows` rows (`max_rows` once the executor answered `Fallback` to a longer one); outputs appended
 /// to `sc.out`, so the reply is the items' `y_hat` in order (rows are independent). Returns the summed
-/// `(queue_us, compute_us)`; the first refusal refuses the whole frame.
+/// `(queue_us, compute_us)` and the backend of the last call; the first refusal refuses the whole frame.
 #[allow(clippy::too_many_arguments)]
 fn run_multi(
     sh: &Arc<Shared>,
@@ -1079,9 +1092,10 @@ fn run_multi(
     received: Instant,
     deadline: Instant,
     sc: &mut Scratch,
-) -> Result<(u32, u32), Refusal> {
+) -> Result<(u32, u32, &'static str), Refusal> {
     let Some(ex) = sh.executor.pread().clone() else { return Err(Refusal::new(Status::Fallback)) };
     sc.out.clear();
+    let mut backend = "";
     // the item of every row, in order (at most MAX_MULTI_ROWS)
     let rows_of: Vec<usize> =
         items.iter().enumerate().flat_map(|(i, it)| std::iter::repeat_n(i, it.rows as usize)).collect();
@@ -1144,10 +1158,11 @@ fn run_multi(
         );
         queue_us = queue_us.saturating_add(d.queue_us);
         compute_us = compute_us.saturating_add(d.compute_us);
+        backend = d.backend;
         off += in_len;
         pos += n;
     }
-    Ok((queue_us, compute_us))
+    Ok((queue_us, compute_us, backend))
 }
 
 /// Body capacities of a connection's shm segment: the largest request and reply of its model's tables

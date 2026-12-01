@@ -606,7 +606,7 @@ def test_cli_status_and_doctor(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
 
     runner = CliRunner()
     r = runner.invoke(cli, ["sdk", "status", "--cache-dir", str(tmp_path / "c"), "--state-dir", str(tmp_path / "s")])
-    assert r.exit_code == 0 and "no enrolled API key" in r.output
+    assert r.exit_code == 0 and "Not set up yet. Run: pgw setup" in r.output
     sess = tmp_path / "c" / "sessions" / "0123456789abcdef"
     sess.mkdir(parents=True)
     (sess / "enrollment.json").write_text(json.dumps({"service_url": "https://p", "tenant": "t", "enrolled_at": 1,
@@ -616,7 +616,7 @@ def test_cli_status_and_doctor(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
         "integrity_failures": 0, "last_integrity_check_ok_at": time.time() - 5}}}))
     (sess / "factory" / "abcd").mkdir(parents=True)
     (sess / "factory" / "abcd" / "factory-state.json").write_text(json.dumps({"provider_integrity_failures": 0}))
-    r = runner.invoke(cli, ["sdk", "status", "--cache-dir", str(tmp_path / "c"), "--state-dir", str(tmp_path / "s")])
+    r = runner.invoke(cli, ["sdk", "status", "--verbose", "--cache-dir", str(tmp_path / "c"), "--state-dir", str(tmp_path / "s")])
     assert r.exit_code == 0, r.output
     assert "qwen2.5-7b-instruct: ready" in r.output and "masks=12" in r.output and "3 verified" in r.output
     assert "factory abcd: halted=False" in r.output

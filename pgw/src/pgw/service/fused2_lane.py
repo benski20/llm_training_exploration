@@ -336,11 +336,128 @@ def _file_sha256(path: Path, chunk: int = 8 << 20) -> tuple[int, str]:
     return n, h.hexdigest()
 
 
+#: What the service does when the memory plan says a fused lane entry (the fused schedule of a pack, a model
+#: variant) does not fit its GPU next to the models already loaded: ``enforce`` (default) refuses that entry (an
+#: error in the log, the reason in ``/readyz`` under ``refused`` and in the client's error; the other models are
+#: served), ``strict`` refuses to start, ``warn`` logs the plan and loads it anyway (the behaviour before
+#: 2026-12-01, when a 24 GB card ran out of memory after the service had reported ready).
+ENV_MEMPLAN = "PGW_SERVICE_MEMPLAN"
+
+
+def _memplan_mode() -> str:
+    mode = os.environ.get(ENV_MEMPLAN, "enforce").strip().lower() or "enforce"
+    if mode not in ("enforce", "strict", "warn"):
+        raise ConfigError(f"{ENV_MEMPLAN} must be enforce, strict or warn, got {mode!r}")
+    return mode
+
+
+def _device_memory(device: torch.device) -> tuple[str, int, int] | None:
+    """``(name, total bytes, bytes allocated by this process)`` of a CUDA device; ``None`` on the CPU (no plan)."""
+    if device.type != "cuda":
+        return None
+    props = torch.cuda.get_device_properties(device)  # pragma: no cover - GPU only
+    return str(props.name), int(props.total_memory), int(torch.cuda.memory_allocated(device))  # pragma: no cover
+
+
+def _maskgen_on() -> bool:
+    return os.environ.get(ENV_MASKGEN, "0").strip().lower() in ("1", "true", "yes", "on")
+
+
+class MemoryGate:
+    """Admits fused lane entries against the device's memory before their weights are uploaded
+    (:func:`pgw.service.memplan.admit_live`): what the device holds now, what the base model still needs while
+    serving (its lane graphs, serving transients, a provisioning hint block) and what the entries admitted so far
+    allocate later (their lane graphs, their maskgen kernels' weight copies). Refusals are recorded in
+    ``state.refused`` (``{public name: reason}``), which ``/readyz`` reports."""
+
+    def __init__(self, state: Any, device: str | torch.device, *, max_rows: int = 8, maskgen: bool | None = None):
+        self.state = state
+        self.device = torch.device(device)
+        self.max_rows = int(max_rows)
+        self.maskgen = _maskgen_on() if maskgen is None else bool(maskgen)
+        self.mode = _memplan_mode()
+        # the plan below is for one device holding the base model and the entries. A registry spread over several
+        # GPUs (tensor parallel, by-layer placement) holds only a part of the base model next to the entries, so
+        # the plan would overstate what is taken: there it only logs (strict stays strict)
+        if self.mode == "enforce" and len(getattr(getattr(state, "registry", None), "devices", ()) or ()) > 1:
+            self.mode = "warn"
+        self.pending = 0
+        self.decisions: list[Any] = []
+
+    def _config(self) -> tuple[Any, list[tuple[str, int, int]]]:
+        from pgw.service import memplan
+
+        reg = self.state.registry
+        models = list(reg.models())
+        fps = {m.fingerprint for m in models}
+        lins: list[tuple[str, int, int]] = []
+        for m in models:
+            # a masked-head entry repeats its base's linears: count the base once, plus the head linear
+            specs = m.specs if not (m.base_fingerprint and m.base_fingerprint in fps) else m.specs[-1:]
+            lins += [(s.id.key, int(s.out_features), int(s.in_features)) for s in specs]
+        settings = getattr(self.state, "settings", None)
+        rings = tuple(RingParams.from_name(r).k for r in getattr(reg, "rings", ())) or (32,)
+        cfg = memplan.MemConfig(
+            masked_head=False, rings_k=rings, lane_max_rows=self.max_rows,
+            cuda_graphs=bool(getattr(reg, "cuda_graphs", True)),
+            graph_buckets=tuple(getattr(reg, "cuda_graph_buckets", (32, 64, 128))),
+            provision_hint=bool(getattr(settings, "provision", True)))
+        return cfg, lins
+
+    def admit(self, weights: Any, name: str, *, variant: bool = False, k: int = 56) -> str | None:
+        """``None`` when the entry may load, else the refusal reason (already logged and recorded). On the CPU, or
+        when the plan cannot be computed, every entry is admitted."""
+        from pgw.service import memplan
+
+        try:
+            mem = _device_memory(self.device)
+            if mem is None:
+                return None
+            gpu_name, total, resident = mem
+            cfg, lins = self._config()
+            items = tuple((int(it.n1), int(it.m1), int(it.m2)) for it in fused2_items(weights))
+            shape = memplan.LaneEntryShape(name, items, k=k, maskgen=self.maskgen, variant=variant)
+            gpu = memplan.GpuSpec(gpu_name, total, True, 16, "live device")
+            widest = max([n for _, _, n in lins] + [max(n1, m1) for n1, m1, _ in items])
+            reserve = memplan.service_reserve_bytes(lins, gpu, cfg, n_max=widest) if lins else {}
+            d = memplan.admit_live(total, resident, sum(reserve.values()), self.pending, shape, cfg)
+        except ConfigError:
+            raise
+        except Exception as exc:  # the plan is a safeguard: a failure to compute it never stops the service
+            log.warning("memory plan unavailable for %s (%s: %s); loading it unchecked", name, type(exc).__name__, exc)
+            return None
+        self.decisions.append(d)
+        gib = float(memplan.GIB)
+        held = (f"{gpu_name} ({total / gib:.2f} GiB): {resident / gib:.2f} GiB allocated, "
+                f"{sum(reserve.values()) / gib:.2f} GiB reserved for the loaded models' serving ("
+                + ", ".join(f"{kk} {v / gib:.2f}" for kk, v in reserve.items() if v >= 0.05 * gib)
+                + f"), {self.pending / gib:.2f} GiB for admitted entries' later allocations")
+        if d.fits or self.mode == "warn":
+            log.log(logging.INFO if d.fits else logging.ERROR, "memory plan: %s; %s%s", d.message(gpu_name), held,
+                    "" if d.fits else f"; loading it anyway ({ENV_MEMPLAN}=warn)")
+            self.pending += sum(d.parts.get(p, 0) for p in memplan.ENTRY_LATER_PARTS)
+            return None
+        msg = d.message(gpu_name)
+        log.error("memory plan: %s; %s; not served (%s=warn loads it anyway)", msg, held, ENV_MEMPLAN)
+        refused = getattr(self.state, "refused", None)
+        if refused is None:
+            refused = {}
+            try:
+                self.state.refused = refused
+            except Exception:  # noqa: S110 - a state object without the attribute: the log line stands
+                pass
+        refused[name] = msg
+        if self.mode == "strict":
+            raise ConfigError(f"{msg} ({ENV_MEMPLAN}=strict: the service does not start)")
+        return msg
+
+
 def variant_entries(state: Any, ring: RingParams, bits: int = 8, *, device: str | torch.device = "cpu",
-                    max_rows: int = 8) -> list[Fused2LaneEntry]:
+                    max_rows: int = 8, gate: MemoryGate | None = None) -> list[Fused2LaneEntry]:
     """The lane entries of ``PGW_SERVICE_VARIANTS`` (item table v5 with the folded head), each derived from its
     verified base pack plus the verified surrogate tables (the base pack is the one the base model is served
-    from: only the tables are extra). A variant whose base pack is not served is refused (logged, not served)."""
+    from: only the tables are extra). A variant whose base pack is not served is refused (logged, not served), and
+    so is one whose tables do not fit the device (``gate``: :class:`MemoryGate`)."""
     from pgw.modelpack import ModelPack
     from pgw.modelpack.variant import VARIANT_FILES, hybrid_weights, load_variant
 
@@ -359,6 +476,8 @@ def variant_entries(state: Any, ring: RingParams, bits: int = 8, *, device: str 
             w = hybrid_weights(pack, s, head=True, bits=bits, sigma=False)
         finally:
             pack.close()
+        if gate is not None and gate.admit(w, str(v.name), variant=True, k=ring.k) is not None:
+            continue  # does not fit the device: refused before any of its tables is uploaded
         e = Fused2LaneEntry.from_weights(w, ring, device=device, max_rows=max_rows)
         e.variant, e.variant_dir = v, Path(d)
         e.variant_files = {name: _file_sha256(Path(d) / name) for name in VARIANT_FILES}
@@ -390,11 +509,16 @@ def load_fused2_entries(state: Any, *, device: str | torch.device | None = None,
     out: dict[str, Fused2LaneEntry] = {}
     t0 = time.perf_counter()
     entries: list[Fused2LaneEntry] = []
-    from pgw.modelpack.fused2_weights import Fused2Weights
+    from pgw.modelpack.fused2_weights import Fused2Weights, migration_multipliers
 
+    gate = MemoryGate(state, device, max_rows=max_rows)
+    # model variants are asked for by name, the fused entries below are an option of models already served: when
+    # the device cannot hold everything, the variants get the memory first (the table order below is unchanged)
+    variants = variant_entries(state, ring, int(from_pack or 8), device=device, max_rows=max_rows, gate=gate)
     for path in files:
-        entries.append(Fused2LaneEntry.from_weights(Fused2Weights.load(path.strip()), ring, device=device,
-                                                    max_rows=max_rows))
+        wf = Fused2Weights.load(path.strip())
+        if gate.admit(wf, f"fused weights {Path(path.strip()).name}", k=ring.k) is None:
+            entries.append(Fused2LaneEntry.from_weights(wf, ring, device=device, max_rows=max_rows))
     if from_pack:
         from pgw.modelpack import ModelPack
 
@@ -408,11 +532,16 @@ def load_fused2_entries(state: Any, *, device: str | torch.device | None = None,
             pack = ModelPack.open(m.pack_path, verify="fingerprint")
             try:
                 for hd in heads:
-                    entries.append(Fused2LaneEntry.from_pack(pack, int(from_pack), ring, device=device,
-                                                             max_rows=max_rows, head=hd))
+                    # as Fused2LaneEntry.from_pack, with the memory plan between the derivation and the upload
+                    mults = migration_multipliers(pack, int(from_pack), head=hd) if int(from_pack) else None
+                    wp = Fused2Weights(pack, None, multipliers=mults, sigma=False, head=hd)
+                    label = f"the fused schedule of {m.name}" + ("" if hd else " (without the folded head)")
+                    if gate.admit(wp, label, k=ring.k) is None:
+                        entries.append(Fused2LaneEntry.from_weights(wp, ring, device=device, max_rows=max_rows))
+                    del wp
             finally:
                 pack.close()
-    entries += variant_entries(state, ring, int(from_pack or 8), device=device, max_rows=max_rows)
+    entries += variants
     for e in entries:
         try:
             fails = e.self_check()
@@ -536,6 +665,11 @@ def capture_fused2_graphs(mgr: Any, entry: Fused2LaneEntry, slot: int, rows_list
                                         f"({entry.items[li].name}, rows={rows})")
                         return
                 rep.checked += 1
+    from pgw.service.lane import capture_prefetch
+
+    # PGW_SERVICE_LANE_PREFETCH: a pair item reads w1 (o / down) then the folded w2 (gate_up / qkv)
+    capture_prefetch(mgr, dev, [(slot, li, [w for w in (op.w1, op.w2) if w is not None])
+                                for li, op in enumerate(entry.ops)], lambda: mgr._f2_lock(entry), rep)
 
 
 def serve(argv: list[str] | None = None) -> None:  # pragma: no cover - process entry point (e2e harness)

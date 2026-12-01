@@ -186,19 +186,28 @@ def stage_setup(args: argparse.Namespace) -> None:
     done = threading.Event()
 
     def heartbeat() -> None:  # setup can take many minutes: say where it is (state, progress, stock) every minute
+        from pgw.sdk.factory import describe_setup
+
         while not done.wait(60.0):
             with contextlib.suppress(Exception):
                 st = c.status()["models"].get(args.model, {})
                 keep = {k: st.get(k) for k in ("state", "progress", "phase", "masks_available", "error") if k in st}
-                log(f"setup {time.perf_counter() - t0:.0f}s: {json.dumps(keep, default=str)[:300]}")
+                # the factory's first-time setup (the pks-v3 hint with its share done and time left, the first
+                # segment): on 2026-12-01 this stage ran 28 minutes with nothing in the log
+                setup = describe_setup((st.get("factory") or {}).get("health"))
+                log(f"setup {time.perf_counter() - t0:.0f}s: {json.dumps(keep, default=str)[:300]}"
+                    + (f" | {setup}" if setup else ""))
 
     threading.Thread(target=heartbeat, daemon=True).start()
     try:
         c.warmup(args.model)
+        t_warm = time.perf_counter() - t0
+        log(f"setup: connected after {t_warm:.0f}s; waiting for the first answer (the first masks)")
+        # the heartbeat keeps running: warmup returns when the model is connected, and the first answer then waits
+        # for the one-time mask setup and the first masks
+        times, _ = _stream(c, args.model, PROMPTS["chat"], 8)
     finally:
         done.set()
-    t_warm = time.perf_counter() - t0
-    times, _ = _stream(c, args.model, PROMPTS["chat"], 8)
     b = _cpu_snapshot()
     st = c.status()["models"].get(args.model, {})
     R["stages"]["setup"] = {"warmup_s": round(t_warm, 1), "first_answer_s": round(times[-1] - t0, 1),

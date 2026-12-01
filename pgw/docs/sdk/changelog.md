@@ -3,6 +3,30 @@
 All notable changes to the PGW client library (`pgw-sdk`). Versions follow semantic versioning; while the
 major version is 0, minor versions may change interfaces, and such changes are listed here.
 
+## Unreleased: automatic machine settings, a short setup, an AWS launch template
+
+* **The same-zone server profile.** When `pgw setup` measures a fast, low-latency connection (round trip at most
+  0.5 ms, at least 8 CPUs), the client applies the machine settings that connection needs by itself at every
+  start: the mask factory keeps to its own cores (12 threads on a 16-core machine, pinned away from the decode
+  cores), the connection polls for replies (`PGW_LANE_SPIN_AUTO_US=4000`), and the CPUs' idle states are held
+  while it runs. Nothing to set; `PGW_PROFILE=off` turns it off. A laptop or a slower connection is unchanged.
+  See [Onboarding](onboarding.md#the-same-zone-server-profile).
+* **`pgw setup` is short by default**: a few plain lines, one verdict (`Ready. Expect about N tokens per
+  second.`) and three lines of code. A warning appears only when you can act on it, with the fix. The previous
+  per-step lines, plus checks of the placement, the CPUs and the idle states, are under `--verbose`. **Changed:**
+  scripts that read the `[n/6]` lines must pass `--verbose`.
+* **`pgw status` is three lines by default** (speed, masks ready as a number of answers, healthy or the one thing
+  to fix); the previous view is `pgw status --verbose`. **Changed:** scripts that read the old view must pass
+  `--verbose` or `--json`. `client.status()` gains `speed` (the last answer's tokens per second) and `profile`.
+* **New: `pgw sdk serve`**: the client behind an OpenAI-compatible HTTP port, for applications in other languages
+  or on other machines of your network.
+* **New: `pgw sdk hold-idle [--install]`**: a small root helper that keeps the CPUs out of their deep idle states
+  for every process of the machine.
+* **New: an AWS launch template** for the customer side (`deploy/aws/customer`): one stack, four choices. Not yet
+  launched for real.
+* The provider applies the matching settings itself (`PGW_SERVICE_LATENCY_PROFILE`, default `auto`).
+* New environment variables: `PGW_PROFILE`, `PGW_IDLE_HOLD`, `PGW_PIN`.
+
 ## Unreleased: round trips on a data-centre link
 
 * **New option `engine_draft_ahead`** (`PGW_ENGINE_DRAFT_AHEAD`, off by default; with `speculation="engine"` and
@@ -17,6 +41,27 @@ major version is 0, minor versions may change interfaces, and such changes are l
   See [WAN](wan.md#the-other-extreme-a-link-inside-one-data-centre).
 * `benchmarks/lane_token_bench.py`: one token's 113 round trips at 7B sizes through the real lane, on loopback,
   over a shaped link, over an emulated path, or between two machines.
+## Unreleased: the 7B's default is the original model; the faster variant is an opt-in
+
+Live runs on 2026-12-01 (`benchmarks/results/runpod/20261201-colo7b`) found that `qwen2.5-7b-instruct-fast` was not
+ready 33 minutes after its first start on a 16-vCPU server in our data center, and that our service reported
+ready on a 24 GB GPU that could not hold the variant.
+
+* **Default changed:** the quickstart, the onboarding guide, the platform's quickstart page and `pgw setup` use
+  `qwen2.5-7b-instruct` (standard schedule, masks made on your machine: first use 2 to 3 minutes, download
+  included). `qwen2.5-7b-instruct-fast` stays available under its own name as an opt-in, with its first-use time
+  stated wherever it is offered. Nothing changes for code that already names a model.
+* **`pgw setup` prints the first-use setup time** of the chosen model in one line, from measurements
+  (`pgw.sdk.firstuse`), and without `--model` never picks a variant next to its base model.
+* **The variant's one-time mask setup is faster.** `hint="auto"` on the fused schedule now times our service's
+  part on the first layer and your machine's own computation on the second, and takes the faster source for each
+  further layer (same result; what comes from our service is checked as before). Our service prepares its part with
+  about a fifth of the host work per block and serves it in larger requests; your machine checks a block while it
+  converts the previous one. Measured on a 4-vCPU AMX machine with synthetic layers of the 7B's shapes: 3.2
+  minutes when computed locally; client work per row of the service's part 121 -> 83 microseconds. Not yet timed
+  against a live service.
+* **The service refuses a variant that does not fit its GPU** instead of running out of memory later: the reason
+  is in `/readyz` (`refused`) and in the client's `model_not_found` error ([Supported models](models.md)).
 
 ## Unreleased: one-command setup and automatic mask supply
 

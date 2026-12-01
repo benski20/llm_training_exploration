@@ -117,10 +117,14 @@ class FactoryPlan:
     #: its own lane fingerprint (never the base's)
     variant_path: Path | None = None
     #: pks-v3: where a missing hint store's expensive part comes from (``SDKOptions.hint``; the fused schedule's
-    #: ``"auto"`` is ``"provider"``): ``"provider"`` = the provider's ``H``, verified by the factory before use
+    #: ``"auto"``): ``"provider"`` = the provider's ``H``, verified by the factory before use; ``"auto"`` = per
+    #: linear the faster of that and this machine's own GEMM, timed on the first two linears
     hint_source: str = "local"
     #: fused2: the derived public tables, memory-mapped from this directory (shared with the gateway; None: in memory)
     tables_cache_dir: Path | None = None
+    #: the CPUs the child (and its workers) may run on (the same-zone profile's thread split,
+    #: :mod:`pgw.sdk.profile`: away from the decode CPUs); empty: no pinning
+    cpus: tuple[int, ...] = ()
 
 
 #: pks-v3 encrypts in groups of 256 slots and amortises the upload's public NTTs over the groups of one request:
@@ -201,8 +205,8 @@ def factory_env(plan: FactoryPlan) -> dict[str, str]:
             env["PGW_FACTORY_HE_PKS_ACK"] = PKS_V3_ACK
             if plan.hint_key_file is not None:
                 env["PGW_FACTORY_HE_HINT_KEY_FILE"] = str(plan.hint_key_file)
-            if plan.hint_source == "provider":
-                env["PGW_FACTORY_HE_HINT_SOURCE"] = "provider"
+            if plan.hint_source in ("provider", "auto"):
+                env["PGW_FACTORY_HE_HINT_SOURCE"] = plan.hint_source
     if plan.pack_fingerprint is not None:
         env["PGW_FACTORY_PACK_FINGERPRINT"] = plan.pack_fingerprint
     if plan.factory_weights == "stream":
@@ -229,6 +233,10 @@ def _child_env(plan: FactoryPlan) -> dict[str, str]:
     env.update(factory_env(plan))
     env["PGW_SDK_PARENT_PID"] = str(os.getpid())
     env["OMP_NUM_THREADS"] = str(max(1, plan.threads))
+    if plan.cpus:
+        from pgw.core.latency import cpu_list
+
+        env["PGW_SDK_FACTORY_CPUS"] = cpu_list(plan.cpus)
     env["PGW_LOG_LEVEL"] = "INFO"
     return env
 

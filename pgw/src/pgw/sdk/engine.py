@@ -127,6 +127,23 @@ _REFUSED = "the provider refused the session's credentials"
 CERT_CHECK_S = 600.0
 
 
+def _profile_factory_cpus(total_threads: int) -> tuple[int, ...]:
+    """The CPUs of the mask factory under the same-zone profile (``()``: not active, or nothing to pin)."""
+    from pgw.sdk import profile
+
+    return profile.factory_cpus(total_threads)
+
+
+def _profile_threads(scheme: str) -> int | None:
+    """Plain factory threads under the same-zone profile when ``pgw setup`` saved no plan for this model."""
+    from pgw.sdk import profile
+
+    rec = profile.active()
+    if scheme != "plain" or not rec or rec.get("name") != profile.SAME_ZONE:
+        return None
+    return int(rec.get("factory_threads") or 0) or None
+
+
 def _accepts(fn: Any, name: str) -> bool:
     """Whether callable ``fn`` takes keyword argument ``name``."""
     import inspect
@@ -166,6 +183,24 @@ def apply_native_env(on: bool = True) -> None:
                 log.debug("mask store flag %s not set", name, exc_info=True)
 
 
+def provider_refusal(session: Any, model: str) -> str | None:
+    """Why the provider does not serve ``model`` although it was asked to: the reason its ``/readyz`` gives under
+    ``refused`` (a model variant whose tables do not fit the provider's GPU next to the base model), else ``None``.
+    Best effort: any failure is ``None`` (the caller's own error stands)."""
+    try:
+        with session.http_client(timeout_s=10.0) as c:
+            data = c.get("/readyz").json()
+        refused = data.get("refused") if isinstance(data, dict) else None
+        if not isinstance(refused, dict):
+            return None
+        for name, why in refused.items():
+            if str(name).lower() == str(model).lower():
+                return " ".join(str(why).split())[:600]
+    except Exception:
+        return None
+    return None
+
+
 def fused_pack_path(prov: Any) -> Path:
     """The pack the fused schedule derives its public tables from: they fold the model's int8 weights (public, like
     the checkpoint), which the weight-free gateway pack does not hold, so the verified full pack the factory keeps
@@ -197,6 +232,11 @@ class ModelHandle:
     #: decided once, at the first start, never changed afterwards (a reconnect keeps it)
     schedule: str = "standard"
     schedule_decision: Any = None
+    #: the machine profile applied to this process (:mod:`pgw.sdk.profile`; public values)
+    profile: dict[str, Any] | None = None
+    #: decode speed of the last answer that finished (tokens after the first, per second) and when (status view)
+    last_tok_s: float | None = None
+    last_tok_s_at: float | None = None
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     ready_event: asyncio.Event = field(default_factory=asyncio.Event)
     start_task: asyncio.Task[None] | None = None
@@ -254,6 +294,10 @@ class ModelHandle:
                                "gate": self.gate.public(),
                                "last_integrity_check_ok_at": self.last_verified_at,
                                "last_integrity_failure_at": self.last_integrity_failure_at}
+        if self.profile is not None:
+            out["profile"] = dict(self.profile)
+        if self.last_tok_s is not None:
+            out["speed"] = {"tokens_per_s": round(self.last_tok_s, 2), "at": self.last_tok_s_at}
         if self.local_errors:
             out["local_errors"] = dict(self.local_errors)
         if self.halt is not None:
@@ -303,8 +347,12 @@ class ModelHandle:
 def _hint_source(hint: str, fused: bool, scheme: str) -> str:
     """Where the factory takes a missing pks-v3 hint from (``SDKOptions.hint``): ``"auto"`` is ``"provider"`` on
     the fused schedule (the provider's verified ``H``: no local GEMM), ``"local"`` on the standard one (whose
-    provider hint, if any, comes from provisioning)."""
-    return "provider" if scheme == "pks-v3" and fused and hint in ("auto", "provider") else "local"
+    provider hint, if any, comes from provisioning). On the fused schedule ``"auto"`` stays ``"auto"`` for the
+    factory: it times the provider's ``H`` and this machine's own GEMM on the first two linears and takes the
+    faster source for each further one (:func:`pgw.provision.client.ensure_provider_hint`, ``auto``)."""
+    if scheme != "pks-v3" or not fused or hint not in ("auto", "provider"):
+        return "local"
+    return "auto" if hint == "auto" else "provider"
 
 
 class Engine:
@@ -808,8 +856,10 @@ class Engine:
             session = await self.ensure_session(force=True)  # the provider may serve it since enrollment
             entry = session.model_entry(h.name)
         if entry is None:
-            raise NotFoundError(f"the provider does not serve model {h.name!r} to this API key",
-                                details={"model": h.name})
+            why = await asyncio.to_thread(provider_refusal, session, h.name)
+            raise NotFoundError(f"the provider does not serve model {h.name!r} to this API key"
+                                + (f": the provider refused it at start-up ({why})" if why else ""),
+                                details={"model": h.name, **({"refused": why} if why else {})})
         h.state = "provisioning"
         self.layout.ensure()
         ensure_private_dir(self.layout.models_dir)
@@ -871,6 +921,10 @@ class Engine:
             h.ring = FUSED_RING
         else:
             h.ring = self._pick_ring(entry)
+        from pgw.sdk import profile as _profile
+
+        # the machine profile pgw setup chose for this link (sets only what the environment leaves unset)
+        h.profile = _profile.apply(self.options.state_dir, h.name, self.key.service_url)
         apply_native_env(self.options.native)
         session = await self._route(h, session, prov.fingerprint)
         mode = self._spec_mode(h.name)
@@ -1340,6 +1394,9 @@ class Engine:
         assert fac is not None
         plan = fac.plan
         cpus = available_cpus() or 1
+        pinned = _profile_factory_cpus(1)
+        if pinned:  # the same-zone profile: the factory grows over its own cores, never onto the decode cores
+            cpus = len(pinned)
         ok = False
         if self.options.mask_assist == "auto" and plan.scheme == "plain" and plan.schedule == "standard" \
                 and plan.factory_weights == "pack":
@@ -1374,7 +1431,7 @@ class Engine:
                 saved.get("workers") or o.workers_for(scheme))
         if threads is None:
             threads = o.mask_threads if o.mask_threads is not None else int(
-                saved.get("threads") or o.threads_for(scheme))
+                saved.get("threads") or _profile_threads(scheme) or o.threads_for(scheme))
         target, low = self._mask_levels(rt, scheme, saved_target=saved.get("target_slots"))
         seg = max(16, min(o.segment_slots_for(scheme), target))
         hint_key = None
@@ -1417,7 +1474,8 @@ class Engine:
             hint_source=_hint_source(o.hint, fused, scheme),
             store_fingerprint=getattr(rt, "fingerprint", None) or None, schedule="fused2" if fused else "standard",
             # one private set per worker start and per failed or aborted segment
-            check_stock_private=max(8, 2 * int(workers) + 2))
+            check_stock_private=max(8, 2 * int(workers) + 2),
+            cpus=_profile_factory_cpus(max(1, int(workers)) * max(1, int(threads))))
 
     def _saved_plan(self, h: ModelHandle, scheme: str, fused: bool) -> dict[str, Any]:
         """What ``pgw setup`` sized for this model on this machine (workers, threads, stock target), when it was
@@ -1936,6 +1994,12 @@ class Engine:
         finally:
             if code == "cancelled" and time.monotonic() - t0 >= 0.98 * self._budget(timeout_s):
                 code = "deadline_exceeded"  # the request's budget ran out (asyncio.timeout cancels the generator)
+            done = int(meta.get("completion_tokens", 0))
+            hm = self.models.get(str(meta.get("model")))
+            took = time.monotonic() - first if first is not None else 0.0
+            if hm is not None and done >= 8 and status == "ok" and took >= 0.2:
+                hm.last_tok_s = (done - 1) / took  # the status view's "speed" (written with the next status)
+                hm.last_tok_s_at = time.time()
             if not meta.get("opened"):
                 # never reached the provider (context length, no masks, model blocked or not ready, ...): kept in
                 # the local log and status only, never reported (security review 2026-11, S12)

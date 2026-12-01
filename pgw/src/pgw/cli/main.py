@@ -11,8 +11,10 @@
     pgw service serve | service token create|hash | service enroll create|list|revoke
     pgw gateway enroll CODE --config-dir DIR   (pgw.gateway.cli)
     pgw gateway serve | gateway keys create|list|revoke  (pgw.gateway.cli)
-    pgw setup --model M                   client library: machine, link, model, mask supply, first stock (pgw.sdk.setup)
-    pgw status                            client library: mask stock, production, demand, warnings (= pgw sdk status)
+    pgw setup --model M [--verbose]       client library: machine, link, model, mask supply, first stock (pgw.sdk.setup)
+    pgw status [--verbose]                client library: speed, masks ready, what to fix (= pgw sdk status)
+    pgw sdk serve --model M               client library behind an OpenAI-compatible HTTP port (pgw.sdk.serve)
+    pgw sdk hold-idle [--install]         root helper: keep the CPUs out of deep idle states (pgw.core.latency)
     pgw chat [--model M] [--no-browser]   private chat on this computer (pgw.chat.cli)
     pgw bench ring|factory|service
     pgw config show ROLE | config render TEMPLATE OUT

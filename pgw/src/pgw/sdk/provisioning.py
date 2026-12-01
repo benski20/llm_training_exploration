@@ -108,8 +108,10 @@ PINNED_MODELS: dict[str, ModelPin] = {
     # Measured against the 7B (harness of research/reviews/parallel-conversion.md): chat top-1 agreement 0.931,
     # MMLU 0.702 vs 0.723 (-2.2 points), FineWeb perplexity +3.3 %, 50 instead of 57 trips per pass (49 instead
     # of 56 with layer 0's input local, the client's fused schedule). It is BELOW the usual release bar (chat
-    # top-1 >= 0.95, MMLU within ~1 point, perplexity within ~+3 %) and ships by product decision as the default
-    # 7B for its speed; the base 7B stays selectable by its own name (the exact original).
+    # top-1 >= 0.95, MMLU within ~1 point, perplexity within ~+3 %) and ships by product decision, for its speed,
+    # as an OPT-IN: since 2026-12-01 the default 7B of the quickstart, the platform and `pgw setup` is the base
+    # model (it works out of the box; the variant's first-use setup was not finished after 33 minutes in the
+    # same-data-centre run, pgw.sdk.firstuse, and it needs a 48 GB GPU on the provider).
     "qwen2.5-7b-instruct-fast": ModelPin(
         "Qwen/Qwen2.5-7B-Instruct", "a09a35458c702b33eeacc393d103063234e8bc28",
         "cb5c301482ffbbe0c0f70974002f53379bbe656da84832eaca942996ce75ef45", variant_of="qwen2.5-7b-instruct",

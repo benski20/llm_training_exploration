@@ -120,6 +120,10 @@ _NON_FIELD_ENV = {
     "PGW_MASK_STORE_GB",
     "PGW_MASK_THREADS",  # SDKOptions.mask_threads
     "PGW_MASK_AUTOSCALE",  # SDKOptions.mask_autoscale (pgw.sdk.sizing: the run-time scaler)
+    "PGW_PROFILE",  # the same-zone server profile (pgw.sdk.profile: auto / off / same-zone)
+    "PGW_IDLE_HOLD",  # that profile's idle-state hold (pgw.sdk.profile, pgw.core.latency)
+    "PGW_PIN",  # that profile's CPU pinning (pgw.sdk.profile)
+    "PGW_SERVICE_LANE_READ_SPIN_US",  # the lane server's read poll (pgw.service.lane._read_spin_us)
     "PGW_MASK_ASSIST",  # SDKOptions.mask_assist
     "PGW_SDK_LOG",
     "PGW_FACTORY_WEIGHTS",  # SDKOptions.factory_weights (the factory child gets PGW_FACTORY_FACTORY_WEIGHTS)
@@ -160,6 +164,7 @@ _NON_FIELD_ENV = {
     "PGW_SERVICE_FUSED2_HEAD",  # the head-fold fused2 lane entry (pgw.service.fused2_lane.ENV_HEAD)
     "PGW_SERVICE_FUSED2_FROM_PACK",  # fused2 lane entries derived from the packs (pgw.service.fused2_lane)
     "PGW_SERVICE_FUSED2_MASKGEN",  # encrypted maskgen for the fused2 linears (pgw.service.fused2_lane)
+    "PGW_SERVICE_MEMPLAN",  # what a fused lane entry that does not fit the GPU does (pgw.service.fused2_lane.ENV_MEMPLAN)
     "PGW_FUSED2_HE_DIGITS",  # the K56 product plan of the encrypted fused2 factory (pgw.factory.fused2_he)
     "PGW_FUSED2_SPLIT",  # element ranges of the native fused2 driver on the pool (rust/pgw-fast decode_f2.rs)
     "PGW_RING64_CPU",  # CPU pair op: exact float64 digits (default) or the Triton kernels (pgw.core.ring64)

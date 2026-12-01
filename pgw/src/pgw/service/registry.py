@@ -329,7 +329,9 @@ class ModelRegistry:
     def _memory_preflight(self, pack: Any, specs: Sequence[LinearSpec]) -> None:
         """Log an error before loading when the provider memory plan (:mod:`pgw.service.memplan`) says the pack
         does not fit its CUDA device(s) next to what is already allocated (an out-of-memory start-up costs
-        minutes of GPU time; the plan costs nothing). Advisory only: the load proceeds either way."""
+        minutes of GPU time; the plan costs nothing), and log the plan when it fits. Advisory: the load proceeds
+        either way, except with ``PGW_SERVICE_MEMPLAN=strict`` (the service then refuses to start). Fused lane
+        entries and model variants are planned and refused one by one (:class:`pgw.service.fused2_lane.MemoryGate`)."""
         if not self.devices or self.devices[0].type != "cuda":
             return
         try:  # pragma: no cover - GPU only
@@ -346,13 +348,27 @@ class ModelRegistry:
                 pipeline=n if self.tp_group is None and self.placement == "by_layer" else 1,
                 graph_buckets=tuple(self.cuda_graph_buckets), cuda_graphs=self.cuda_graphs, warmup=self.warmup)
             resident = [int(torch.cuda.memory_allocated(d)) for d in self.devices]
-            msg = memplan.check_fit(name, lins, memplan.gpu_spec_of(self.devices[0]), cfg, resident)
+            spec = memplan.gpu_spec_of(self.devices[0])
+            msg = memplan.check_fit(name, lins, spec, cfg, resident)
             if msg is not None:
                 log.error("memory plan: %s", msg)
             else:
-                log.info("memory plan: %s fits on %s", name, ",".join(str(d) for d in self.devices))
+                worst = max(memplan.plan(name, lins, spec, cfg).devices, key=lambda d: d.peak)
+                gib = float(memplan.GIB)
+                log.info("memory plan: %s fits on %s (%s, %.2f GiB: planned peak %.2f GiB = weights %.2f + other "
+                         "resident %.2f + serving %.2f; already allocated %.2f)", name,
+                         ",".join(str(d) for d in self.devices), spec.name, spec.total_bytes / gib, worst.peak / gib,
+                         worst.steady.get("weights", 0) / gib,
+                         (worst.steady_bytes - worst.steady.get("weights", 0)) / gib,
+                         sum(worst.serving.values()) / gib, max(resident, default=0) / gib)
         except Exception as exc:  # pragma: no cover - advisory
             log.debug("memory plan unavailable: %s", exc)
+            return
+        if msg is not None:  # pragma: no cover - GPU only
+            import os
+
+            if os.environ.get("PGW_SERVICE_MEMPLAN", "enforce").strip().lower() == "strict":
+                raise ConfigError(f"{msg} (PGW_SERVICE_MEMPLAN=strict: the service does not start)")
 
     def _masked_head_entry(self, pack: Any, entry: RegisteredModel) -> RegisteredModel:
         """The masked-LM-head entry of ``pack``: the derived fingerprint, ``entry``'s kernels (shared, no copy) plus

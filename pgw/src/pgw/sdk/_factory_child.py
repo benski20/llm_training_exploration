@@ -33,8 +33,23 @@ def _heartbeat(path: Path) -> None:
     threading.Thread(target=beat, name="pgw-factory-heartbeat", daemon=True).start()
 
 
+def _pin(raw: str) -> None:
+    """Keep this process and the workers it starts on the CPUs of ``PGW_SDK_FACTORY_CPUS`` (the same-zone
+    profile: away from the decode CPUs). Best effort: an OS that refuses leaves the process where it is."""
+    from pgw.core.latency import parse_cpu_list
+
+    cpus = parse_cpu_list(raw)
+    if not cpus:
+        return
+    try:
+        os.sched_setaffinity(0, set(cpus))
+    except (AttributeError, OSError, ValueError):
+        pass
+
+
 def main() -> None:
     """Run the factory until SIGTERM (or the parent's exit)."""
+    _pin(os.environ.get("PGW_SDK_FACTORY_CPUS", ""))
     from pgw.core.proc_tuning import exit_with_parent
 
     # SIGTERM with the parent (the factory aborts its current segment, nothing partial is committed); a hard exit

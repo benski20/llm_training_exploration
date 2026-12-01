@@ -102,6 +102,7 @@ class _Mgr:
         self._tables = {0: _Slot(FP, [s.id.key for s in model.specs], [RingParams.from_name(RING)])}
         self._graphs: list[Any] = []
         self._persistent: list[Any] = []
+        self._f2slots: dict[int, Any] = {}
         svc.set_model(0, [(s.in_features, s.out_features, s.id.kind.value) for s in model.specs], [(RING, 4)])
 
 

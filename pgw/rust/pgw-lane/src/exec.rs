@@ -97,6 +97,11 @@ pub trait Executor: Send + Sync {
     ) -> Result<(Done, bool), Refusal> {
         self.execute(call, out).map(|d| (d, false))
     }
+
+    /// Called by the listener after the OK reply of a call served by `backend` has been written (for
+    /// a `multi` frame: once, with the frame's last item). Must be cheap and must not block. The
+    /// default does nothing; the CUDA-graph executor uses it to prefetch the next trip's weight.
+    fn after_reply(&self, _tenant: &str, _model: u32, _linear: u32, _backend: &'static str) {}
 }
 
 /// Saturating microseconds between two instants.
@@ -145,6 +150,12 @@ impl Executor for Chain {
         match &self.secondary {
             Some(s) => s.execute_to(call, out, sink),
             None => Err(Refusal::new(Status::Fallback)),
+        }
+    }
+
+    fn after_reply(&self, tenant: &str, model: u32, linear: u32, backend: &'static str) {
+        for e in [&self.primary, &self.secondary].into_iter().flatten() {
+            e.after_reply(tenant, model, linear, backend);
         }
     }
 }

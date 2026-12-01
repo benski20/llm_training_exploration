@@ -8,6 +8,7 @@ disk, the API key's format (never printed), and with ``--online`` the provider's
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shutil
@@ -123,6 +124,71 @@ def supply_lines(name: str, m: dict[str, Any], plan: dict[str, Any] | None = Non
     return out
 
 
+#: Mask slots of one typical answer without speculation (256 prompt + 256 answer tokens + a spare chunk).
+TYPICAL_ANSWER_SLOTS = 528
+
+
+def status_summary(rep: dict[str, Any], *, fresh_s: float = 120.0) -> list[str]:
+    """The default view of ``pgw status``: per model three plain lines (the speed, the masks ready as a number of
+    answers, and "Everything is healthy." or the one thing to fix). ``rep``: :func:`status_report`."""
+    plans: dict[str, Any] = rep["setup"] if isinstance(rep.get("setup"), dict) else {}
+    found: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
+    for s in rep.get("sessions") or []:
+        models = (s.get("status") or {}).get("models") or {}
+        for name, m in sorted(models.items()):
+            if isinstance(m, dict):
+                found.append((name, m, s))
+    if not found:
+        if plans:
+            name = sorted(plans)[0]
+            exp = float((plans[name].get("plan") or {}).get("sustained_tok_s") or 0)
+            return [f"Speed: about {exp:.1f} tokens per second expected (no answer yet).",
+                    "Masks: ready for the first answer.", "Everything is healthy."]
+        return ["Not set up yet. Run: pgw setup --model MODEL"]
+    out: list[str] = []
+    for name, m, s in found:
+        if len(found) > 1:
+            out.append(f"{name}:")
+        rec: dict[str, Any] = plans[name] if isinstance(plans.get(name), dict) else {}
+        plan: dict[str, Any] = rec["plan"] if isinstance(rec.get("plan"), dict) else {}
+        sup: dict[str, Any] = m["mask_supply"] if isinstance(m.get("mask_supply"), dict) else {}
+        speed: dict[str, Any] = m["speed"] if isinstance(m.get("speed"), dict) else {}
+        if speed.get("tokens_per_s"):
+            out.append(f"Speed: {float(speed['tokens_per_s']):.1f} tokens per second (last answer, "
+                       f"{_age(speed.get('at'))}).")
+        elif plan.get("sustained_tok_s"):
+            out.append(f"Speed: about {float(plan['sustained_tok_s']):.1f} tokens per second expected "
+                       "(no answer yet).")
+        else:
+            out.append("Speed: not measured yet (it appears after the first answer).")
+        stock = sup.get("stock_slots", m.get("masks_available"))
+        per = max(1, int(rec.get("answer_slots") or TYPICAL_ANSWER_SLOTS))
+        if isinstance(stock, int | float):
+            n = int(stock) // per
+            out.append(f"Masks: enough for about {n} answer{'s' if n != 1 else ''}." if n >= 1 else
+                       "Masks: not enough for a full answer yet; more are being made.")
+        else:
+            out.append("Masks: none yet; they are made when the first request arrives.")
+        live = time.time() - float(sup.get("updated_at") or 0) <= fresh_s
+        prof: dict[str, Any] = m["profile"] if isinstance(m.get("profile"), dict) else {}
+        halt = (s.get("integrity_halts") or {}).get(name) or {}
+        if halt.get("halted"):
+            out.append(f"Fix: answers are stopped after a failed safety check. See 'pgw status --verbose', then run "
+                       f"'pgw sdk clear-halt --model {name}'.")
+        elif m.get("error"):
+            out.append(f"Problem: {m['error']}")
+        elif m.get("state") not in ("ready", None):
+            out.append("Getting ready" + (f": {m['progress']}" if m.get("progress") else "."))
+        elif live and sup.get("warning"):
+            out.append("Fix: answers wait for masks. Use a machine with more CPUs, or add mask workers "
+                       "('pgw status --verbose' shows the numbers).")
+        elif prof.get("idle_states") == "denied":
+            out.append("Fix: run 'sudo pgw sdk hold-idle --install' once to make answers faster.")
+        else:
+            out.append("Everything is healthy.")
+    return out
+
+
 def _print_status(rep: dict[str, Any]) -> None:
     click.echo(f"cache  {rep['cache_dir']}")
     click.echo(f"state  {rep['state_dir']}")
@@ -147,6 +213,8 @@ def _print_status(rep: dict[str, Any]) -> None:
                        + (f", last failure {_age(m.get('last_integrity_failure_at'))}"
                           if m.get("last_integrity_failure_at") else ""))
             for line in supply_lines(name, m, plans.get(name)):
+                click.echo(f"    {line}")
+            for line in profile_lines(m, plans.get(name)):
                 click.echo(f"    {line}")
             if m.get("state") not in ("ready", None) and m.get("progress"):
                 click.echo(f"    preparing: {m['progress']}")
@@ -185,6 +253,29 @@ def _print_status(rep: dict[str, Any]) -> None:
                     if isinstance(it, dict):
                         click.echo(f"  mask stock {str(it.get('fingerprint', ''))[:12]} {it.get('ring', '')}: "
                                    f"{it.get('slots_available', it.get('available', '?'))} slot(s)")
+
+
+def profile_lines(m: dict[str, Any], rec: dict[str, Any] | None = None) -> list[str]:
+    """The performance profile of one model for the detailed status view: what the running client applied
+    (``m["profile"]``), else what ``pgw setup`` chose."""
+    prof: Any = m.get("profile")
+    src = "applied"
+    if not isinstance(prof, dict):
+        prof, src = (rec or {}).get("profile"), "chosen by pgw setup"
+    if not isinstance(prof, dict):
+        return []
+    if prof.get("name") != "same-zone":
+        return [f"profile: standard ({prof.get('reason', '?')})"]
+    pin = (f"mask factory {prof.get('factory_threads')} thread(s) on CPUs {prof.get('factory_cpus')}, decoding on "
+           f"CPUs {prof.get('decode_cpus')}" if prof.get("pinned") else
+           f"mask factory {prof.get('factory_threads')} thread(s), nothing pinned")
+    line = (f"profile: same-zone server ({src}): {pin}; reply polling up to {prof.get('lane_spin_auto_us')} us")
+    if prof.get("idle_states"):
+        line += f"; CPU idle states {prof['idle_states']}"
+    out = [line]
+    if prof.get("idle_fix"):
+        out.append(f"WARNING: CPU idle states are not held. Fix: {prof['idle_fix']}")
+    return out
 
 
 def _print_mask_box(mb: dict[str, Any]) -> None:
@@ -241,13 +332,19 @@ def _print_watch(w: dict[str, Any]) -> None:
 @click.option("--state-dir", type=click.Path(path_type=Path), default=None, help="Default: PGW_STATE_DIR")
 @click.option("--no-masks", is_flag=True, help="Do not open the mask stores (faster)")
 @click.option("--json", "as_json", is_flag=True, help="Machine-readable output")
-def status_cmd(cache_dir: Path | None, state_dir: Path | None, no_masks: bool, as_json: bool) -> None:
-    """Provisioning, mask stock, factories and the last integrity check (reads the cache; no network)."""
-    rep = status_report(cache_dir, state_dir, masks=not no_masks)
+@click.option("--verbose", "-v", is_flag=True, help="Every detail: provisioning, mask stock and rates, factories, "
+              "the performance profile, the last integrity check")
+def status_cmd(cache_dir: Path | None, state_dir: Path | None, no_masks: bool, as_json: bool, verbose: bool) -> None:
+    """The speed, the masks ready and whether anything needs fixing (reads the cache; no network). --verbose shows
+    every detail."""
+    rep = status_report(cache_dir, state_dir, masks=(not no_masks) and (verbose or as_json))
     if as_json:
         click.echo(json.dumps(rep, indent=2, default=str))
-    else:
+    elif verbose:
         _print_status(rep)
+    else:
+        for line in status_summary(rep):
+            click.echo(line)
 
 
 # ---- doctor --------------------------------------------------------------------------------------------
@@ -518,7 +615,9 @@ def prepare_cmd(models: tuple[str, ...], cache_dir: Path | None, state_dir: Path
 
 # ---- setup ---------------------------------------------------------------------------------------------
 @sdk_group.command("setup")
-@click.option("--model", "model", default=None, help="Model to set up (default: the only model your key serves)")
+@click.option("--model", "model", default=None,
+              help="Model to set up (default: the only model your key serves; a faster variant such as "
+              "qwen2.5-7b-instruct-fast is never the default next to its base model: name it to opt in)")
 @click.option("--api-key-file", type=click.Path(path_type=Path, exists=True, dir_okay=False), default=None,
               help="File holding the API key (default: PGW_API_KEY, else a hidden prompt); the key is never printed")
 @click.option("--cache-dir", type=click.Path(path_type=Path), default=None,
@@ -535,9 +634,11 @@ def prepare_cmd(models: tuple[str, ...], cache_dir: Path | None, state_dir: Path
 @click.option("--pin", "pins", multiple=True, metavar="MODEL=FINGERPRINT",
               help="Extra fingerprint pin, as the client's model_fingerprints (repeatable)")
 @click.option("--json", "as_json", is_flag=True, help="Machine-readable summary (no secrets)")
+@click.option("--verbose", "-v", is_flag=True, help="Every machine detail: CPU features, link numbers, the mask plan, "
+              "the placement, CPU and idle-state checks, the performance profile")
 def setup_cmd(model: str | None, api_key_file: Path | None, cache_dir: Path | None, state_dir: Path | None,
               assist: bool | None, streams: int, stock_slots: int | None, stock_timeout: float | None,
-              pins: tuple[str, ...], as_json: bool) -> None:
+              pins: tuple[str, ...], as_json: bool, verbose: bool) -> None:
     """From an API key and a model to a machine ready for the first call: checks the machine, measures the link,
     fetches and verifies the model, sizes and starts the mask supply, fills a first stock, and prints the expected
     speed and the code to copy. Safe to run again. The key is read from PGW_API_KEY, --api-key-file or a hidden
@@ -571,11 +672,17 @@ def setup_cmd(model: str | None, api_key_file: Path | None, cache_dir: Path | No
             click.echo(f"      {line}", err=True)
 
     def say(line: str) -> None:
-        click.echo(line, err=as_json)
+        if not verbose and not line.startswith("Ready."):  # the verdict comes last, after everything else
+            click.echo(line, err=as_json)
+
+    def detail(line: str) -> None:
+        if verbose:
+            click.echo(line, err=as_json)
 
     try:
-        rec = run_setup(model, api_key=key_text, options=opts, say=say, progress=progress, allow_assist=assist,
-                        streams=streams, stock_slots=stock_slots, stock_timeout_s=stock_timeout)
+        rec = run_setup(model, api_key=key_text, options=opts, say=say, detail=detail, progress=progress,
+                        allow_assist=assist, streams=streams, stock_slots=stock_slots,
+                        stock_timeout_s=stock_timeout)
     except PGWError as exc:
         raise click.ClickException(_scrub(exc.message, key_text)) from None
     except Exception as exc:  # SDK errors (PGWAPIError) carry a message; nothing here may echo the key
@@ -583,16 +690,15 @@ def setup_cmd(model: str | None, api_key_file: Path | None, cache_dir: Path | No
     if as_json:
         click.echo(json.dumps({k: v for k, v in rec.items() if k != "snippet"}, indent=2, default=str))
         return
-    click.echo("")
-    click.echo("Ready. Keep PGW_API_KEY in your process's environment" + (" and add:" if rec["extra_env"] else "."))
-    for line in rec["extra_env"]:
-        click.echo(f"  {line}")
-    click.echo("Then:")
+    for line in rec["summary"]:
+        if line.startswith("Ready."):
+            click.echo(line)
     click.echo("")
     for line in str(rec["snippet"]).splitlines():
         click.echo(f"    {line}")
-    click.echo("")
-    click.echo("Check the mask supply any time with: pgw status")
+    for line in rec["extra_env"]:
+        click.echo("")
+        click.echo(f"Add to your environment: {line}")
 
 
 def _scrub(text: str, secret: str) -> str:
@@ -600,7 +706,9 @@ def _scrub(text: str, secret: str) -> str:
 
 
 def _only_model(key_text: str, opts: Any) -> str:
-    """The model to set up when none was named: the only supported one the key serves."""
+    """The model to set up when none was named: the only supported one the key serves. A model variant (such as
+    ``qwen2.5-7b-instruct-fast``) is never the default next to its base model: the base works out of the box, the
+    variant is an opt-in with a long first-use setup (``--model`` names it)."""
     from pgw.sdk.engine import Engine
     from pgw.sdk.keys import parse_key
     from pgw.sdk.options import SUPPORTED_MODELS
@@ -615,9 +723,22 @@ def _only_model(key_text: str, opts: Any) -> str:
         raise click.ClickException(_scrub(str(getattr(exc, "message", None) or exc), key_text)) from None
     finally:
         eng.close()
-    if len(served) != 1:
+    return default_setup_model([str(m) for m in served])
+
+
+def default_setup_model(served: list[str]) -> str:
+    """The one model ``pgw setup`` takes without ``--model``: the only served model once the variants whose base
+    model is served too are left out; a usage error names the choice otherwise."""
+    from pgw.sdk.options import variant_base
+
+    bases = [m for m in served if variant_base(m) not in served]
+    pick = bases if len(bases) == 1 else served
+    if len(pick) != 1:
         raise click.UsageError("pass --model: your key serves " + (", ".join(served) or "no supported model"))
-    return str(served[0])
+    if len(served) > 1:
+        click.echo(f"      {pick[0]} is set up (the default); also served, as an opt-in with a longer first-use "
+                   f"setup: {', '.join(m for m in served if m != pick[0])} (pgw setup --model NAME)", err=True)
+    return pick[0]
 
 
 # ---- mask box ------------------------------------------------------------------------------------------
@@ -663,3 +784,133 @@ def join_mask_box_cmd(pairing: str | None, state_dir: Path | None, check: bool, 
     path = write_joined(root, p.format())
     click.echo(f"joined: stored in {path}; the next client start pairs with the box and pulls its masks from it "
                "(no local mask factory)")
+
+
+# ---- the OpenAI-compatible port and the idle-state helper -------------------------------------------------------
+@sdk_group.command("serve")
+@click.option("--model", default=None, help="Model used when a request names none (default: the only model your key "
+              "serves), prepared before the port opens")
+@click.option("--host", default="127.0.0.1", show_default=True, help="Address to listen on")
+@click.option("--port", type=click.IntRange(min=0, max=65535), default=8000, show_default=True)
+@click.option("--api-key-file", type=click.Path(path_type=Path, exists=True, dir_okay=False), default=None,
+              help="File holding the API key (default: PGW_API_KEY); the key is never printed")
+@click.option("--token-file", type=click.Path(path_type=Path, exists=True, dir_okay=False), default=None,
+              help="File holding a bearer token every request must carry (default: none; restrict the port with "
+              "your network)")
+@click.option("--cache-dir", type=click.Path(path_type=Path), default=None,
+              help="Default: PGW_CACHE_DIR or ~/.cache/pgw")
+@click.option("--state-dir", type=click.Path(path_type=Path), default=None, help="Default: PGW_STATE_DIR")
+@click.option("--pin", "pins", multiple=True, metavar="MODEL=FINGERPRINT",
+              help="Extra fingerprint pin, as the client's model_fingerprints (repeatable)")
+def serve_cmd(model: str | None, host: str, port: int, api_key_file: Path | None, token_file: Path | None,
+              cache_dir: Path | None, state_dir: Path | None, pins: tuple[str, ...]) -> None:
+    """Serve the client library on an OpenAI-compatible HTTP port (POST /v1/chat/completions, GET /v1/models,
+    GET /healthz) for applications on this machine or in your network. Run 'pgw setup' first. Prompts and answers
+    are plaintext on this port: keep it inside your own network."""
+    from pgw.core.proc_tuning import apply_malloc_tuning
+    from pgw.sdk import profile
+    from pgw.sdk.client import OpenAI
+    from pgw.sdk.keys import parse_key
+    from pgw.sdk.options import SDKOptions, canonical_model
+    from pgw.sdk.serve import make_server
+
+    apply_malloc_tuning()
+    key_text = os.environ.get("PGW_API_KEY", "").strip()
+    if api_key_file is not None:
+        key_text = api_key_file.read_text(encoding="utf-8").strip()
+    if not key_text:
+        raise click.UsageError("set PGW_API_KEY or pass --api-key-file (the key is never printed)")
+    fps: dict[str, str] = {}
+    for p in pins:
+        pinned, sep, fp = p.partition("=")
+        if not sep or not pinned.strip() or not fp.strip():
+            raise click.BadParameter(f"--pin expects MODEL=FINGERPRINT, not {p!r}")
+        fps[pinned.strip().lower()] = fp.strip().lower()
+    opts = SDKOptions.from_env(cache_dir=cache_dir, state_dir=state_dir, model_fingerprints=fps or None)
+    try:
+        if model is None:
+            model = _only_model(key_text, opts)
+        name = canonical_model(model)
+        # the machine profile pgw setup chose, before any thread of the client starts: under the same-zone profile
+        # this process stays on the decode CPUs and the mask factory on its own
+        rec = profile.apply(opts.state_dir, name, parse_key(key_text).service_url)
+        if rec.get("name") == profile.SAME_ZONE and os.environ.get(profile.ENV_PIN, "").strip() != "0":
+            profile.pin_process()
+        token = token_file.read_text(encoding="utf-8").strip() if token_file is not None else None
+        client = OpenAI(api_key=key_text, options=opts)
+    except click.ClickException:
+        raise
+    except Exception as exc:
+        raise click.ClickException(_scrub(str(getattr(exc, "message", None) or exc), key_text)) from None
+    if host not in ("127.0.0.1", "::1", "localhost") and not token:
+        click.echo(f"note: listening on {host} without a token: anyone who can reach this port can read answers; "
+                   "keep it inside your own network", err=True)
+    srv = make_server(client, host, port, model=name, token=token)
+    try:
+        click.echo(f"preparing {name} ...", err=True)
+        client.warmup(name)
+        click.echo(f"ready: http://{host}:{srv.server_address[1]}/v1 (model {name})", err=True)
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    except Exception as exc:
+        raise click.ClickException(_scrub(str(getattr(exc, "message", None) or exc), key_text)) from None
+    finally:
+        srv.server_close()
+        client.close()
+
+
+IDLE_UNIT = "pgw-idle-hold.service"
+
+
+def idle_unit_text(python: str) -> str:
+    """The systemd unit ``pgw sdk hold-idle --install`` writes."""
+    return ("[Unit]\n"
+            "Description=PGW: keep the CPUs out of deep idle states (faster answers on a same-data-centre link)\n"
+            "[Service]\n"
+            "Type=exec\n"
+            f"ExecStart={python} -m pgw.cli sdk hold-idle\n"
+            "Restart=on-failure\n"
+            "RestartSec=10\n"
+            "[Install]\n"
+            "WantedBy=multi-user.target\n")
+
+
+@sdk_group.command("hold-idle")
+@click.option("--install", is_flag=True, help="Install and start this as a systemd service (needs root)")
+def hold_idle_cmd(install: bool) -> None:
+    """Keep this machine's CPUs out of their deep idle states while this command runs (needs root). On a link in
+    the same data centre as the service every message otherwise waits for a CPU to wake. One helper serves every
+    process of the machine."""
+    import signal
+    import subprocess
+
+    from pgw.core import latency
+
+    if install:
+        unit = Path("/etc/systemd/system") / IDLE_UNIT
+        try:
+            unit.write_text(idle_unit_text(sys.executable), encoding="utf-8")
+            for cmd in (["systemctl", "daemon-reload"], ["systemctl", "enable", "--now", IDLE_UNIT]):
+                subprocess.run(cmd, check=True, timeout=60)  # noqa: S603
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise click.ClickException(f"could not install {IDLE_UNIT} ({exc}); run this command as root on a "
+                                       "machine with systemd, or keep 'sudo pgw sdk hold-idle' running") from None
+        click.echo(f"installed and started {IDLE_UNIT}")
+        return
+    st = latency.hold_idle_states()
+    if st.state != "held":
+        raise click.ClickException(st.line())
+    pid_file = latency.HELPER_PID_FILE
+    try:
+        pid_file.parent.mkdir(parents=True, exist_ok=True)
+        pid_file.write_text(f"{os.getpid()}\n", encoding="utf-8")
+    except OSError as exc:
+        click.echo(f"note: {pid_file} not written ({exc}); the hold itself is active", err=True)
+    click.echo(st.detail, err=True)
+    try:
+        signal.sigwait({signal.SIGTERM, signal.SIGINT})
+    finally:
+        with contextlib.suppress(OSError):
+            pid_file.unlink()
+        latency.release_idle_states()

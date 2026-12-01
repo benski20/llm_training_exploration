@@ -510,8 +510,13 @@ def models_page(ctx: Ctx, *, models: Sequence[ModelInfo]) -> str:
 # =====================================================================================================
 # Quickstart
 # =====================================================================================================
-#: The model the quickstart uses when the provider serves it (the client library's default 7B first).
-DEFAULT_MODELS = ("qwen2.5-7b-instruct-fast", "qwen2.5-7b-instruct")
+#: The model the quickstart uses when the provider serves it: the 7B itself (standard schedule, masks made on the
+#: customer's machine: it works out of the box next to this service). Its faster variant is an opt-in the page
+#: offers in the model picker, with its first-use setup time stated; it is the page's model only when the provider
+#: serves no other.
+DEFAULT_MODELS = ("qwen2.5-7b-instruct",)
+#: Model variants (``pgw.sdk.options.MODEL_VARIANTS``): opt-in, never the default next to another served model.
+VARIANT_MODELS = ("qwen2.5-7b-instruct-fast",)
 INSTALL = ("python3 -m venv .venv && . .venv/bin/activate\n"
            "pip install --upgrade pip\n"
            "pip install pgw-sdk --extra-index-url https://download.pytorch.org/whl/cpu\n"
@@ -519,20 +524,34 @@ INSTALL = ("python3 -m venv .venv && . .venv/bin/activate\n"
 
 
 def quickstart_model(models: Sequence[ModelInfo]) -> str:
-    """The model id the quickstart's commands and code use: the library's default 7B when served, else the first
-    available model of the catalogue."""
+    """The model id the quickstart's commands and code use: the 7B when served, else the first available model of
+    the catalogue that is not a variant, else the first available one."""
     ids = [m.id for m in models if m.status != "unavailable"] or [m.id for m in models]
-    return next((m for m in DEFAULT_MODELS if m in ids), ids[0] if ids else DEFAULT_MODELS[0])
+    plain = [i for i in ids if i not in VARIANT_MODELS]
+    return next((m for m in DEFAULT_MODELS if m in ids), (plain or ids or list(DEFAULT_MODELS))[0])
+
+
+#: First-use setup of the fused variant, as measured (``pgw.sdk.firstuse``; RunPod 2026-12-01, 16 vCPUs in the
+#: provider's data centre).
+FAST_SETUP_TEXT = ("Its first use is long: on 2026-12-01 a 16-vCPU server in our data center was not ready after 33 "
+                   "minutes. With the changes made since, the measured parts add up to about 8 minutes (download 2, "
+                   "tables 3, one-time mask setup 3 on 4 AMX cores) plus its first masks, which we have not measured; "
+                   "the whole has not been timed against a live service yet.")
 
 
 def _setup_expectation(model: str) -> str:
+    if model in VARIANT_MODELS:
+        return ("For <code>" + e(model) + "</code>: about 13 GB of public model data to download (the 7B's files "
+                "plus 1.9 GB of tables), checked against the fingerprint the library pins, then tables derived on "
+                "your CPU and a one-time mask setup. " + FAST_SETUP_TEXT)
     if "7b" in model:
-        return ("For a 7B model: about 13 GB of public model data to download, checked against the fingerprint the "
-                "library pins, and a mask setup built on your CPU: about 20 to 30 minutes on 4 vCPUs (we measured "
-                "21 minutes), less with more cores, longer on CPUs without AMX or AVX-512 VNNI. Smaller models take a "
-                "few minutes.")
-    return ("A download of the public model data (checked against the fingerprint the library pins) and a mask "
-            "setup on your CPU: a few minutes for the small models, 20 to 30 minutes for a 7B model on 4 vCPUs.")
+        return ("For the 7B: about 11 GB of public model data to download (6.5 GB of it the int8 weights), checked "
+                "against the fingerprint the library pins, and no mask setup: your machine makes the masks itself "
+                "from the public weights. "
+                "Measured on 2026-12-01 on a 16-vCPU server in our data center: 904 mask slots in stock 2.3 minutes "
+                "after a cold start, download included. Smaller models are faster.")
+    return ("A download of the public model data (checked against the fingerprint the library pins); your machine "
+            "then makes the masks itself from the public weights. A few minutes at most: the 7B takes 2 to 3.")
 
 
 def setup_commands(model: str) -> str:
@@ -579,11 +598,16 @@ def quickstart_page(ctx: Ctx, *, models: Sequence[ModelInfo], has_keys: bool, mo
         "slower. Your users can be anywhere; only that process must be close. <code>pgw sdk netcheck</code> (step 3) "
         "measures the line and tells you whether it is close enough.", tone="warn", title="Where to run it")
     variant_note = ""
-    if model == "qwen2.5-7b-instruct-fast":
-        variant_note = (" <code>qwen2.5-7b-instruct-fast</code> is the default 7B: faster, with slightly different "
-                        "answers than the original."
-                        + (" Use <code>qwen2.5-7b-instruct</code> for the exact original model."
-                           if "qwen2.5-7b-instruct" in ids else ""))
+    if model in VARIANT_MODELS:
+        variant_note = (f" <code>{e(model)}</code> is an opt-in variant: about half the round trips per token, with "
+                        "slightly different answers than the original. " + FAST_SETUP_TEXT
+                        + (" <code>qwen2.5-7b-instruct</code>, the exact original model, works out of the box and "
+                           "is the default." if "qwen2.5-7b-instruct" in ids else ""))
+    elif any(v in ids for v in VARIANT_MODELS) and model in DEFAULT_MODELS:
+        v = next(v for v in VARIANT_MODELS if v in ids)
+        variant_note = (f" Opt-in: <code>{e(v)}</code> needs about half the round trips per token and gives slightly "
+                        "different answers. " + FAST_SETUP_TEXT + " Choose it in the model picker above when you "
+                        "want it.")
     steps = [
         ("Pick the machine",
          "A CPU machine in our data center: Linux x86_64 or aarch64 (glibc 2.28 or newer) or macOS on Apple silicon, "
