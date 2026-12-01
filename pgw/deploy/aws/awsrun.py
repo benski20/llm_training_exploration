@@ -20,10 +20,12 @@ credential ever reaches an instance.
     python deploy/aws/awsrun.py terminate c1 | terminate-all
     python deploy/aws/awsrun.py cleanup                   # empty and delete the bucket, delete the security group
 
-Safety: every instance is tagged ``Project=pgw-test``, launched with ``InstanceInitiatedShutdownBehavior=terminate``
-and a ``shutdown -h +TTL`` in its user data (TTL at most 150 min), so it terminates itself whatever happens here.
-``terminate`` / ``terminate-all`` only ever touch instances that carry the tag. ``launch`` refuses when the estimate
-(price x TTL) would take the night's total over ``--budget-usd`` or when more than one GPU or two client instances
+Safety: every instance is tagged ``Project=pgw-test`` and ``Owner=$PGW_AWS_OWNER`` (default ``client-eng``; each
+owner has its own state file, bucket, security group and limits), launched with
+``InstanceInitiatedShutdownBehavior=terminate`` and a ``shutdown -h +TTL`` in its user data (TTL at most 150 min),
+so it terminates itself whatever happens here. ``status`` / ``terminate`` / ``terminate-all`` / ``cleanup`` only
+ever touch instances that carry both tags. ``launch`` refuses when the estimate (price x TTL) would take the night's
+total over ``--budget-usd`` or when more than one GPU or two client instances
 would be up. Presigned URLs and credentials are never printed or written outside the state file (0600).
 """
 
@@ -46,11 +48,20 @@ from typing import Any
 
 HERE = Path(__file__).resolve().parent
 PGW = HERE.parents[1]
-STATE_FILE = Path(os.environ.get("PGW_AWS_STATE") or Path.home() / ".pgw" / "aws" / "state.json")
+#: Who these resources belong to: every instance, volume, security group and placement group carries
+#: ``Project=pgw-test`` and ``Owner=<PGW_AWS_OWNER>``, and status / terminate / cleanup only ever act on resources
+#: with BOTH tags (and on the bucket named in this owner's state file), so two people sharing an account cannot
+#: touch each other's. Each owner has its own state file, bucket, security group and limits.
+OWNER = os.environ.get("PGW_AWS_OWNER") or "client-eng"
+STATE_FILE = Path(os.environ.get("PGW_AWS_STATE") or Path.home() / ".pgw" / "aws" / (
+    "state.json" if OWNER == "client-eng" else f"state-{OWNER}.json"))
 TAG = {"Key": "Project", "Value": "pgw-test"}
+OWNER_TAG = {"Key": "Owner", "Value": OWNER}
+TAGS = [TAG, OWNER_TAG]
 #: On-demand Linux prices in us-east-2, $/h (2026-12-01; README.md names the sources).
 PRICES = {"g6e.2xlarge": 2.2421, "g6e.xlarge": 1.861, "g5.2xlarge": 1.212, "g6.2xlarge": 0.9776, "c7i.8xlarge": 1.428,
-          "c7i.4xlarge": 0.714, "c7i.2xlarge": 0.357}
+          "c7i.4xlarge": 0.714, "c7i.2xlarge": 0.357, "c8i.8xlarge": 1.4994,
+          "c8a.8xlarge": 1.7243}
 AMI_PARAMS = {
     "gpu": "/aws/service/deeplearning/ami/x86_64/base-oss-nvidia-driver-gpu-ubuntu-24.04/latest/ami-id",
     "gpu22": "/aws/service/deeplearning/ami/x86_64/base-oss-nvidia-driver-gpu-ubuntu-22.04/latest/ami-id",
@@ -103,7 +114,8 @@ def clients() -> tuple[Any, Any, Any]:
 
 def tagged_instances(ec2: Any, *, live_only: bool = True) -> list[dict[str, Any]]:
     out = []
-    flt = [{"Name": f"tag:{TAG['Key']}", "Values": [TAG["Value"]]}]
+    flt = [{"Name": f"tag:{TAG['Key']}", "Values": [TAG["Value"]]},
+           {"Name": f"tag:{OWNER_TAG['Key']}", "Values": [OWNER_TAG["Value"]]}]
     for page in ec2.get_paginator("describe_instances").paginate(Filters=flt):
         for r in page["Reservations"]:
             for i in r["Instances"]:
@@ -136,19 +148,30 @@ def cmd_init(args: argparse.Namespace) -> int:
                 "BlockPublicAcls": True, "IgnorePublicAcls": True, "BlockPublicPolicy": True,
                 "RestrictPublicBuckets": True})
             print("bucket: created, public access blocked explicitly")
-        except Exception as e:  # noqa: BLE001 - not permitted for this user: new buckets block public access anyway
+        except Exception as e:
             print(f"bucket: created (PutPublicAccessBlock not permitted: {type(e).__name__}; S3's default for new "
                   "buckets blocks public access and disables ACLs)")
     if not st.get("sg"):
         vpc = ec2.describe_vpcs(Filters=[{"Name": "is-default", "Values": ["true"]}])["Vpcs"][0]["VpcId"]
         sg = ec2.create_security_group(GroupName="pgw-test-" + secrets.token_hex(4), VpcId=vpc,
                                        Description="pgw measurement: traffic between members only",
-                                       TagSpecifications=[{"ResourceType": "security-group", "Tags": [TAG]}])["GroupId"]
+                                       TagSpecifications=[{"ResourceType": "security-group", "Tags": TAGS}])["GroupId"]
         ec2.authorize_security_group_ingress(GroupId=sg, IpPermissions=[
             {"IpProtocol": "-1", "UserIdGroupPairs": [{"GroupId": sg}]}])
         st["sg"], st["vpc"] = sg, vpc
         save_state(st)
         print("security group: created (ingress from its own members only)")
+    if args.placement_group and not st.get("pg"):
+        name = "pgw-test-" + secrets.token_hex(4)
+        try:
+            ec2.create_placement_group(GroupName=name, Strategy="cluster",
+                                       TagSpecifications=[{"ResourceType": "placement-group", "Tags": TAGS}])
+        except Exception as e:
+            print(f"placement group: tagged create refused ({type(e).__name__}); creating it untagged")
+            ec2.create_placement_group(GroupName=name, Strategy="cluster")
+        st["pg"] = name
+        save_state(st)
+        print("placement group: created (cluster)")
     print(f"ready: bucket pgw-test-..., security group {st['sg'][:6]}..., region {region}")
     return 0
 
@@ -209,8 +232,15 @@ def make_manifest(s3: Any, bucket: str, role: str, stop_at: float) -> dict[str, 
     return {"role": role, "jobs": JOB_SLOTS, "stop_at": stop_at, "get": get, "put": put}
 
 
-def user_data(manifest_url: str, ttl_min: int) -> bytes:
+def user_data(manifest_url: str, ttl_min: int, ssh_pubkey: str = "") -> bytes:
     agent = base64.b64encode(gzip.compress((HERE / "instance_agent.py").read_bytes(), 9)).decode()
+    ssh = ""
+    if ssh_pubkey:  # the owner's own public key (demo-up): log in as ubuntu; port 22 is opened for one address only
+        if "\n" in ssh_pubkey.strip() or "'" in ssh_pubkey or not ssh_pubkey.startswith(("ssh-", "ecdsa-", "sk-")):
+            raise SystemExit("--ssh-pubkey: expected one OpenSSH public key line")
+        ssh = ("install -d -m 700 -o ubuntu -g ubuntu /home/ubuntu/.ssh\n"
+               f"echo '{ssh_pubkey.strip()}' >> /home/ubuntu/.ssh/authorized_keys\n"
+               "chown ubuntu:ubuntu /home/ubuntu/.ssh/authorized_keys; chmod 600 /home/ubuntu/.ssh/authorized_keys\n")
     script = f"""#!/bin/bash
 shutdown -h +{ttl_min}
 echo "pgw-agent: watchdog armed, shutdown in {ttl_min} min" > /dev/console
@@ -223,7 +253,7 @@ base64 -d <<'PGWEOF' | gunzip > /opt/pgw-agent/instance_agent.py
 {agent}
 PGWEOF
 umask 022
-export HOME=/root
+{ssh}export HOME=/root
 nohup python3 /opt/pgw-agent/instance_agent.py run >> /var/log/pgw-agent.log 2>&1 &
 """
     data = gzip.compress(script.encode(), 9)
@@ -265,9 +295,10 @@ def cmd_launch(args: argparse.Namespace) -> int:
     s3.put_object(Bucket=st["bucket"], Key=f"{args.role}/manifest.json", Body=json.dumps(man).encode())
     murl = s3.generate_presigned_url("get_object", Params={"Bucket": st["bucket"], "Key": f"{args.role}/manifest.json"},
                                      ExpiresIn=URL_TTL_S)
-    tags = [TAG, {"Key": "Name", "Value": f"pgw-test-{args.role}"}, {"Key": "PgwRole", "Value": args.role}]
+    tags = [*TAGS, {"Key": "Name", "Value": f"pgw-test-{args.role}"}, {"Key": "PgwRole", "Value": args.role}]
     spec: dict[str, Any] = dict(
-        ImageId=ami, InstanceType=args.type, MinCount=1, MaxCount=1, UserData=user_data(murl, args.ttl_min),
+        ImageId=ami, InstanceType=args.type, MinCount=1, MaxCount=1,
+        UserData=user_data(murl, args.ttl_min, getattr(args, "ssh_pubkey", "") or ""),
         InstanceInitiatedShutdownBehavior="terminate",
         NetworkInterfaces=[{"DeviceIndex": 0, "SubnetId": subnet["SubnetId"], "Groups": [st["sg"]],
                             "AssociatePublicIpAddress": True}],  # outbound only: the group admits members only
@@ -275,7 +306,11 @@ def cmd_launch(args: argparse.Namespace) -> int:
             "VolumeSize": args.disk_gb, "VolumeType": "gp3", "Iops": 6000, "Throughput": args.disk_mbps,
             "DeleteOnTermination": True}}],
         MetadataOptions={"HttpTokens": "required", "HttpEndpoint": "enabled"},
-        TagSpecifications=[{"ResourceType": "instance", "Tags": tags}, {"ResourceType": "volume", "Tags": [TAG]}])
+        TagSpecifications=[{"ResourceType": "instance", "Tags": tags}, {"ResourceType": "volume", "Tags": TAGS}])
+    if args.placement:
+        if not st.get("pg"):
+            raise SystemExit("no placement group: init --placement-group first")
+        spec["Placement"] = {"GroupName": st["pg"]}
     if args.dry_run:
         print(f"dry run: {args.type} in {args.az} ({subnet['AvailabilityZoneId']}), AMI {image['Name']}, "
               f"{args.disk_gb} GB gp3, TTL {args.ttl_min} min, estimate ${est:.2f}, night total so far ${total:.2f}")
@@ -285,7 +320,7 @@ def cmd_launch(args: argparse.Namespace) -> int:
         spec["NetworkInterfaces"][0]["SubnetId"] = subnets[az]["SubnetId"]
         try:
             inst = ec2.run_instances(**spec)["Instances"][0]
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             if "InsufficientInstanceCapacity" not in str(e):
                 raise
             print(f"{az}: no {args.type} capacity right now")
@@ -296,7 +331,8 @@ def cmd_launch(args: argparse.Namespace) -> int:
         print("nothing launched")
         return 3
     st["roles"][args.role] = {"instance": inst["InstanceId"], "type": args.type, "az": args.az, "jobs": 0,
-                              "private_ip": inst.get("PrivateIpAddress"), "ami": image["Name"]}
+                              "private_ip": inst.get("PrivateIpAddress"), "ami": image["Name"],
+                              "placement_group": bool(args.placement)}
     st["launches"].append({"role": args.role, "instance": inst["InstanceId"], "type": args.type,
                            "price": PRICES[args.type], "t": time.time(), "stop_at": stop_at + 120, "ended": None})
     save_state(st)
@@ -362,7 +398,7 @@ def cmd_status(args: argparse.Namespace) -> int:
                 h = json.loads(hb)
                 print(f"  {role}: heartbeat {now - h['t']:.0f} s ago, load {h.get('load1')}, disk free "
                       f"{h.get('disk_free_gb')} GB, " + (f"running job {h['job']} for {h.get('job_running_s')} s"
-                                                         if h.get("job") else f"waiting for job {h.get('waiting_for')}"))
+                                                         if h.get("job") else f"waiting for job {h.get('waiting_for')}"))  # noqa: E501
             else:
                 print(f"  {role}: no heartbeat yet")
             for n in range(max(1, r["jobs"] - args.last + 1), r["jobs"] + 1):
@@ -482,6 +518,17 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
         s3.delete_bucket(Bucket=st["bucket"])
         print(f"bucket deleted ({n} objects)")
         st["bucket"] = None
+    if st.get("pg"):
+        for attempt in range(12):
+            try:
+                ec2.delete_placement_group(GroupName=st["pg"])  # the name recorded at creation (pgw-test-...)
+                print("placement group deleted")
+                st["pg"] = None
+                break
+            except Exception as e:
+                if attempt == 11:
+                    print(f"placement group not deleted: {type(e).__name__}")
+                time.sleep(10)
     if st.get("sg"):
         for attempt in range(12):
             try:
@@ -489,12 +536,33 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
                 print("security group deleted")
                 st["sg"] = None
                 break
-            except Exception as e:  # noqa: BLE001 - network interfaces of terminated instances linger a little
+            except Exception as e:
                 if attempt == 11:
                     print(f"security group not deleted: {type(e).__name__}")
                 time.sleep(10)
     save_state(st)
     print(f"spent tonight about ${spent(st):.2f} (instances)")
+    return 0
+
+
+def cmd_retag(args: argparse.Namespace) -> int:
+    """Add the Owner tag to this state file's own resources (those created before the tag existed)."""
+    ec2, _, _ = clients()
+    st = load_state()
+    ids = [L["instance"] for L in st["launches"] if L.get("ended") is None]
+    live = []
+    if ids:
+        for r in ec2.describe_instances(InstanceIds=ids)["Reservations"]:
+            live += [i["InstanceId"] for i in r["Instances"] if i["State"]["Name"] in ("pending", "running")]
+    res = [*live, *([st["sg"]] if st.get("sg") else [])]
+    if live:
+        vols = ec2.describe_volumes(Filters=[{"Name": "attachment.instance-id", "Values": live}])["Volumes"]
+        res += [v["VolumeId"] for v in vols]
+    if st.get("pg"):
+        res += [g["GroupId"] for g in ec2.describe_placement_groups(GroupNames=[st["pg"]])["PlacementGroups"]]
+    if res:
+        ec2.create_tags(Resources=res, Tags=TAGS)
+    print(f"tagged {len(res)} resource(s) of this state file with Owner={OWNER}")
     return 0
 
 
@@ -505,10 +573,91 @@ def cmd_peer_rm(args: argparse.Namespace) -> int:
     return 0
 
 
+def _launch_ns(**kw: Any) -> argparse.Namespace:
+    base = dict(ttl_min=MAX_TTL_MIN, max_usd=8.0, budget_usd=60.0, disk_gb=150, disk_mbps=750, ami=None,
+                placement=False, dry_run=False, ssh_pubkey="")
+    return argparse.Namespace(**{**base, **kw})
+
+
+def _job_ns(role: str, script: str, **var: str) -> argparse.Namespace:
+    return argparse.Namespace(role=role, script=str(HERE / "jobs" / script), var=[f"{k}={v}" for k, v in var.items()])
+
+
+def cmd_demo_up(args: argparse.Namespace) -> int:
+    """A provider and a same-zone client running PGW Chat and the OpenAI-compatible example endpoint, for a person
+    to try over SSH port forwarding. Everything self-terminates after --ttl-min (at most 150)."""
+    pub = Path(args.ssh_pubkey).expanduser().read_text().strip()
+    if "/" not in args.allow_cidr or args.allow_cidr.endswith("/0"):
+        raise SystemExit("--allow-cidr: your own address as a.b.c.d/32 (never 0.0.0.0/0)")
+    cmd_init(argparse.Namespace(placement_group=False))
+    ec2, _, _ = clients()
+    st = load_state()
+    try:
+        ec2.authorize_security_group_ingress(GroupId=st["sg"], IpPermissions=[
+            {"IpProtocol": "tcp", "FromPort": 22, "ToPort": 22, "IpRanges": [{"CidrIp": args.allow_cidr}]}])
+    except Exception as e:
+        if "Duplicate" not in str(e):
+            raise
+    cmd_bundle(argparse.Namespace(file=None, extra=[]))
+    st = load_state()
+    bundle = f"bundle-{st['bundles']:02d}"
+    tag = secrets.token_hex(2)
+    g, c = f"demo-g{tag}", f"demo-c{tag}"
+    rc = 3
+    for gtype in ("g6e.2xlarge", "g6e.xlarge"):  # the same L40S; the smaller one when the larger has no capacity
+        rc = cmd_launch(_launch_ns(role=g, type=gtype, az=args.az, ttl_min=args.ttl_min, disk_gb=220))
+        if rc == 0:
+            break
+    if rc != 0:
+        raise SystemExit("no GPU capacity in the zones given: try again later (nothing is running)")
+    az = load_state()["roles"][g]["az"]
+    if cmd_launch(_launch_ns(role=c, type=args.client_type, az=az, ttl_min=args.ttl_min, ssh_pubkey=pub)) != 0:
+        _terminate(ec2, load_state(), g)
+        raise SystemExit("the client could not be launched; the GPU instance was terminated")
+    peer = f"peer-{31 + load_state()['bundles'] % 10:02d}"
+    cmd_peer_rm(argparse.Namespace(name=peer))
+    for ns in (_job_ns(g, "setup.sh", BUNDLE=bundle, ROLE="gpu"), _job_ns(g, "tune.sh", WHAT="cstate"),
+               _job_ns(g, "provider.sh", MODEL=args.model, PEER=peer,
+                       SERVICE_ENV='{"PGW_SERVICE_LANE_READ_SPIN_US": "1000"}'),
+               _job_ns(c, "setup.sh", BUNDLE=bundle, ROLE="cpu"), _job_ns(c, "tune.sh", WHAT="cstate"),
+               _job_ns(c, "demo.sh", PEER=peer, MODEL=args.model)):
+        cmd_job(ns)
+    print(f"\ndemo starting: about 12 min until it answers (setup, model pack, first masks). Then:\n"
+          f"  python deploy/aws/awsrun.py demo-status      # prints the ssh command once the client is ready\n"
+          f"  python deploy/aws/awsrun.py demo-down        # terminate both instances, delete bucket and group\n"
+          f"Both instances terminate themselves {args.ttl_min} min from now whatever happens.")
+    return 0
+
+
+def cmd_demo_status(args: argparse.Namespace) -> int:
+    ec2, s3, _ = clients()
+    st = load_state()
+    role = next((r for r in reversed(list(st["roles"])) if r.startswith("demo-c")), None)
+    if role is None:
+        raise SystemExit("no demo client: run demo-up")
+    inst = ec2.describe_instances(InstanceIds=[st["roles"][role]["instance"]])["Reservations"][0]["Instances"][0]
+    n = st["roles"][role]["jobs"]
+    done = _obj(s3, st["bucket"], f"{role}/job-{n:03d}.status")
+    print(f"client {inst['State']['Name']}, public address {inst.get('PublicIpAddress', '-')}; demo job "
+          + (json.dumps(json.loads(done)) if done else f"not finished yet (awsrun.py log {role})"))
+    if done and json.loads(done)["rc"] == 0:
+        print(f"\n  ssh -L 8765:127.0.0.1:8765 -L 8000:127.0.0.1:8000 ubuntu@{inst.get('PublicIpAddress')}\n"
+              "  cat ~/pgw-demo.txt    # on the instance: the PGW Chat link (open it in your own browser, through the\n"
+              "                        # tunnel) and a curl line for http://127.0.0.1:8000/v1/chat/completions")
+    return 0
+
+
+def cmd_demo_down(args: argparse.Namespace) -> int:
+    rc = cmd_terminate_all(args)
+    return rc or cmd_cleanup(args)
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("init").set_defaults(fn=cmd_init)
+    p = sub.add_parser("init")
+    p.add_argument("--placement-group", action="store_true", help="also create a cluster placement group")
+    p.set_defaults(fn=cmd_init)
     p = sub.add_parser("bundle")
     p.add_argument("--extra", action="append", default=[])
     p.add_argument("--file", default=None, help="upload this ready-made bundle instead of building one")
@@ -522,10 +671,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--az", required=True)
     p.add_argument("--ttl-min", type=int, default=120)
     p.add_argument("--max-usd", type=float, required=True)
-    p.add_argument("--budget-usd", type=float, default=35.0)
+    p.add_argument("--budget-usd", type=float, default=55.0)
     p.add_argument("--disk-gb", type=int, default=150)
     p.add_argument("--disk-mbps", type=int, default=750)
     p.add_argument("--ami", choices=sorted(AMI_PARAMS), default=None)
+    p.add_argument("--placement", action="store_true", help="launch into the session's cluster placement group")
     p.add_argument("--dry-run", action="store_true")
     p.set_defaults(fn=cmd_launch)
     p = sub.add_parser("job")
@@ -562,7 +712,18 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("role")
     p.set_defaults(fn=cmd_terminate)
     sub.add_parser("terminate-all").set_defaults(fn=cmd_terminate_all)
+    p = sub.add_parser("demo-up", help="provider + same-zone client with PGW Chat and an OpenAI-compatible endpoint")
+    p.add_argument("--ssh-pubkey", required=True, help="your OpenSSH public key file (to log in to the client)")
+    p.add_argument("--allow-cidr", required=True, help="your own address, a.b.c.d/32: the only source allowed on 22")
+    p.add_argument("--az", default="us-east-2b,us-east-2a,us-east-2c")
+    p.add_argument("--client-type", default="c8i.8xlarge")
+    p.add_argument("--model", default="qwen2.5-7b-instruct")
+    p.add_argument("--ttl-min", type=int, default=MAX_TTL_MIN)
+    p.set_defaults(fn=cmd_demo_up)
+    sub.add_parser("demo-status").set_defaults(fn=cmd_demo_status)
+    sub.add_parser("demo-down").set_defaults(fn=cmd_demo_down)
     sub.add_parser("cleanup").set_defaults(fn=cmd_cleanup)
+    sub.add_parser("retag").set_defaults(fn=cmd_retag)
     p = sub.add_parser("peer-rm")
     p.add_argument("name")
     p.set_defaults(fn=cmd_peer_rm)

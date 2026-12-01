@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """The client library against a REMOTE provider, measured from a client machine in the same zone (deploy/aws; a copy
-of deploy/runpod/sdk_remote_bench.py with the ``engine`` / ``enginedraft`` speculation modes added): first-use setup, TTFT, decode tokens/s, round trips per token, client CPU, with strict speculation off /
-lookup / draft_head, then N concurrent streams.
+of deploy/runpod/sdk_remote_bench.py with the ``engine`` / ``enginedraft`` speculation modes added): first-use
+setup, TTFT, decode tokens/s, round trips per token, client CPU, with strict speculation off / lookup / draft_head,
+then N concurrent streams.
 
     export PGW_API_KEY=...            # the test SDK key (never on the command line)
     python deploy/aws/sdk_bench.py --model qwen2.5-7b-instruct --spec off,lookup,draft_head \\
@@ -508,8 +509,8 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--model", default="qwen2.5-7b-instruct")
     ap.add_argument("--spec", default="off,lookup",
-                    help="comma list of off, lookup, draft_head, draft, tree, engine, enginedraft (engine with the local "
-                         "draft model); mode:rows runs it with that spec_rows")
+                    help="comma list of off, lookup, draft_head, draft, tree, engine, enginedraft (engine with the "
+                         "local draft model); mode:rows runs it with that spec_rows")
     ap.add_argument("--spec-rows", type=int, default=3)
     ap.add_argument("--draft-head", default=None,
                     help="draft head file overriding the head shipped for the model (pgw.sdk.draft_heads)")

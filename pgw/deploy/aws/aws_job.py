@@ -50,7 +50,7 @@ def stop_old() -> None:
             except (ProcessLookupError, ValueError, PermissionError):
                 pass
             p.unlink()
-    subprocess.run(["pkill", "-f", "pgw.cli service serve"], check=False)  # noqa: S603, S607
+    subprocess.run(["pkill", "-f", "pgw.cli service serve"], check=False)  # noqa: S607
     time.sleep(3)
 
 
@@ -70,7 +70,7 @@ def cmd_provider(args: argparse.Namespace) -> int:
                PGW_RUNPOD_VARIANT_TABLES="/opt/pgw-blobs", PATH="/opt/pgw/bin:" + os.environ.get("PATH", ""))
     env.pop("PGW_RUNPOD_STOP_AT", None)  # the instance's own shutdown watchdog is the TTL
     logf = (RUN / f"provider-{args.model}-{int(time.time())}.log").open("ab")
-    prov = subprocess.Popen([sys.executable, "deploy/runpod/pod_boot.py"], cwd=PGW, env=env, stdout=logf,  # noqa: S603
+    prov = subprocess.Popen([sys.executable, "deploy/runpod/pod_boot.py"], cwd=PGW, env=env, stdout=logf,
                             stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
     (RUN / "provider.pid").write_text(str(prov.pid))
     print(f"provider: started for {args.model} at https://{ip}:8443 (log {logf.name})", flush=True)

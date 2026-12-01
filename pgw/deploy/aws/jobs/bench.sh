@@ -1,7 +1,7 @@
 #!/bin/bash
 # The client library against the provider named by PEER. Vars: PEER, MODEL, NAME, SPEC, STAGES (default spec),
 # TOKENS (64), RUNS (3), PROMPTS (chat,edit), STORE_GB (20), SCHEME (plain), EXTRA (more sdk_bench.py arguments),
-# PROBE (1: rtt and net probes first); any PGW_* / OMP_* variable given with --var reaches the client process.
+# PROBE (1: rtt and net probes first), DONE (optional: a peer object written at the end, for a provider job's AFTER=); any PGW_* / OMP_* variable given with --var reaches the client process.
 set -uo pipefail
 cd /opt/pgw-src/current
 export PYTHONPATH=/opt/pgw-src/current/src:/opt/pgw-src/current
@@ -28,7 +28,8 @@ if [ "${PROBE:-0}" = 1 ]; then
 fi
 $py deploy/aws/sdk_bench.py --model "$MODEL" --tokens "${TOKENS:-64}" --runs "${RUNS:-3}" --spec "$SPEC" --conc 1 \
     --stages "${STAGES:-spec}" --prompts "${PROMPTS:-chat,edit}" --mask-scheme "${SCHEME:-plain}" --mask-store-gb "${STORE_GB:-20}" \
-    --cache /workspace/pgw-client --out "$out/sdk-$NAME" ${EXTRA:-}
+    --cache "${CACHE:-/workspace/pgw-client}" --out "$out/sdk-$NAME" ${EXTRA:-}
 rc=$?
 $py deploy/aws/summarize.py "$out/sdk-$NAME/results.json"
+if [ -n "${DONE:-}" ]; then echo "$rc" > /tmp/done-marker; python3 "$PGW_AGENT" put "$DONE" /tmp/done-marker; fi
 exit $rc

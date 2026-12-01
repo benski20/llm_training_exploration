@@ -22,9 +22,13 @@ use: [benchmarks/results/aws/20261201-useast2-7b](../../benchmarks/results/aws/2
   pinned public checkpoint, service CA, TLS on 8443, the trip lane over TLS 1.3 on 8444) but published at the
   instance's private address. The client verifies the pinned CA as any customer does.
 
+Two people can share one account: set `PGW_AWS_OWNER` (default `client-eng`). Every resource is tagged
+`Project=pgw-test` and `Owner=<owner>`; each owner has its own state file (`~/.pgw/aws/state[-<owner>].json`), bucket,
+security group and limits, and `status`, `terminate`, `terminate-all` and `cleanup` act only on resources carrying
+both tags (and on the bucket in that owner's state file).
+
 Limits enforced by `launch`: at most one GPU and two client instances up, the estimate (price x TTL) within
-`--max-usd`, the night's total within `--budget-usd` (default 35). `terminate`, `terminate-all` and `cleanup` act
-only on instances tagged `Project=pgw-test`.
+`--max-usd`, the night's total within `--budget-usd` (default 55).
 
 IAM actions used: `ec2:Describe*`, `RunInstances`, `TerminateInstances`, `CreateTags`, `CreateSecurityGroup`,
 `DeleteSecurityGroup`, `AuthorizeSecurityGroupIngress`, `GetConsoleOutput`, `ssm:GetParameter` (AMI ids) and S3
