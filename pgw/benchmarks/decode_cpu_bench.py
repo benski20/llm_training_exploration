@@ -90,6 +90,40 @@ def build_pack(work: Path, preset: str, layers: int) -> Path:
     return pk
 
 
+class StandInDrafter:
+    """A draft source that costs nothing (``--rows``): every pass gets ``rows - 1`` draft rows the target
+    rejects, so each pass yields one token and carries exactly ``rows`` rows (the client's work per pass of
+    fixed-row speculation does not depend on how many drafts hold). ``mode``: ``chain`` (``speculation="draft"``
+    / ``"lookup"``), ``draft_head`` (the pass also hands back the last hidden state), ``tree`` (a private tree
+    shape per pass, as ``speculation="engine"``: node ``i`` hangs under node ``(i - 1) // 2``) and
+    ``tree_chain`` (the engine with a chain-shaped tree)."""
+
+    needs_prefill = False
+
+    def __init__(self, mode: str, token: int):
+        self.mode = mode
+        self.token = int(token)
+        self.uses_features = mode == "draft_head"
+        self.dynamic_tree = mode in ("tree", "tree_chain")
+
+    def open(self, prompt: Any, max_len: int) -> Any:
+        return object()
+
+    def prefill(self, states: Any, prompts: Any) -> None:
+        return None
+
+    def close(self, state: Any) -> None:
+        return None
+
+    def propose(self, jobs: Any) -> None:
+        for job in jobs:
+            job.out = [self.token] * job.k
+            if self.mode == "tree":
+                job.parents = [i // 2 for i in range(job.k)]
+            elif self.mode == "tree_chain":
+                job.parents = list(range(job.k))
+
+
 def _thread_cpu() -> dict[str, tuple[str, float]]:
     """``{tid: (thread name, CPU seconds)}`` of this process's threads (Linux ``/proc``; ``{}`` elsewhere)."""
     out: dict[str, tuple[str, float]] = {}
@@ -144,6 +178,10 @@ async def run(args: argparse.Namespace) -> dict[str, Any]:
     ring = RingParams.from_name(args.ring)
     prompt_len = int(args.prompt_len)
     per = prompt_len + args.tokens
+    rows_per_pass = max(1, int(args.rows))
+    # as the gateway's incremental reservation: parts are whole passes (a multiple of the rows per pass)
+    args.window = rows_per_pass * -(-int(args.window) // rows_per_pass)
+    per = prompt_len + args.tokens * rows_per_pass
     slots = (per + args.window) * (args.repeat + 1) + 48 + 4 * (prompt_len + 1 + args.window)
     kp = FileKeyProvider(work / "kek", create=True)
     store_dir = work / f"store-{time.time_ns()}"
@@ -214,7 +252,11 @@ async def run(args: argparse.Namespace) -> dict[str, Any]:
         return WindowedReservation(res, lambda s: store.reserve(fp, ring, s), cap=n, window=args.window,
                                    ahead=args.window_ahead)
 
-    gen = Generator(model, None, max_batch=8, session_factory=factory)
+    spec_kw: dict[str, Any] = {}
+    if rows_per_pass > 1:  # fixed-row speculation with a stand-in draft source (every draft rejected)
+        spec_kw = {"spec_rows": rows_per_pass, "spec_strict": True,
+                   "drafter": StandInDrafter(args.spec_mode, pack.arch.vocab_size - 1)}
+    gen = Generator(model, None, max_batch=8, session_factory=factory, **spec_kw)
     params = SamplingParams(max_tokens=args.tokens, temperature=args.temperature, seed=7, ignore_eos=True,
                             logprobs=args.logprobs)
     prompt = [(3 * i) % (pack.arch.vocab_size - 1) + 1 for i in range(prompt_len)]
@@ -243,11 +285,15 @@ async def run(args: argparse.Namespace) -> dict[str, Any]:
     if phase_fn is not None:
         phase_fn(True)  # the native decode driver's per-phase counters: decode passes of the timed runs only
     thr0 = _thread_cpu()
+    ch0 = client.channel_stats() if lane_proc is not None else None
+    wall_all = 0.0
+    flt0 = resource.getrusage(resource.RUSAGE_SELF).ru_minflt
     for _ in range(args.repeat):
         st0 = backend.stats.snapshot()
         if prof:
             prof.enable()
         wall, cpu, out = await once()
+        wall_all += wall
         if prof:
             prof.disable()
         outs.append((list(out.token_ids), list(out.logprobs or [])))
@@ -260,6 +306,15 @@ async def run(args: argparse.Namespace) -> dict[str, Any]:
             "round_trips_per_token": (st1["round_trips"] - st0["round_trips"]) / toks,
         })
     thr1 = _thread_cpu()
+    minflt = (resource.getrusage(resource.RUSAGE_SELF).ru_minflt - flt0) / max(1, args.repeat * args.tokens)
+    lane_split: dict[str, Any] = {}
+    if ch0 is not None:  # the timed runs' time inside lane calls; the rest of the wall time is the client's own
+        ch1 = client.channel_stats()
+        ntk0 = max(1, args.repeat * args.tokens)
+        lane_ms = (float(ch1["trip_us"]) - float(ch0["trip_us"])) / 1e3 / ntk0
+        lane_split = {"lane_ms_per_token": round(lane_ms, 3),
+                      "client_ms_per_token": round(1e3 * wall_all / ntk0 - lane_ms, 3),
+                      "lane_trips_per_token": round((int(ch1["trips"]) - int(ch0["trips"])) / ntk0, 2)}
     phases: dict[str, Any] = {}
     if phase_fn is not None:
         ph = phase_fn(True)
@@ -268,6 +323,11 @@ async def run(args: argparse.Namespace) -> dict[str, Any]:
             if ph[12 + i]:
                 phases[kind] = {"trips": ph[12 + i], "prepare_us": round(ph[i] / 1e3 / nt, 1),
                                 "finish_us": round(ph[4 + i] / 1e3 / nt, 1), "float_us": round(ph[8 + i] / 1e3 / nt, 1)}
+        if len(ph) >= 18 and sum(ph[12:16]):  # of every finish: the prime check's output half, unmask + rescale
+            phases["finish_split_us_per_layer"] = {"prime_check": round(ph[16] / 1e3 / max(1, ph[12]), 1),
+                                                   "unmask_rescale": round(ph[17] / 1e3 / max(1, ph[12]), 1)}
+            if len(ph) >= 21:  # finishes that copied W r out first, that unmasked several chunks' rows, all
+                phases["finishes_copied_runs_all"] = [ph[18], ph[20], ph[19]]
     ntk = max(1, args.repeat * args.tokens)
     by_name: dict[str, float] = {}
     for tid, (name, c1) in thr1.items():
@@ -323,6 +383,8 @@ async def run(args: argparse.Namespace) -> dict[str, Any]:
         },
         "outputs_repeat_identical": all(o == outs[0] for o in outs),
         "prompt_len": prompt_len,
+        "rows": rows_per_pass, "spec_mode": args.spec_mode if rows_per_pass > 1 else "off",
+        **lane_split, "minor_faults_per_token": round(minflt, 1),
         "thread_cpu_ms_per_token": thread_cpu,
         "prefill_ms": round(sorted(pre_rows)[1], 2),
         **({"prefill_breakdown_ms": pre_timers} if pre_timers else {}),
@@ -588,6 +650,14 @@ def main() -> None:
     ap.add_argument("--lane-proc", action="store_true",
                     help="the service as a lane stub server in a child process, reached over the native UDS channel "
                          "(LaneComputeClient; the stub's regular path stays the fallback)")
+    ap.add_argument("--rows", type=int, default=1,
+                    help="rows per decode pass (fixed-row speculation with a stand-in draft source whose drafts the "
+                         "target rejects: one token per pass, the per-pass work of that many rows)")
+    ap.add_argument("--spec-mode", default="chain", choices=["chain", "draft_head", "tree", "tree_chain"],
+                    help="with --rows: a draft chain, a chain whose pass hands back the last hidden state "
+                         "(speculation='draft_head'), or the engine's private token tree")
+    ap.add_argument("--native-env", action="store_true",
+                    help="the client library's native stack (pgw.sdk.engine.NATIVE_ENV), as its default")
     ap.add_argument("--profile", action="store_true")
     ap.add_argument("--profile-prefill", action="store_true", help="with --profile: profile the prefill runs instead")
     ap.add_argument("--profile-dump", default=None, help="with --profile: write the pstats file here")
@@ -598,6 +668,10 @@ def main() -> None:
     ap.add_argument("--keep-store", action="store_true")
     ap.add_argument("--json", default=None)
     args = ap.parse_args()
+    if args.native_env:
+        from pgw.sdk.engine import apply_native_env
+
+        apply_native_env(True)
     res = asyncio.run(run(args))
     print(json.dumps(res, indent=2))
     if args.json:

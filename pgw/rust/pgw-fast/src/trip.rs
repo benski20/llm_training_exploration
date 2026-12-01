@@ -950,7 +950,21 @@ pub struct FinishArgs<'a> {
 /// previous trip's outputs). `threads` as in [`prepare_into`]. Shapes must have been validated
 /// (panics otherwise; a failed pool task also panics, after zeroing `out`).
 pub fn finish_into(f: &FinishArgs<'_>, out: &mut [f32], threads: usize) -> (u8, usize) {
-    let rows = f.sx.len();
+    finish_into_parts(f, &[], out, threads)
+}
+
+/// [`finish_into`] for rows whose `W r` lies in several buffers (a trip whose rows span two chunks of the
+/// mask store): `f` describes the first run of rows (`f.y_hat`, `f.wr`, `f.sx`), `more` the following runs
+/// `(y_hat, wr, sx)` in row order; `f.check`'s `rhs` covers every row. The same kernel on the same values
+/// row by row as [`finish_into`] on one buffer holding the rows back to back: bit-identical outputs and the
+/// same statuses.
+pub fn finish_into_parts(
+    f: &FinishArgs<'_>,
+    more: &[(&[u8], WrBuf, &[f64])],
+    out: &mut [f32],
+    threads: usize,
+) -> (u8, usize) {
+    let rows = f.sx.len() + more.iter().map(|p| p.2.len()).sum::<usize>();
     let m = f.scale.len();
     assert_eq!(out.len(), rows * m, "out has the wrong size");
     let (x_hat, checks, rhs_pre) = match f.check {
@@ -961,8 +975,11 @@ pub fn finish_into(f: &FinishArgs<'_>, out: &mut [f32], threads: usize) -> (u8, 
             (None, Some(GroupChecks { u, uw: Src::U64(&[]), c, n: 0 }), Some(rhs))
         }
     };
+    assert!(more.is_empty() || x_hat.is_none(), "several W r buffers: the input half must be precomputed");
+    let mut parts = vec![Part { y_hat: f.y_hat, wr: f.wr, x_hat, sx: f.sx }];
+    parts.extend(more.iter().map(|&(y_hat, wr, sx)| Part { y_hat, wr, x_hat: None, sx }));
     let g = Group {
-        parts: vec![Part { y_hat: f.y_hat, wr: f.wr, x_hat, sx: f.sx }],
+        parts,
         checks,
         scale: f.scale,
         bias: f.bias,

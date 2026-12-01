@@ -44,14 +44,14 @@ def ref_native(qwen_pack: InMemoryPack) -> dict[str, torch.Tensor]:
 
 def _run(pack: Any, template: Path, monkeypatch: pytest.MonkeyPatch, driver: bool, client: Any = None,
          noise_async: bool = False, layers_per_call: int = 0,
-         on_failure: Any = None, **kw: Any) -> tuple[dict[str, torch.Tensor], list[Any], Any, Any]:
+         on_failure: Any = None, windows: tuple[int, int] = (5, 3), **kw: Any) -> tuple[dict[str, torch.Tensor], list[Any], Any, Any]:
     monkeypatch.setenv("PGW_TRIP_FAST", "1")
     monkeypatch.setenv("PGW_TRIP_NATIVE", "1")
     monkeypatch.setenv("PGW_NOISE_ASYNC_SAMPLED", "1" if noise_async else "0")
     monkeypatch.setenv("PGW_DECODE_NATIVE", "1" if driver else "0")
     monkeypatch.setenv("PGW_DECODE_NATIVE_LAYERS", str(layers_per_call))
     st = _Store(template, pack)
-    monkeypatch.setattr(hooks, "_res", lambda p, n, seed: st.windowed(n, 5, 3))
+    monkeypatch.setattr(hooks, "_res", lambda p, n, seed: st.windowed(n, *windows))
     client = client or LocalComputeClient(pack, record=True)
     noise = kw.pop("noise", None) or _Seeded()
     model = _masked(pack, client=client, trip_engine=True, sync_trips=True, noise_monitor=noise, **kw)
@@ -452,3 +452,125 @@ def test_driver_serves_passes_that_capture_the_last_hidden_state(qwen_pack: InMe
         assert not passes2
         _same(ref_native, out2)
         assert sent2 == base_sent
+
+
+@pytest.mark.parametrize("uniform", [False, True])
+@pytest.mark.parametrize("parents", [[-1, 0, 0, 1], [-1, 0, 1, 2], [-1, 0, 0, 0], [-1, 0, 1, 0]])
+def test_driver_serves_token_tree_passes(qwen_pack: InMemoryPack, store_template: Path,  # noqa: F811
+                                         monkeypatch: pytest.MonkeyPatch, parents: list[int], uniform: bool) -> None:
+    """A verify pass whose rows form a token tree (``speculation="engine"`` / ``"tree"``: ``tree_parents``, with
+    ``tree_uniform`` the engine's private shape) runs in the driver: the logits, the cache the pass leaves (the
+    following passes read it), the provider payloads and the noise statistics are those of the per-trip path,
+    bit for bit, and the logits those of the plain reference. ``PGW_DECODE_NATIVE_TREE=0`` keeps such passes on
+    the per-trip path."""
+
+    class Tree(hooks.SequenceInput):  # type: ignore[misc]
+        def __init__(self, *a: Any, **k: Any) -> None:
+            if k.get("serial_tail"):  # the scenario's 4-row verify pass
+                k.update(serial_tail=0, tree_parents=list(parents), tree_uniform=uniform)
+            super().__init__(*a, **k)
+
+    monkeypatch.setattr(hooks, "SequenceInput", Tree)
+    ref = _plain_native(qwen_pack)
+    base, base_sent, base_stats, (base_passes, _) = _run(qwen_pack, store_template, monkeypatch, False)
+    _same(ref, base)
+    assert not base_passes
+    out, sent, stats, (passes, snap) = _run(qwen_pack, store_template, monkeypatch, True)
+    assert 4 in passes  # the driver ran the tree pass
+    _same(ref, out)
+    assert sent == base_sent
+    assert stats == base_stats
+    assert snap["integrity_failures"] == 0
+    monkeypatch.setenv("PGW_DECODE_NATIVE_TREE", "0")
+    n_before = len(passes)  # (the spies nest: earlier lists keep growing)
+    out2, sent2, _stats2, (passes2, _) = _run(qwen_pack, store_template, monkeypatch, True)
+    assert 4 not in passes2 and passes2 and 4 not in passes[n_before:]
+    _same(ref, out2)
+    assert sent2 == base_sent
+
+
+def test_driver_serves_passes_larger_than_the_noise_block(qwen_pack: InMemoryPack, store_template: Path,  # noqa: F811
+                                                          monkeypatch: pytest.MonkeyPatch,
+                                                          ref_native: dict[str, torch.Tensor]) -> None:
+    """A pass whose sampled trips hold more values than the monitor inspects per call (it then draws a random
+    block of rows; 4 rows at 7B widths) stays in the driver with inline statistics: the statistics run on the
+    pass's thread before the next trip's draws, as on the per-trip path, so the draws and statistics are the same.
+    With the statistics on a worker thread such passes keep the per-trip path (as before)."""
+
+    def small() -> Any:
+        mon = _Seeded()
+        mon._max_values = 256  # a call of more values is inspected as a random block of whole rows
+        return mon
+
+    _base, base_sent, base_stats, _ = _run(qwen_pack, store_template, monkeypatch, False, noise=small())
+    out, sent, stats, (passes, snap) = _run(qwen_pack, store_template, monkeypatch, True, noise=small())
+    assert 4 in passes and 1 in passes
+    n_before = len(passes)
+    _same(ref_native, out)
+    assert sent == base_sent
+    assert stats == base_stats
+    assert snap["integrity_failures"] == 0
+    _out, sent3, _stats3, (passes3, _) = _run(qwen_pack, store_template, monkeypatch, True, noise=small(),
+                                             noise_async=True)
+    assert passes3 and 4 not in passes3 and 4 not in passes[n_before:]  # only the passes that fit the block
+    assert sent3 == base_sent
+
+
+class _TamperRows(LocalComputeClient):
+    """Flips one bit of the ``which``-th reply of ``rows`` rows, in its first or its last row."""
+
+    def __init__(self, pack: Any, rows: int, which: int, last_row: bool):
+        super().__init__(pack, record=True)
+        self.rows, self.which, self.last_row, self.n = rows, which, last_row, 0
+
+    def compute_sync(self, request: Any) -> Any:
+        r = super().compute_sync(request)
+        it = r.items[0]
+        if len(r.items) != 1 or it.rows != self.rows:
+            return r
+        self.n += 1
+        if self.n != self.which:
+            return r
+        y = bytearray(it.y_hat)
+        y[-1 if self.last_row else 0] ^= 1
+        return ComputeResponse(r.request_id, (ComputeResult(it.linear, it.rows, bytes(y)),))
+
+
+@pytest.mark.parametrize("prime", [False, True])
+def test_trips_whose_rows_span_two_store_chunks(qwen_pack: InMemoryPack, store_template: Path,  # noqa: F811
+                                                p31_template: Path, monkeypatch: pytest.MonkeyPatch,  # noqa: F811
+                                                prime: bool) -> None:
+    """A verify pass whose rows cross a chunk of the mask store (8-slot chunks; rows 43..49 of one extent): each
+    run of rows is unmasked straight out of its chunk. Same logits as plain, same payloads and noise statistics
+    with and without the driver; a bit flipped in either run of rows raises ``IntegrityError`` (ring and prime
+    checks), and no row is reused."""
+    from pgw.core.native import fast
+
+    class Seven(hooks.SequenceInput):  # type: ignore[misc]
+        def __init__(self, ids: Any, *a: Any, **k: Any) -> None:
+            if k.get("serial_tail"):  # the scenario's verify pass: 7 rows from row 43
+                ids, k = [5, 6, 7, 8, 9, 10, 11], {**k, "last_logits": 7, "serial_tail": 6}
+            super().__init__(ids, *a, **k)
+
+    monkeypatch.setattr(hooks, "SequenceInput", Seven)
+    template = p31_template if prime else store_template
+    kw: dict[str, Any] = {"prime_check": True, "min_soundness_bits": 20} if prime else {}
+    ref = _plain_native(qwen_pack)
+    base, base_sent, base_stats, _ = _run(qwen_pack, template, monkeypatch, False, windows=(64, 64), **kw)
+    _same(ref, base)
+    before = fast.decode_phase_ns()[20]
+    out, sent, stats, (passes, snap) = _run(qwen_pack, template, monkeypatch, True, windows=(64, 64), **kw)
+    assert 7 in passes
+    assert fast.decode_phase_ns()[20] > before  # finishes that unmasked several runs of rows
+    _same(ref, out)
+    assert sent == base_sent and stats == base_stats
+    assert snap["integrity_failures"] == 0
+    for driver in (False, True):
+        for which in (1, 3, 4):
+            for last_row in (False, True):
+                client = _TamperRows(qwen_pack, 7, which, last_row)
+                with pytest.raises(IntegrityError):
+                    _run(qwen_pack, template, monkeypatch, driver, client=client, windows=(64, 64), **kw)
+                assert client.n >= which
+                payloads = [x.numpy().tobytes() for _, x in client.received]
+                assert len(set(payloads)) == len(payloads)
