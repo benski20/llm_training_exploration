@@ -293,7 +293,11 @@ def test_matmul_checks_equals_the_separate_kernels(monkeypatch: pytest.MonkeyPat
     from pgw.factory.kernels import prime_vecmat, ring_vecmat
 
     g = torch.Generator().manual_seed(3)
-    assert not RingKernel(torch.zeros((2, 2), dtype=torch.int8), "cpu_native").supports_checks(RingParams(32, 8))
+    tiny = RingKernel(torch.zeros((2, 2), dtype=torch.int8), "cpu_native")
+    monkeypatch.setenv("PGW_FACTORY_FUSED_CHECKS", "0")
+    assert not tiny.supports_checks(RingParams(32, 8))
+    monkeypatch.delenv("PGW_FACTORY_FUSED_CHECKS")
+    assert tiny.supports_checks(RingParams(32, 8)) == hasattr(pgw_pks, "vecmat_exact32")  # the default
     monkeypatch.setenv("PGW_FACTORY_FUSED_CHECKS", "1")
     ring = RingParams(32, 8)
     for b, m, n in [(3, 5, 7), (20, 333, 130), (17, 1500, 449)]:
@@ -336,9 +340,10 @@ def test_generator_fused_checks_identical(monkeypatch: pytest.MonkeyPatch, check
     calls: list[int] = []
     real = RingKernel.matmul_checks
 
-    def counted(self: RingKernel, r: torch.Tensor, params: RingParams, limbs: np.ndarray) -> object:
+    def counted(self: RingKernel, r: torch.Tensor, params: RingParams, limbs: np.ndarray,
+                out: torch.Tensor | None = None) -> object:
         calls.append(int(limbs.shape[0]))
-        return real(self, r, params, limbs)
+        return real(self, r, params, limbs, out)
 
     monkeypatch.setattr(RingKernel, "matmul_checks", counted)
 
@@ -373,8 +378,9 @@ def test_generator_fused_self_check_still_catches_faults(monkeypatch: pytest.Mon
 
     real = RingKernel.matmul_checks
 
-    def faulty(self: RingKernel, r: torch.Tensor, params: RingParams, limbs: np.ndarray) -> object:
-        wr, sums = real(self, r, params, limbs)
+    def faulty(self: RingKernel, r: torch.Tensor, params: RingParams, limbs: np.ndarray,
+               out: torch.Tensor | None = None) -> object:
+        wr, sums = real(self, r, params, limbs, out)
         if what == "wr":
             wr[:, 1] ^= 1
         else:

@@ -530,31 +530,41 @@ class RingKernel:
     MAX_CHECK_ROWS = 16
 
     def supports_checks(self, params: RingParams) -> bool:
-        """True if :meth:`matmul_checks` is available and switched on: the native kernel's AMX path (``K <= 32``)
-        and ``PGW_FACTORY_FUSED_CHECKS=1``. Off by default: it trades two memory-bound reads of the weight for
-        about 0.2 ns of arithmetic per weight byte, which on a 4-vCPU Sapphire Rapids is no gain (0.8-1.3x at 32B
-        shapes); it should pay where many threads share the memory bandwidth (not yet measured)."""
+        """True if :meth:`matmul_checks` is available and switched on: the native kernel's AMX path (``K <= 32``).
+
+        On by default with a build whose kernel computes the check rows on AMX tiles from the weight block it has
+        just packed for the product (``pgw_pks`` with ``vecmat_exact32``: the same build): the block is in cache, so
+        the check vectors cost no read of the weight and 5-10% of the product's CPU time (measured at 32B shapes,
+        128 rows, 1 and 4 threads on a Sapphire Rapids: product 17 core-seconds per mask slot segment, with the
+        check rows 19; a pass of their own costs 5-6 more, the two passes of the earlier kernels 7-9).
+        ``PGW_FACTORY_FUSED_CHECKS=0`` switches it off (the check vectors then take a pass of their own);
+        ``=1`` forces it on with an older build, whose fused pass was no gain."""
         import os
 
         if self.backend != "cpu_native" or params.k > 32:
             return False
-        if os.environ.get("PGW_FACTORY_FUSED_CHECKS", "0").strip().lower() not in ("1", "true", "yes", "on"):
-            return False
         nat = _native_ringmm()
-        return nat is not None and hasattr(nat, "ringmm_wrap32_checks") and str(nat.ringmm_isa("auto")) == "amx"
+        if nat is None or not hasattr(nat, "ringmm_wrap32_checks") or str(nat.ringmm_isa("auto")) != "amx":
+            return False
+        want = os.environ.get("PGW_FACTORY_FUSED_CHECKS", "").strip().lower()
+        if want in ("0", "false", "no", "off"):
+            return False
+        if want in ("1", "true", "yes", "on"):
+            return True
+        return hasattr(nat, "vecmat_exact32")  # the build with the tile check rows
 
     def matmul_checks(self, r: torch.Tensor, params: RingParams, limbs: np.ndarray,
                       out: torch.Tensor | None = None) -> tuple[torch.Tensor, np.ndarray]:
         """:meth:`matmul` and, in the same pass over the weight, ``sums = limbs @ W8`` for the int32 ``(cl, m)``
         check rows ``limbs`` (``cl <=`` :attr:`MAX_CHECK_ROWS`): int64 ``(cl, n)``, right modulo ``2^32`` for any
-        row and the exact integer for rows with ``|limb| <= 2^16``.
+        row and the exact integer for rows with ``0 <= limb <= 2^16``.
 
         The factory's check vectors (``u W8`` of a segment, ``v W8`` of the private self-check) cost one more read
-        of the whole weight each when computed alone, and that read is bound by memory bandwidth (measured: 10
-        GB/s on one thread, 14-20 on four); here they are computed from the weight block the product is about to
-        use, while it is in cache. The check rows are read from the weight with their own addressing and
-        arithmetic, not from the product's packed tiles. Needs :meth:`supports_checks`. ``out``: as for
-        :meth:`matmul`.
+        of the whole weight when computed alone, and that read is bound by memory (measured: 9-13 GB/s on one
+        thread); here they are computed from the weight block the product has just packed, while it is in cache,
+        with their own tile products (``tdpbusd`` on the transposed block: not the product's instructions or
+        accumulators, so a fault in one does not repeat in the other). Needs :meth:`supports_checks`. ``out``: as
+        for :meth:`matmul`.
         """
         if not self.supports_checks(params):
             raise BackendUnavailableError("matmul_checks needs the native kernel's AMX path and K <= 32")

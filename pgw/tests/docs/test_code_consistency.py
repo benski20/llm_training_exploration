@@ -145,6 +145,15 @@ _NON_FIELD_ENV = {
     "PGW_PKS_WIRE_FUSED",  # pks-v3 upload written in place into the request (pgw.hemask.pks_backend)
     "PGW_PKS_OUT_REUSE",  # pks-v3 decryption outputs reused (pgw.hemask.pks_backend)
     "PGW_FACTORY_R_REUSE",  # the factory's r buffers reused (pgw.factory.generator)
+    "PGW_FACTORY_OUT_POOL_MB",  # the factory's W r buffers reused across segments (pgw.factory.generator)
+    "PGW_FACTORY_FUSED_CHECKS",  # check vectors in the product's pass (pgw.factory.kernels.RingKernel.supports_checks)
+    "PGW_VECMAT_AMX",  # the one-pass AMX check-vector kernel (pgw.factory.kernels.exact_vecmat)
+    "PGW_RINGMM_ISA",  # pgw_pks (Rust): caps the ISA of the plain-mask kernel
+    "PGW_RINGMM_AMX_KS",  # pgw_pks (Rust): the AMX kernel's block length (tuning)
+    "PGW_RINGMM_AMX_SG",
+    "PGW_RINGMM_AMX_JC",
+    "PGW_RINGMM_AMX_SC",
+    "PGW_MASKSTORE_EARLY_WRITEBACK",  # early write-out of segment chunks (pgw.maskstore.segment_io)
     "PGW_FAST_CHACHA512",  # pgw_fast (Rust): the AVX-512 ChaCha20 of the mask ring stream
     "PGW_VECMAT_NATIVE",  # native vecmat switch read by pgw.factory.kernels
     "PGW_WRITER_THREADS",  # segment writer threads read by pgw.maskstore.segment_io

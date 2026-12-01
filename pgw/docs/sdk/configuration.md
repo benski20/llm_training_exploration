@@ -205,6 +205,13 @@ together with conversation prefix reuse (the choices share the prompt among them
 | `PGW_NTT` | `1` | `0` disables only the native NTT products of mask generation |
 | `PGW_PKS_NATIVE` | `1` | `0` disables only the native `pks-v3` kernels |
 | `PGW_PKS_ISA` | `auto` | caps the instruction set of the native `pks-v3` and check-vector kernels (`avx512ifma`, `avx512`, `avx2`, `scalar`); the best one the CPU has is picked by default. Every setting gives the same bits. For diagnosis and benchmarks only |
+| `PGW_FACTORY_BACKEND` | `auto` | the kernel that computes plain masks on a CPU: `cpu_native` (our own kernel: AMX on recent Xeons, else AVX-512 VNNI, AVX-VNNI or AVX2), `cpu_int8` or `cpu_f64`. `auto` measures and picks at start. Every setting gives the same masks. For diagnosis and benchmarks only |
+| `PGW_RINGMM_ISA` | `auto` | caps the instruction set of the `cpu_native` kernel (`amx`, `avx512vnni`, `avxvnni`, `avx2`, `scalar`). Same masks. For diagnosis and benchmarks only |
+| `PGW_RINGMM_AMX_KS` | from the CPU's cache sizes | block length of the AMX kernel along a weight's columns, in steps of 64 (2, 4 or 8 by default; `PGW_RINGMM_AMX_SG`, `_JC` and `_SC` set its other block sizes). Same masks. For tuning only |
+| `PGW_FACTORY_FUSED_CHECKS` | on with the AMX kernel | `0`: the check vectors of a mask segment are computed in a pass of their own over each weight instead of inside the mask product's pass. Same masks and the same checks either way; the default is the faster one |
+| `PGW_VECMAT_AMX` | `1` | `0`: when the check vectors take a pass of their own, use the older kernels (one pass per kind of vector) instead of the AMX one. Same values. For diagnosis only |
+| `PGW_FACTORY_OUT_POOL_MB` | `1024` | memory (MiB) the mask factory may keep in zeroed result buffers for reuse between mask segments, so that it allocates nothing large while it runs. `0`: a fresh buffer per product, as before. Same masks |
+| `PGW_MASKSTORE_EARLY_WRITEBACK` | `0` | `1`: the mask factory asks the operating system to start writing each part of a mask segment to disk as soon as it is made (Linux), instead of all at once when the segment is committed. For a mask store on a volume slower than about 1 GB/s; a segment is committed exactly as before |
 | `PGW_REQUIRE_NATIVE` | `0` | build time only: `1` makes a source build fail when the native extensions cannot be compiled |
 
 ## Schedule: standard or fused
