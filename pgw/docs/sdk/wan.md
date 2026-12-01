@@ -405,3 +405,17 @@ nearest first: TCP / TLS RTT, lane trips over the real path (stub and GPU listen
 client library at 0.5B and 7B (masks from the local factory pack: the same trips). ~$16.6 at table prices (TTL 175
 min), ~$11 on an L40S; `jobs.py plan` totals $56.38 for all five sessions under the default $60 cap.
 `python deploy/runpod/jobs.py datacenters` lists RunPod's data centres (read-only catalog call) to choose others.
+
+### Same data centre, measured (RunPod EUR-IS-1, 2026-12-01)
+
+`jobs.py launch colo7b` / `colo7bfast` (RUNBOOK section 10): an RTX 4090 provider and a 16-vCPU client pod in one
+RunPod data centre, the client at the provider's public address (RunPod has no private pod-to-pod network there).
+The path: **0.18 ms** round trip, but **1.5 Gbit/s up and 3.0 Gbit/s down** on one TCP connection, so a 7B trip's
+84 KB take 0.30 ms on the wire, more than its round trip. Standard schedule, plain masks, a full stock:
+**7.7-8.9 tokens/s** without speculation (118 ms per token: GPU 12, round trips 20, bytes on the wire 33, lane
+beyond plain TCP 34, client 18) and at most 9.0 with `draft` at 2-4 rows, because every extra row carries a whole
+row of bytes: about 100 ms per row per pass against 112-130 ms for a one-row pass. The row "co-located, same DC
+(0.2 ms, 25 Gbit)" of the access table above assumes 25 Gbit/s; a RunPod pod pair is a 1.5-to-3 Gbit/s link at a
+data-centre round-trip time. The fused variant gave no decode rate that night (out of GPU memory on the 24 GB
+card; on an L40S its first-use client setup outlasted the run).
+Numbers and method: `benchmarks/results/runpod/20261201-colo7b/README.md`.

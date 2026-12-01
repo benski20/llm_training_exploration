@@ -460,17 +460,19 @@ What it decides: `POD_STREAMS` and the cold-start defaults in `pgw.placement.col
 values; whether RunPod's capacity errors match `placement.CAPACITY_HINTS`; whether the catalog's availability
 fields drive `Controller.plan(availability=...)` as written.
 
-### 10. `colo7b`: the decode rate at 7B with the client in the provider's data centre (2026-12-01)
+### 10. `colo7b`, `colo7bfast`: the decode rate at 7B with the client in the provider's data centre (2026-12-01)
 
-One GPU pod and one 16-vCPU client pod in the **same** data centre (`--dc`), the standard 7B with plain local
-masks and a prefilled stock; `colo7bfast` is the same on the fused variant (pks-v3 masks). The session's default
-GPU is an A40 (`--gpu "NVIDIA L40S"` or any other card that is in stock next to a 16-vCPU CPU pod: on 2026-12-01
-no data centre had an A40 or L40S together with CPU pods, so the run used an RTX 4090 in EUR-IS-1).
+One GPU pod and one 16-vCPU client pod in the **same** data centre (`--dc`). `colo7b`: the standard 7B with plain
+local masks and a prefilled stock, speculation off / `draft_head` / `draft` at 2-4 rows. `colo7bfast`: the path
+alone (`netprobe`), the standard 7B again with the provider's lane read spin, then the fused variant (pks-v3
+masks). The sessions' default GPU is an A40 (`--gpu "NVIDIA L40S"`, or any card in stock next to a 16-vCPU CPU pod:
+on 2026-12-01 no data centre had an A40 or L40S together with CPU pods, so both runs used an RTX 4090 in EUR-IS-1).
+Results and the per-trip breakdown: `benchmarks/results/runpod/20261201-colo7b/README.md` (7.7-8.9 tokens/s
+without speculation, at most 9.0 with it).
 
 ```bash
 python deploy/runpod/jobs.py datacenters --cpu-instance cpu5c-16-32 --secure-gpu "NVIDIA A40"   # pick the DC
-python deploy/runpod/jobs.py launch colo7b --dc EUR-IS-1 --gpu "NVIDIA GeForce RTX 4090" \
-    --max-usd 2 --ttl-min 60 --global-network
+python deploy/runpod/jobs.py launch colo7b --dc EUR-IS-1 --gpu "NVIDIA GeForce RTX 4090" --max-usd 2 --ttl-min 60
 python deploy/runpod/jobs.py wait colo7b --terminate     # polls, fetches, terminates the pods, checks none is left
 ```
 
@@ -479,15 +481,26 @@ python deploy/runpod/jobs.py wait colo7b --terminate     # polls, fetches, termi
   (`<pod>-8888.proxy.runpod.net`) carries only this tool's control and peer channel, never a trip. The client
   measures the path first: `rtt-<model>.log` (TLS keep-alive round trips) and `rtt-tcp-<model>.log` (TCP connect
   round trips to the public address and, with `--global-network`, to the GPU pod's private
-  `<pod id>.runpod.internal` address; a pod RunPod refuses with global networking is created without it). The
-  private address is measured only: the provider's certificate names its public address.
-* **What it measures** (`cpu/results/sdk-<model>/results.json`): stages `spec_off`, `spec_draft_head`,
-  `spec_draft_r2` / `_r3` / `_r4` (`--spec mode:rows`), 3 measured runs each on two prompts; per run the decode
-  tokens/s, round trips and tokens per pass, a token's wall time split into `device` / `provider_queue` / `lane` /
-  `client` milliseconds, and the mask stock before and after. Reruns on the same cache: `factory2` (2 mask
-  factory threads instead of 15: does the factory take the cores the trips need?) and `spin2ms` (a longer reply
-  spin). `client-box.json`: the client's CPU model, usable CPUs, AMX / AVX-512.
+  `<pod id>.runpod.internal` address). A GPU pod that RunPod refuses with global networking is created without
+  it, and its clients then too (EUR-IS-1 refused it). The private address is measured only: the provider's
+  certificate names its public address.
+* **`netprobe` step** (`net_probe.py`, plain TCP on the GPU pod's mapped port 8445, nonce-gated, random bytes): bulk
+  Gbit/s each way with 1 and 4 connections, and the time of request / reply exchanges of 7B trip sizes
+  (`cpu/results/netprobe.json`). It runs before the provider starts and takes about a minute.
+* **What the sdk steps write** (`cpu/results/sdk-<model>/results.json`): stages `spec_off`, `spec_draft_head`,
+  `spec_draft_r2` / `_r3` / `_r4` (`--spec mode:rows`), 3 measured runs each; per run the decode tokens/s, tokens
+  per pass, a pass's wall time split into `device` / `provider_queue` / `lane` / `client` milliseconds (the lane
+  and client parts carry the noise of subtracting the prompt's trips: about +-0.3 ms per trip), the share of trips
+  whose reply wait blocked, and the mask stock before and after. `--prompts chat` measures one prompt only.
+  `colo7b`'s reruns on the same cache: `factory2` (2 mask factory threads instead of 15) and `spin2ms` (a longer
+  client reply spin). `client-box.json`: the client's CPU model, usable CPUs, AMX / AVX-512.
 * `wait` fetches 4 minutes before the TTL at the latest (the pods still serve their results then).
+* Step options not run live: `"local_client": true, "loopback": true, "tag": "local"` on an sdk step starts the
+  provider on 127.0.0.1 and runs the client on the GPU pod itself (no NIC: the ceiling of a fast link).
+* **The fused variant gave no decode rate that night.** On a 24 GB RTX 4090 the provider ran out of GPU memory
+  once the variant was loaded next to its base model (lane CUDA graphs off, hint build failed; the start-up memory
+  plan covers the base model only). On an L40S it started cleanly, but the client's first-use setup of the variant
+  (hint, first pks-v3 masks) on 16 vCPUs was still running after 33 minutes when the TTL ended.
 
 ## 4. Budget
 
@@ -651,3 +664,4 @@ Exercised here only against a fake API or on loopback (no RunPod call was made w
 | `provider_perf_session.py` | the H100 measurement plan (sessions 1, 3, 4) |
 | `sdk_remote_bench.py` | the client library against a remote provider (sessions 2, 3, 5) |
 | `pod_boot.py`, `launch.py`, `runpod_api.py`, `rtt_probe.py` | the provider boot, the cost estimate and the watchdog, the API client, the RTT probe (shared) |
+| `net_probe.py` | the `netprobe` step: bulk throughput and trip-sized exchanges on plain TCP between two pods |

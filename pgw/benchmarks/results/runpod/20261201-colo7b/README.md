@@ -1,19 +1,21 @@
 # 7B decode rate, client in the provider's data centre (RunPod EUR-IS-1, 2026-12-01)
 
-Two live runs of the shipped additive-mask protocol at Qwen2.5-7B-Instruct with the client library on a CPU pod in
+Three live runs of the shipped additive-mask protocol at Qwen2.5-7B-Instruct with the client library on a CPU pod in
 the **same RunPod data centre** as the GPU pod. Target: 15 tokens/s. **Measured: 7.7-8.9 tokens/s without
 speculation, at most 9.0 with it** (medians of 3 runs). Every answer was bit-identical to speculation off.
 
 ## What ran
 
-| | run 1 (`colo7b`) | run 2 (`colo7bfast`) |
-|---|---|---|
-| when (UTC) | 02:55-03:37 | 03:44-FILL |
-| GPU pod | 1 x RTX 4090 24 GB, Secure Cloud, EUR-IS-1 | the same type, same host address |
-| client pod | 16 vCPU `cpu5c-16-32` (AMD EPYC 9575F, AVX-512, no AMX), 32 GB, EUR-IS-1 | the same type |
-| model | qwen2.5-7b-instruct, standard schedule (113 round trips per token), plain local masks | the same, provider with `PGW_SERVICE_LANE_READ_SPIN_US=500`; then qwen2.5-7b-instruct-fast |
-| stages | speculation off, `draft_head` (3 rows), `draft` at 2 / 3 / 4 rows; 64 tokens, 3 measured runs, two prompts (open chat, a code edit); reruns: 2 mask-factory threads, a 2 ms client reply spin | `netprobe` (the path alone); off, `draft` 2 / 3 rows on the chat prompt; the fused variant |
-| cost | $1.04 | $FILL |
+| | run 1 (`colo7b`) | run 2 (`colo7bfast`) | run 3 (`colo7bfast --steps 2`) |
+|---|---|---|---|
+| when (UTC) | 02:55-03:37 | 03:44-04:30 | 04:37-05:28 |
+| GPU pod | 1 x RTX 4090 24 GB, Secure Cloud, EUR-IS-1 | the same type, same host address | 1 x L40S 48 GB, EUR-IS-1 |
+| client pod | 16 vCPU `cpu5c-16-32` (AMD EPYC 9575F, AVX-512, no AMX), 32 GB, EUR-IS-1 | the same type | the same type |
+| model | qwen2.5-7b-instruct, standard schedule (113 round trips per token), plain local masks | the same, provider with `PGW_SERVICE_LANE_READ_SPIN_US=500`; then qwen2.5-7b-instruct-fast | qwen2.5-7b-instruct-fast (fused, pks-v3 masks) |
+| stages | speculation off, `draft_head` (3 rows), `draft` at 2 / 3 / 4 rows; 64 tokens, 3 measured runs, two prompts (open chat, a code edit); reruns: 2 mask-factory threads, a 2 ms client reply spin | `netprobe` (the path alone); off, `draft` 2 / 3 rows on the chat prompt; the fused variant (no result) | the fused variant: off, `draft` 2 rows (no result) |
+| cost (account balance before - after) | $1.04 | $1.13 | $1.39 |
+
+Total $3.56 of the $4.00 cap; every run ended with `teardown-check` reporting no pods.
 
 The session's default GPU is an A40. No data centre had an A40 or L40S together with CPU pods that night (A40 only
 in EU-SE-1, which had no CPU pods at all), so both runs used an RTX 4090 where a 16-vCPU CPU pod was in stock. A
@@ -27,6 +29,15 @@ python deploy/runpod/jobs.py launch colo7b --dc EUR-IS-1 --gpu "NVIDIA GeForce R
 python deploy/runpod/jobs.py wait colo7b --terminate      # polls, fetches, terminates both pods, checks none is left
 python deploy/runpod/jobs.py launch colo7bfast --dc EUR-IS-1 --gpu "NVIDIA GeForce RTX 4090" --max-usd 2 --ttl-min 60
 python deploy/runpod/jobs.py wait colo7bfast --terminate
+python deploy/runpod/jobs.py launch colo7bfast --dc EUR-IS-1 --gpu "NVIDIA L40S" --steps 2 --max-usd 2 --ttl-min 55
+python deploy/runpod/jobs.py wait colo7bfast --terminate
+```
+
+The standard-schedule numbers repeat with the first pair alone (about $1.05, 42 minutes). Check the stock first:
+it changed within minutes that night.
+
+```bash
+python deploy/runpod/jobs.py datacenters --cpu-instance cpu5c-16-32 --secure-gpu "NVIDIA GeForce RTX 4090"
 ```
 
 ## The path and its round-trip time
@@ -41,7 +52,7 @@ the tool does). The public address is therefore the only direct path there.
 
 | measurement (client pod to GPU pod) | p50 | p90 |
 |---|---|---|
-| TCP connect (SYN / SYN-ACK), run 1 / run 2 | 0.260 / 0.275 ms | 0.327 ms |
+| TCP connect (SYN / SYN-ACK), run 1 / run 2 / run 3 | 0.260 / 0.275 / 0.238 ms | 0.327 ms |
 | 64-byte request / reply on a warm plain-TCP connection (`netprobe`) | 0.177 ms | 0.235 ms |
 | `GET /healthz` on a kept-alive TLS connection (`rtt_probe.py`; includes the service's HTTP handling) | 0.505 / 0.529 ms | 0.548 ms |
 | plain-TCP exchange of 7B's mean trip (29 KB up, 55 KB down) | 0.472 ms | 0.530 ms |
@@ -79,11 +90,12 @@ min-max in brackets. `ms/pass`: wall time of a pass (113 trips); a token costs a
 | 2, provider read spin | off | chat | **8.89** (7.63-10.57) | 1.00 | 112 | 98 | - | 1336 -> 1256 |
 | 2, provider read spin | draft, 2 rows | chat | **7.98** (7.06-8.09) | 1.70 | 213 | 139 | 28 | 1240 -> 1224 |
 | 2, provider read spin | draft, 3 rows | chat | **7.01** (6.73-7.55) | 2.33 | 332 | 139 | 44 | 1272 -> 1326 |
-FILL_FAST_ROWS
 
 * **Masks kept up.** Plain masks from the 16-vCPU client (15 factory threads, AVX-512 without AMX) filled the
   20 GB store (about 3,240 slots of 6.2 MB) within the first stage and held it there under every setting (the
-  stock column); the first 900 slots were there 99 s after the cold start (weights download included).
+  stock column). The stock held 904 slots 2.3 minutes after the cold start (weights download included) and grew
+  by 2,300 more during the first stage's 3.6 minutes while that stage used about 2,500: roughly 20 slots/s
+  (an estimate from the stock, not a factory counter).
 * Time to first token was 3.4-14 s (chat prompt 3.4-10 s, edit prompt 5.9-14 s): not examined here.
 * With speculation the trips per generated token stay 113 by design (dummy passes after the answer).
 
@@ -117,7 +129,7 @@ A pass with R rows carries R times the bytes, and on this path bytes are the lar
 | 4 | 426-497 | 1.39-2.78 ms | 0.17 ms | 70 ms |
 
 Each extra row adds about 100 ms to a pass (bytes over the path and their TLS, the client's work on the row, and
-about 18 ms of the draft model, which runs on 4 llama.cpp threads however many cores the machine has), almost as
+18-30 ms of the draft model per draft step, which runs on 4 llama.cpp threads however many cores the machine has), almost as
 much as a whole one-row pass (112-130 ms). The draft model accepts 0.70 / 1.33 / 1.62 extra tokens per pass at 2 /
 3 / 4 rows on open chat, so the gain and the cost cancel: 7.0-7.8 tokens/s on chat, 8.4-9.0 on the copy-heavy edit
 prompt. `draft_head` at 3 rows accepts only 0.29 extra tokens per pass on chat and is half as fast as no
@@ -131,9 +143,25 @@ speculation.
 | mask factory on 2 threads instead of 15 (CPU contention) | 7.70 -> 8.45, but the store was full by then (the factory idle either way); within run-to-run spread |
 | client reply spin 2 ms instead of 0.4 ms (`PGW_LANE_SPIN_AUTO_US`) | 8.20: no gain |
 | provider polls the lane socket for the next request (`PGW_SERVICE_LANE_READ_SPIN_US=500`) | 8.89 (7.63-10.57) on a new pair of pods: at most +5 % over 8.45, inside the spread |
-| fused schedule (57 trips per token) | FILL_FAST_TEXT |
+| fused schedule (57 trips per token; runs 2 and 3) | **no decode rate obtained**, see below |
 
 None of the cheap settings moves the rate, which fits the breakdown: no wake-up or thread count is the bound.
+
+### The fused variant (qwen2.5-7b-instruct-fast)
+
+* **Run 2, RTX 4090 (24 GB): the provider cannot serve it.** With the base 7B, the variant's tables and both
+  masked heads loaded the card was full (23.5 of 23.5 GiB): the lane's CUDA-graph capture failed (the lane fell
+  back to its slower path), the GPU hint build failed with out-of-memory, the device check failed 79 times with
+  `CUBLAS_STATUS_ALLOC_FAILED` and every hint request of the client ended in `provision internal error`. The
+  provider still reported ready: its start-up memory plan checks the base model only
+  (`run2/gpu/results/provider-qwen2.5-7b-instruct-fast.log`). The client never finished its setup.
+* **Run 3, L40S (48 GB): the provider started cleanly** (ready 12 minutes after its boot began: pack 244 s,
+  variant and service 477 s; 4,472 lane graphs; the hint job ran on the GPU). The client downloaded the weights
+  and the variant's tables in about 5 minutes and was then still in its first-use setup (hint, first pks-v3
+  masks) **33 minutes after it started**, when the TTL ended; the provider had been asked for no mask yet.
+  `sdk_remote_bench.py` writes nothing before its setup stage ends, so there is no client-side detail.
+* So the fused schedule has no measured same-data-centre rate. On this evidence it needs a 48 GB card and a
+  first-use setup of more than half an hour on a 16-vCPU client before the first token.
 
 ## What bounds the rate
 
@@ -144,8 +172,8 @@ None of the cheap settings moves the rate, which fits the breakdown: no wake-up 
 3. Client work between trips (18 ms) and the GPU (12 ms on a 4090).
 
 What would reach 15 tokens/s on this path: fewer bytes per token (rows the provider need not return, a narrower
-wire; docs/sdk/wan.md "What would change this"), fewer trips per token (the fused schedule, if its masks can be
-supplied), or a data centre whose pod-to-pod path gives 10 Gbit/s or more. Not tested: an A40 or L40S, another data
+wire; docs/sdk/wan.md "What would change this"), fewer trips per token (the fused schedule, once its setup and mask
+supply are workable), or a data centre whose pod-to-pod path gives 10 Gbit/s or more. Not tested: an A40 or L40S, another data
 centre, a client on the GPU pod itself (the `loopback` step option exists and is unit-tested only).
 
 ## Files
@@ -153,7 +181,8 @@ centre, a client on the GPU pod itself (the `loopback` step option exists and is
 * `run1/cpu/results/sdk-qwen2.5-7b-instruct/results.json`: the main matrix; `...-factory2/`, `...-spin2ms/`: the
   reruns; `rtt-*.log`, `rtt-tcp-*.log`, `client-box.json`.
 * `run2/cpu/results/netprobe.json`: the path; `sdk-qwen2.5-7b-instruct/results.json`: the standard schedule with
-  the provider's read spin; `sdk-qwen2.5-7b-instruct-fast*`: the fused variant.
+  the provider's read spin; `sdk-qwen2.5-7b-instruct-fast.log` and the provider's log: the fused variant on 24 GB.
+* `run3/`: the fused variant on an L40S (provider and client logs; no results file).
 * `run*/gpu/results/`: the provider's boot and service logs, maskgen progress.
 * In run 1's `results.json` the fields `*_ms_per_token` of the speculation stages are sums over all trips including
   the dummy passes after the answer, not per token: use `decode_tok_s`, `tokens_per_pass`, `provider_compute_us`
