@@ -239,9 +239,445 @@ pub fn wait_any(fds: &[std::os::fd::RawFd], events: libc::c_short, timeout: std:
     }
 }
 
+// -------------------------------------------------------------------------------------------------
+// parts in parallel: one thread per further connection (opt-in on each end by itself)
+// -------------------------------------------------------------------------------------------------
+//
+// The serial session above seals, writes, reads and opens every part from one thread: several flows,
+// but one core's cipher and copies. Here each further connection belongs to a [`PartWorker`] thread that
+// seals and writes, or reads and opens, its own part while the session's thread does the primary's.
+// Nothing changes on the wire (the same part headers and bytes on the same connections, each covered by
+// its own TLS session), so either end may run this against a peer that does not. The failure rules are
+// the serial session's: a part that does not answer, a closed connection, a stall or a timeout fails
+// the frame, and the caller then closes every connection of the session.
+//
+// A worker spins on its job word for `idle_spin` after its last job and parks after that, so a session
+// in the middle of a token keeps `connections - 1` further cores busy on this end and an idle session
+// keeps none. With `idle_spin` zero every part costs a thread wake-up.
+
+/// A further connection a [`PartWorker`] drives (the TLS end of either side).
+pub trait PartIo: Send + 'static {
+    /// Seal `parts`, in order, into the connection's outgoing records (no socket write).
+    fn seal(&mut self, parts: &[&[u8]]) -> std::io::Result<()>;
+    /// Write sealed records without blocking: `Ok(true)` when none is left.
+    fn flush_dontwait(&mut self) -> std::io::Result<bool>;
+    /// One read of plaintext that never blocks: `WouldBlock` when nothing is there, `Ok(0)` at a close.
+    fn read_dontwait(&mut self, buf: &mut [u8]) -> std::io::Result<usize>;
+    /// The socket (for `poll`).
+    fn fd(&self) -> std::os::fd::RawFd;
+    /// Close the connection (the worker's last act).
+    fn close(&mut self);
+}
+
+/// The part a worker sends: its part header, then these bytes.
+pub struct PartSend {
+    /// The encoded [`PartHeader`].
+    pub header: [u8; PART_HEADER_LEN],
+    /// The part's bytes as consecutive `(pointer, length)` pieces.
+    pub slices: Vec<(*const u8, usize)>,
+}
+
+/// The part a worker receives, straight into the message's place.
+pub struct PartRecv {
+    /// True: a part header comes first and must answer `(id, total, index, count)` in a session of
+    /// `conns` connections; false: the header was read with an earlier piece of this body.
+    pub header: bool,
+    /// The frame's request id.
+    pub id: [u8; 16],
+    /// Length of the whole body.
+    pub total: usize,
+    /// This part's index.
+    pub index: usize,
+    /// Parts of the body.
+    pub count: usize,
+    /// Connections of the session.
+    pub conns: usize,
+    /// Where the bytes go.
+    pub buf: *mut u8,
+    /// How many bytes.
+    pub len: usize,
+    /// Poll without blocking this long after the last byte (or the start) before sleeping in `poll`.
+    pub spin: std::time::Duration,
+}
+
+/// One frame's work for one further connection: send a part, then receive one (either may be absent).
+pub struct PartJob {
+    /// The part to seal and write.
+    pub send: Option<PartSend>,
+    /// The part to read and open (after the send).
+    pub recv: Option<PartRecv>,
+    /// The frame fails when this passes.
+    pub deadline: std::time::Instant,
+}
+
+// SAFETY: the pointers are only dereferenced between `PartWorker::post` and the end of the matching
+// `PartWorker::finish`, during which `post`'s contract keeps their buffers alive and otherwise untouched.
+unsafe impl Send for PartJob {}
+
+const W_IDLE: u32 = 0;
+const W_POSTED: u32 = 1;
+const W_DONE: u32 = 2;
+
+struct WorkerShared {
+    state: std::sync::atomic::AtomicU32,
+    cancel: std::sync::atomic::AtomicBool,
+    quit: std::sync::atomic::AtomicBool,
+    parked: std::sync::atomic::AtomicBool,
+    job: std::sync::Mutex<Option<(PartJob, std::thread::Thread)>>,
+    result: std::sync::Mutex<Option<std::io::Result<bool>>>,
+}
+
+fn plock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// The thread of one further connection of a striped session. Dropping it ends the thread, which closes
+/// the connection.
+pub struct PartWorker {
+    sh: std::sync::Arc<WorkerShared>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl PartWorker {
+    /// Start the thread that owns `conn`. `idle_spin`: how long it polls for the next job after one before
+    /// it parks (a busy core while it polls).
+    pub fn spawn<C: PartIo>(conn: C, idle_spin: std::time::Duration) -> std::io::Result<PartWorker> {
+        use std::sync::atomic::{AtomicBool, AtomicU32};
+        let sh = std::sync::Arc::new(WorkerShared {
+            state: AtomicU32::new(W_IDLE),
+            cancel: AtomicBool::new(false),
+            quit: AtomicBool::new(false),
+            parked: AtomicBool::new(false),
+            job: std::sync::Mutex::new(None),
+            result: std::sync::Mutex::new(None),
+        });
+        let sh2 = sh.clone();
+        let thread = std::thread::Builder::new()
+            .name("pgw-lane-part".into())
+            .spawn(move || worker_run(conn, &sh2, idle_spin))?;
+        Ok(PartWorker { sh, thread: Some(thread) })
+    }
+
+    /// Hand the worker a job. Every `post` is followed by exactly one [`PartWorker::finish`].
+    ///
+    /// # Safety
+    /// Every buffer the job points at stays alive, and is neither read (a receive buffer) nor written
+    /// (either kind) by anyone else, until the matching `finish` has returned.
+    pub unsafe fn post(&self, job: PartJob) {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.sh.cancel.store(false, SeqCst);
+        *plock(&self.sh.job) = Some((job, std::thread::current()));
+        self.sh.state.store(W_POSTED, SeqCst);
+        if self.sh.parked.load(SeqCst) {
+            if let Some(t) = &self.thread {
+                t.thread().unpark();
+            }
+        }
+    }
+
+    /// Give up the job's receive if not one byte of it has arrived (a refusal has no body). The send, if
+    /// any, still completes.
+    pub fn cancel_recv(&self) {
+        self.sh.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Wait for the posted job. `Ok(true)`: done; `Ok(false)`: the receive was cancelled before any byte
+    /// arrived (the connection is as it was); `Err`: the frame failed (close the session). The job's own
+    /// deadline bounds the wait.
+    pub fn finish(&self) -> std::io::Result<bool> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let t0 = std::time::Instant::now();
+        let mut i = 0u32;
+        while self.sh.state.load(SeqCst) != W_DONE {
+            i = i.wrapping_add(1);
+            if i % 256 == 0 && t0.elapsed() >= std::time::Duration::from_micros(200) {
+                // the worker unparks this thread when it is done
+                std::thread::park_timeout(std::time::Duration::from_millis(1));
+            } else {
+                std::hint::spin_loop();
+            }
+        }
+        let res = plock(&self.sh.result).take();
+        self.sh.state.store(W_IDLE, SeqCst);
+        res.unwrap_or_else(|| Err(std::io::Error::other("lane part worker ended")))
+    }
+}
+
+impl Drop for PartWorker {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.sh.quit.store(true, SeqCst);
+        self.sh.cancel.store(true, SeqCst);
+        if let Some(t) = self.thread.take() {
+            t.thread().unpark();
+            let _ = t.join();
+        }
+    }
+}
+
+fn worker_run<C: PartIo>(mut conn: C, sh: &WorkerShared, idle_spin: std::time::Duration) {
+    use std::sync::atomic::Ordering::SeqCst;
+    let mut idle_from = std::time::Instant::now();
+    loop {
+        let mut i = 0u32;
+        loop {
+            if sh.quit.load(SeqCst) {
+                conn.close();
+                return;
+            }
+            if sh.state.load(SeqCst) == W_POSTED {
+                break;
+            }
+            i = i.wrapping_add(1);
+            if i % 64 == 0 && idle_from.elapsed() >= idle_spin {
+                sh.parked.store(true, SeqCst);
+                if sh.state.load(SeqCst) != W_POSTED && !sh.quit.load(SeqCst) {
+                    std::thread::park_timeout(std::time::Duration::from_millis(100));
+                }
+                sh.parked.store(false, SeqCst);
+            } else {
+                std::hint::spin_loop();
+            }
+        }
+        let taken = plock(&sh.job).take();
+        let (res, waiter) = match taken {
+            Some((job, waiter)) => (worker_job(&mut conn, &job, sh), Some(waiter)),
+            None => (Err(std::io::Error::other("lane part worker without a job")), None),
+        };
+        *plock(&sh.result) = Some(res);
+        sh.state.store(W_DONE, SeqCst);
+        if let Some(w) = waiter {
+            w.unpark();
+        }
+        idle_from = std::time::Instant::now();
+    }
+}
+
+fn worker_job<C: PartIo>(conn: &mut C, job: &PartJob, sh: &WorkerShared) -> std::io::Result<bool> {
+    use std::io::ErrorKind;
+    use std::time::{Duration, Instant};
+    let timed_out = || std::io::Error::new(ErrorKind::TimedOut, "lane part timed out");
+    if let Some(s) = &job.send {
+        {
+            let mut parts: Vec<&[u8]> = Vec::with_capacity(1 + s.slices.len());
+            parts.push(&s.header);
+            for &(p, n) in &s.slices {
+                // SAFETY: `PartWorker::post`'s contract: alive and unwritten until `finish` returns.
+                parts.push(unsafe { std::slice::from_raw_parts(p, n) });
+            }
+            conn.seal(&parts)?;
+        }
+        while !conn.flush_dontwait()? {
+            let left = job.deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() || sh.quit.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(timed_out());
+            }
+            wait_any(&[conn.fd()], libc::POLLOUT, left.min(Duration::from_millis(5)));
+        }
+    }
+    let Some(r) = &job.recv else { return Ok(true) };
+    // SAFETY: `PartWorker::post`'s contract: this worker alone touches the buffer until `finish` returns.
+    let buf = unsafe { std::slice::from_raw_parts_mut(r.buf, r.len) };
+    let mut hdr = [0u8; PART_HEADER_LEN];
+    let mut hgot = if r.header { 0 } else { PART_HEADER_LEN };
+    let mut got = 0usize;
+    let mut any = false;
+    let mut last = Instant::now();
+    while hgot < PART_HEADER_LEN || got < buf.len() {
+        let res = if hgot < PART_HEADER_LEN {
+            conn.read_dontwait(&mut hdr[hgot..])
+        } else {
+            conn.read_dontwait(&mut buf[got..])
+        };
+        match res {
+            Ok(0) => return Err(ErrorKind::UnexpectedEof.into()),
+            Ok(n) => {
+                any = true;
+                last = Instant::now();
+                if hgot < PART_HEADER_LEN {
+                    hgot += n;
+                    if hgot == PART_HEADER_LEN
+                        && !PartHeader::parse(&hdr)
+                            .is_some_and(|h| h.answers(&r.id, r.total, r.index, r.count, r.conns))
+                    {
+                        return Err(std::io::Error::new(ErrorKind::InvalidData, "part does not answer the frame"));
+                    }
+                } else {
+                    got += n;
+                }
+            }
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {
+                if sh.cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                    if any {
+                        return Err(std::io::Error::new(ErrorKind::Interrupted, "lane part abandoned"));
+                    }
+                    return Ok(false);
+                }
+                let now = Instant::now();
+                let left = job.deadline.saturating_duration_since(now);
+                if left.is_zero() {
+                    return Err(timed_out());
+                }
+                if now.saturating_duration_since(last) < r.spin {
+                    std::hint::spin_loop();
+                } else {
+                    wait_any(&[conn.fd()], libc::POLLIN, left.min(Duration::from_millis(2)));
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An in-memory connection: what is sealed is "sent" to `tx` on flush, reads come from `rx`.
+    struct Pipe {
+        out: Vec<u8>,
+        tx: std::sync::mpsc::Sender<Vec<u8>>,
+        rx: std::sync::mpsc::Receiver<Vec<u8>>,
+        pending: std::collections::VecDeque<u8>,
+        closed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl PartIo for Pipe {
+        fn seal(&mut self, parts: &[&[u8]]) -> std::io::Result<()> {
+            for p in parts {
+                self.out.extend_from_slice(p);
+            }
+            Ok(())
+        }
+        fn flush_dontwait(&mut self) -> std::io::Result<bool> {
+            let _ = self.tx.send(std::mem::take(&mut self.out));
+            Ok(true)
+        }
+        fn read_dontwait(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            while let Ok(v) = self.rx.try_recv() {
+                self.pending.extend(v);
+            }
+            if self.pending.is_empty() {
+                return Err(std::io::ErrorKind::WouldBlock.into());
+            }
+            let n = buf.len().min(self.pending.len()).min(7); // short reads
+            for b in buf.iter_mut().take(n) {
+                *b = self.pending.pop_front().unwrap_or(0);
+            }
+            Ok(n)
+        }
+        fn fd(&self) -> std::os::fd::RawFd {
+            -1 // poll ignores negative descriptors: the wait is the timeout
+        }
+        fn close(&mut self) {
+            self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    type PipeEnds = (
+        Pipe,
+        std::sync::mpsc::Sender<Vec<u8>>,
+        std::sync::mpsc::Receiver<Vec<u8>>,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+    );
+
+    fn pipe() -> PipeEnds {
+        let (tx, peer_rx) = std::sync::mpsc::channel();
+        let (peer_tx, rx) = std::sync::mpsc::channel();
+        let closed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let p = Pipe { out: Vec::new(), tx, rx, pending: Default::default(), closed: closed.clone() };
+        (p, peer_tx, peer_rx, closed)
+    }
+
+    fn recv_job(id: [u8; 16], total: usize, index: usize, count: usize, buf: &mut [u8], ms: u64) -> PartJob {
+        PartJob {
+            send: None,
+            recv: Some(PartRecv {
+                header: true,
+                id,
+                total,
+                index,
+                count,
+                conns: 4,
+                buf: buf.as_mut_ptr(),
+                len: buf.len(),
+                spin: std::time::Duration::from_micros(200),
+            }),
+            deadline: std::time::Instant::now() + std::time::Duration::from_millis(ms),
+        }
+    }
+
+    #[test]
+    fn part_worker_sends_then_receives_its_part() {
+        for idle_spin_us in [0u64, 2000] {
+            let (p, peer_tx, peer_rx, closed) = pipe();
+            let w = PartWorker::spawn(p, std::time::Duration::from_micros(idle_spin_us)).unwrap();
+            let id = [9u8; 16];
+            let body: Vec<u8> = (0..1000u32).map(|i| i as u8).collect();
+            for round in 0..3 {
+                let (a, b) = part_range(1000, 3, 1);
+                let mut out = vec![0u8; 500];
+                let (ra, rb) = part_range(1500, 3, 1);
+                let reply: Vec<u8> = (0..1500u32).map(|i| (i * 7 + round) as u8).collect();
+                let mut job = recv_job(id, 1500, 1, 3, &mut out, 5000);
+                job.send = Some(PartSend {
+                    header: PartHeader::of(id, 1000, 3, 1).encode(),
+                    slices: vec![(body[a..a + 10].as_ptr(), 10), (body[a + 10..b].as_ptr(), b - a - 10)],
+                });
+                // SAFETY: `body` and `out` live past `finish` below and are not touched in between.
+                unsafe { w.post(job) };
+                let sent = peer_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+                assert_eq!(&sent[..PART_HEADER_LEN], &PartHeader::of(id, 1000, 3, 1).encode());
+                assert_eq!(&sent[PART_HEADER_LEN..], &body[a..b]);
+                peer_tx.send(PartHeader::of(id, 1500, 3, 1).encode().to_vec()).unwrap();
+                peer_tx.send(reply[ra..rb].to_vec()).unwrap();
+                assert!(w.finish().unwrap());
+                assert_eq!(out, &reply[ra..rb]);
+                std::thread::sleep(std::time::Duration::from_millis(3)); // the worker parks (idle_spin 0 / 2 ms)
+            }
+            drop(w);
+            assert!(closed.load(std::sync::atomic::Ordering::SeqCst));
+        }
+    }
+
+    #[test]
+    fn part_worker_fails_on_a_wrong_part_a_stall_and_a_late_cancel() {
+        let id = [3u8; 16];
+        // a part header of another request
+        let (p, peer_tx, _peer_rx, _c) = pipe();
+        let w = PartWorker::spawn(p, std::time::Duration::ZERO).unwrap();
+        let mut out = vec![0u8; 500];
+        // SAFETY: `out` lives past `finish` and is not touched in between (as below).
+        unsafe { w.post(recv_job(id, 1500, 1, 3, &mut out, 5000)) };
+        peer_tx.send(PartHeader::of([4u8; 16], 1500, 3, 1).encode().to_vec()).unwrap();
+        assert_eq!(w.finish().unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+        // another index, another count, another total
+        for h in [PartHeader::of(id, 1500, 3, 2), PartHeader::of(id, 1500, 2, 1), PartHeader::of(id, 1503, 3, 1)] {
+            let (p, peer_tx, _peer_rx, _c) = pipe();
+            let w = PartWorker::spawn(p, std::time::Duration::ZERO).unwrap();
+            unsafe { w.post(recv_job(id, 1500, 1, 3, &mut out, 5000)) };
+            peer_tx.send(h.encode().to_vec()).unwrap();
+            assert_eq!(w.finish().unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+        }
+        // nothing arrives: the deadline
+        let (p, _peer_tx, _peer_rx, _c) = pipe();
+        let w = PartWorker::spawn(p, std::time::Duration::ZERO).unwrap();
+        unsafe { w.post(recv_job(id, 1500, 1, 3, &mut out, 30)) };
+        assert_eq!(w.finish().unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+        // cancelled before a byte: clean, and the worker takes the next job
+        unsafe { w.post(recv_job(id, 1500, 1, 3, &mut out, 5000)) };
+        w.cancel_recv();
+        assert!(!w.finish().unwrap());
+        // cancelled after bytes arrived: the frame failed
+        let (p, peer_tx, _peer_rx, _c) = pipe();
+        let w = PartWorker::spawn(p, std::time::Duration::ZERO).unwrap();
+        unsafe { w.post(recv_job(id, 1500, 1, 3, &mut out, 5000)) };
+        peer_tx.send(PartHeader::of(id, 1500, 3, 1).encode().to_vec()).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        w.cancel_recv();
+        assert_eq!(w.finish().unwrap_err().kind(), std::io::ErrorKind::Interrupted);
+    }
 
     #[test]
     fn part_ranges_cover_the_body_in_order() {

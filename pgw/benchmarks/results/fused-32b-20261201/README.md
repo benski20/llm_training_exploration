@@ -182,6 +182,53 @@ a provider without AVX-512 (the g6e's EPYC) both libraries run the AVX2 code, so
 The path test before and after could not be measured here: the machine was at load 6-7 (twelve runs scattered
 between 100 and 415 us of "lane beyond plain"). **Not measured on AWS.**
 
+### 7.2 Stripes with a thread per further connection (opt-in on each end, off by default)
+
+A striped session (`lane_stripes`, `rust/pgw-lane/src/stripe.rs`) cut a body over several TLS connections but one
+thread sealed every part, then wrote them, then read and opened them in turn: several flows, one core's cipher and
+copies. Now each further connection can belong to its own thread (`pgw_lane::stripe::PartWorker`), which seals and
+writes its part of a request, or reads and opens its part of a reply straight into the message's place, while the
+session's thread does the first connection's.
+
+* Client: `PGW_LANE_STRIPE_THREADS=1` with `PGW_LANE_STRIPES=N`; `PGW_LANE_STRIPE_SPIN_US` (default 1000).
+  Provider: `PGW_SERVICE_LANE_STRIPE_THREADS=1` with `PGW_SERVICE_LANE_STRIPES=N` (`LaneService(stripe_threads=)`).
+* Nothing changes on the wire: the same part headers and bytes on the same connections, each under its own TLS
+  session. Either end may run it against a peer that does not (tested: all four pairings, and hand-written
+  one-thread TLS peers against a threaded service).
+* The failure rules are the session's: a part that does not answer the frame (request id, total length, index,
+  count), a closed connection, a stall or a timeout fails the trip and closes every connection. The client's
+  workers expect the reply's parts from the moment the request leaves (the reply's part count is the public function
+  of its length the service uses); the first connection's part header must name that count; a refusal withdraws
+  their waits, and a part that arrived anyway is an error.
+* **Busy cores.** While a token is in flight every worker polls instead of sleeping: `N - 1` further cores on the
+  client (for `PGW_LANE_STRIPE_SPIN_US` after its last part) and `N - 1` per session on the provider (for the
+  listener's read spin, `PGW_SERVICE_LANE_READ_SPIN_US`). An idle session keeps none. On a 4-vCPU provider
+  (g6e.xlarge: the lane's reading thread, the device thread and the service's own threads already use its cores)
+  use **2 stripes** (`PGW_LANE_STRIPES=2`, `PGW_SERVICE_LANE_STRIPES=2`: one further core on each end), or
+  threads on the client only.
+
+Tests: `rust/pgw-lane/src/stripe.rs` (the worker: a send then a receive with short reads, parked and polling; a
+part of another request, index, count or total; a stall; a withdrawn wait before and after bytes arrived);
+`tests/service/test_lane_stripes.py` runs whole in four modes (one thread, client threads, service threads, both:
+64 tests): byte-identical calls of 20 bytes to 1.9 MB over 2 to 8 connections, multi calls, zero-copy replies, the
+wire format by hand, a dropped connection of each kind, negotiation and fallback.
+
+Measured here (loopback, 32B sizes, stub 150 us, 4 vCPUs shared with other jobs at load 2-5: client, provider and
+every worker on the same four cores), lane beyond a plain exchange per trip:
+
+| | polling everywhere (read spin 1000 us) | no polling anywhere |
+|---|---|---|
+| one connection | 48, 113 us | 18 us (and a negative reading) |
+| 2 stripes, one thread | 106, 77 | 54 |
+| 2 stripes, a thread each | 709, 755 | 92, 18 |
+| 4 stripes, one thread | 140, 82 | 55 |
+| 4 stripes, a thread each | 1,932, 1,958 | 77, 130 |
+
+**On this machine it is slower, and the test cannot show a gain**: with polling, nine threads want four crowded
+cores and wait for time slices; without polling every part pays a thread wake-up, which costs more than the 50 us
+of cipher and copies there are to share on loopback, where the link itself is free. Whether it pays is a question
+for a path that is limited per connection with cores to spare on both ends. **Not measured on AWS.**
+
 ## 6. Files
 
 * `src/pgw/factory/fused2_gen.py`, `src/pgw/gateway/runtime.py` (`_fused2_status`), `src/pgw/sdk/engine.py`

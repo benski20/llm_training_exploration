@@ -41,6 +41,25 @@ pytestmark = pytest.mark.skipif(
 WIDTHS = [(3584, 37888), (18944, 3584), (64, 59136), (896, 64), (333, 1001), (17, 5)]
 REQ = struct.Struct("<4sHH16sIHHIIQ")
 REP = struct.Struct("<4sHH16sIIII")
+HAS_THREADS = hasattr(fast.LaneService, "stripe_threads")
+
+
+@pytest.fixture(autouse=True, params=["one-thread", "client-threads", "service-threads", "both-threads"])
+def part_threads(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> str:
+    """Every test of this file runs with the session's parts handled by one thread on each end (the default) and
+    with a thread per further connection on the client (``PGW_LANE_STRIPE_THREADS``), on the service
+    (``PGW_SERVICE_LANE_STRIPE_THREADS``) and on both: the same bytes on the wire and the same failure rules, so
+    either end interoperates with either kind of peer (the hand-written TLS clients below are one-thread peers)."""
+    mode = str(request.param)
+    if mode != "one-thread" and not HAS_THREADS:
+        pytest.skip("pgw_fast without stripe threads")
+    for var, on in (("PGW_LANE_STRIPE_THREADS", mode in ("client-threads", "both-threads")),
+                    ("PGW_SERVICE_LANE_STRIPE_THREADS", mode in ("service-threads", "both-threads"))):
+        if on:
+            monkeypatch.setenv(var, "1")
+        else:
+            monkeypatch.delenv(var, raising=False)
+    return mode
 
 
 @pytest.fixture(scope="module")
@@ -109,7 +128,7 @@ CALLS = [(0, 1), (1, 1), (2, 1), (3, 1), (4, 1), (5, 1), (0, 4), (1, 8), (2, 8),
 @pytest.mark.parametrize(("stripes", "threshold", "read_spin_us", "spin_auto_us"), [
     (4, 0, 0, 0), (2, 0, 2000, 4000), (3, 4096, 0, 400), (8, 64, 1000, 0), (4, 1 << 30, 0, 0)])
 def test_striped_calls_are_byte_identical(pki: dict[str, Any], stripes: int, threshold: int, read_spin_us: int,
-                                          spin_auto_us: int) -> None:
+                                          spin_auto_us: int, part_threads: str) -> None:
     """Requests and replies of 20 bytes to 1.9 MB over 2 to 8 connections, back to back, in every wait mode: the
     executor sees the request's bytes and the client the reply's, exactly as on one connection. A threshold
     above every body (the last case) keeps every body on the first connection of a striped session."""
@@ -119,6 +138,9 @@ def test_striped_calls_are_byte_identical(pki: dict[str, Any], stripes: int, thr
         ch = _channel(svc, pki, stripes=stripes, threshold=threshold)
         try:
             assert ch.stripes == stripes and svc.connections() == stripes
+            if HAS_THREADS:  # a thread per further connection exactly on the ends that asked for it
+                assert ch.stripe_threads == (stripes - 1 if part_threads in ("client-threads", "both-threads") else 0)
+                assert svc.stripe_threads == (part_threads in ("service-threads", "both-threads"))
             thr = ch.stripe_threshold
             assert thr == (threshold or fast.LaneService.stripe_default_threshold())
             if spin_auto_us:
@@ -392,7 +414,8 @@ def test_wire_format_of_striped_frames(pki: dict[str, Any]) -> None:
                  _part(rid, len(body), 2, 0, 37888))]:
             prim, j = _two_connections(svc, pki)
             prim.sendall(hdr + p0 + body[:37888])
-            j.sendall(p1 + body[37888:])
+            with contextlib.suppress(BrokenPipeError, ConnectionResetError, ssl.SSLError):
+                j.sendall(p1 + body[37888:])  # a bad part 0 may already have closed the session
             assert _read(prim, 1) == b"" and _read(j, 1) == b"", why  # no reply: both connections closed
             for s_ in (prim, j):
                 s_.close()
