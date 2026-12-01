@@ -34,6 +34,18 @@ DATA = Path("/workspace/pgw")
 RUN = Path("/workspace/run")
 
 
+_BOOT_WITH_PINS = """
+import sys
+sys.path.insert(0, "deploy/runpod")
+import pod_boot
+from pgw.sdk.provisioning import PINNED_MODELS
+for name, pin in PINNED_MODELS.items():
+    if name not in pod_boot.MODELS and name not in pod_boot.VARIANTS and not getattr(pin, "variant_of", None):
+        pod_boot.MODELS[name] = (pin.hf_repo, pin.revision)
+sys.exit(pod_boot.main([]))
+"""
+
+
 def private_ip() -> str:
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
@@ -72,7 +84,12 @@ def cmd_provider(args: argparse.Namespace) -> int:
                PGW_RUNPOD_VARIANT_TABLES="/opt/pgw-blobs", PATH="/opt/pgw/bin:" + os.environ.get("PATH", ""))
     env.pop("PGW_RUNPOD_STOP_AT", None)  # the instance's own shutdown watchdog is the TTL
     logf = (RUN / f"provider-{args.model}-{int(time.time())}.log").open("ab")
-    prov = subprocess.Popen([sys.executable, "deploy/runpod/pod_boot.py"], cwd=PGW, env=env, stdout=logf,
+    cmd = [sys.executable, "deploy/runpod/pod_boot.py"]
+    if args.model not in pod_boot.MODELS and args.model not in pod_boot.VARIANTS:
+        # a model the client library pins but the provider's table does not list yet (measurement only, e.g.
+        # qwen2.5-14b-instruct): the same boot with that pin's public checkpoint and revision added to the table
+        cmd = [sys.executable, "-c", _BOOT_WITH_PINS]
+    prov = subprocess.Popen(cmd, cwd=PGW, env=env, stdout=logf,  # noqa: S603
                             stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
     (RUN / "provider.pid").write_text(str(prov.pid))
     print(f"provider: started for {args.model} at https://{ip}:8443 (log {logf.name})", flush=True)
