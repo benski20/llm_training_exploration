@@ -79,12 +79,19 @@ class NativeDecode:
         if noise is not None and hasattr(noise, "native_dup_history") and hasattr(noise, "packed_dup_params"):
             self.dup_hist = noise.native_dup_history()
         self.rows = 0
+        try:
+            self.pool_min = max(1, int(os.environ.get("PGW_DECODE_POOL_MIN_ELEMS", "") or (1 << 20)))
+        except ValueError:
+            self.pool_min = 1 << 20
         self.per_call = max(0, int(os.environ.get("PGW_DECODE_NATIVE_LAYERS", "0") or 0)) or L
         self._lane_ix: tuple[int, Any] | None = None
         #: Draws of trips a call did not reach (after a hand-back): used by the next call of the pass.
         self._left_flags: dict[int, int] = {}
         #: Inline statistics of a sampled trip with the trip held in the driver (``DECODE_HOLD``): the driver
         #: keeps the prepared trip, its statistics run here, and the next call sends it on the native lane.
+        #: Token-tree passes (``speculation="engine"`` / ``"tree"``) run in the driver (``DecodeDriver.set_tree``).
+        self.tree_ok = bool(getattr(fast, "DECODE_TREE", 0)) and os.environ.get(
+            "PGW_DECODE_NATIVE_TREE", "1").strip().lower() not in ("0", "false", "no", "off")
         self.native_hold = bool(getattr(fast, "DECODE_HOLD", 0)) and os.environ.get(
             "PGW_DECODE_NATIVE_HOLD", "1").strip().lower() not in ("0", "false", "no", "off")
         #: ``(trip index, lease)`` of the trip held in the driver (prepared, statistics run, not sent).
@@ -109,7 +116,11 @@ class NativeDecode:
         for idx, (lid, meta) in enumerate(zip(self.lids, self.metas, strict=True)):
             n, m = int(meta.in_features), int(meta.out_features)
             scale, bias, bound = be._consts(lid, meta)
-            pool = int(be.trip_pool_min_elems)
+            # decode-sized trips stay on the calling thread: handing a few rows to the native pool costs a
+            # wake-up per trip and the pool's workers share their cores with the mask factory (7B widths, 2
+            # rows: gate_up's finish 95 us on this thread, 140 us on a quiet pool, far more on busy cores).
+            # PGW_DECODE_POOL_MIN_ELEMS: elements of a trip from which the pool is used (timing only)
+            pool = self.pool_min
             split_p = be.trip_split if be.trip_split >= 2 and t * n >= be.trip_split_min_elems else 0
             split_f = be.trip_split if be.trip_split >= 2 and t * m >= be.trip_split_min_elems else 0
             dup = None
@@ -129,7 +140,9 @@ class NativeDecode:
         if getattr(self.model, "qk_norms", None) is not None:  # no per-head q/k norm in the native driver
             return False
         be = self.backend
-        if len(st.seqs) != 1 or st.trees[0] is not None or st.extra:
+        if len(st.seqs) != 1 or st.extra:
+            return False
+        if st.trees[0] is not None and not self.tree_ok:  # token-tree passes need DecodeDriver.set_tree
             return False
         if be.noise_monitor is not None and self.dup_hist is None:
             return False
@@ -142,7 +155,10 @@ class NativeDecode:
         if (cache.dtype == torch.bfloat16) != bool(self.model.float_ops.kv_bf16):
             return False
         noise = be.noise_monitor
-        if noise is not None:  # sampled values are inspected whole (no random block draw)
+        if noise is not None and be.noise_async_sampled:
+            # statistics on a worker thread: only where the inspection makes no random draw of its own (every
+            # row inspected), as on the per-trip path. Inline statistics (the default) run on this thread
+            # before the next trip's draws, in the per-trip path's order, whatever the size
             mx = int(getattr(noise, "_max_values", 0) or 0)
             if any(t * int(m.in_features) > mx for m in self.metas):
                 return False
@@ -186,6 +202,10 @@ class NativeDecode:
         self._left_flags = {}
         self._held = None
         drv.begin(hn, 0, start, normed)
+        tree = st.trees[0]
+        if tree is not None:  # the plan is a function of the parent array only (model._tree_plan)
+            drv.set_tree(int(tree.base), int(tree.n_old),
+                         [(int(lo), int(hi), int(d0), [int(a) for a in anc]) for lo, hi, d0, anc in tree.chains])
         ok = False
         try:
             inject = None
