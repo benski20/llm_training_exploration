@@ -7,6 +7,11 @@ interface it already uses.
 This page takes you from nothing to a streamed answer in about ten minutes. Most of that time is the
 one-time model preparation on first use.
 
+**In a hurry?** After the install (step 2) and the key (step 3), one command does the rest of the preparation:
+`pgw setup --model qwen2.5-7b-instruct`. It checks the machine, measures the link, downloads and verifies the
+model, sizes and starts the mask supply, and prints the speed to expect and the code to copy. See
+[Onboarding](onboarding.md).
+
 ## 1. Requirements
 
 | | |
@@ -146,6 +151,7 @@ per process and reuse it, rather than one per request.
 
 ## 7. Next steps
 
+* [Onboarding](onboarding.md): `pgw setup` and `pgw status`, the same-region requirement, the automatic mask rule.
 * [Concepts](concepts.md): what stays private, what runs where, and why placement matters.
 * [Configuration reference](configuration.md): client options, request parameters, environment variables.
 * [Examples](../../examples/README.md): chat, streaming, async, and a FastAPI service.

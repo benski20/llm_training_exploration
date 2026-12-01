@@ -118,6 +118,9 @@ _NON_FIELD_ENV = {
     "PGW_MASK_SCHEME",
     "PGW_MASK_WORKERS",
     "PGW_MASK_STORE_GB",
+    "PGW_MASK_THREADS",  # SDKOptions.mask_threads
+    "PGW_MASK_AUTOSCALE",  # SDKOptions.mask_autoscale (pgw.sdk.sizing: the run-time scaler)
+    "PGW_MASK_ASSIST",  # SDKOptions.mask_assist
     "PGW_SDK_LOG",
     "PGW_FACTORY_WEIGHTS",  # SDKOptions.factory_weights (the factory child gets PGW_FACTORY_FACTORY_WEIGHTS)
     "PGW_FACTORY_WEIGHTS_SOURCE",  # SDKOptions.factory_weights_source (= FactorySettings.weights_source)

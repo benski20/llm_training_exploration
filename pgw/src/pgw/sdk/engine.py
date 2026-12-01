@@ -1258,9 +1258,8 @@ class Engine:
             return
         avail = int(await asyncio.to_thread(rt._available_slots))
         fst = await asyncio.to_thread(fac.state)
-        totals = fst.get("totals") if isinstance(fst.get("totals"), dict) else {}
-        produced = sum(int(_as_dict(t).get("slots") or 0) for t in totals.values())
-        tput = fst.get("throughput") if isinstance(fst.get("throughput"), dict) else {}
+        totals, tput = _as_dict(fst.get("totals")), _as_dict(fst.get("throughput"))
+        produced = int(sum(int(_as_dict(t).get("slots") or 0) for t in totals.values()))
         seg_rate = max((float(v) for v in tput.values() if isinstance(v, int | float)), default=0.0)
         plan = fac.plan
         now = time.monotonic()

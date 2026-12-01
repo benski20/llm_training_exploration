@@ -46,7 +46,7 @@ from pathlib import Path
 from typing import Any
 
 __all__ = ["REF_7B", "LinkInfo", "MachineInfo", "MaskPlan", "ModelShape", "SupplyTracker", "detect_machine",
-           "pass_ms", "plain_slots_per_s", "plan_masks", "pks_slots_per_s", "scale_step", "shape_from_pack",
+           "pass_ms", "pks_slots_per_s", "plain_slots_per_s", "plan_masks", "scale_step", "shape_from_pack",
            "supply_warning", "tok_s"]
 
 MB = 1e6

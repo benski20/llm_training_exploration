@@ -247,7 +247,8 @@ class SDKOptions:
             (the box makes the masks) unless ``mask_box_fallback="local"`` starts the local factory.
         mask_workers: Factory worker processes per model [``PGW_MASK_WORKERS``] (default: plain 1; encrypted CPUs / 4,
             1..8).
-        mask_threads: Threads per factory worker (default: plain every CPU but one, at most 16; encrypted 1).
+        mask_threads: Threads per factory worker [``PGW_MASK_THREADS``] (default: plain every CPU but one, at most
+            16; encrypted 1).
         mask_nice: Niceness increment of the factory processes (default: plain 19, the lowest priority, so the
             gateway's own work always runs first; encrypted 10).
         mask_autoscale: [``PGW_MASK_AUTOSCALE``] ``True`` (default): when requests wait for masks, or consumption
@@ -499,6 +500,9 @@ class SDKOptions:
         w = _env_int("PGW_MASK_WORKERS", None)
         if w is not None:
             base["mask_workers"] = w
+        t = _env_int("PGW_MASK_THREADS", None)
+        if t is not None:
+            base["mask_threads"] = t
         base["mask_store_gb"] = _env_float("PGW_MASK_STORE_GB", cls.mask_store_gb)
         hint = os.environ.get("PGW_HINT", "").strip()
         if hint:

@@ -49,6 +49,31 @@ the string as `PGW_MASK_BOX` or pass `mask_box=` to the client. On its first sta
 it checks the box's certificate against the pin in the string, sends the pairing secret once and gets its own
 token. It then pulls masks in the background.
 
+## Beside the application, on a server
+
+The same box serves a server-side application that needs more masks than its own CPUs make (many answers at once,
+speculation with several rows): run the mask workers as their own container on the same host or on another host of
+your network, and point the application at it. One command starts it (the factory image; your SDK key as a Docker
+secret in `./sdk-key`, mode 0600):
+
+```bash
+docker compose -f deploy/maskbox/docker-compose.yml up -d maskbox
+```
+
+Then, once:
+
+```bash
+docker compose -f deploy/maskbox/docker-compose.yml exec maskbox pgw maskbox pairing-code --max-uses 50
+pgw sdk join-mask-box 'pgwmb1:maskbox.corp.example.internal:8470:3f9c...:Jx2...'
+```
+
+Before `up`, set the name and port the application reaches the box at (the `--advertise` value in the compose file). The application
+then runs no mask factory and `pgw status` shows the box's link and lane instead of a local factory. With
+`PGW_MASK_BOX_FALLBACK=local` the application's own factory starts when the box cannot deliver. Size the box with
+the table [below](#sizing); the standard schedule costs 35 ms of one core per slot at 7B. There is no Helm chart
+for the mask box yet (planned): on Kubernetes run the same image and command as a Deployment with one replica, a
+volume for `/var/lib/pgw/masks` and the key as a Secret mounted at `/run/secrets/sdk-key`.
+
 ## How it works
 
 1. **Pairing.** The laptop connects to the box and accepts only the certificate whose SHA-256 starts with the

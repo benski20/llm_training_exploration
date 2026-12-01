@@ -59,7 +59,6 @@ def status_report(cache_dir: Path | None = None, state_dir: Path | None = None, 
                   masks: bool = True) -> dict[str, Any]:
     """The data of ``pgw sdk status``."""
     from pgw.sdk.engine import read_status
-
     from pgw.sdk.setup import saved_setup
 
     lay = _layout(cache_dir, state_dir)
@@ -91,9 +90,9 @@ def supply_lines(name: str, m: dict[str, Any], plan: dict[str, Any] | None = Non
     and a plain warning with the fix when demand exceeds supply. ``m``: the model's entry of ``status()``;
     ``plan``: what ``pgw setup`` saved for it."""
     out: list[str] = []
-    sup = m.get("mask_supply") if isinstance(m.get("mask_supply"), dict) else None
-    fac = m.get("factory") if isinstance(m.get("factory"), dict) else {}
-    p = (plan or {}).get("plan") if isinstance((plan or {}).get("plan"), dict) else None
+    sup: dict[str, Any] | None = m["mask_supply"] if isinstance(m.get("mask_supply"), dict) else None
+    fac: dict[str, Any] = m["factory"] if isinstance(m.get("factory"), dict) else {}
+    p: dict[str, Any] | None = plan["plan"] if plan and isinstance(plan.get("plan"), dict) else None
     if sup is not None:
         live = time.time() - float(sup.get("updated_at") or 0) <= fresh_s
         out.append(
@@ -127,7 +126,7 @@ def supply_lines(name: str, m: dict[str, Any], plan: dict[str, Any] | None = Non
 def _print_status(rep: dict[str, Any]) -> None:
     click.echo(f"cache  {rep['cache_dir']}")
     click.echo(f"state  {rep['state_dir']}")
-    plans = rep.get("setup") if isinstance(rep.get("setup"), dict) else {}
+    plans: dict[str, Any] = rep["setup"] if isinstance(rep.get("setup"), dict) else {}
     if not rep["sessions"]:
         click.echo("no enrolled API key yet (run: pgw setup --model MODEL; or the first request of a client enrolls)")
         return

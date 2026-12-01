@@ -24,6 +24,8 @@ behaviour of the OpenAI client it replaces.
 | `mask_nice` | plain: 19 (the lowest priority); `pks-v3` / `mlwe`: 10 | priority of the mask-generation processes: your process's own work always runs first, the masks use the CPU it leaves idle (while it waits on round trips) |
 | `mask_segment_slots` | plain: 128 (first segment 32); `pks-v3` / `mlwe`: 1024 (first 64) | masks per stored segment. A segment becomes usable as a whole, so smaller ones reach a waiting request sooner; while the stock is low or a request waits, segments are smaller still (a waiting request's shortfall, plain only) |
 | `mask_low_water_slots` | plain: the target minus one segment; `pks-v3` / `mlwe`: half the target | below this stock the factory refills up to the target (`mask_target_slots`, else `mask_store_gb`). Plain: the stock is topped up whenever a segment fits, while idle and during answers |
+| `mask_autoscale` | `PGW_MASK_AUTOSCALE`, else `True` | when requests wait for masks, or demand exceeds production while the stock is under a quarter of its target, for 20 s: give the mask factory every CPU (one log line; `status()` shows it). `False`: keep the configured size. See [Onboarding](onboarding.md#kept-healthy-while-it-runs) |
+| `mask_assist` | `PGW_MASK_ASSIST`, else `"off"` | `"auto"`: a `plain` factory that cannot keep up on every CPU may switch to provider-assisted `pks-v3` masks, only when `pgw setup` measured a link that gives at least 1.5 times the local supply. Our service never receives masks either way |
 | `mask_store_gb` | 8 | disk budget of the mask stock per model. A request starts only when the stock covers the prompt + `max_tokens` of every running request: at 7B the default holds about one such request at a time; size it for your concurrency ([Scaling](scaling.md)) |
 | `mask_admission` | `PGW_MASK_ADMISSION`, else `"entitled"` | `"overcommit"` (opt-in): a request starts when the stock covers its prompt and one chunk per running answer; answers that find the stock short wait for the factory (up to 30 s) instead of new requests queueing ([Scaling](scaling.md#when-the-stock-runs-short-bursts)) |
 | `mask_wait_s` | 120 s | how long a request waits for masks when the stock is short. Longer during a model's first fill on a machine while the setup makes progress (up to `ready_timeout_s`), and while the factory is visibly making the segment the request needs and expects it within the request's `timeout` |
@@ -160,6 +162,9 @@ together with conversation prefix reuse (the choices share the prompt among them
 | `PGW_FACTORY_WEIGHTS_SOURCE` | `provider` | `factory_weights_source` |
 | `PGW_CHECK_STOCK_SEGMENTS` | `64` | `check_stock_segments` |
 | `PGW_MASK_WORKERS` | plain: 1; encrypted: a quarter of the CPUs | `mask_workers` |
+| `PGW_MASK_THREADS` | plain: every CPU but one; encrypted: 1 | `mask_threads` |
+| `PGW_MASK_AUTOSCALE` | `1` | `mask_autoscale`: `0` keeps the mask factory at its configured size ([Onboarding](onboarding.md#kept-healthy-while-it-runs)) |
+| `PGW_MASK_ASSIST` | `off` | `mask_assist`: `auto` lets a factory that cannot keep up switch to provider-assisted `pks-v3` masks when the link measured by `pgw setup` is fast enough |
 | `PGW_SPECULATION` | `off` (`draft` with a mask box) | `speculation` |
 | `PGW_SCHEDULE` | `standard` | `schedule` |
 | `PGW_ROUTING` | `off` | `routing` |
@@ -378,7 +383,9 @@ The `pgw` command installed with the package is for diagnosis:
 pgw version                # library and protocol version
 pgw doctor                 # environment, native extensions, exact arithmetic self-test
 pgw doctor --json          # the same as JSON, for support requests
-pgw sdk status             # enrolled keys, prepared models, mask stock, last integrity check (no network)
+pgw setup --model qwen2.5-7b-instruct   # one-time setup: machine, link, model, mask plan, first stock (onboarding.md)
+pgw status                 # the same as pgw sdk status
+pgw sdk status             # enrolled keys, prepared models, mask stock and supply, last integrity check (no network)
 pgw sdk doctor             # the key's format, the cache and state directories, the mask workers
 pgw sdk doctor --online    # also contact the service and check its certificate authority against the key
 pgw sdk netcheck           # line check to the service named in PGW_API_KEY (round-trip time, throughput, advice)

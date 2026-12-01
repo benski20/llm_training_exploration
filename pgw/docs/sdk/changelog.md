@@ -3,6 +3,23 @@
 All notable changes to the PGW client library (`pgw-sdk`). Versions follow semantic versioning; while the
 major version is 0, minor versions may change interfaces, and such changes are listed here.
 
+## Unreleased: one-command setup and automatic mask supply
+
+* **New: `pgw setup --model MODEL`** (also `pgw sdk setup`). One command from an API key to a machine that is ready
+  for the first call: it checks the machine, measures the link, downloads and verifies the model, chooses and sizes
+  the mask method, fills a first stock, and prints the expected tokens/s and the code to copy. Safe to run again.
+  It never prints the key. See [Onboarding](onboarding.md).
+* **The mask supply sizes itself.** The rule (`pgw.sdk.sizing`) takes the model's size from the model's own
+  metadata. A client started after `pgw setup` uses the saved plan (workers, threads, stock target) unless
+  `mask_workers`, `mask_threads` or `mask_target_slots` are set.
+* **Run-time scaling** (`mask_autoscale`, on by default): when demand outruns the mask supply for 20 s the client
+  gives its factory every CPU and logs one line. `mask_assist="auto"` (off by default) also allows a switch to
+  provider-assisted `pks-v3` masks on a fast measured link.
+* **`pgw status`** (the same as `pgw sdk status`) and `client.status()` show masks in stock, the production rate,
+  the recent demand, the method and workers, and a warning with the exact fix when demand exceeds supply.
+* New environment variables: `PGW_MASK_THREADS`, `PGW_MASK_AUTOSCALE`, `PGW_MASK_ASSIST`.
+* The platform's quickstart has a model picker, shows the region, and gives the three commands to run.
+
 ## Unreleased: local masks by default
 
 * **Masks are made on your machine by default** (`mask_scheme="auto"`, the new default): `plain` on the standard

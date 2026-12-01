@@ -61,7 +61,7 @@ def _save(state_dir: Path | None, model: str, record: dict[str, Any]) -> Path:
 
     root = ensure_private_dir(_state_root(state_dir))
     cur = saved_setup(root)
-    models = cur.get("models") if isinstance(cur.get("models"), dict) else {}
+    models: dict[str, Any] = dict(cur["models"]) if isinstance(cur.get("models"), dict) else {}
     models[model] = record
     path = root / SETUP_FILE
     atomic_write_text(path, json.dumps({"version": 1, "models": models}, indent=2) + "\n", mode=0o600)

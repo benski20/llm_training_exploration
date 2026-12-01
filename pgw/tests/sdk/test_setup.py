@@ -114,7 +114,7 @@ def test_scaler_off_and_assist_switch(tmp_path: Path, monkeypatch: pytest.Monkey
 
     monkeypatch.setattr(E, "available_cpus", lambda: 4)
     # off: the warning is shown, the factory is left alone
-    eng, h, fst, replans = _engine(tmp_path / "a", mask_autoscale=False)
+    eng, h, _fst, replans = _engine(tmp_path / "a", mask_autoscale=False)
     monkeypatch.setattr(eng, "_write_status", lambda: None)
     tracker = sizing.SupplyTracker(sustain_s=0.0)
     h.mask_waiters.append(object())  # type: ignore[arg-type]
@@ -129,7 +129,7 @@ def test_scaler_off_and_assist_switch(tmp_path: Path, monkeypatch: pytest.Monkey
                                ("auto", {"rtt_ms": 0.2, "down_mbit": None, "up_mbit": None}, None),
                                ("auto", {"rtt_ms": 0.2, "down_mbit": 25000, "up_mbit": 25000}, "pks-v3")):
         root = tmp_path / f"b-{assist}-{link['down_mbit']}"
-        eng, h, fst, replans = _engine(root, mask_assist=assist)
+        eng, h, _fst, _replans = _engine(root, mask_assist=assist)
         h.factory.plan = h.factory.plan.__class__(**{**h.factory.plan.__dict__, "threads": 4})
         _save(root / "s", MODEL, {"service_url": "https://gpu.example.com", "link": link})
         big = [SimpleNamespace(id=SimpleNamespace(key=f"{i}.down"), out_features=3584, in_features=18944)
