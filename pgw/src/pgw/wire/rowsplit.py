@@ -130,7 +130,7 @@ class RowSplitClient:
         n = len(self._clients)
         if any(i is None for i in infos):
             raise ConfigError("row split: connect() needs the model's fingerprint (a provider serves several models)")
-        got = [tuple(i.row_shard) for i in infos if i is not None]
+        got = [(int(i.row_shard[0]), int(i.row_shard[1])) for i in infos if i is not None]
         if sorted(got) != [(j, n) for j in range(n)]:
             raise ConfigError(
                 f"row split layout mismatch: {n} providers were given and they announce the shards "
