@@ -1,0 +1,4 @@
+py-spy> Sampling process 500 times a second for 30 seconds. Press Control-C to exit.
+
+py-spy> Wrote raw flamegraph data to '/opt/pgw-jobs/job-018-result/profile-c8i-decode/pyspy.raw'. Samples: 483 Errors: 0
+py-spy> You can use the flamegraph.pl script from https://github.com/brendangregg/flamegraph to generate a SVG

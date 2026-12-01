@@ -1,0 +1,8 @@
+CPU(s):                                  4
+Model name:                              AMD EPYC 7R13 Processor
+BIOS Model name:                         AMD EPYC 7R13 Processor  CPU @ 2.6GHz
+flags: 
+               total        used        free      shared  buff/cache   available
+Mem:              30           0          29           0           0          29
+/dev/root       213G   51G  162G  24% /
+7.0.0-1018-aws

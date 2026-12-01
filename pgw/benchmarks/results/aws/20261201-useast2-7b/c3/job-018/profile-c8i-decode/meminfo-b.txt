@@ -1,0 +1,6 @@
+MemFree:        23778692 kB
+MemAvailable:   44059272 kB
+Cached:         34947560 kB
+Dirty:            545688 kB
+Writeback:             0 kB
+WritebackTmp:          0 kB

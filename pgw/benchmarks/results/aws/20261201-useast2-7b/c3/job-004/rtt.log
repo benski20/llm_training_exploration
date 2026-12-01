@@ -1,0 +1,11 @@
+{
+ "url": "https://172.31.27.46:8443",
+ "n": 300,
+ "tcp_connect_ms": 0.186,
+ "tls_handshake_ms": 1.244,
+ "rtt_p50_ms": 0.261,
+ "rtt_p90_ms": 0.314,
+ "rtt_p99_ms": 0.341,
+ "rtt_min_ms": 0.201,
+ "per_token_floor_ms_at_26_trips": 6.8
+}

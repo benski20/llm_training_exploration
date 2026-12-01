@@ -1,0 +1,68 @@
+decode_cpu_bench rc 1
+Traceback (most recent call last):
+  File "/opt/pgw-src/bundle-02/benchmarks/decode_cpu_bench.py", line 608, in <module>
+    main()
+  File "/opt/pgw-src/bundle-02/benchmarks/decode_cpu_bench.py", line 601, in main
+    res = asyncio.run(run(args))
+          ^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.12/asyncio/runners.py", line 194, in run
+    return runner.run(main)
+           ^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.12/asyncio/runners.py", line 118, in run
+    return self._loop.run_until_complete(task)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.12/asyncio/base_events.py", line 687, in run_until_complete
+    return future.result()
+           ^^^^^^^^^^^^^^^
+  File "/opt/pgw-src/bundle-02/benchmarks/decode_cpu_bench.py", line 128, in run
+    pack = ModelPack.open(build_pack(work, args.preset, args.layers))
+                          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/pgw-src/bundle-02/benchmarks/decode_cpu_bench.py", line 70, in build_pack
+    from tests.conftest import _save_byte_tokenizer  # type: ignore[import-not-found]
+    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/pgw-src/bundle-02/tests/conftest.py", line 31, in <module>
+    import pytest
+ModuleNotFoundError: No module named 'pytest'
+py-spy rc 0
+errors: []
+spec_off                 chat  tok/s  16.23 (16.23-16.23) tok/pass 1.00 ms/pass 61.6 device 13.3 lane 21.9 client 26.3 queue -0.0 dev_us/trip 118 trip_us 312 trips/pass 113 draft_ms/tok 0.0 ttft 929 stock 2240->3232 identical True
+/opt/pgw/bin/python: can't open file '/opt/pgw-src/bundle-02/deploy/aws/pyspy_top.py': [Errno 2] No such file or directory
+disk nvme0n1 over the ~21 s sample: read 10 MB, written 4012 MB, busy 1755 ms
+some avg10=0.02 avg60=0.14 avg300=0.19 total=28414968
+full avg10=0.02 avg60=0.14 avg300=0.18 total=27880521
+MemFree:        27710400 kB
+MemAvailable:   57270020 kB
+Cached:         29234996 kB
+Dirty:            252856 kB
+Writeback:             0 kB
+WritebackTmp:          0 kB
+2411516 root      20   0 6351004   1.7g   1.1g t   5.4   2.8   0:00.27 python
+2411513 root      20   0 6351004   1.7g   1.1g t   5.2   2.8   0:00.26 python
+2411514 root      20   0 6351004   1.7g   1.1g t   5.2   2.8   0:00.26 python
+2411515 root      20   0 6351004   1.7g   1.1g t   5.2   2.8   0:00.26 python
+2411512 root      20   0 6351004   1.7g   1.1g t   5.0   2.8   0:00.25 python
+2411499 root      20   0 6351004   1.7g   1.1g t   0.6   2.8   0:00.06 python
+2411462 root      20   0 6351004   1.7g   1.1g t   0.4   2.8   0:00.84 python
+2411466 root      20   0 6351004   1.7g   1.1g t   0.4   2.8   0:00.11 python
+2411476 root      20   0 6351004   1.7g   1.1g t   0.4   2.8   0:00.11 python
+2411480 root      20   0 6351004   1.7g   1.1g t   0.4   2.8   0:00.11 python
+2411486 root      20   0 6351004   1.7g   1.1g t   0.4   2.8   0:00.11 python
+2411493 root      20   0 6351004   1.7g   1.1g t   0.4   2.8   0:00.11 python
+2411458 root      20   0 6351004   1.7g   1.1g t   0.2   2.8   0:00.42 python
+2411463 root      20   0 6351004   1.7g   1.1g t   0.2   2.8   0:00.10 python
+2411464 root      20   0 6351004   1.7g   1.1g t   0.2   2.8   0:00.10 python
+2411465 root      20   0 6351004   1.7g   1.1g t   0.2   2.8   0:00.10 python
+2411467 root      20   0 6351004   1.7g   1.1g t   0.2   2.8   0:00.10 python
+2411468 root      20   0 6351004   1.7g   1.1g t   0.2   2.8   0:00.10 python
+2411469 root      20   0 6351004   1.7g   1.1g t   0.2   2.8   0:00.10 python
+2411470 root      20   0 6351004   1.7g   1.1g t   0.2   2.8   0:00.10 python
+2411471 root      20   0 6351004   1.7g   1.1g t   0.2   2.8   0:00.10 python
+2411472 root      20   0 6351004   1.7g   1.1g t   0.2   2.8   0:00.10 python
+2411473 root      20   0 6351004   1.7g   1.1g t   0.2   2.8   0:00.10 python
+2411474 root      20   0 6351004   1.7g   1.1g t   0.2   2.8   0:00.10 python
+2411475 root      20   0 6351004   1.7g   1.1g t   0.2   2.8   0:00.10 python
+2411477 root      20   0 6351004   1.7g   1.1g t   0.2   2.8   0:00.10 python
+2411478 root      20   0 6351004   1.7g   1.1g t   0.2   2.8   0:00.10 python
+2411479 root      20   0 6351004   1.7g   1.1g t   0.2   2.8   0:00.10 python
+2411481 root      20   0 6351004   1.7g   1.1g t   0.2   2.8   0:00.10 python
+2411482 root      20   0 6351004   1.7g   1.1g t   0.2   2.8   0:00.10 python

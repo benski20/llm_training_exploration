@@ -1,0 +1,22 @@
+decode thread busy after 600 s
+py-spy rc 1
+errors: []
+spec_off                 chat  tok/s  16.41 (16.41-16.41) tok/pass 1.00 ms/pass 61.0 device 8.8 lane 24.0 client 28.1 queue 0.0 dev_us/trip 78 trip_us 290 trips/pass 113 draft_ms/tok 0.0 ttft 944 stock 2686->2686 identical True
+Traceback (most recent call last):
+  File "/opt/pgw-src/bundle-04/deploy/aws/pyspy_top.py", line 39, in <module>
+    sys.exit(main(sys.argv[1]))
+             ^^^^^^^^^^^^^^^^^
+  File "/opt/pgw-src/bundle-04/deploy/aws/pyspy_top.py", line 14, in main
+    with open(path, errors="replace") as f:
+         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+FileNotFoundError: [Errno 2] No such file or directory: '/opt/pgw-jobs/job-027-result/profile-c8i-decode-prefetch/pyspy.raw'
+disk nvme0n1 over the ~21 s sample: read 0 MB, written 0 MB, busy 0 ms
+some avg10=0.00 avg60=0.00 avg300=0.21 total=36645882
+full avg10=0.00 avg60=0.00 avg300=0.21 total=36058714
+MemFree:        13688880 kB
+MemAvailable:   63262040 kB
+Cached:         48855084 kB
+Dirty:               276 kB
+Writeback:             0 kB
+WritebackTmp:          0 kB
+gzip: /opt/pgw-jobs/job-027-result/profile-c8i-decode-prefetch/pyspy.raw: No such file or directory
