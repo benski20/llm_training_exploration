@@ -68,7 +68,7 @@ AMI_PARAMS = {
     "cpu": "/aws/service/canonical/ubuntu/server/24.04/stable/current/amd64/hvm/ebs-gp3/ami-id",
 }
 MAX_TTL_MIN = 150
-JOB_SLOTS = 40
+JOB_SLOTS = 200
 SHARED = [*(f"bundle-{i:02d}" for i in range(1, 17)), *(f"blob-{i:02d}" for i in range(1, 9)),
           *(f"peer-{i:02d}" for i in range(1, 41))]
 URL_TTL_S = 12 * 3600
