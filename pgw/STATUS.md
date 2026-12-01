@@ -5264,3 +5264,38 @@ backprop); everything stays linear in masked inputs, so the converted model is a
   stale items. Tests: `tests/engine/test_fused_hybrid.py` (104), `test_fused_hybrid_lane.py` (8); `tests/engine` 1392
   passed, 15 skipped (before the merge with angle 1; the hybrid + mixed + lane files 219 passed after it); `tests/service`
   609 passed, 80 skipped. GPU: about 6.3 Kaggle T4-hours (kernels `pgw-surrogate-r1`, `-r2`, `-r3a/b/c`).
+
+## 2026-12-01 — cryptographic mode at 7B on AWS, same zone: 20 tokens/s on chat; onboarding verified live
+
+Measured live in us-east-2b, one L40S (`g6e.xlarge`) and a 32-vCPU client (`c8i.8xlarge`) in the same zone, no
+placement group, answers bit-identical throughout. Full tables: `benchmarks/results/aws/20261201-useast2-7b/README.md`
+(client side), `benchmarks/results/aws/20261201-provider/README.md` (provider side),
+`benchmarks/results/runpod/20261201-colo7b/README.md` (RunPod, 7.7-8.9 tokens/s: its pod-to-pod link is the bound).
+
+| what | result |
+|---|---|
+| 7B, standard schedule, speculation off, open chat | 20.0 tokens/s (repeats 19.7-20.8); 18.1-19.0 on a second client with a longer path |
+| per token at 20.0 | 49.9 ms = GPU 8.7 + network and lane 23.4 + client 18.5 |
+| 7B, `speculation="engine"`, 3-4 rows, copy-heavy edit prompt | 22.4-23.6 tokens/s; on open chat every speculation setting is slower than off |
+| through the customer path (`pgw setup`, automatic profile, OpenAI-compatible port, PGW Chat) | 19-21 tokens/s; first token about 1 s |
+| fused variant (`qwen2.5-7b-instruct-fast`) | 13.6 tokens/s after a 14-minute first-use setup; not on the native path; mask-bound |
+| lane striping over 4 connections | no gain on this path (latency-bound, not rate-bound); off by default |
+| Qwen2.5-32B (preview), speculation off | 5.2 tokens/s = GPU 40.6 + lane 70.4 + client 79.1 ms per token |
+
+Targets set during the night were 15, 20 and 25 tokens/s: 20 was reached on chat, **25 was not**.
+
+What moved the rate (13.4 -> 20.0): CPU idle states held on both ends (needs root), a newer client CPU (c8i),
+the provider's weight prefetch between trips (`PGW_SERVICE_LANE_PREFETCH`, device 119 -> 75 us per trip) and
+zero-copy replies, the native noise monitor and AVX-512 client kernels, fewer factory threads beside the decoder.
+What did not: disk, tmpfs, client spin, draft-model pinning, striping.
+
+New in the product: `speculation="engine"` (layered drafting, dynamic token tree under a fixed public row count),
+`pgw setup` / `pgw status` in plain words with an automatic same-zone profile, `pgw sdk serve`
+(OpenAI-compatible port), a provider memory plan that refuses what does not fit, an AWS customer launch template
+(`deploy/aws/customer`, validated offline, never launched), AWS live-run tooling and a one-command test kit
+(`deploy/aws/TEST-IN-THE-MORNING.md`; onboarding flow passed every step live).
+
+Open: 25 tokens/s on chat (the client's per-row cost and the 113 sequential trips bound it); the fused variant
+needs native decoding and cheaper masks before it helps; 32B needs fewer trips and a mask box; mask store and
+model files must fit the client's page cache (client time per token nearly doubles otherwise); cross-account
+networking and its data-transfer cost are unverified; provider prefetch and zero copy are still opt-in settings.
