@@ -61,7 +61,7 @@ Everything below is detail: read it when you want to know why, or when `pgw setu
 | the mask method, workers, threads and stock | from the model's size, the machine and the measured connection ([the mask rule](#the-mask-rule)) | `mask_workers`, `mask_threads`, `mask_target_slots` |
 | growing the mask supply under load | when answers wait for masks for 20 s ([below](#kept-healthy-while-it-runs)) | `PGW_MASK_AUTOSCALE=0` |
 | the machine settings of a same-data-centre connection | from the connection test ([below](#the-same-zone-server-profile)) | `PGW_PROFILE=off` |
-| the provider's matching settings | set by our service at start | nothing to do |
+| the provider's matching settings | set by our service at start, or by the root helper on its host when the service does not run as root ([Configuration](configuration.md#the-providers-side)) | nothing to do |
 
 What still needs you: choosing the model, the region and the size; running the machine in our availability zone
 (`pgw setup` tells you when it is not); and, when the process does not run as root, one command for the settings
@@ -91,8 +91,11 @@ functions (`pgw.sdk.profile.choose_profile`, `thread_split`; `tests/sdk/test_pro
 
 The last two rows were measured together, on both machines, at Qwen2.5-32B only (a c8i.8xlarge client and the
 GPU instance in one AWS zone, ENA cards, on top of the idle-state hold): the connection's share of a token fell
-from 63.8 to 51.5 ms, 6.61 to 7.04 tokens/s. How much each of the two carries, and the best busy-poll value, are
-not separated yet, and they have not been measured at 7B. What they cost:
+from 63.8 to 51.5 ms, 6.61 to 7.04 tokens/s. A live check afterwards found that either one alone gives the whole
+gain, so the client and our service are content with whichever of the two they are permitted to set; and that on
+the card `adaptive-rx off` is the option that matters (with `adaptive-rx on` the static `rx-usecs` / `tx-usecs`
+values do nothing, so they are left alone when a driver refuses `adaptive-rx off`). The best busy-poll value is
+not measured, and neither setting has been measured at 7B. What they cost:
 
 * Busy polling spends CPU time in the kernel while a socket waits for data, at most the configured microseconds
   (50) per wait. It is a machine-wide setting: other programs' blocking reads on this machine poll too.
@@ -112,10 +115,40 @@ machine (it names the card with `--device` when the service is not reached throu
 --verbose` prints the exact command). In a container, run it privileged or run the helper on the host. Machines
 that expose no deep idle state need nothing for that part.
 
-The values found before the first change are recorded in `/run/pgw/net-tune.json` and put back when the helper
-stops or is removed (`sudo pgw sdk hold-idle --uninstall`), and by a client with the rights that starts with
-`PGW_PROFILE=off`. A client that set them itself leaves them set when it exits (the next start needs them again);
-a reboot returns to the defaults.
+### Who owns the network settings, and the way back
+
+The two network settings are machine-wide, so the machine is never left changed without an owner and a way
+back:
+
+* The values found before the first change are recorded in `/run/pgw/net-tune.json`, together with the pgw
+  processes that want the settings kept (the *holders*: each client that set them or found them set by pgw, the
+  helper, a provider that runs as root).
+* A process takes itself off that list when it ends, at a clean exit and on SIGTERM, and **the last holder puts
+  the recorded values back**, exactly (on an AWS ENA card: `adaptive-rx on`, `rx-usecs 20`, `tx-usecs 64`,
+  `net.core.busy_read 0`, `net.core.busy_poll 0`). While another client or the helper still runs, nothing is
+  touched: clients that start and stop next to each other or next to the helper never flap the card, and a
+  client never undoes what the helper holds. A holder whose process has ended is ignored.
+* Values that were already as wanted before pgw ran (set by you or by the machine image) are not recorded and
+  are never changed back. A value somebody changed after pgw set it is left as found. Nothing is changed when
+  the record cannot be written.
+* A process that is killed (SIGKILL) cannot clean up. Its record stays; the next pgw process that starts adopts
+  it and restores at its own exit, and `sudo pgw sdk net-restore` puts the recorded values back at once,
+  whoever holds them. `sudo pgw sdk hold-idle --uninstall` removes the helper and restores when no client still
+  holds them (it says who does). A reboot returns to the defaults.
+* A client with the rights that starts with `PGW_PROFILE=off` restores too, unless a process still holds them.
+
+Why restore at exit rather than leave them set: the settings cost interrupts and kernel CPU time for every
+program of the machine, and a customer's machine is not ours to leave changed. The price is two `ethtool`
+calls per client start and stop when one short-lived root client runs after another with no helper; a machine
+that runs many of those should install the helper, which keeps them set between clients.
+
+`pgw status --verbose` and `pgw setup --verbose` say whether the settings are in effect now and who holds them:
+
+```text
+network settings: applied (interrupt coalescing off, busy polling) by pgw, held by helper (pid 812), client (pid 4410); previous values in /run/pgw/net-tune.json, put back when the last of them stops, or now with 'sudo pgw sdk net-restore'
+```
+
+or `applied (...), not by pgw (no record ...)` when you or the image set them, or `not applied on this machine`.
 
 Every setting stays yours to override: `PGW_PROFILE=off` (never apply) or `same-zone` (always), `PGW_MASK_THREADS`,
 `PGW_LANE_SPIN_AUTO_US`, `PGW_IDLE_HOLD=0`, `PGW_NIC_COALESCE=0` (leave the network card alone),
@@ -192,7 +225,7 @@ of a real model are in the table above):
 [2/6] link to 127.0.0.1:41167: round trip 0.03 ms, download 5762 Mbit/s, upload 9302 Mbit/s
       placement: round trip 0.03 ms: same data centre as the service
 [3/6] model qwen2.5-0.5b-instruct: public data verified (fingerprint 33f68b8184cb, 0.3 MB on disk, 2 layers, 0.1 MB of int8 weights)
-[4/6] masks: plain (made on this machine), 1 worker(s) x 3 thread(s), stock target 16384 slots; local masks cover the demand (1830788 of 772 slots/s needed)
+[4/6] masks: plain (made on this machine), 1 worker(s) x 3 thread(s), stock target 16384 slots (84.1 MB; the largest stock, 16384 slots); local masks cover the demand (1830788 of 772 slots/s needed)
       cpu: AMX, 4 CPU(s): local masks 1830788 slots/s; needed 772 now, 2991 with speculation: ok
       idle states: CPU idle states: can be held at 0 (/dev/cpu_dma_latency is writable)
       interrupt coalescing: not changed (set on the same-zone server profile only)
@@ -211,6 +244,7 @@ The six checks, each one line with the exact fix when something is off:
 | `idle states` | whether the CPUs can be kept out of their deep idle states, and the command when not |
 | `interrupt coalescing` | on a same-zone link: whether the network card that routes to the service has it off or the client can turn it off, else its current values and the command |
 | `busy polling` | on a same-zone link: whether sockets busy-poll or the client can set it, else the current values and the command |
+| `network settings` | on a same-zone link: whether the two are in effect now, which pgw processes hold them, and the command that puts the previous values back ([above](#who-owns-the-network-settings-and-the-way-back)) |
 | `profile` | the performance profile chosen for this connection and what it sets |
 
 On a same-zone link the two network lines read, with the rights (root or `CAP_NET_ADMIN`):
@@ -272,6 +306,22 @@ the downloaded model itself (its layers and matrix sizes), so a 32B model gets 3
 7. **Stock**: the target is the larger of four typical requests per answer at once (a typical request is 256
    prompt + 256 answer tokens) and two minutes of demand. It is capped at 16384 slots and at half of the free
    disk (6.2 MB per slot at 7B, 19.2 MB at 32B).
+8. **The stock must fit the memory.** Masks are written once and read once, so the operating system keeps the
+   stock in its file cache when it can and pushes other files out when it cannot. The model's files, 4 GB for
+   the client and the stock together stay under 85 % of the machine's memory; the target is lowered to that,
+   but never under one typical request. Measured on AWS (2026-12-01, a 61 GB client with 33 GB of 32B model
+   files): four typical requests are 2112 slots, 40 GB; with that stock the model's files were pushed out of
+   the cache, IO pressure rose to 15-29 % and the chat fell from 6.75 to 4.66 tokens/s. The rule now gives that
+   machine 829 slots (15.9 GB). How much of a stock is really held in memory is not measured; all of it is
+   counted. `pgw setup --verbose` (step 4) and `pgw status --verbose` (the `plan` line) show the size and what
+   set it, for example `stock target 829 slots (15.93 GB; limited by memory: 61 GB RAM, 33 GB model)`.
+
+The client applies the same memory and disk limit at every start, whatever chose the target (the saved setup or
+the `mask_store_gb` budget), and logs the size and the reason once (`mask stock target: ...`). A budget you ask
+for later (`PGW_MASK_STORE_GB`, or a `mask_store_gb` other than the default) wins over a larger size a setup
+saved; a larger one does not grow it (run `pgw setup` again for that). `mask_target_slots` is yours alone: it is
+used as given. A stock already on disk that is larger than a new, smaller target is not deleted: it is used up
+and not refilled above the target.
 
 Examples in the same data centre (0.2 ms, 25 Gbit/s), one answer at a time, no speculation; estimates of the
 rule:

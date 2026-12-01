@@ -1601,16 +1601,63 @@ class Engine:
         (fewer, larger provider runs)."""
         o = self.options
         target = o.mask_target_slots
-        if target is None and isinstance(saved_target, int) and saved_target > 0:
-            target = int(saved_target)
         if target is None:
-            target = int(max(64, min(16384, (o.mask_store_gb * 1e9) // max(1, self._slot_bytes(rt)))))
+            from pgw.sdk import sizing
+
+            slot = max(1, self._slot_bytes(rt))
+            budget = int(max(64, min(16384, (o.mask_store_gb * 1e9) // slot)))
+            why = f"the mask_store_gb budget of {o.mask_store_gb:g} GB"
+            if isinstance(saved_target, int) and saved_target > 0:
+                target, why = int(saved_target), "sized by pgw setup"
+                if sizing.budget_set(o) and budget < target:  # a smaller budget asked for now wins over setup's
+                    target, why = budget, (f"the mask_store_gb budget of {o.mask_store_gb:g} GB, smaller than the "
+                                           f"{int(saved_target)} slots pgw setup sized")
+            else:
+                target = budget
+            # whatever chose it, the stock must fit this machine's memory and disk (pgw.sdk.sizing.stock_fit)
+            fit = self._stock_fit(rt, slot)
+            typical = 256 + 256 * (int(o.spec_rows) if o.speculation != "off" else 1) + 16
+            target, limited = fit.cap(target, floor=typical)
+            why = limited or why
+            note = (int(target), why)
+            if getattr(self, "_stock_note", None) != note:  # said once per size
+                self._stock_note = note
+                log.info("mask stock target: %d slots (%.1f GB): %s", target, target * slot / 1e9, why)
+        if target is None:  # pragma: no cover - unreachable; keeps the type narrow
+            target = 64
         low = o.mask_low_water_slots
         if low is None:
             scheme = scheme or o.scheme_for(bool(getattr(rt, "fused2", False)))
             seg = max(16, min(o.segment_slots_for(scheme), target))
             low = max(1, target - seg) if scheme == "plain" else max(1, target // 2)
         return int(target), int(min(low, target))
+
+    def _stock_fit(self, rt: Any, slot: int) -> Any:
+        """The largest mask stock this machine carries for ``rt``'s model (memory beside the model's int8 weights
+        and the client, and the disk; :func:`pgw.sdk.sizing.stock_fit`). Measured once per engine and slot size."""
+        import shutil
+
+        from pgw.sdk import sizing
+
+        cache: dict[int, Any] = self.__dict__.setdefault("_stock_fits", {})
+        if slot in cache:
+            return cache[slot]
+        model = free = None
+        on_disk = 0
+        try:
+            model = int(sum(int(s.out_features) * int(s.in_features) for s in rt.pack.linear_specs()))
+        except Exception:
+            log.debug("model size unknown for the stock guard", exc_info=True)
+        try:
+            state = Path(self.layout.state)  # the mask stores live under <state>/sessions/<key>/masks
+            free = int(shutil.disk_usage(state).free)
+            on_disk = sum(f.stat().st_size for d in (state / "sessions").glob("*/masks") for f in d.rglob("*")
+                          if f.is_file())
+        except OSError:
+            log.debug("free disk unknown for the stock guard", exc_info=True)
+        cache[slot] = sizing.stock_fit(slot, mem_bytes=sizing._memory_bytes() if model is not None else None,
+                                       model_bytes=model or 0, disk_free_bytes=free, stock_bytes_on_disk=on_disk)
+        return cache[slot]
 
     def _tables_dir(self, prov: Any) -> Path | None:
         """The fused tables' shared, memory-mapped cache (:mod:`pgw.modelpack.table_cache`): the gateway and every

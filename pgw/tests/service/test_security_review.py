@@ -102,6 +102,30 @@ async def test_public_readyz_has_no_load_figures(tmp_path: Path, tiny_pack_dir: 
         assert "inflight" in full and "queued_rows" in full
 
 
+async def test_readyz_shows_the_latency_profile_without_process_ids(
+        tmp_path: Path, tiny_pack_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Whether the machine's network settings are in effect is public (an operator's first question); the ids of
+    the processes that hold them are on the operator's port only."""
+    from pgw.service import server
+
+    view = {"applied": True, "read_spin_us": None, "idle_states": "helper", "network": "applied",
+            "nic_coalesce": "applied", "busy_poll": "applied", "network_fix": None,
+            "network_holders": ["helper (pid 812)"]}
+    monkeypatch.setattr(server, "latency_state", lambda: dict(view))
+    s = _settings(tmp_path, tiny_pack_dir)
+    async with running_app(s) as app:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://svc") as h:
+            body = (await h.get("/readyz")).json()
+        assert body["latency_profile"] == {k: v for k, v in view.items() if k != "network_holders"}
+        mapp = create_metrics_app(app.state.pgw)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=mapp), base_url="http://m") as h:
+            full = (await h.get("/readyz")).json()
+        assert full["latency_profile"]["network_holders"] == ["helper (pid 812)"]
+        monkeypatch.setattr(server, "latency_state", dict)  # not started by `pgw service serve`: nothing shown
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://svc") as h:
+            assert "latency_profile" not in (await h.get("/readyz")).json()
+
+
 async def test_report_route_is_rate_limited_per_key(tmp_path: Path, tiny_pack_dir: Path) -> None:
     """S8: one installation could grow the request log without bound (256 records per call, no limit)."""
     s = _settings(tmp_path, tiny_pack_dir, accounts_report_records_per_s=1.0)

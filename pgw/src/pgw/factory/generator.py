@@ -55,6 +55,7 @@ from pgw.factory import gpu_prng as _gp
 from pgw.factory.governor import Throttle
 from pgw.factory.kernels import (
     RingKernel,
+    check_path,
     exact_vecmat,
     exact_vecmat_ok,
     prime_vecmat,
@@ -730,6 +731,11 @@ class MaskGenerator:
             f" (skipping {', '.join(sorted(self.skip_kinds))})" if self.skip_kinds else "",
             slot_bytes(self.specs, self.ring) / 1e6,
         )
+        if remote is None and self.device.type == "cpu":
+            #: How this generator computes check vectors (``fused`` / ``one-pass`` / ``separate``), for the log.
+            self.check_path = check_path(self.backend, self.ring)
+            log.info("mask generator: check vectors: %s; W r buffers kept for reuse: %s", self.check_path,
+                     f"up to {self._out_pool.max_bytes >> 20} MB" if self._out_pool is not None else "none")
         if check_source is not None:
             self.attach_check_source(check_source)
 

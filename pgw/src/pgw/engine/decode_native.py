@@ -38,6 +38,7 @@ import numpy as np
 import torch
 
 from pgw.core.errors import IntegrityError, MaskReuseError, ProtocolError, RingOverflowError, ShapeError
+from pgw.engine import decode_profile as _prof
 
 log = logging.getLogger(__name__)
 
@@ -222,6 +223,8 @@ class NativeDecode:
         """All decoder layers of the pass; writes ``st.hs`` (and leaves ``st.normed`` empty)."""
         from pgw.core.native import fast  # noqa: F401  (loaded: eligible() ran)
 
+        if _prof.ON:
+            _prof.lap("pass_python")
         be = self.backend
         model = self.model
         h = st.hs[0]
@@ -262,6 +265,8 @@ class NativeDecode:
             h_out = torch.empty((t, int(model.arch.hidden_size)), dtype=torch.float32)
             drv.end(h_out.numpy(), None)
             ok = True
+            if _prof.ON:
+                _prof.lap("driver_after_run")
         finally:
             self._held = None
             if not ok:
@@ -276,6 +281,8 @@ class NativeDecode:
             return self._call_trips(res, sess, t, end, kc, vc, cos, sin, inject)
         finally:
             self._defer_done()
+            if _prof.ON:
+                _prof.lap("driver_after_run")
 
     def _defer_done(self) -> None:
         """Let the monitor's other statistics run again (after this call's held-back ones were applied)."""
@@ -390,6 +397,9 @@ class NativeDecode:
                 else:
                     lane_arg = (lane_got[1], lane_got[3], ix,
                                 int(be.deadline_ms if be.deadline_ms is not None else 0), lane_got[4])
+        if _prof.ON:
+            _prof.lap("driver_before_run")
+            _prof.attach(client)
         c0 = time.thread_time()
         try:
             code, info, stats, sampled_vals = drv.run(end, leases, bytes(flags), rids, kc, vc, cos, sin, lane_arg,
@@ -399,7 +409,14 @@ class NativeDecode:
                 client.driver_release(lane_got[0], lane_got[1], lane_got[2])
             raise
         (trips, rows, up, down, checked, skipped, deferred, deferred_ok, remote_ns, local_ns, lane_trips, lane_sent,
-         lane_recv, rtt_ns, dup_rows, dups) = stats
+         lane_recv, rtt_ns, dup_rows, dups) = stats[:16]
+        if _prof.ON:
+            _prof.lap("driver_run")
+            _prof.sub("driver_run.native_local", local_ns, int(trips))
+            # the lane call itself; what the driver does around it (hints, the pad's job) is the client's
+            lane_ns = stats[16] if len(stats) > 16 else remote_ns
+            _prof.sub("driver_run.lane", lane_ns, int(lane_trips))
+            _prof.sub("driver_run.around_lane_calls", remote_ns - lane_ns, int(lane_trips))
         if lane_got is not None:
             st_ = 0
             err = None
@@ -828,11 +845,14 @@ class NativeDecode:
             if be.noise_async_sampled:
                 be._noise_submit_xq(noise, xh, xq)
             else:
+                t0 = time.perf_counter_ns() if _prof.ON else 0
                 try:
                     noise.inspect_planned(torch.from_numpy(xh), torch.from_numpy(xq))
                 finally:
                     xh.fill(0)
                     xq.fill(0)
+                if t0:
+                    _prof.sub("driver_after_run.noise_stats", time.perf_counter_ns() - t0)
 
     def _lane_index(self, lane: Any) -> Any:
         hit = self._lane_ix

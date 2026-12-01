@@ -209,7 +209,7 @@ def cmd_bundle(args: argparse.Namespace) -> int:
         data = Path(args.file).read_bytes()
     else:
         data = build_bundle([Path(e) for e in args.extra])
-    if args.replace:  # same object name, new content: queued update jobs that name it pick up the newer code
+    if getattr(args, "replace", False):  # same object name, new content: queued update jobs that name it pick up the newer code
         name = args.replace
     else:
         st["bundles"] += 1

@@ -15,9 +15,11 @@ Measured on AWS at Qwen2.5-7B (GPU host and a 16-core / 32-vCPU client in one av
 
 4. **The network card and socket polling** (:mod:`pgw.core.nettune`): interrupt coalescing off on the card that
    routes to the provider, and socket busy polling (50 us). Measured as one unit, on both machines, at Qwen2.5-32B:
-   the lane's share fell from 63.8 to 51.5 ms per token; not measured at 7B. Needs root or CAP_NET_ADMIN, else the
-   same helper; the previous values are recorded and put back by the helper when it stops and under
-   ``PGW_PROFILE=off``.
+   the lane's share fell from 63.8 to 51.5 ms per token; not measured at 7B. Either one alone gives the gain, so
+   the one this process may set is enough. Needs root or CAP_NET_ADMIN, else the same helper. They are
+   machine-wide: a client that set them (or found them set by another pgw process) is a holder in
+   ``/run/pgw/net-tune.json`` and puts the recorded previous values back at its clean exit and on SIGTERM when it
+   is the last holder (other clients and the helper count); ``sudo pgw sdk net-restore`` puts them back at once.
 
 The choice (:func:`choose_profile`, a pure function): the profile applies when the handshake round trip is at most
 :data:`SAME_ZONE_RTT_MS`, the measured throughput (when the provider serves the probe) is at least
@@ -33,6 +35,7 @@ Nothing here changes what is sent or computed.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import threading
@@ -45,7 +48,8 @@ from pgw.core import latency, nettune
 
 __all__ = ["FAST_LINK_MBIT", "LANE_SPIN_AUTO_US", "MIN_CPUS", "OTHER_ZONE_RTT_MS", "SAME_ZONE", "SAME_ZONE_RTT_MS",
            "STANDARD", "ProfileChoice", "ThreadSplit", "active", "apply", "aws_size_for", "choose_profile",
-           "cpus_needed", "machine_split", "pin_process", "placement", "reserved_cores", "thread_split"]
+           "cpus_needed", "machine_split", "pin_process", "placement", "reserved_cores", "thread_split",
+           "use_measured"]
 
 log = logging.getLogger(__name__)
 
@@ -188,6 +192,16 @@ _applied: dict[str, Any] | None = None
 _apply_lock = threading.Lock()
 
 
+_measured: ProfileChoice | None = None
+
+
+def use_measured(choice: ProfileChoice | None) -> None:
+    """``pgw setup``: the profile it has just chosen from its own link test applies to the clients this process
+    starts from now on (its downloads, its first stock and first answer), before the choice is saved."""
+    global _measured
+    _measured = choice
+
+
 def _override() -> str:
     return os.environ.get(ENV_PROFILE, "auto").strip().lower() or "auto"
 
@@ -200,6 +214,8 @@ def saved_choice(state_dir: Path | None, model: str | None, service_url: str | N
     ov = _override()
     if ov != "auto":
         return choose_profile(0.0, None, None, MIN_CPUS, ov)
+    if _measured is not None:  # pgw setup is running in this process and has just measured the link
+        return _measured
     models = saved_setup(state_dir).get("models")
     recs = list(models.items()) if isinstance(models, dict) else []
     recs.sort(key=lambda kv: kv[0] != model)
@@ -223,7 +239,7 @@ def net_settings(service_url: str | None, same_zone: bool, *, change: bool
                 nettune.NetStatus("busy polling", "off", _STANDARD_NET))
     try:
         devs = nettune.route_devices(nettune.service_address(service_url))
-        return nettune.apply(devs) if change else nettune.check(devs)
+        return nettune.apply(devs, holder="client") if change else nettune.check(devs)
     except Exception as exc:
         why = f"not changed ({exc})"
         return (nettune.NetStatus("interrupt coalescing", "unsupported", why),
@@ -258,8 +274,8 @@ def apply(state_dir: Path | None, model: str | None, service_url: str | None) ->
         rec: dict[str, Any] = {"name": choice.name, "reason": choice.reason}
         if not choice.same_zone:
             log.info("performance profile: standard (%s)", choice.reason)
-            if _override() != "auto":  # turned off: put back what the profile changed on this machine
-                for line in nettune.restore():
+            if _override() != "auto":  # turned off: put back what the profile changed, unless a process holds it
+                for line in nettune.release():
                     log.info("performance profile: %s (restored)", line)
             _applied = rec
             return rec
@@ -284,10 +300,14 @@ def apply(state_dir: Path | None, model: str | None, service_url: str | None) ->
         (log.info if idle.ok or idle.state == "off" else log.warning)("performance profile: %s", idle.line())
         co, bp = net_settings(service_url, True, change=True)
         rec["nic_coalesce"], rec["busy_poll"] = co.state, bp.state
+        enough = nettune.effective(co, bp)  # either one in effect gives the whole gain
+        rec["net"] = "applied" if enough else "not applied"
         for st in (co, bp):
-            (log.warning if st.state == "denied" else log.info)("performance profile: %s", st.line())
-        if co.fix or bp.fix:
+            (log.warning if st.state == "denied" and not enough else log.info)("performance profile: %s", st.line())
+        if not enough and (co.fix or bp.fix):
             rec["net_fix"] = co.fix or bp.fix
+        with contextlib.suppress(Exception):
+            log.info("performance profile: %s", nettune.owner_line(co, bp))
         if os.environ.get(ENV_PIN, "").strip() == "1":
             rec["process_pinned"] = pin_process(split)
         _applied = rec
@@ -313,7 +333,8 @@ def factory_cpus(total_threads: int) -> tuple[int, ...]:
 
 def _reset() -> None:
     """Forget what was applied (tests)."""
-    global _applied, _split
+    global _applied, _measured, _split
     _applied = None
+    _measured = None
     _split = None
     latency.release_idle_states()

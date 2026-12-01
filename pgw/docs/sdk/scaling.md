@@ -40,6 +40,12 @@ client machine as the number of concurrent streams grows, how to size it, and ho
    a gp3 volume provisioned at 750 MB/s). With the zero-fill off and a stock that fits the page cache it is
    250 MB/s. Size the volume for 3 x (or 1 x with both), and keep the stock (`mask_store_gb`) below the RAM
    left after the model's files when the volume is the limit.
+   At Qwen2.5-32B one stream at 7 tokens/s needs 7 slots/s x 19.3 MB = 135 MB/s of segment writes (twice that
+   with the zero-fill): a 750 MB/s volume is full at about 5 such streams, or at 2 to 3 with the zero-fill.
+   Measured live at 32B on such a volume: a 128-slot segment (2.4 GB) took 3.3 s to write whatever the factory
+   did, which held the factory at 18.6 slots/s where its CPU side would do more. Masks are uniform random
+   bytes, so nothing makes a segment smaller; beyond the volume's rate only a faster one helps (a provisioned
+   volume, local NVMe, or a stock in memory).
 3. **Gateway CPU, one core per process.** The masking, checks, float ops and sampling of every running answer
    run on one plaintext thread per process (the GIL). Batching amortises the per-trip part (measured: client CPU
    per token falls from 7.2 to 2.4 ms between 1 and 64 streams on the tiny model), but the per-row part (unmask,
@@ -399,7 +405,9 @@ client = OpenAI(
   `PGW_NOISE_DEFER_SAMPLED` (the statistics of a sampled trip that closes no window of the outbound-noise monitor,
   and so cannot raise an alarm, run right after the driver call instead of before the trip leaves: the same
   payloads leave, the trip is not held for a call of its own; a trip that closes a window is held as before).
-  Measurements:
+  `PGW_DECODE_PROFILE=1` (off by default) times the whole decode path with a lap timer and prints one JSON line
+  (`PGW_DECODE_PROFILE {...}`) to stderr at exit: per decode pass the wall time, the lane and every part of the
+  client share (`pgw.engine.decode_profile`). Measurements:
   `benchmarks/results/client-32b-20261201/README.md`.
 
 ## When the stock runs short (bursts)

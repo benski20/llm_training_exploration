@@ -295,6 +295,9 @@ def run_setup(model: str, *, api_key: str | None = None, options: Any = None, sa
     near, place = profile.placement(link.rtt_ms)
     choice = profile.choose_profile(link.rtt_ms, link.down_mbit, link.up_mbit, mach.cpus,
                                     os.environ.get(profile.ENV_PROFILE, "auto"))
+    # the clients this setup starts itself (downloads, the first stock) run with the profile just measured; without
+    # this they logged "standard (pgw setup has not measured this link)" because the choice is saved at the end
+    profile.use_measured(choice)
     # Under the same-zone profile the client keeps the CPUs awake while it runs, which shortens every round trip
     # (0.4 ms -> 0.1 ms measured). The first measurement above was taken with sleeping CPUs, so the speed printed
     # at the end would be far too low (10.6 tokens/s printed, 18 measured): measure again as the client will run.
@@ -349,15 +352,27 @@ def run_setup(model: str, *, api_key: str | None = None, options: Any = None, sa
     smt = max(1, round(mach.cpus / sp.cores)) if sp is not None and sp.cores else 2
     budget: dict[str, Any] = {} if sp is None else {
         "threads_budget": sp.factory_threads, "cpus_for": lambda t: profile.cpus_needed(t, smt)}
+    # the model's files on this disk: they must stay in the page cache, so the mask stock gets what memory leaves
+    files = int(first.get("pack_bytes") or 0) + int(first.get("factory_pack_bytes") or 0)
     plan = sizing.plan_masks(shape, mach2, link, rows=rows, tau=tau, streams=streams, allow_assist=assist,
-                             scheme=opts.mask_scheme, fused=fused, head=head, same_zone=choice.same_zone, **budget)
+                             scheme=opts.mask_scheme, fused=fused, head=head, same_zone=choice.same_zone,
+                             model_bytes=files or None, **budget)
     workers = opts.mask_workers if opts.mask_workers is not None else plan.workers
     threads = opts.mask_threads if opts.mask_threads is not None else plan.threads
-    target = opts.mask_target_slots if opts.mask_target_slots is not None else plan.target_slots
+    target, target_why = plan.target_slots, plan.target_reason
+    slot_b = plan.target_bytes // max(1, plan.target_slots)
+    if opts.mask_target_slots is not None:
+        target, target_why = int(opts.mask_target_slots), "mask_target_slots was set explicitly"
+    elif sizing.budget_set(opts) and int(opts.mask_store_gb * 1e9 // max(1, slot_b)) < target:
+        # a smaller budget the user asked for wins over the size computed here
+        target = max(64, int(opts.mask_store_gb * 1e9 // max(1, slot_b)))
+        target_why = f"the mask_store_gb budget of {opts.mask_store_gb:g} GB"
+    plan = dataclasses.replace(plan, target_slots=target, target_bytes=target * slot_b, target_reason=target_why,
+                               stock_slots=min(plan.stock_slots, target))
     method = {"plain": "plain (made on this machine)", "pks-v3": "pks-v3 (provider-assisted, encrypted)"}.get(
         plan.scheme, plan.scheme)
-    step(4, f"masks: {method}, {workers} worker(s) x {threads} thread(s), stock target {target} slots; "
-            f"{plan.reason}")
+    step(4, f"masks: {method}, {workers} worker(s) x {threads} thread(s), stock target {target} slots "
+            f"({_size(target * slot_b)}; {target_why}); {plan.reason}")
     for w in plan.warnings:
         check(f"warning: {w}")
     # the CPU check: what the masks need now and with speculation, against what this machine makes
@@ -384,6 +399,10 @@ def run_setup(model: str, *, api_key: str | None = None, options: Any = None, sa
                                                                       change=False)
     check(net_co.line())
     check(net_bp.line())
+    if choice.same_zone:  # in effect now or not, set by whom, and the way back
+        from pgw.core import nettune
+
+        check(nettune.owner_line(net_co, net_bp))
     if choice.same_zone and sp is not None:
         pin = (f"mask factory {sp.factory_threads} thread(s) on CPUs {latency.cpu_list(sp.factory_cpus)}, decoding "
                f"on CPUs {latency.cpu_list(sp.decode_cpus)}" if sp.pinned else
@@ -448,6 +467,8 @@ def run_setup(model: str, *, api_key: str | None = None, options: Any = None, sa
     path = None
     with contextlib.suppress(OSError):
         path = _save(opts.state_dir, name, record)
+    if path is not None:
+        profile.use_measured(None)  # the saved record speaks from here on
     extra_env = []
     if plan.scheme != "plain" and opts.mask_scheme == "auto" and not fused:
         extra_env.append(f"export PGW_MASK_SCHEME={plan.scheme}   # the method chosen above; set it for your process")

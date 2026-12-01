@@ -50,6 +50,7 @@ Usage::
 
     python benchmarks/lane_token_bench.py [--link loopback,shaped] [--tokens 12] [--repeat 5] [--rows 1]
         [--stub-us 100] [--gap-us 0] [--read-spin-us 0] [--spin-us 50] [--spin-auto-us 400] [--out FILE]
+    python benchmarks/lane_token_bench.py --sweep [--remote BUNDLE --host ADDRESS]   # cost of a message by size
 """
 
 from __future__ import annotations
@@ -430,6 +431,89 @@ def _measure(args: argparse.Namespace, mode: str, port: int, td: Path, ticket: s
     return out
 
 
+#: ``--sweep``: body sizes of the plain exchange, one direction at a time (the other carries 64 bytes).
+SWEEP_SIZES = (64, 2048, 8192, 16384, 32768, 65536, 131072, 262144, 524288)
+
+
+def fit_line(points: list[tuple[float, float]]) -> tuple[float, float]:
+    """Least-squares ``(intercept, slope)`` of ``y = a + b x``."""
+    n = len(points)
+    mx = sum(x for x, _y in points) / n
+    my = sum(y for _x, y in points) / n
+    sxx = sum((x - mx) ** 2 for x, _y in points)
+    slope = sum((x - mx) * (y - my) for x, y in points) / sxx if sxx else 0.0
+    return my - slope * mx, slope
+
+
+def sweep(host: str, port: int, spin_us: int, count: int = 300, sockbuf: int = 0,
+          sizes: tuple[int, ...] = SWEEP_SIZES) -> dict[str, Any]:
+    """What a message's size costs on this path, each direction on its own, on the plain exchange (no TLS, no
+    device time): median microseconds of ``count`` exchanges per size (taken in three interleaved passes, so
+    a busy moment of the host does not land on one size), minus the 64-byte exchange, and a line through the
+    sizes of 16 KB and more: ``fixed_us`` (what any multi-packet message costs) and ``us_per_kb`` (``gbit_s`` =
+    the rate that slope is). A rate near the instance's bandwidth limit means the bytes are bound by the link;
+    a large fixed part means something waits once per message (try ``sysctl net.ipv4.tcp_autocorking=0`` and
+    the NIC's transmit interrupt moderation on both machines, and compare)."""
+    pl = _Plain(host, port, spin_us, sockbuf)
+    out: dict[str, Any] = {"count": count, "sizes": list(sizes)}
+    try:
+        small = b"\x5a" * 64
+        reply64 = memoryview(bytearray(64))
+        bodies = {n: os.urandom(n) for n in sizes}
+        replies = {n: memoryview(bytearray(n)) for n in sizes}
+
+        passes = 3
+        lat: dict[tuple[str, int], list[float]] = {(d, n): [] for d in ("up", "down") for n in sizes}
+        for _ in range(passes):
+            for direction in ("up", "down"):
+                for n in sizes:
+                    body, reply = (bodies[n], reply64) if direction == "up" else (small, replies[n])
+                    for _ in range(10):
+                        pl.trip(body, reply, 0)
+                    got = lat[direction, n]
+                    for _ in range(max(1, count // passes)):
+                        t0 = time.perf_counter()
+                        pl.trip(body, reply, 0)
+                        got.append(time.perf_counter() - t0)
+        for direction in ("up", "down"):
+            rows = [(n, statistics.median(lat[direction, n]) * 1e6) for n in sizes]
+            base = rows[0][1]
+            fixed, slope = fit_line([(n / 1024.0, us - base) for n, us in rows if n >= 16384])
+            out[direction] = {"us": {str(n): round(us, 1) for n, us in rows},
+                              "over_64B_us": {str(n): round(us - base, 1) for n, us in rows},
+                              "fixed_us": round(fixed, 1), "us_per_kb": round(slope, 4),
+                              "gbit_s": round(8.192 / slope, 2) if slope > 0 else None}
+    finally:
+        pl.close()
+    return out
+
+
+def _sweep_run(args: argparse.Namespace) -> dict[str, Any]:
+    """``--sweep`` against a ``--serve-remote`` provider (``--remote``) or a provider process on this machine."""
+    spin = args.spin_us + (args.spin_auto_us or 0)
+    if args.remote:
+        bundle = json.loads(Path(args.remote).read_text())
+        return sweep(args.host, int(bundle["plain_port"]), spin, args.sweep_count, args.sockbuf)
+    from wire_overhead_bench import _make_tls
+
+    with tempfile.TemporaryDirectory(prefix="pgwlt") as tds:
+        _make_tls(Path(tds))
+        cmd = [sys.executable, __file__, "--serve", "--serve-dir", tds, "--stub-us", "0", "--read-spin-us",
+               str(args.read_spin_us), "--layers", "1", "--sockbuf", str(args.sockbuf)]
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)  # noqa: S603
+        try:
+            assert proc.stdout is not None
+            info = json.loads(proc.stdout.readline())
+            return sweep("127.0.0.1", int(info["plain_port"]), spin, args.sweep_count, args.sockbuf)
+        finally:
+            if proc.stdin is not None:
+                proc.stdin.close()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+
+
 def _remote_run(args: argparse.Namespace) -> dict[str, Any]:
     """The modes against a ``--serve-remote`` provider on another machine (its bundle file)."""
     bundle = json.loads(Path(args.remote).read_text())
@@ -583,6 +667,10 @@ def main() -> None:
     ap.add_argument("--plain-port", type=int, default=0, help="--serve-remote: the plain exchange's port")
     ap.add_argument("--remote", help="client side of a two-machine run: the provider's bundle file")
     ap.add_argument("--host", default="", help="--remote: the provider's address")
+    ap.add_argument("--sweep", action="store_true",
+                    help="instead of a token: the plain exchange by message size, each direction on its own "
+                         "(fixed cost and microseconds per KB of this path); with --remote on the real path")
+    ap.add_argument("--sweep-count", type=int, default=300, help="--sweep: exchanges per size")
     ap.add_argument("--sockbuf", type=int, default=0,
                     help="SO_RCVBUF / SO_SNDBUF of the plain exchange's sockets on both ends (0 = the kernel's "
                          "autotuning); the lane's own sockets take PGW_LANE_SOCKBUF")
@@ -611,6 +699,18 @@ def main() -> None:
         job = json.loads(args.client)
         print(json.dumps(_measure(argparse.Namespace(**job["args"]), job["mode"], job["port"], Path(job["td"]),
                                   job["ticket"], job["host"])))
+        return
+    if args.sweep:
+        if args.remote and not args.host:
+            raise SystemExit("--remote needs --host (the provider's address)")
+        res = {"label": args.label, "sweep": _sweep_run(args), "spin_us": args.spin_us,
+               "spin_auto_us": args.spin_auto_us, "sockbuf": args.sockbuf, "remote": bool(args.remote),
+               "loadavg_1m": round(os.getloadavg()[0], 2)}
+        print(json.dumps(res, indent=1))
+        if args.out:
+            Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+            with open(args.out, "a") as f:
+                f.write(json.dumps(res) + "\n")
         return
     args.modes = [m.strip() for m in args.modes.split(",") if m.strip()]
     links = [x.strip() for x in args.link.split(",") if x.strip()]

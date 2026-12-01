@@ -161,8 +161,10 @@ def _fake_machine(monkeypatch: pytest.MonkeyPatch, state: str = "held", fix: str
     net = "denied" if state == "denied" else "set"
     nfix = "run 'sudo pgw sdk hold-idle --install' once" if net == "denied" else ""
     monkeypatch.setattr(profile, "net_settings", lambda url, same_zone, change: (
-        nettune.NetStatus("interrupt coalescing", net, "x", nfix), nettune.NetStatus("busy polling", net, "y", nfix)))
-    monkeypatch.setattr(nettune, "restore", lambda: RESTORED.append(1) or [])
+        nettune.NetStatus("interrupt coalescing", net, "x", nfix, active=net == "set"),
+        nettune.NetStatus("busy polling", net, "y", nfix, active=net == "set")))
+    monkeypatch.setattr(nettune, "release", lambda: RESTORED.append(1) or [])
+    monkeypatch.setattr(nettune, "owner_line", lambda co, bp: "network settings: owner line")
 
 
 def test_apply_same_zone_sets_everything_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
@@ -177,12 +179,14 @@ def test_apply_same_zone_sets_everything_once(tmp_path: Path, monkeypatch: pytes
     assert rec["factory_threads"] == 12 and rec["factory_cpus"] == "0-11,16-27" and rec["decode_cpus"] == "12-15,28-31"
     assert "PGW_TRIP_SPLIT" not in os.environ
     msgs = [r.getMessage() for r in caplog.records]
-    # one line each: the profile, the thread split, the polling, the idle states, the network card, busy polling
-    assert len(msgs) == 6
+    # one line each: the profile, the thread split, the polling, the idle states, the network card, busy polling,
+    # and who holds the network settings
+    assert len(msgs) == 7
     assert "same-zone server" in msgs[0] and "12 mask factory thread(s) on CPUs 0-11,16-27" in msgs[1]
     assert "4000 us" in msgs[2] and "CPU idle states" in msgs[3]
-    assert "interrupt coalescing: " in msgs[4] and "busy polling: " in msgs[5]
+    assert "interrupt coalescing: " in msgs[4] and "busy polling: " in msgs[5] and "owner line" in msgs[6]
     assert (rec["nic_coalesce"], rec["busy_poll"]) == ("set", "set") and "net_fix" not in rec
+    assert rec["net"] == "applied"
     # the factory is pinned while its threads fit on its own CPUs (24 here); never onto the decode CPUs
     assert profile.factory_cpus(12) == profile.thread_split(SMT16).factory_cpus
     assert len(profile.factory_cpus(24)) == 24 and profile.factory_cpus(25) == ()
@@ -202,6 +206,44 @@ def test_apply_keeps_what_the_environment_sets_and_reports_a_refused_hold(
     warn = [r for r in caplog.records if r.levelno == logging.WARNING]
     assert len(warn) == 3 and all("Fix: " in w.getMessage() for w in warn)  # each said once, with the fix
     assert rec["nic_coalesce"] == "denied" and rec["net_fix"] == "run 'sudo pgw sdk hold-idle --install' once"
+    assert rec["net"] == "not applied"
+
+
+def test_one_network_setting_in_effect_is_enough(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                 caplog: pytest.LogCaptureFixture) -> None:
+    """Live finding: either setting alone gives the whole gain. The one that is not permitted is said, not warned
+    about, and nothing asks for the helper."""
+    _setup_file(tmp_path, "same-zone")
+    _fake_machine(monkeypatch)
+    fix = "run 'sudo pgw sdk hold-idle --install' once"
+    monkeypatch.setattr(profile, "net_settings", lambda url, same_zone, change: (
+        nettune.NetStatus("interrupt coalescing", "denied", "on", fix),
+        nettune.NetStatus("busy polling", "on", "sockets poll up to 50 us", active=True)))
+    with caplog.at_level(logging.INFO, logger="pgw.sdk.profile"):
+        rec = profile.apply(tmp_path, "m", URL)
+    assert rec["net"] == "applied" and "net_fix" not in rec and rec["nic_coalesce"] == "denied"
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+
+def test_setup_measured_choice_applies_before_it_is_saved(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                         caplog: pytest.LogCaptureFixture) -> None:
+    """``pgw setup`` starts clients itself (downloads, first stock) before its record is saved: they run with the
+    profile it has just measured, not with "standard (pgw setup has not measured this link)"."""
+    _fake_machine(monkeypatch)
+    assert profile.saved_choice(tmp_path, "m", URL).reason == "pgw setup has not measured this link"
+    profile.use_measured(profile.choose_profile(0.12, 9400.0, 9100.0, 32))
+    with caplog.at_level(logging.INFO, logger="pgw.sdk.profile"):
+        rec = profile.apply(tmp_path, "m", URL)
+    assert rec["name"] == "same-zone" and rec["reason"] == "round trip 0.12 ms, 32 CPUs"
+    assert not any("has not measured" in r.getMessage() for r in caplog.records)
+    profile._reset()
+    profile.use_measured(profile.choose_profile(18.3, 310.0, 42.0, 32))
+    assert profile.apply(tmp_path, "m", URL) == {"name": "standard", "reason": "round trip 18.30 ms is above 0.5 ms"}
+    profile._reset()
+    monkeypatch.setenv("PGW_PROFILE", "off")  # the switch still wins
+    profile.use_measured(profile.choose_profile(0.12, 9400.0, 9100.0, 32))
+    assert profile.apply(tmp_path, "m", URL)["name"] == "standard"
+    profile.use_measured(None)
 
 
 @pytest.mark.parametrize("case", ["standard", "no-setup", "other-provider", "off"])
@@ -292,14 +334,21 @@ def test_provider_latency_profile(monkeypatch: pytest.MonkeyPatch, caplog: pytes
     net: list[Any] = []
     restored: list[int] = []
 
-    def net_apply(devs: Any, fix: str = "") -> Any:
-        net.append(fix)
-        return (nettune.NetStatus("interrupt coalescing", "set", "off on ens5"),
-                nettune.NetStatus("busy polling", "denied", "off", fix))
+    rights = {"coalesce": True, "busy": False}
+
+    def net_apply(devs: Any, holder: str = "", fix: str = "") -> Any:
+        net.append((holder, fix))
+        co = (nettune.NetStatus("interrupt coalescing", "set", "off on ens5", active=True) if rights["coalesce"] else
+              nettune.NetStatus("interrupt coalescing", "denied", "on (ens5: adaptive-rx on)", fix))
+        bp = (nettune.NetStatus("busy polling", "set", "sockets poll up to 50 us", active=True) if rights["busy"] else
+              nettune.NetStatus("busy polling", "denied", "off (net.core.busy_read 0, busy_poll 0)", fix))
+        return co, bp
 
     monkeypatch.setattr(nettune, "route_devices", lambda addr: ["ens5"])
     monkeypatch.setattr(nettune, "apply", net_apply)
-    monkeypatch.setattr(nettune, "restore", lambda: restored.append(1) or [])
+    monkeypatch.setattr(nettune, "check", lambda devs: net_apply(devs))
+    monkeypatch.setattr(nettune, "holders", lambda: [nettune.Holder(812, "helper")])
+    monkeypatch.setattr(nettune, "release", lambda: restored.append(1) or [])
 
     def s(profile_: str, lane: str = "tcp") -> Any:
         return SimpleNamespace(latency_profile=profile_, lane=lane)
@@ -311,18 +360,78 @@ def test_provider_latency_profile(monkeypatch: pytest.MonkeyPatch, caplog: pytes
     with caplog.at_level(logging.INFO, logger="pgw.service.server"):
         out = server.apply_latency_profile(s("auto"))
     assert out == {"applied": True, "read_spin_us": "1000", "idle_states": "denied", "nic_coalesce": "set",
-                   "busy_poll": "denied"} and held == [1]
+                   "busy_poll": "denied", "network": "applied"} and held == [1]
+    assert net[-1][0] == "service"  # the service is a holder of what it set
     assert os.environ["PGW_SERVICE_LANE_READ_SPIN_US"] == "1000"
     msgs = [r.getMessage() for r in caplog.records]
-    assert sum("Fix: " in m for m in msgs) == 2  # the idle states and busy polling, each once with its fix
+    warn = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    # one of the two network settings is in effect, which is enough: only the idle states are warned about
+    assert len(warn) == 1 and "CPU idle states" in warn[0]
     assert sum("interrupt coalescing: off on ens5" in m for m in msgs) == 1
-    assert sum("busy polling: off. Fix: start the service as root or with CAP_NET_ADMIN" in m for m in msgs) == 1
+    assert sum("busy polling: off" in m and "not needed: the other network setting is in effect" in m
+               for m in msgs) == 1
     os.environ["PGW_SERVICE_LANE_READ_SPIN_US"] = "250"  # an operator's value wins
     assert server.apply_latency_profile(s("on", "off"))["read_spin_us"] == "250"
     os.environ.pop("PGW_SERVICE_LANE_READ_SPIN_US")
+
+
+def test_provider_with_4_cpus_and_without_root(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+                                               ) -> None:
+    """The live case (g6e.xlarge, 4 vCPUs, the service as uid 10001): only the lane's read poll waits for spare
+    cores. The idle-state hold and the network settings are tried on any host; when the service may not set them
+    it says so once, with the one root command, and ``/readyz`` shows it."""
+    from pgw.core import cpus
+    from pgw.service import server
+
     monkeypatch.setattr(cpus, "available_cpus", lambda: 4)
-    assert server.apply_latency_profile(s("auto"))["applied"] is False  # a small host: nothing changes
-    assert "PGW_SERVICE_LANE_READ_SPIN_US" not in os.environ
+    monkeypatch.setattr(latency, "hold_idle_states",
+                        lambda: latency.IdleStatus("helper", "CPU idle states: held at 0 by the helper"))
+    monkeypatch.setattr(nettune, "route_devices", lambda addr: ["ens5"])
+    monkeypatch.setattr(nettune, "holders", lambda: [])
+    fix_seen: list[str] = []
+    on = {"v": False}
+
+    def statuses(fix: str = "") -> Any:
+        if on["v"]:  # after the operator ran the root command
+            return (nettune.NetStatus("interrupt coalescing", "on", "off on ens5", active=True),
+                    nettune.NetStatus("busy polling", "on", "sockets poll up to 50 us", active=True))
+        return (nettune.NetStatus("interrupt coalescing", "denied", "on (ens5: adaptive-rx on, rx-usecs 20)", fix),
+                nettune.NetStatus("busy polling", "denied", "off (net.core.busy_read 0, busy_poll 0)", fix))
+
+    def net_apply(devs: Any, holder: str = "", fix: str = "") -> Any:
+        fix_seen.append(fix)
+        return statuses(fix)
+
+    monkeypatch.setattr(nettune, "apply", net_apply)
+    monkeypatch.setattr(nettune, "check", lambda devs: statuses())
+    s = SimpleNamespace(latency_profile="auto", lane="tcp")
+    with caplog.at_level(logging.INFO, logger="pgw.service.server"):
+        out = server.apply_latency_profile(s)
+    assert out == {"applied": True, "read_spin_us": None, "idle_states": "helper", "nic_coalesce": "denied",
+                   "busy_poll": "denied", "network": "not applied", "network_fix": "sudo pgw sdk hold-idle --install"}
+    assert "PGW_SERVICE_LANE_READ_SPIN_US" not in os.environ  # the poll needs spare cores: not on 4 CPUs
+    assert fix_seen == ["run 'sudo pgw sdk hold-idle --install' once as root on this host"]
+    msgs = [r.getMessage() for r in caplog.records]
+    assert not any("not applied (4 CPU(s)" in m for m in msgs)
+    assert sum("4 CPU(s) is fewer than the 8 the poll needs" in m for m in msgs) == 1
+    warn = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warn) == 1  # one clear line: what is not applied, why, and the one command
+    assert warn[0].startswith("latency profile: network settings NOT applied: this service (uid ")
+    assert "adaptive-rx on" in warn[0] and "net.core.busy_read 0" in warn[0]
+    assert "Run once as root on this host: sudo pgw sdk hold-idle --install" in warn[0]
+    # /readyz: not applied, with the command; after the operator ran it (no restart), applied
+    ready = server.latency_state()
+    assert ready["network"] == "not applied" and ready["network_fix"] == "sudo pgw sdk hold-idle --install"
+    assert (ready["nic_coalesce"], ready["busy_poll"]) == ("not applied", "not applied")
+    on["v"] = True
+    assert server.latency_state()["network"] == "not applied"  # read again at most every 30 s
+    server._latency_live.clear()
+    ready = server.latency_state()
+    assert ready["network"] == "applied" and ready["network_fix"] is None and ready["read_spin_us"] is None
+    assert (ready["nic_coalesce"], ready["busy_poll"]) == ("applied", "applied")
+    # 'on' forces the poll on a small host too
+    assert server.apply_latency_profile(SimpleNamespace(latency_profile="on", lane="tcp"))["read_spin_us"] == "1000"
+    server._latency_state.clear()
 
 
 def test_provider_setting_default_and_values() -> None:

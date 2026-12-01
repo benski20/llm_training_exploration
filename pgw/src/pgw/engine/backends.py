@@ -66,6 +66,7 @@ from pgw.core.packing import pack_ring, unpack_ring_u64
 from pgw.core.ring import RingParams, center, dequantize_outputs, quantize_activations
 from pgw.core.ringmm import _cuda_int_mm_padded, cpu_int8_fast, exact_int_matmul, int8_digit_gemm  # noqa: F401
 from pgw.core.types import LinearId
+from pgw.engine import decode_profile as _prof
 from pgw.maskstore import store as _store_flags  # TRIP_LEASE_AHEAD (set by the SDK at start-up)
 
 __all__ = [
@@ -2525,6 +2526,8 @@ class MaskedBackend(LinearBackend):
             if got is None:
                 return None
             fin, lane_s, bytes_down = got
+            if _prof.ON:
+                _prof.sub("ordinary_trip.lane", lane_s * 1e9)
             remote_s = lane_s
             t0 = time.perf_counter()
         try:
@@ -4816,6 +4819,8 @@ class MaskedBackend(LinearBackend):
         if not calls:
             return []
         prep = self._prepare(calls)
+        if _prof.ON:
+            _prof.lap("ordinary_prepare")
         if prep.request is None:
             return self._finish(prep, None, 0.0)
         t0 = time.perf_counter()
