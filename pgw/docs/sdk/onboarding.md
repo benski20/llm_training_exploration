@@ -72,7 +72,7 @@ Everything below is detail: read it when you want to know why, or when `pgw setu
 |---|---|---|
 | the mask method, workers, threads and stock | from the model's size, the machine and the measured connection ([the mask rule](#the-mask-rule)) | `mask_workers`, `mask_threads`, `mask_target_slots` |
 | growing the mask supply under load | when answers wait for masks for 20 s ([below](#kept-healthy-while-it-runs)) | `PGW_MASK_AUTOSCALE=0` |
-| when the mask factory works | between requests at full rate; during a request only as much as the stock needs ([below](#the-mask-factory-yields-to-a-running-answer)) | `PGW_MASK_YIELD=0` |
+| when the mask factory works | where the CPU idle states are held (the same-zone profile): between requests at full rate, during a request only as much as the stock needs; elsewhere: whenever the stock is below its mark ([below](#the-mask-factory-yields-to-a-running-answer)) | `PGW_MASK_YIELD=1` or `0` |
 | the machine settings of a same-data-centre connection | from the connection test ([below](#the-same-zone-server-profile)) | `PGW_PROFILE=off` |
 | the provider's matching settings | set by our service at start, or by the root helper on its host when the service does not run as root ([Configuration](configuration.md#the-providers-side)) | nothing to do |
 
@@ -409,10 +409,25 @@ Every integrity check stays as it is: scaling only changes how many processes an
 
 ## The mask factory yields to a running answer
 
-Making masks and decoding an answer use the same memory. At Qwen2.5-32B on a 32-CPU client in our zone, an
-answer ran at 6.75 tokens per second while the mask factory was producing beside it and at 7.52 with the
-factory idle: every step on your machine was about 20 % slower. One answer uses one mask slot per token, and
-the factory makes several times that, so it does not have to work at the same time as the answer.
+Making masks and decoding an answer use the same memory, so a mask factory that produces while an answer is
+decoding can slow the answer. One answer uses one mask slot per token, and the factory makes several times that,
+so it does not have to work at the same time as the answer.
+
+**It is automatic, and on only where it helps.** Measured on 2026-12-01 with a c7i.8xlarge client (32 CPUs)
+beside an L40S in our zone, speculation off, the factory producing throughout, answers identical in every run:
+
+| model, machine settings | factory not yielding | factory yielding |
+|---|---|---|
+| Qwen2.5-14B, CPU idle states held (same-zone profile) | 14.08 tokens/s | 14.62 tokens/s |
+| Qwen2.5-32B, CPU idle states held | 7.66 tokens/s | 7.67 tokens/s |
+| Qwen2.5-14B, CPU idle states not held | 13.37 tokens/s | 10.44 tokens/s |
+
+Where nothing holds the CPU idle states, a paused factory leaves the machine quiet, its cores go to sleep, and
+every reply from the provider has to wake one: the answer gets slower, not faster. So the factory yields only
+while the idle states are held for the client process: by the [same-zone server
+profile](#the-same-zone-server-profile), by the `sudo pgw sdk hold-idle --install` helper, or on a machine that
+has no deep idle states. The client looks again every 5 seconds, so a hold that appears or goes away is
+followed. `PGW_MASK_YIELD=1` forces it on, `PGW_MASK_YIELD=0` turns it off.
 
 While a request is decoding, the client looks at the stock twice a second and tells the factory one of three
 things:
@@ -434,10 +449,16 @@ a paused segment is the same segment, finished later. Only when the work happens
 `pgw status --verbose` and `status()["models"][model]["mask_yield"]` show what it did:
 
 ```text
-request-aware production: on (now: idle); the factory was paused 41.2 s and slowed 3.0 s for requests and made 12 slots while they ran; lowest stock during a request 388 slots
+request-aware production: on (automatic: CPU idle states: held at 0 while this process runs; now: idle); the factory was paused 41.2 s and slowed 3.0 s for requests and made 12 slots while they ran; lowest stock during a request 388 slots
 ```
 
-`PGW_MASK_YIELD=0` turns it off. A larger stock (`mask_store_gb`, `mask_target_slots`) lets the factory pause
+or, where it stays off:
+
+```text
+request-aware production: off: CPU idle states are not held on this machine (the mask factory also produces while a request decodes: pausing it would let the cores sleep between replies. 'sudo pgw sdk hold-idle --install' holds them; PGW_MASK_YIELD=1 forces it on)
+```
+
+A larger stock (`mask_store_gb`, `mask_target_slots`) lets the factory pause
 through more of every answer: with a stock of at least twice a request's prompt plus `max_tokens` it pauses for
 the whole of a typical answer.
 

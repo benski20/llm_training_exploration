@@ -853,7 +853,9 @@ def quickstart_page(ctx: Ctx, *, models: Sequence[ModelInfo], has_keys: bool, mo
         need = _step(1, "Launch one in your AWS account", need1) + _step(2, "Use it", need2)
     else:
         need = _step(1, "Start a server next to this service",
-                     f'<p class="qs-lead">One Linux server in {region}, the same cloud region as this service: '
+                     '<p class="qs-lead">One Linux server '
+                     + (f'in {region}, ' if ctx.org.region else 'in ')
+                     + 'the same cloud region as this service: '
                      '16 vCPUs, 32 GB of memory, 30 GB of free disk, Python 3.11 or newer. No GPU.</p>'
                      '<p class="qs-note">It has to be in the same data center as this service: ask us which provider '
                      'and zone that is when you are not sure.</p>') \

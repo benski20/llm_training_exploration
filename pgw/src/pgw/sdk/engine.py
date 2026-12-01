@@ -367,7 +367,7 @@ class ModelHandle:
         if self.supply is not None:
             out["mask_supply"] = dict(self.supply)
         if self.factory is not None:  # request-aware mask production: its counters as they are now
-            out["mask_yield"] = {"enabled": False}
+            out["mask_yield"] = {"enabled": False, "setting": "off", "why": "turned off (PGW_MASK_YIELD=0)"}
             if self.mask_yield is not None:
                 with contextlib.suppress(Exception):
                     out["mask_yield"] = self.mask_yield.snapshot()
@@ -1424,7 +1424,8 @@ class Engine:
             h.yield_task.cancel()  # the controller of a factory that was replaced (a reconnect)
         from pgw.sdk.maskyield import YieldController
 
-        h.mask_yield = YieldController(h, reserve_slots=self.options.mask_yield_reserve_slots)
+        h.mask_yield = YieldController(h, reserve_slots=self.options.mask_yield_reserve_slots,
+                                       force=self.options.mask_yield is True)
         h.yield_task = asyncio.get_running_loop().create_task(h.mask_yield.run(), name="pgw-sdk-mask-yield")
 
     async def _supply_loop(self, h: ModelHandle, poll_s: float | None = None) -> None:
@@ -1479,7 +1480,7 @@ class Engine:
                 # make, and no request waits for masks (one that does releases the factory at once)
                 short = supply["short"] = False
         else:
-            supply["yield"] = {"enabled": False}
+            supply["yield"] = {"enabled": False, "setting": "off", "why": "turned off (PGW_MASK_YIELD=0)"}
         if h.supply is not None and h.supply.get("last_scale"):
             supply["last_scale"] = h.supply["last_scale"]
         if short:
@@ -1588,7 +1589,8 @@ class Engine:
             model=h.name, pack_path=prov.pack_path if stream else (prov.factory_pack_path or prov.pack_path),
             ring=h.ring,
             state_dir=state_dir, demand_file=state_dir / "demand.json",
-            yield_dir=state_dir / "yield" if o.mask_yield else None,
+            # (automatic: the factory is given the directory; whether it is used follows the idle-state hold)
+            yield_dir=state_dir / "yield" if o.mask_yield is not False else None,
             store_root=self.layout.masks_dir(kid), kek_file=sdir / "masks.kek", counter_file=sdir / "masks.counter",
             scheme=scheme, check_field="p31" if prime else "ring", masked_head=h.masked_head and not fused,
             workers=max(1, int(workers)), threads=max(1, int(threads)), nice=o.nice_for(scheme),
