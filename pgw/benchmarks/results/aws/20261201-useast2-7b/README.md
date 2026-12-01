@@ -13,22 +13,29 @@ instances, as a customer's own account would have). Targets during the night: 15
 | + lane speed-ups (bundle 2), provider read spin, client spin 4 ms | c7i.8xlarge | 15.19 | 14.72 |
 | the same on a newer client CPU | c8i.8xlarge | 17.43 | 16.87 |
 | + 1 mask-factory thread during decode (prefilled stock) | c8i.8xlarge | 18.24 | 17.97 |
-| + provider prefetch `PGW_SERVICE_LANE_PREFETCH=1` (bundle 4) | c8i.8xlarge | **18.97** | **18.74** |
-| the same with 12 factory threads (masks keep up) | c8i.8xlarge | **19.02** | **18.50** |
+| + provider prefetch `PGW_SERVICE_LANE_PREFETCH=1` (bundle 4) | c8i.8xlarge | 18.97 | 18.74 |
+| + native noise monitor, AVX-512 client kernels (bundle 6), 12 factory threads | c8i.8xlarge | **20.02** | **19.11** |
+| the same, repeated (3 processes; one with `OMP_NUM_THREADS=1`) | c8i.8xlarge | 19.70-20.77 | 18.39-19.11 |
+| bundle 7 + provider zero copy, on a second c8i.8xlarge (round trip 0.112 instead of 0.080 ms) | c8i.8xlarge | 18.40-18.99 | 17.51-17.56 |
 
-RunPod the same night (RTX 4090, 1.5-3 Gbit/s path): 7.7-8.9. **20 tokens/s was not reached; 25 was not reached.**
-No speculation setting beat speculation off on the open-chat prompt (see below); on the copy-heavy edit prompt
-`draft_head` at 2-3 rows FILL_SPEC_HEADLINE.
+RunPod the same night (RTX 4090, 1.5-3 Gbit/s path): 7.7-8.9.
+
+* **20 tokens/s was reached on open chat with speculation off** (20.0-20.8 on the first c8i instance; 18.4-19.0 on
+  a second instance of the same type whose path to the GPU happened to be 0.03 ms longer per round trip).
+* **25 tokens/s was not reached on chat.** On the copy-heavy edit prompt `speculation="engine"` at 4 rows gave
+  **23.56** tokens/s (3 rows: 21.6-22.4). No speculation setting beat speculation off on the chat prompt.
+* The fused variant (`-fast`) decoded at 13.6 tokens/s after a 14-minute first-use setup and is bound by its
+  mask supply. Lane striping over 4 connections gave nothing on this path.
 
 ## What ran
 
 | | |
 |---|---|
-| when (UTC) | 05:29-FILL |
+| when (UTC) | 05:29-FILL_END |
 | region / zone | us-east-2 / us-east-2b (use2-az2), default VPC, one subnet, one security group that admits only its own members |
 | GPU instance | **g6e.xlarge**: 1 x NVIDIA L40S 48 GB, 4 vCPU AMD EPYC 7R13, 32 GB, "up to 20 Gigabit"; Deep Learning Base OSS Nvidia Driver GPU AMI (Ubuntu 24.04) 20261120, kernel 7.0.0-1018-aws. g6e.2xlarge (8 vCPU) had **no capacity in any of the three zones** all night (tried five times) |
 | client 1 (`c1`) | c7i.8xlarge: 32 vCPU Intel Xeon Platinum 8488C (Sapphire Rapids, AMX), 64 GB, 12.5 Gigabit; Ubuntu 24.04 |
-| client 2 (`c3`) | **c8i.8xlarge**: 32 vCPU Intel Xeon 6975P-C (Granite Rapids, 3.9 GHz, AMX), 64 GB, 15 Gigabit; Ubuntu 24.04 |
+| client 2 (`c3`, 05:51-08:09) and client 3 (`c5`, from 08:09) | **c8i.8xlarge**: 32 vCPU Intel Xeon 6975P-C (Granite Rapids, 3.9 GHz, AMX), 64 GB, 15 Gigabit; Ubuntu 24.04. `c5` replaced `c3` when `c3` had used its 40 pre-signed job slots (the tool now signs 200) |
 | link-test peer (`c2`) | c7i.8xlarge, 20 minutes |
 | disks | gp3, 6,000 IOPS, 750 MB/s (150 GB clients, 220 GB GPU instance) |
 | model | qwen2.5-7b-instruct, pack `f7c6fb4f5f8f...` derived on the instance from the pinned public checkpoint (225 s), served by `deploy/runpod/pod_boot.py` unchanged at the instance's private address: TLS 1.3 on 8443, the trip lane on 8444, the client pinned to the provider CA |
@@ -65,7 +72,8 @@ Spent: FILL_SPEND (instances; EBS and S3 add cents). Cap for the night: $55 for 
 | c7i <-> c7i, idle states held off on **both** (+ busy polling on the server) | **0.10 / 0.11 ms** | **0.15 ms** | 0.16 ms | 0.24 ms | 5.0 | 12.2 |
 | c7i client <-> g6e.xlarge, defaults | 0.16 / 0.39 ms | 0.21-0.26 ms | 0.38 ms | 0.34 ms | 4.96 | 11.8 |
 | c7i client <-> g6e.xlarge, idle states held off on both | 0.117 / 0.127 ms | 0.19 ms | 0.19 ms | 0.24 ms | 4.97 | 11.5 |
-| c8i client <-> g6e.xlarge, idle states held off on both | **0.080 / 0.085 ms** | 0.14-0.26 ms | 0.15 ms | 0.26 ms | 4.97 | 14.9 |
+| c8i client `c3` <-> g6e.xlarge, idle states held off on both | **0.080 / 0.085 ms** | 0.14-0.26 ms | 0.15 ms | 0.26 ms | 4.97 | 14.9 |
+| c8i client `c5` <-> the same g6e.xlarge, idle states held off on both | 0.112 / 0.124 ms | 0.19-0.20 ms | 0.24 ms | 0.26 ms | 4.96 | 12.2-14.9 |
 
 * **CPU idle states are the round trip.** Between two idle instances a 64-byte exchange takes 0.5 ms; holding
   `/dev/cpu_dma_latency` at 0 on both (`jobs/tune.sh WHAT=cstate`: no C1E / C6) brings it to 0.10 ms. ENA interrupt
@@ -77,6 +85,10 @@ Spent: FILL_SPEND (instances; EBS and S3 add cents). Cap for the night: $55 for 
   for most of the night and the owner then decided the headline must not rely on one, so none was used. At 4.96
   Gbit/s the 84 KB of a 7B trip take about 0.07 ms on the wire (RunPod: 0.30 ms).
 * The path alone costs a 7B token 113 x 0.15-0.19 ms = **17-22 ms** (RunPod: 53 ms).
+* **Two instances of the same type do not get the same path.** The second c8i.8xlarge, launched into the same
+  subnet two hours later, measured 0.112 ms per round trip to the same GPU instance instead of 0.080 ms; its
+  runs show 25.8-26.6 ms of lane per token instead of 21.3-23.4 and 18.4-19.0 tokens/s instead of 19.7-20.8.
+  Without a placement group this is luck of placement.
 
 ### The lane on this path without the model (`benchmarks/lane_token_bench.py`, c7i client, stub GPU 120 us, 162 us of client work per trip)
 
@@ -261,7 +273,31 @@ caught part of start-up, so shares are of `NativeDecode.run` only; `c3/job-009/p
 About 13 ms of native per-trip work (0.115 ms per trip) and 6-9 ms of per-token Python. Two later attempts at a
 clean decode-only sample failed (the trigger fired on an idle process; Python 3.12 does not name threads for the
 kernel), and `benchmarks/decode_cpu_bench.py --lane-proc` did not run on the instance (first `pytest` missing, then
-`/dev/shm` full from the tmpfs test): **not measured**.
+`/dev/shm` full from the tmpfs test); FILL_CPUBENCH
+
+### Inside a 2-row pass (py-spy `--native`, 30 s inside one 800-token `engine` stream, bundle 7, client `c5`)
+
+That stream: 14.59 tokens/s, 1.41 tokens per pass, 96.9 ms per pass = GPU 11.1 + lane 35.3 + client 50.5
+(`c5/job-010/profile-c8i-engine-r2/pyspy.raw.gz`). The decode thread was busy 89 ms of the pass; the lane trip is
+52.1 % of that (the 46.4 ms of GPU + lane), so 1 % is 0.89 ms:
+
+| where | share | per pass | at one row (above) |
+|---|---|---|---|
+| lane trip (`recv` wait 44.0 %, send 4.0 %, TLS open 1.7 %) | 52.1 % | 46.4 ms | |
+| attention over the KV cache (`after_trip` -> `rope_attend`: `scores_512`, `values_512`) | 12.6 % | 11.2 ms | 1.9 ms (a short context; this one grows to 800 tokens) |
+| `TripLease::prepare_core` (`prepare_block_avx512` 8.2 %) | 11.5 % | 10.2 ms | 5.6 ms |
+| `TripTicket::finish_core` | 5.4 % | 4.8 ms | 3.8 ms |
+| `silu_rows` | 2.8 % | 2.5 ms | 1.2 ms |
+| Python: mask lease (`_trip_lease_for` -> `MaskReservation.trip_lease`) | 5.6 % | 5.0 ms | 2.7 ms |
+| Python: noise monitor (native since bundle 6) | 1.6 % | 1.4 ms | 3.5 ms |
+| Python: the LM-head trip outside the driver (`forward_many` -> `compute_sync`) | 3.8 % | 3.4 ms | |
+| idle: the pass gap floor `spec_pass_gap_ms` (a privacy floor; absent with speculation off) | - | 8 ms | 0 |
+
+So the client's step from one row to two (+21 to +32 ms on this machine) is the 8 ms pass gap, +4.6 ms of
+request masking, +2 to +9 ms of attention depending on the context length, +2.3 ms of mask lease, about 3 ms for
+the head trip and 1-2 ms each of unmasking and SiLU. During that stream the client's disk was saturated (5.0 GB
+read and 11.1 GB written in 21 s, device busy the whole interval, I/O pressure 1.3 %): at 2+ rows the mask
+read-ahead thread reads fresh segments from the volume (236 MB/s) because they no longer stay in the page cache.
 
 ### What did not matter
 
@@ -350,7 +386,40 @@ to 1,172 slots over the stage (two prompts, about 500 tokens): one client's fact
 
 ## The fused variant (qwen2.5-7b-instruct-fast)
 
-FILL_FUSED
+Provider: base 7B + the variant on the L40S, 24.2 of 46.1 GB used, ready 8-11 minutes after a restart (variant
+tables rebuilt and verified, fused lane entries). Client `c5`, bundle 7, default mask scheme (pks-v3, encrypted,
+provider-assisted), `c5/job-008`, `c5/job-009`:
+
+* **First-use setup: 841 s (14 min)**: enrolment, weights and variant tables 135 s, then 706 s until the first
+  token (hint build and the first masks). The client's status file was not written during it, so no finer phases.
+* **Decode: 13.58 tokens/s** on the chat prompt (73.6 ms per token, time to first token 3.75 s; 64 tokens, 3
+  runs), against 18.99 for the standard schedule on the same client and provider start. The channel counters were
+  all zero and the client reported `trip_engine`, `trip_native` and `decode_native` false: **the variant does not
+  run on the native trip channel or decode driver**, so there is no GPU / lane / client split and half the round
+  trips did not make it faster. Client CPU 188 ms per token (standard about 100).
+* **Masks bound it.** The stock stopped at 336 slots (a 20 GB store: about 60 MB per slot) and each 64-token stream
+  first waited for masks: the 4-stream stage took 16 minutes (about one slot every 2-3 s). The edit prompt and
+  `engine` at 2-3 rows did not run inside the 20-minute limit.
+
+So the fused schedule is not a route to 25 tokens/s today: it needs its trips on the native path and a mask
+supply two orders of magnitude faster.
+
+## Lane striping (4 TLS connections per session)
+
+Path test without the model (`lane_token_bench.py --lane-stripes 4`, provider stub 78 us, read spin 1000; client
+`c5`, 162 us of client work per trip; about a quarter of the messages striped at the default 24,576-byte
+threshold; `c5/job-015..020`):
+
+| rows | one connection: trip (round trip + bytes + lane beyond plain) | 4 stripes | change |
+|---|---|---|---|
+| 1 | 456.0 us (95 + 120 + 1) = 19.4 tokens/s | 471.9 us (99 + 100 + 33) = 18.8 | +16 us |
+| 2 | 566.3 us (96 + 177 + 52) | 574.1 us (98 + 177 + 59) | +8 us |
+| 4 | 741.1 us (102 + 255 + 144) | 737.8 us (100 + 272 + 126) | -3 us |
+
+**No gain**: the bytes of a trip on this path are latency-bound, not rate-bound (a 4.96 Gbit/s flow carries a
+168 KB two-row trip in a fraction of the time the trip takes). The model runs with stripes were therefore
+skipped. The same test gives the wire cost of a row here: +58 us of bytes and +50 us of lane per trip for the
+second row (about +12 ms per pass), +39 and +46 us per row after that.
 
 ## Settings used, and which need root on the client
 
