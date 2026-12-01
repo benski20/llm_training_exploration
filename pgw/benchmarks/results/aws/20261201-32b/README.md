@@ -215,4 +215,34 @@ Segment path without a model (`benchmarks/factory_segment_bench.py --layers 4`, 
 | `PGW_FACTORY_FUSED_CHECKS=1` | 20.7 | 21.3 | 29.9 |
 | store on the EBS volume | 15.9 | 15.3 | 22.1 |
 
-At 12 threads a segment is 6.9 s = rng 0.34 + gemm 2.98 + check 3.46 + write 1.18: the check is now the largest part.
+| main with a62c85b (one-pass check, buffers reused; `c1/job-099`), store in /dev/shm | 29.1 | 28.8 | 26.6 |
+| the same, store on the EBS volume (`c1/job-100`) | 25.8 | 23.2 | 22.6 |
+
+At 12 threads a segment went from 6.9 s (rng 0.34 + gemm 2.98 + check 3.46 + write 1.18) to 4.4 s (0.27 + 2.39 + 1.68 +
+1.04); more than 12 threads no longer helps, and on EBS the write (1.9 s) is as large as the check. **The live
+factory rate with these changes was not measured** (no GPU instance after 15:09, see below): 5.33 slots/s is the
+last live number.
+
+## Not done, not tested
+
+* **The RTX PRO 6000 (g7e.2xlarge): no capacity at any time** it was tried (11:56-12:23 and 15:16 onwards, zones a,
+  b, c, every 25-45 s; always `InsufficientInstanceCapacity`, never a quota error). Its kernel tuning, memory rate and
+  every 32B number on it: not measured.
+* **After 15:09 UTC there was no GPU instance at all.** The L40S was terminated for the g7e attempt (the G quota was
+  8 vCPUs then) and neither it nor any other type (g6e.xlarge, 2xlarge, 4xlarge, g7e.2xlarge, 4xlarge) had capacity
+  afterwards. Not measured because of that: the automatic NIC settings of the same-zone profile (35aee03) on real ENA
+  cards; the live factory rate with the AMX kernel and the one-pass check; the client share after the int8 gate
+  change; the engine on the edit prompt with a full mask stock; Qwen2.5-14B; the row split over two or four
+  providers; ENA allowance counters during a decode.
+* A mask box instance: not launched (the kernel work made the local factory 5 times faster in the segment bench).
+* The provider's few-row kernel presets at 32B shapes; speculation on the chat prompt; more than one stream.
+* `decode_cpu_bench.py` at 32B shapes does not match the live client and was not fixed.
+
+## Dollars
+
+On-demand prices, us-east-2 (third-party mirrors of the AWS list: aws-pricing.com, vantage, devzero, cloud-mercato):
+g7e.2xlarge $3.3631/h, g7e.4xlarge $3.9982, g6e.4xlarge $3.0042, g6e.2xlarge $2.2421, g6e.xlarge $1.861,
+c8i.8xlarge $1.4994.
+
+Spent by the tool's record: see the last line of this section (g6e.xlarge 12:24-15:09, c8i.8xlarge 12:24-16:17; EBS
+gp3 and S3 add well under $1). Cap: $40, raised to $60 during the day.
