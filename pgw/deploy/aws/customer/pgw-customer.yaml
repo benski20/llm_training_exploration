@@ -19,7 +19,7 @@ Metadata:
         Parameters: [ServiceZoneId, Model, ProviderCidr, ProviderPortFrom, ProviderPortTo, PackageVersion,
                      PackageUrl, PackageSha256, ProviderServiceName, ProviderPrivateDns]
       - Label: {default: "Your network (leave empty and the stack creates a small one)"}
-        Parameters: [VpcId, SubnetId, NewSubnetCidr, NewVpcCidr, AllowedCidr, PublicIp, CertificateArn]
+        Parameters: [VpcId, SubnetId, NewSubnetCidr, NewVpcCidr, AllowedCidr, InternetFacing, PublicIp, CertificateArn]
       - Label: {default: "Servers and updates (the defaults are right for most installations)"}
         Parameters: [Servers, MaxServers, UpdatePolicy, UpdateSchedule, DrainSeconds, RequireToken,
                      EnableSessionManager, EndpointPort, LogRetentionDays, ImageId]
@@ -139,6 +139,16 @@ Parameters:
     Description: >-
       Who may call the endpoint. Empty (default): private addresses only (10.0.0.0/8, 172.16.0.0/12,
       192.168.0.0/16). Set your VPC's range to admit nothing but your VPC.
+  InternetFacing:
+    Type: String
+    Default: "no"
+    AllowedValues: ["no", "yes"]
+    Description: >-
+      FOR A TEST ONLY. no (default): the load balancer is internal; the endpoint has a private address and
+      nothing is admitted from the internet. yes: the load balancer gets a public address and admits exactly
+      AllowedCidr (required then; give one address as a.b.c.d/32), so that you can call the endpoint from
+      outside the VPC. Without CertificateArn the requests, the answers and the access token then cross the
+      internet unencrypted: use it for a first look, not for real prompts. The subnet must be a public one.
   PublicIp:
     Type: String
     Default: auto
@@ -231,6 +241,13 @@ Rules:
     Assertions:
       - Assert: !Equals [!Ref SubnetId, ""]
         AssertDescription: SubnetId needs VpcId.
+  InternetFacingNeedsOneRange:
+    RuleCondition: !Equals [!Ref InternetFacing, "yes"]
+    Assertions:
+      - Assert: !Not [!Equals [!Ref AllowedCidr, ""]]
+        AssertDescription: InternetFacing yes needs AllowedCidr (the one address that may call the endpoint, as a.b.c.d/32).
+      - Assert: !Not [!Equals [!Ref AllowedCidr, 0.0.0.0/0]]
+        AssertDescription: InternetFacing yes never admits the whole internet; give your own address as a.b.c.d/32.
   PackageUrlNeedsItsHash:
     RuleCondition: !Not [!Equals [!Ref PackageUrl, ""]]
     Assertions:
@@ -257,6 +274,7 @@ Conditions:
   CreateSubnet: !Or [!Condition CreateVpc, !Not [!Equals [!Ref NewSubnetCidr, ""]]]
   WithPublicIp: !Or [!Equals [!Ref PublicIp, "yes"], !And [!Equals [!Ref PublicIp, auto], !Condition CreateVpc]]
   PrivateRangesOnly: !Equals [!Ref AllowedCidr, ""]
+  Public: !Equals [!Ref InternetFacing, "yes"]
   WithToken: !Equals [!Ref RequireToken, "yes"]
   WithSessionManager: !Equals [!Ref EnableSessionManager, "yes"]
   AutomaticUpdates: !Equals [!Ref UpdatePolicy, automatic]
@@ -707,7 +725,7 @@ Resources:
     Properties:
       Name: !Join ["-", [pgw-ep, !Select [0, !Split ["-", !Select [2, !Split ["/", !Ref "AWS::StackId"]]]]]]
       Type: network
-      Scheme: internal
+      Scheme: !If [Public, internet-facing, internal]
       Subnets: [!If [CreateSubnet, !Ref Subnet, !Ref SubnetId]]
       SecurityGroups: [!Ref LoadBalancerSecurityGroup]
 

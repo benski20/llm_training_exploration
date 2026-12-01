@@ -285,6 +285,7 @@ applications' requests and answers, a few kilobytes per answer.
 | `NewSubnetCidr` | empty | a free range of your VPC for a subnet the stack creates in that zone |
 | `NewVpcCidr` | 10.77.0.0/24 | the range of the VPC the stack creates |
 | `AllowedCidr` | empty | who may call the endpoint; empty: private addresses only |
+| `InternetFacing` | no | **test only**: `yes` gives the load balancer a public address that admits exactly `AllowedCidr` (one address as `a.b.c.d/32`; required then), to call the endpoint from outside the VPC. Without `CertificateArn` the requests, answers and the access token then cross the internet unencrypted |
 | `PublicIp` | auto | `auto`, `no`, `yes`: a public address for outbound connections |
 | `CertificateArn` | empty | an ACM certificate: TLS on port 443 at the load balancer |
 | `Servers` | 1 | servers running |

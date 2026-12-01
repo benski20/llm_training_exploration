@@ -161,8 +161,11 @@ def cmd_provider(args: argparse.Namespace) -> int:
     rc = subprocess.run([sys.executable, os.environ["PGW_AGENT"], "put", args.peer, str(pf)], check=False).returncode  # noqa: S603
     if args.signup_peer:  # the test kit: one sign-up link, as an operator sends a new customer (never printed)
         uid = pod_boot.SERVICE_UID if os.geteuid() == 0 else None
-        r = subprocess.run([sys.executable, "-m", "pgw.cli", "service", "signup-link", "create", "--max-uses", "1",  # noqa: S603
-                            "--expires-in", "12h", "--service-url", boot["service_url"].rstrip("/"),
+        # --signup-url: the address in the link, for a browser that reaches the platform another way than the
+        # clients do (the instance's public address); the keys made there still carry the service's own address
+        link_url = (args.signup_url or boot["service_url"]).rstrip("/")
+        r = subprocess.run([sys.executable, "-m", "pgw.cli", "service", "signup-link", "create",  # noqa: S603
+                            "--max-uses", str(args.signup_uses), "--expires-in", "12h", "--service-url", link_url,
                             "--accounts-db", str(DATA / "state" / "accounts.db")], preexec_fn=pod_boot._demote(uid),
                            capture_output=True, text=True, timeout=120, cwd=PGW, check=False)
         link = r.stdout.strip()
@@ -195,6 +198,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--service-env", default="")
     p.add_argument("--netprobe-port", type=int, default=8445)
     p.add_argument("--signup-peer", default="", help="also create one sign-up link and put it in this peer object")
+    p.add_argument("--signup-url", default="", help="the address written into that link (default: the service's)")
+    p.add_argument("--signup-uses", type=int, default=1, help="how many sign-ups that link allows")
     p.add_argument("--ready-timeout", type=float, default=3600.0)
     p.set_defaults(fn=cmd_provider)
     a = ap.parse_args(argv)

@@ -141,7 +141,8 @@ def test_one_required_secret_input_everything_else_defaulted(tpl: dict[str, Any]
                                                   "?X-Amz-Credential=A%2F20261201&X-Amz-Signature=ab12")
     assert not re.fullmatch(url, "http://example.com/a.whl") and not re.fullmatch(url, "https://example.com/a.whl'; x")
     rules = tpl["Rules"]
-    assert set(rules) == {"OwnVpcNeedsOneSubnetChoice", "NewVpcTakesNoSubnet", "PackageUrlNeedsItsHash"}
+    assert set(rules) == {"OwnVpcNeedsOneSubnetChoice", "NewVpcTakesNoSubnet", "PackageUrlNeedsItsHash",
+                          "InternetFacingNeedsOneRange"}
 
 
 def test_model_table_sets_servers_and_disk(tpl: dict[str, Any]) -> None:
@@ -234,7 +235,13 @@ def test_nothing_is_admitted_from_the_internet(tpl: dict[str, Any]) -> None:
     assert (egress[0]["FromPort"], egress[0]["ToPort"]) == ({"Ref": "ProviderPortFrom"}, {"Ref": "ProviderPortTo"})
     assert egress[1]["FromPort"] == egress[1]["ToPort"] == 443
     lb = res["LoadBalancer"]["Properties"]
-    assert lb["Scheme"] == "internal" and lb["Type"] == "network"
+    assert lb["Scheme"] == {"Fn::If": ["Public", "internet-facing", "internal"]} and lb["Type"] == "network"
+    # internal unless the test-only switch is on, and that switch needs one address range that is not the internet
+    assert tpl["Parameters"]["InternetFacing"]["Default"] == "no"
+    assert tpl["Conditions"]["Public"] == {"Fn::Equals": [{"Ref": "InternetFacing"}, "yes"]}
+    rule = tpl["Rules"]["InternetFacingNeedsOneRange"]
+    assert rule["RuleCondition"] == {"Fn::Equals": [{"Ref": "InternetFacing"}, "yes"]}
+    assert {"Fn::Not": [{"Fn::Equals": [{"Ref": "AllowedCidr"}, "0.0.0.0/0"]}]} in [a["Assert"] for a in rule["Assertions"]]
     assert lb["SecurityGroups"] == [{"Ref": "LoadBalancerSecurityGroup"}]
     # a public address is for outbound connections only and never the default in the customer's own subnet
     nic = res["ServerTemplate"]["Properties"]["LaunchTemplateData"]["NetworkInterfaces"][0]
