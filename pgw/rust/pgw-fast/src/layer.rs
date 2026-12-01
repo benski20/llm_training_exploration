@@ -188,6 +188,38 @@ fn silu_rows_body(gs: &[f32], os: &mut [f32], inter: usize) {
 }
 isa_dispatch!(pub(crate) fn silu_rows => silu_rows_body(gs: &[f32], os: &mut [f32], inter: usize));
 
+#[inline(always)]
+fn silu_pair_body(g: &[f32], u: &[f32], out: &mut [f32]) {
+    silu_mul_row(g, u, out);
+}
+isa_dispatch!(pub(crate) fn silu_pair => silu_pair_body(g: &[f32], u: &[f32], out: &mut [f32]));
+
+/// [`silu_rows`] over `split` column ranges on the persistent pool (the trip split of a wide model): every
+/// output element is computed by the same operations from the same two inputs, so the bits do not depend
+/// on `split`. Falls back to one range for `split < 2` or a narrow gate.
+pub(crate) fn silu_rows_split(gs: &[f32], os: &mut [f32], inter: usize, split: usize) {
+    let rows = os.len().checked_div(inter).unwrap_or(0);
+    if split < 2 || inter < 4096 || rows == 0 {
+        silu_rows(gs, os, inter);
+        return;
+    }
+    struct Out(*mut f32);
+    // SAFETY: the tasks write pairwise disjoint column ranges of every row.
+    unsafe impl Sync for Out {}
+    let out = Out(os.as_mut_ptr());
+    let out = &out;
+    let ok = crate::prepare::pool::global().run(split, &|i| {
+        let (a, b) = (inter * i / split, inter * (i + 1) / split);
+        for t in 0..rows {
+            let row = &gs[t * 2 * inter..(t + 1) * 2 * inter];
+            // SAFETY: columns [a, b) of row t: in bounds, written by this task only.
+            let o = unsafe { std::slice::from_raw_parts_mut(out.0.add(t * inter + a), b - a) };
+            silu_pair(&row[a..b], &row[inter + a..inter + b], o);
+        }
+    });
+    assert!(ok, "SiLU task panicked");
+}
+
 fn shape2(a: &Bound<'_, PyArray2<f32>>, name: &str) -> PyResult<(usize, usize)> {
     if !a.is_c_contiguous() {
         return Err(verr(format!("{name} must be C-contiguous float32")));
@@ -272,11 +304,14 @@ fn float_add<'py>(
 }
 
 /// SiLU gate of a `gate_up` result: `gu (rows, 2 * inter)` = `[gate | up]` per row, `out (rows, inter)`.
+/// `split` (default 0): column ranges on the persistent pool (the decode driver's trip split; same bits).
 #[pyfunction]
+#[pyo3(signature = (gu, out, split = 0))]
 fn float_silu_mul<'py>(
     py: Python<'py>,
     gu: &Bound<'py, PyArray2<f32>>,
     out: &Bound<'py, PyArray2<f32>>,
+    split: usize,
 ) -> PyResult<()> {
     let (rows, n2) = shape2(gu, "gu")?;
     let inter = n2 / 2;
@@ -288,7 +323,7 @@ fn float_silu_mul<'py>(
     let gs = gr.as_slice()?;
     let os = ow.as_slice_mut()?;
     let _ = rows;
-    py.allow_threads(|| silu_rows(gs, os, inter));
+    py.allow_threads(|| silu_rows_split(gs, os, inter, split));
     Ok(())
 }
 

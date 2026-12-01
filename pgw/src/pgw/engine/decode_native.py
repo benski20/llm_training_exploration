@@ -49,6 +49,26 @@ sync_pass = threading.local()
 #: Rows per pass the driver takes (decode and speculation verify passes; prompts take the ordinary path).
 MAX_ROWS = 8
 
+#: Elements (rows x features) of a trip's input (its prepare) or output (its finish, and the SiLU gate after
+#: gate_up) from which the automatic trip split applies: the MLP's wide sides (one row: down's input and
+#: gate_up's output from Qwen2.5-7B up: 18944 / 37888 there, 27648 / 55296 at 32B), not the hidden-size sides.
+AUTO_SPLIT_MIN_ELEMS = 16384
+
+
+def auto_trip_split() -> int:
+    """Column ranges the native decode driver splits a wide trip's kernels into when ``PGW_TRIP_SPLIT`` is not
+    set: by the CPUs this thread may run on (the decode's CPUs once the same-zone profile has pinned it).
+    Fewer than 6: 0 (no split: the pool's workers would share cores with the decode thread's helpers); 6 to
+    15: 2; 16 or more: 3. The kernels are bound by memory, so further ranges gain little, and the pool's
+    workers poll only around a split trip (``pool::prewarm``). The bytes do not depend on it."""
+    try:
+        cpus = len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):  # not Linux
+        cpus = os.cpu_count() or 1
+    if cpus < 6:
+        return 0
+    return 2 if cpus < 16 else 3
+
 
 class NativeDecode:
     """The driver of one model and masked backend (built lazily by :func:`driver_for`)."""
@@ -136,8 +156,12 @@ class NativeDecode:
             # rows: gate_up's finish 95 us on this thread, 140 us on a quiet pool, far more on busy cores).
             # PGW_DECODE_POOL_MIN_ELEMS: elements of a trip from which the pool is used (timing only)
             pool = self.pool_min
-            split_p = be.trip_split if be.trip_split >= 2 and t * n >= be.trip_split_min_elems else 0
-            split_f = be.trip_split if be.trip_split >= 2 and t * m >= be.trip_split_min_elems else 0
+            split, split_min = int(be.trip_split), int(be.trip_split_min_elems)
+            if split < 2 and getattr(be, "trip_split_auto", False):
+                # PGW_TRIP_SPLIT not set: by the CPUs of the decode and, per linear, by its width
+                split, split_min = auto_trip_split(), AUTO_SPLIT_MIN_ELEMS
+            split_p = split if split >= 2 and t * n >= split_min else 0
+            split_f = split if split >= 2 and t * m >= split_min else 0
             dup = None
             if noise is not None and self.dup_hist is not None:
                 params = noise.packed_dup_params(n)

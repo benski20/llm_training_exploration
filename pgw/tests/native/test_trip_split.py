@@ -199,3 +199,19 @@ def test_prime_check_in_the_unmask_pass_equals_the_two_pass_form() -> None:
         got[mode] = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True,  # noqa: S603
                                    check=True).stdout.strip()
     assert len(got["1"]) == 64 and got["1"] == got["0"]
+
+
+def test_silu_gate_split_gives_the_same_bits() -> None:
+    f = native.fast
+    g = np.random.default_rng(3)
+    for rows, inter in ((1, 27648), (2, 4864), (1, 300)):
+        gu = (g.standard_normal((rows, 2 * inter)) * 4).astype(np.float32)
+        ref = np.empty((rows, inter), np.float32)
+        f.float_silu_mul(gu, ref)
+        try:
+            for split in (2, 3, 5):
+                out = np.full((rows, inter), np.nan, np.float32)
+                f.float_silu_mul(gu, out, split)
+                assert out.tobytes() == ref.tobytes(), (rows, inter, split)
+        except TypeError:
+            pytest.skip("pgw_fast without the SiLU split")

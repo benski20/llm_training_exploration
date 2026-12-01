@@ -876,3 +876,41 @@ def test_call_wider_than_the_lease_byte_bound_is_leased(qwen_pack: InMemoryPack,
     assert snap["integrity_failures"] == 0
     assert (7, 7) in sizes  # the 7-row call across the chunk boundary: a lease of exactly its rows
     assert all(got <= max(rows, 8) for rows, got in sizes)
+
+
+@pytest.mark.parametrize("split", ["2", "3"])
+def test_driver_trip_split_keeps_bytes_and_logits(qwen_pack: InMemoryPack, store_template: Path,  # noqa: F811
+                                                  monkeypatch: pytest.MonkeyPatch, ref_native: dict[str, torch.Tensor],
+                                                  split: str) -> None:
+    """The driver's trip split (``PGW_TRIP_SPLIT``; automatic by width and the decode's CPUs when unset): every
+    trip's prepare, finish and the SiLU gate over column ranges on the pool, whose workers are woken as the
+    trip's request leaves. Forced on for every trip of the small model: the same bytes in the same order, the
+    same statistics and logits as unsplit."""
+    from pgw.wire.lane import native_channel_class
+
+    if native_channel_class() is None:
+        pytest.skip("pgw_fast without the native lane channel")
+    runs = []
+    for mode in ("0", split):
+        monkeypatch.setenv("PGW_TRIP_SPLIT", mode)
+        monkeypatch.setenv("PGW_TRIP_SPLIT_MIN_ELEMS", "1")
+        with tempfile.TemporaryDirectory(prefix="pgwd") as d:
+            lane = _Lane(qwen_pack, d)
+            try:
+                out, _, stats, (passes, snap) = _run(qwen_pack, store_template, monkeypatch, True, client=lane.client)
+                runs.append((lane.payloads(), [x.numpy().tobytes() for _, x in lane.local.received], stats))
+            finally:
+                lane.client.close()
+        _same(ref_native, out)
+        assert passes and snap["integrity_failures"] == 0
+    assert runs[0] == runs[1]
+
+
+def test_automatic_trip_split_by_cpus_and_width(monkeypatch: pytest.MonkeyPatch) -> None:
+    import os
+
+    for cpus, want in ((4, 0), (5, 0), (6, 2), (8, 2), (15, 2), (16, 3), (32, 3)):
+        monkeypatch.setattr(os, "sched_getaffinity", lambda _pid, n=cpus: set(range(n)), raising=False)
+        assert dn.auto_trip_split() == want
+    # one row: the MLP's wide sides from 7B up, never the hidden-size sides
+    assert 18944 >= dn.AUTO_SPLIT_MIN_ELEMS > 8192
