@@ -97,7 +97,118 @@ trip time beyond it (network both ways, TLS, frames, wake-ups), and the client's
 unmasking, checks, float layers, sampling, drafting). A token costs a pass divided by the tokens per pass. `c1` =
 c7i.8xlarge, `c3` = c8i.8xlarge. Idle states were held off on both machines in every run after `untuned`.
 
-FILL_TABLE
+| machine / job | run | setting | prompt | tokens/s | tokens/pass | ms/pass | GPU | lane | client | device us/trip | draft ms/token | stock before -> after |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| c1/job-013 | untuned | off | chat | **13.35** (13.04-13.67) | 1.00 | 74.9 | 13.7 | 34.1 | 27.1 | 121 | 0.0 | 968 -> 742 |
+| c1/job-013 | untuned | off | edit | **13.03** (12.31-13.44) | 1.00 | 76.8 | 13.6 | 33.0 | 30.1 | 120 | 0.0 | 968 -> 742 |
+| c1/job-015 | cstate-off | off | chat | **13.90** (13.78-14.09) | 1.00 | 71.9 | 13.7 | 29.3 | 28.0 | 121 | 0.0 | 998 -> 644 |
+| c1/job-015 | cstate-off | off | edit | **13.59** (13.17-13.77) | 1.00 | 73.6 | 13.7 | 30.2 | 29.6 | 121 | 0.0 | 998 -> 644 |
+| c1/job-021 | new-off-spin400 | off | chat | **15.14** (14.85-15.22) | 1.00 | 66.1 | 13.4 | 25.5 | 27.0 | 118 | 0.0 | 992 -> 638 |
+| c1/job-021 | new-off-spin400 | off | edit | **14.49** (14.10-14.57) | 1.00 | 69.0 | 13.3 | 26.0 | 30.7 | 118 | 0.0 | 992 -> 638 |
+| c1/job-022 | new-off-spin4000 | off | chat | **15.19** (14.75-15.30) | 1.00 | 65.8 | 13.3 | 24.2 | 28.4 | 118 | 0.0 | 894 -> 540 |
+| c1/job-022 | new-off-spin4000 | off | edit | **14.72** (14.32-14.85) | 1.00 | 67.9 | 13.4 | 25.1 | 29.4 | 119 | 0.0 | 894 -> 540 |
+| c1/job-023 | new-off-spin4000-split4 | off | chat | **15.55** (15.22-15.64) | 1.00 | 64.3 | 13.4 | 25.1 | 25.8 | 119 | 0.0 | 924 -> 570 |
+| c1/job-023 | new-off-spin4000-split4 | off | edit | **14.93** (14.34-14.94) | 1.00 | 67.0 | 13.4 | 24.6 | 28.9 | 119 | 0.0 | 924 -> 570 |
+| c1/job-024 | new-off-spin4000-mask8 | off | chat | **15.39** (14.60-15.47) | 1.00 | 65.0 | 13.3 | 25.4 | 26.2 | 118 | 0.0 | 954 -> 1112 |
+| c1/job-024 | new-off-spin4000-mask8 | off | edit | **14.54** (14.12-14.96) | 1.00 | 68.8 | 13.5 | 25.9 | 29.3 | 119 | 0.0 | 954 -> 1112 |
+| c1/job-027 | new-off-spin4000-mask12 | off | chat | **15.60** (15.49-15.72) | 1.00 | 64.1 | 13.4 | 24.6 | 25.6 | 119 | 0.0 | 1112 -> 374 |
+| c1/job-027 | new-off-spin4000-mask12 | off | edit | **13.61** (13.08-15.45) | 1.00 | 73.5 | 13.5 | 26.7 | 32.0 | 120 | 0.0 | 1112 -> 374 |
+| c3/job-004 | c8i-off-spin4000 | off | chat | **17.43** (17.31-17.51) | 1.00 | 57.4 | 13.4 | 21.8 | 22.1 | 119 | 0.0 | 968 -> 614 |
+| c3/job-004 | c8i-off-spin4000 | off | edit | **16.87** (16.50-17.24) | 1.00 | 59.3 | 13.2 | 22.1 | 24.2 | 117 | 0.0 | 968 -> 614 |
+| c3/job-006 | c8i-off-mask12 | off | chat | **17.75** (17.51-18.01) | 1.00 | 56.3 | 13.3 | 22.4 | 21.5 | 117 | 0.0 | 998 -> 388 |
+| c3/job-006 | c8i-off-mask12 | off | edit | **17.58** (17.03-17.90) | 1.00 | 56.9 | 13.3 | 21.3 | 22.3 | 117 | 0.0 | 998 -> 388 |
+| c3/job-007 | c8i-sweep | off | chat | **16.83** (16.76-17.16) | 1.00 | 59.4 | 13.2 | 22.1 | 24.0 | 117 | 0.0 | 900 -> 1570 |
+| c3/job-007 | c8i-sweep | off | edit | **16.06** (15.30-16.12) | 1.00 | 62.3 | 13.5 | 23.7 | 25.9 | 119 | 0.0 | 900 -> 1570 |
+| c3/job-007 | c8i-sweep | draft_head, rows 2 | chat | **11.51** (11.09-11.58) | 1.24 | 107.3 | 16.7 | 30.6 | 59.6 | 148 | 1.8 | 1826 -> 1344 |
+| c3/job-007 | c8i-sweep | draft_head, rows 2 | edit | **16.09** (15.77-16.51) | 1.75 | 108.7 | 16.8 | 31.0 | 59.3 | 148 | 1.6 | 1826 -> 1344 |
+| c3/job-007 | c8i-sweep | draft_head, rows 3 | chat | **9.22** (9.09-9.24) | 1.29 | 139.4 | 18.3 | 40.0 | 81.3 | 162 | 2.7 | 2624 -> 2026 |
+| c3/job-007 | c8i-sweep | draft_head, rows 3 | edit | **16.09** (15.64-16.10) | 2.25 | 139.8 | 18.4 | 41.9 | 79.7 | 163 | 2.8 | 2624 -> 2026 |
+| c3/job-007 | c8i-sweep | draft, rows 2 | chat | **12.54** (11.94-13.32) | 1.70 | 135.8 | 16.8 | 33.6 | 85.5 | 148 | 29.6 | 2026 -> 1672 |
+| c3/job-007 | c8i-sweep | draft, rows 2 | edit | **13.19** (13.16-13.55) | 1.97 | 149.2 | 16.8 | 32.1 | 99.5 | 149 | 34.6 | 2026 -> 1672 |
+| c3/job-007 | c8i-sweep | draft, rows 3 | chat | **11.54** (11.07-11.95) | 2.33 | 202.3 | 18.4 | 40.8 | 143.2 | 162 | 56.5 | 2696 -> 3122 |
+| c3/job-007 | c8i-sweep | draft, rows 3 | edit | **13.61** (13.35-13.95) | 3.00 | 220.4 | 18.4 | 39.4 | 162.8 | 163 | 61.3 | 2696 -> 3122 |
+| c3/job-007 | c8i-sweep | engine, rows 2 | chat | **9.21** (9.16-9.81) | 1.24 | 134.1 | 16.8 | 33.2 | 84.0 | 149 | 1.5 | 3122 -> 3152 |
+| c3/job-007 | c8i-sweep | engine, rows 2 | edit | **13.27** (13.12-13.97) | 1.75 | 131.9 | 16.9 | 34.3 | 78.6 | 150 | 1.4 | 3122 -> 3152 |
+| c3/job-007 | c8i-sweep | engine, rows 3 | chat | **8.13** (7.86-8.36) | 1.34 | 164.8 | 18.4 | 42.1 | 102.3 | 163 | 2.3 | 3152 -> 3194 |
+| c3/job-007 | c8i-sweep | engine, rows 3 | edit | **14.30** (13.79-14.56) | 2.42 | 169.4 | 18.5 | 45.2 | 105.4 | 164 | 2.4 | 3152 -> 3194 |
+| c3/job-007 | c8i-sweep | engine, rows 4 | chat | **7.20** (7.00-7.25) | 1.47 | 203.4 | 19.6 | 54.0 | 130.8 | 174 | 3.1 | 3194 -> 2648 |
+| c3/job-007 | c8i-sweep | engine, rows 4 | edit | **16.08** (15.57-16.32) | 3.15 | 195.9 | 19.6 | 52.5 | 123.8 | 173 | 3.3 | 3194 -> 2648 |
+| c3/job-007 | c8i-sweep | engine + draft model, rows 2 | chat | **10.77** (10.38-11.65) | 1.70 | 158.1 | 16.9 | 33.2 | 109.0 | 149 | 34.5 | 2648 -> 3190 |
+| c3/job-007 | c8i-sweep | engine + draft model, rows 2 | edit | **11.16** (11.02-11.37) | 1.97 | 176.4 | 17.0 | 32.8 | 126.3 | 150 | 36.7 | 2648 -> 3190 |
+| c3/job-007 | c8i-sweep | engine + draft model, rows 3 | chat | **10.18** (9.92-10.22) | 2.25 | 221.0 | 18.5 | 42.6 | 160.9 | 163 | 60.3 | 3190 -> 3104 |
+| c3/job-007 | c8i-sweep | engine + draft model, rows 3 | edit | **12.61** (12.13-12.62) | 3.00 | 237.9 | 18.4 | 41.9 | 178.9 | 162 | 66.0 | 3190 -> 3104 |
+| c3/job-007 | c8i-sweep | engine + draft model, rows 4 | chat | **9.39** (9.14-9.76) | 2.74 | 291.8 | 19.6 | 49.8 | 221.5 | 174 | 86.8 | 3104 -> 3070 |
+| c3/job-007 | c8i-sweep | engine + draft model, rows 4 | edit | **11.37** (11.36-11.58) | 3.71 | 325.9 | 19.7 | 51.0 | 254.5 | 174 | 92.9 | 3104 -> 3070 |
+| c3/job-007 | c8i-sweep | engine + draft model, rows 6 | chat | **7.97** (7.95-8.29) | 3.15 | 395.1 | 22.5 | 68.6 | 304.0 | 199 | 140.6 | 3070 -> 3148 |
+| c3/job-007 | c8i-sweep | engine + draft model, rows 6 | edit | **13.42** (13.11-13.51) | 5.73 | 426.8 | 22.5 | 70.1 | 334.2 | 199 | 148.8 | 3070 -> 3148 |
+| c3/job-008 | c8i-sweep-ahead | engine + draft model, rows 2 | chat | **10.75** (10.54-11.98) | 1.47 | 136.3 | 16.9 | 32.9 | 83.9 | 150 | 2.5 | 3148 -> 3178 |
+| c3/job-008 | c8i-sweep-ahead | engine + draft model, rows 2 | edit | **12.89** (12.52-14.19) | 1.91 | 148.2 | 16.9 | 33.8 | 97.4 | 149 | 7.8 | 3148 -> 3178 |
+| c3/job-008 | c8i-sweep-ahead | engine + draft model, rows 3 | chat | **10.27** (9.76-10.39) | 1.75 | 170.4 | 18.5 | 43.3 | 108.2 | 164 | 4.4 | 3178 -> 2708 |
+| c3/job-008 | c8i-sweep-ahead | engine + draft model, rows 3 | edit | **14.53** (14.34-14.79) | 2.74 | 188.5 | 18.5 | 44.2 | 125.9 | 163 | 10.1 | 3178 -> 2708 |
+| c3/job-008 | c8i-sweep-ahead | engine + draft model, rows 4 | chat | **9.16** (9.12-9.20) | 1.85 | 202.2 | 19.7 | 51.8 | 130.4 | 174 | 4.4 | 3092 -> 2674 |
+| c3/job-008 | c8i-sweep-ahead | engine + draft model, rows 4 | edit | **16.39** (15.87-16.39) | 3.71 | 226.1 | 19.7 | 54.4 | 152.9 | 174 | 10.4 | 3092 -> 2674 |
+| c3/job-008 | c8i-sweep-ahead | engine + draft model, rows 6 | chat | **8.49** (8.46-8.81) | 2.25 | 265.2 | 22.5 | 67.7 | 170.3 | 199 | 6.5 | 3058 -> 2240 |
+| c3/job-008 | c8i-sweep-ahead | engine + draft model, rows 6 | edit | **16.00** (15.13-17.47) | 4.85 | 303.0 | 22.6 | 74.5 | 205.9 | 200 | 10.9 | 3058 -> 2240 |
+| c3/job-011 | c8i-off-mask1 | off | chat | **18.24** (17.41-18.71) | 1.00 | 54.8 | 13.4 | 22.1 | 19.3 | 118 | 0.0 | 3232 -> 1854 |
+| c3/job-011 | c8i-off-mask1 | off | edit | **17.97** (17.69-18.04) | 1.00 | 55.6 | 13.2 | 21.3 | 21.4 | 117 | 0.0 | 3232 -> 1854 |
+| c3/job-012 | c8i-off-mask4 | off | chat | **18.06** (17.33-18.13) | 1.00 | 55.4 | 13.3 | 21.4 | 20.6 | 118 | 0.0 | 1854 -> 1372 |
+| c3/job-012 | c8i-off-mask4 | off | edit | **16.75** (16.38-16.88) | 1.00 | 59.7 | 13.3 | 22.1 | 24.3 | 118 | 0.0 | 1854 -> 1372 |
+| c3/job-014 | c8i-off-tmpfs-mask12 | off | chat | **16.47** (15.49-16.54) | 1.00 | 60.7 | 13.2 | 22.9 | 25.3 | 117 | 0.0 | 1372 -> 2170 |
+| c3/job-014 | c8i-off-tmpfs-mask12 | off | edit | **15.39** (15.22-16.00) | 1.00 | 65.0 | 13.3 | 24.5 | 27.3 | 118 | 0.0 | 1372 -> 2170 |
+| c3/job-015 | c8i-off-tmpfs-mask1 | off | chat | **17.94** (17.89-18.46) | 1.00 | 55.7 | 13.3 | 22.2 | 20.2 | 118 | 0.0 | 2170 -> 792 |
+| c3/job-015 | c8i-off-tmpfs-mask1 | off | edit | **17.57** (17.01-17.66) | 1.00 | 56.9 | 13.4 | 22.4 | 22.1 | 119 | 0.0 | 2170 -> 792 |
+| c3/job-023 | prefetch-off-mask2 | off | chat | **18.97** (18.63-19.94) | 1.00 | 52.7 | 8.8 | 24.6 | 19.4 | 78 | 0.0 | 992 -> 254 |
+| c3/job-023 | prefetch-off-mask2 | off | edit | **18.74** (17.14-18.92) | 1.00 | 53.4 | 8.8 | 22.7 | 21.9 | 78 | 0.0 | 992 -> 254 |
+| c3/job-028 | prefetch-off-mask12 | off | chat | **19.02** (18.78-19.19) | 1.00 | 52.6 | 8.7 | 23.2 | 20.7 | 77 | 0.0 | 2814 -> 2076 |
+| c3/job-028 | prefetch-off-mask12 | off | edit | **18.50** (17.93-19.38) | 1.00 | 54.0 | 8.7 | 21.9 | 22.3 | 77 | 0.0 | 2814 -> 2076 |
+| c3/job-031 | b5-sweep | off | chat | **17.89** (17.66-18.22) | 1.00 | 55.9 | 8.8 | 22.8 | 23.3 | 78 | 0.0 | 2076 -> 2234 |
+| c3/job-031 | b5-sweep | off | edit | **17.06** (16.77-18.01) | 1.00 | 58.6 | 8.8 | 23.8 | 26.0 | 78 | 0.0 | 2076 -> 2234 |
+| c3/job-031 | b5-sweep | draft_head, rows 2 | chat | **12.83** (12.64-12.96) | 1.24 | 96.3 | 12.9 | 33.2 | 49.6 | 114 | 2.0 | 2234 -> 2904 |
+| c3/job-031 | b5-sweep | draft_head, rows 2 | edit | **18.29** (17.88-18.37) | 1.75 | 95.7 | 12.9 | 32.7 | 51.5 | 114 | 2.2 | 2234 -> 2904 |
+| c3/job-031 | b5-sweep | draft_head, rows 3 | chat | **10.57** (10.03-10.57) | 1.29 | 121.7 | 14.4 | 41.6 | 66.1 | 128 | 3.6 | 2904 -> 3202 |
+| c3/job-031 | b5-sweep | draft_head, rows 3 | edit | **18.34** (18.03-18.83) | 2.25 | 122.7 | 14.4 | 39.9 | 68.4 | 128 | 3.0 | 2904 -> 3202 |
+| c3/job-031 | b5-sweep | draft_head, rows 4 | chat | **8.59** (8.40-8.95) | 1.31 | 152.8 | 15.6 | 48.6 | 88.8 | 138 | 4.0 | 3202 -> 3040 |
+| c3/job-031 | b5-sweep | draft_head, rows 4 | edit | **17.38** (17.01-18.14) | 2.62 | 151.0 | 15.7 | 50.6 | 84.7 | 139 | 3.8 | 3202 -> 3040 |
+| c3/job-031 | b5-sweep | engine, rows 2 | chat | **12.88** (12.82-12.91) | 1.24 | 95.9 | 12.8 | 33.3 | 50.1 | 113 | 1.9 | 3040 -> 3198 |
+| c3/job-031 | b5-sweep | engine, rows 2 | edit | **17.70** (16.29-18.21) | 1.75 | 98.8 | 12.9 | 31.8 | 53.5 | 114 | 1.6 | 3040 -> 3198 |
+| c3/job-031 | b5-sweep | engine, rows 3 | chat | **11.42** (11.30-11.84) | 1.34 | 117.3 | 14.4 | 41.1 | 61.3 | 127 | 2.5 | 3198 -> 2088 |
+| c3/job-031 | b5-sweep | engine, rows 3 | edit | **20.38** (19.70-21.49) | 2.42 | 118.9 | 14.3 | 40.6 | 64.0 | 127 | 2.4 | 3198 -> 2088 |
+| c3/job-031 | b5-sweep | engine, rows 4 | chat | **10.18** (10.17-10.58) | 1.47 | 143.9 | 15.6 | 50.3 | 77.7 | 138 | 3.2 | 3112 -> 2054 |
+| c3/job-031 | b5-sweep | engine, rows 4 | edit | **21.09** (19.94-22.03) | 3.15 | 149.4 | 15.6 | 48.3 | 83.4 | 138 | 3.3 | 3112 -> 2054 |
+| c3/job-035 | b6-sweep | off | chat | **20.02** (19.06-20.10) | 1.00 | 49.9 | 8.7 | 23.4 | 18.5 | 77 | 0.0 | 2054 -> 1188 |
+| c3/job-035 | b6-sweep | off | edit | **19.11** (18.50-19.51) | 1.00 | 52.3 | 8.9 | 22.0 | 20.7 | 79 | 0.0 | 2054 -> 1188 |
+| c3/job-035 | b6-sweep | draft_head, rows 2 | chat | **13.73** (12.74-13.99) | 1.24 | 90.0 | 12.8 | 32.9 | 43.7 | 114 | 2.1 | 1828 -> 2754 |
+| c3/job-035 | b6-sweep | draft_head, rows 2 | edit | **19.66** (18.72-20.53) | 1.75 | 89.0 | 12.9 | 31.0 | 45.1 | 114 | 2.0 | 1828 -> 2754 |
+| c3/job-035 | b6-sweep | draft_head, rows 3 | chat | **11.32** (10.73-11.39) | 1.29 | 113.5 | 14.2 | 41.6 | 58.0 | 126 | 3.5 | 2754 -> 3180 |
+| c3/job-035 | b6-sweep | draft_head, rows 3 | edit | **18.49** (18.20-19.79) | 2.25 | 121.7 | 14.3 | 40.7 | 66.7 | 127 | 3.6 | 2754 -> 3180 |
+| c3/job-035 | b6-sweep | draft_head, rows 4 | chat | **9.76** (9.45-9.90) | 1.31 | 134.5 | 15.5 | 47.7 | 71.1 | 137 | 3.5 | 3180 -> 1866 |
+| c3/job-035 | b6-sweep | draft_head, rows 4 | edit | **18.43** (18.28-18.72) | 2.62 | 142.4 | 15.4 | 47.1 | 79.5 | 136 | 3.8 | 3180 -> 1866 |
+| c3/job-035 | b6-sweep | engine, rows 2 | chat | **13.77** (13.35-14.22) | 1.24 | 89.7 | 12.8 | 33.1 | 43.8 | 113 | 1.9 | 1866 -> 2280 |
+| c3/job-035 | b6-sweep | engine, rows 2 | edit | **19.33** (18.43-19.56) | 1.75 | 90.5 | 12.9 | 31.4 | 46.2 | 114 | 1.8 | 1866 -> 2280 |
+| c3/job-035 | b6-sweep | engine, rows 3 | chat | **12.28** (11.19-12.30) | 1.34 | 109.1 | 14.2 | 41.2 | 54.5 | 126 | 2.6 | 2664 -> 1682 |
+| c3/job-035 | b6-sweep | engine, rows 3 | edit | **21.58** (21.01-21.67) | 2.42 | 112.3 | 14.3 | 42.7 | 55.0 | 127 | 2.6 | 2664 -> 1682 |
+| c3/job-035 | b6-sweep | engine, rows 4 | chat | **10.68** (10.51-10.75) | 1.47 | 137.2 | 15.5 | 47.9 | 73.1 | 138 | 3.2 | 3090 -> 2032 |
+| c3/job-035 | b6-sweep | engine, rows 4 | edit | **23.56** (23.34-23.71) | 3.15 | 133.7 | 15.5 | 47.1 | 70.9 | 137 | 3.0 | 3090 -> 2032 |
+| c3/job-036 | b6-sweep-ahead | engine + draft model, rows 2 | chat | **16.39** (15.76-16.68) | 1.47 | 89.4 | 12.9 | 31.3 | 45.4 | 114 | 3.8 | 2032 -> 2446 |
+| c3/job-036 | b6-sweep-ahead | engine + draft model, rows 2 | edit | **17.99** (17.13-18.58) | 1.91 | 106.1 | 12.8 | 30.9 | 62.5 | 113 | 9.1 | 2032 -> 2446 |
+| c3/job-036 | b6-sweep-ahead | engine + draft model, rows 3 | chat | **14.08** (13.57-15.07) | 1.75 | 124.3 | 14.4 | 39.4 | 69.1 | 127 | 5.6 | 2702 -> 3128 |
+| c3/job-036 | b6-sweep-ahead | engine + draft model, rows 3 | edit | **20.48** (18.29-20.55) | 2.74 | 133.7 | 14.2 | 39.5 | 79.9 | 126 | 11.9 | 2702 -> 3128 |
+| c3/job-036 | b6-sweep-ahead | engine + draft model, rows 4 | chat | **13.35** (12.98-13.39) | 1.85 | 138.8 | 15.3 | 47.9 | 75.8 | 136 | 6.0 | 3256 -> 1942 |
+| c3/job-036 | b6-sweep-ahead | engine + draft model, rows 4 | edit | **21.56** (21.29-22.56) | 3.71 | 171.9 | 15.5 | 48.1 | 106.8 | 137 | 11.9 | 3256 -> 1942 |
+| c3/job-037 | b6-omp1 | off | chat | **20.77** (20.63-21.00) | 1.00 | 48.1 | 8.7 | 21.3 | 18.2 | 77 | 0.0 | 1942 -> 1076 |
+| c3/job-037 | b6-omp1 | off | edit | **18.71** (18.43-19.43) | 1.00 | 53.5 | 8.8 | 22.6 | 21.2 | 78 | 0.0 | 1942 -> 1076 |
+| c3/job-037 | b6-omp1 | draft_head, rows 2 | chat | **14.74** (13.71-14.96) | 1.24 | 83.8 | 12.8 | 31.3 | 40.5 | 113 | 2.2 | 1844 -> 1106 |
+| c3/job-037 | b6-omp1 | draft_head, rows 2 | edit | **20.49** (20.38-20.70) | 1.75 | 85.4 | 12.8 | 31.7 | 41.4 | 113 | 2.2 | 1844 -> 1106 |
+| c3/job-037 | b6-omp1 | engine, rows 3 | chat | **11.88** (11.68-12.33) | 1.34 | 112.9 | 14.2 | 40.7 | 56.8 | 126 | 4.3 | 2642 -> 3068 |
+| c3/job-037 | b6-omp1 | engine, rows 3 | edit | **20.42** (20.33-21.47) | 2.42 | 118.7 | 14.3 | 39.2 | 64.9 | 127 | 4.1 | 2642 -> 3068 |
+| c3/job-039 | b6-wide | off | chat | **19.70** (18.69-19.95) | 1.00 | 50.8 | 8.9 | 21.7 | 20.5 | 79 | 0.0 | 3196 -> 3226 |
+| c3/job-039 | b6-wide | off | edit | **18.39** (17.45-19.52) | 1.00 | 54.4 | 8.7 | 22.3 | 23.4 | 77 | 0.0 | 3196 -> 3226 |
+| c3/job-039 | b6-wide | engine, rows 6 | chat | **8.49** (7.87-8.62) | 1.57 | 185.6 | 18.2 | 67.3 | 100.5 | 161 | 5.6 | 3226 -> 3176 |
+| c3/job-039 | b6-wide | engine, rows 6 | edit | **19.25** (18.91-19.50) | 3.71 | 192.5 | 19.2 | 72.8 | 98.7 | 170 | 5.4 | 3226 -> 3176 |
+| c3/job-039 | b6-wide | engine, rows 8 | chat | **5.92** (5.63-6.14) | 1.62 | 272.8 | 21.9 | 94.2 | 156.6 | 194 | 6.8 | 3176 -> 3014 |
+| c3/job-039 | b6-wide | engine, rows 8 | edit | **15.69** (15.11-16.12) | 4.50 | 286.8 | 22.2 | 93.1 | 172.0 | 197 | 6.2 | 3176 -> 3014 |
+| c3/job-040 | b6-wide-ahead | engine + draft model, rows 6 | chat | **11.10** (11.00-12.22) | 2.25 | 202.7 | 18.6 | 72.2 | 111.6 | 165 | 7.4 | 3014 -> 1172 |
+| c3/job-040 | b6-wide-ahead | engine + draft model, rows 6 | edit | **21.03** (19.84-21.05) | 4.85 | 230.4 | 18.1 | 70.6 | 141.9 | 160 | 12.8 | 3014 -> 1172 |
 
 Run names: `new-*` = bundle 2 (first lane speed-ups) with the provider's read spin 1000 us; `spin400/4000` = the
 client's `PGW_LANE_SPIN_AUTO_US`; `split4` = `PGW_TRIP_SPLIT=4` (the lane agent later measured it as harmful: not
@@ -181,7 +292,61 @@ faster than off, so there was no demand to supply.
 
 ## Speculation
 
-FILL_SPEC
+Strict speculation verifies R rows per pass; a pass with R rows carries R times the bytes and R times the client's
+row work, and yields the accepted tokens. All answers were bit-identical to speculation off (in the two
+`*-ahead` runs of bundle 6 the `off` stage itself was refused, `engine_draft_ahead needs engine_draft_model`, so
+those runs were compared with their own first stage). c8i client, 12 factory threads, provider with read spin and
+(bundles 5, 6) prefetch.
+
+**Best settings (bundle 6), tokens/s:**
+
+| setting | chat | edit |
+|---|---|---|
+| off | **20.02** (19.7-20.8 over three runs) | 19.11 (18.4-19.1) |
+| draft_head, 2 rows | 13.73 | 19.66 |
+| engine, 2 rows | 13.77 | 19.33 |
+| engine, 3 rows | 12.28 | 21.58 |
+| engine, 4 rows | 10.68 | **23.56** |
+| engine, 6 / 8 rows | 8.49 / 5.92 | 19.25 / 15.69 |
+| engine + draft model + draft-ahead, 2 rows | 16.39 | 17.99 |
+| engine + draft model + draft-ahead, 3 / 4 / 6 rows | 14.08 / 13.35 / 11.10 | 20.48 / 21.56 / 21.03 |
+
+So: **on open chat nothing beats speculation off (20 tokens/s); on the copy-heavy edit prompt `engine` at 4 rows
+gives 23.6 tokens/s** (3.15 tokens per pass of 134 ms). The best chat speculation is engine + draft model with
+draft-ahead at 2 rows (16.4: 1.47 tokens per 89 ms pass).
+
+**What a row costs per pass** (chat prompt; ms per pass = GPU + lane + client):
+
+| rows | bundle 2 (`draft_head`; `engine` not on the native driver) | bundle 5 (`engine` native, unmask fix) | bundle 6 (`engine`; native noise monitor, AVX-512) |
+|---|---|---|---|
+| 1 | 56-59 = 13.3 + 22 + 22-24 | 55.9 = 8.8 + 22.8 + 23.3 | 49.9 = 8.7 + 23.4 + 18.5 |
+| 2 | 107 = 16.7 + 30.6 + 59.6 (`engine` 134) | 95.9 = 12.8 + 33.3 + 50.1 | 89.7 = 12.8 + 33.1 + 43.8 |
+| 3 | 139 = 18.3 + 40.0 + 81.3 (`engine` 165) | 117.3 = 14.4 + 41.1 + 61.3 | 109.1 = 14.2 + 41.2 + 54.5 |
+| 4 | (`engine` 203 = 19.6 + 54.0 + 130.8) | 143.9 = 15.6 + 50.3 + 77.7 | 137.2 = 15.5 + 47.9 + 73.1 |
+| 6 | - | - | 185.6 = 18.2 + 67.3 + 100.5 |
+| 8 | - | - | 272.8 = 21.9 + 94.2 + 156.6 |
+
+On bundle 6 the second row costs +40 ms (GPU +4.1, lane +9.7, client +25.3), the third +19 ms (GPU +1.4, lane +8.1,
+client +10.7), the fourth +28 ms (GPU +1.3, lane +6.7, client +18.6). The fast link did what was hoped for the
+wire (+7 to +10 ms per row against +100 ms on RunPod); the client's second row still costs more than its first
+(25 against 18.5 ms), and the GPU's second row costs 4 ms (the one-row prefetch path does not cover it: 78 us per
+trip at one row, 113 us at two).
+
+For 25 tokens/s on chat with these acceptance rates a pass would have to cost at most 50 ms at 2 rows with
+`engine` (1.24 tokens per pass) or 59 ms with the draft model (1.47); it costs 89-90 ms.
+
+**Draft model.** In series it costs 45-50 ms per drafted token beside 12 factory threads (llama.cpp, 0.5B):
+`draft` 2 / 3 rows 12.5 / 11.5 tokens/s on chat (bundle 2). `PGW_ENGINE_DRAFT_AHEAD=1` takes it out of the pass
+(bundle 2, 3 rows: 221 -> 170 ms) at the price of acceptance (chat 1.70 -> 1.47 tokens per pass at 2 rows, 2.25 ->
+1.75 at 3).
+
+**`OMP_NUM_THREADS=1` in the client process** (bundle 6): off 20.77 / 18.71, draft_head 2 rows 14.74 / 20.49
+(pass 83.8 against 90.0 ms), engine 3 rows 11.88 / 20.42. A small gain at 2 rows, none elsewhere; the factory kept
+its 12 threads (stock level).
+
+**Masks under speculation.** Stock stayed level through 4 rows; at 6 rows with the draft model it fell from 3,014
+to 1,172 slots over the stage (two prompts, about 500 tokens): one client's factory (23-28 slots/s) does not sustain
+6 rows.
 
 ## The fused variant (qwen2.5-7b-instruct-fast)
 

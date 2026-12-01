@@ -1,7 +1,8 @@
 #!/bin/bash
 # Where the client's time between trips goes: (1) benchmarks/decode_cpu_bench.py --lane-proc on this machine alone,
 # (2) a py-spy --native sample of the live client while it decodes against the provider of PEER, with disk and CPU
-# counters around it. Vars: PEER, MODEL, NAME, CACHE (default /workspace/pgw-client), TOKENS (800), DURATION (30 s), CPU_BENCH (1), plus any PGW_*.
+# counters around it. Vars: PEER, MODEL, NAME, CACHE (default /workspace/pgw-client), TOKENS (800), DURATION (30 s), SPEC (off; e.g. engine:2) and STAGE (the log
+# line of the stage to sample, e.g. "stage spec engine rows 2"), CPU_BENCH (1), plus any PGW_*.
 set -uo pipefail
 cd /opt/pgw-src/current
 export PYTHONPATH=/opt/pgw-src/current/src:/opt/pgw-src/current
@@ -17,23 +18,13 @@ fi
 pf="/workspace/peer-$PEER.json"
 python3 "$PGW_AGENT" wait "$PEER" "$pf" 600 || exit 1
 export PGW_API_KEY="$($py -c 'import json,sys; print(json.load(open(sys.argv[1]))["key"])' "$pf")"
-$py deploy/aws/sdk_bench.py --model "$MODEL" --tokens "${TOKENS:-800}" --runs 1 --spec off --conc 1 --stages spec \
+$py deploy/aws/sdk_bench.py --model "$MODEL" --tokens "${TOKENS:-800}" --runs 1 --spec "${SPEC:-off}" --conc 1 --stages spec \
     --prompts chat --mask-scheme plain --mask-store-gb "${STORE_GB:-20}" --cache "${CACHE:-/workspace/pgw-client}" \
     --out "$out/sdk" > "$out/bench.log" 2>&1 &
 bpid=$!
-for i in $(seq 120); do grep -q "stage spec off" "$out/bench.log" 2>/dev/null && break; sleep 1; done
-# wait until the decode thread (pgw-engine-plain_0) has been busy for 6 s in a row: then the measured stream runs
-busy=0
-for i in $(seq 600); do
-  tid="$(grep -l "pgw-engine-plai" /proc/$bpid/task/*/comm 2>/dev/null | head -1 | cut -d/ -f5)"
-  if [ -n "$tid" ]; then
-    a=$(awk '{print $14+$15}' /proc/$bpid/task/$tid/stat 2>/dev/null || echo 0); sleep 1
-    b=$(awk '{print $14+$15}' /proc/$bpid/task/$tid/stat 2>/dev/null || echo 0)
-    if [ $((b - a)) -ge 50 ]; then busy=$((busy + 1)); else busy=0; fi
-    [ "$busy" -ge 6 ] && break
-  else sleep 1; fi
-done
-echo "decode thread busy after $i s"
+for i in $(seq 900); do grep -q "${STAGE:-stage spec off}" "$out/bench.log" 2>/dev/null && break; sleep 1; done
+t0=$(date +%s); python3 deploy/aws/wait_decoding.py "$bpid" --hold 6 --timeout 900; i=$(( $(date +%s) - t0 ))
+echo "decoding detected after $i s (rc $?)"
 cat /proc/diskstats > "$out/diskstats-a.txt"; cat /proc/pressure/io > "$out/pressure-io-a.txt" 2>/dev/null; grep -E "^(Cached|Dirty|Writeback|MemFree|MemAvailable)" /proc/meminfo > "$out/meminfo-a.txt"
 top -H -b -n 2 -d 5 -p "$bpid" | tail -40 > "$out/top-threads.txt" &
 /opt/pgw/bin/py-spy record --native --threads --rate 500 --duration "${DURATION:-30}" --format raw -o "$out/pyspy.raw" --pid "$bpid" > "$out/pyspy.log" 2>&1
