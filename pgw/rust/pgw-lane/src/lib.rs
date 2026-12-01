@@ -28,6 +28,9 @@
 //!   certificates verified against its client CA, tickets optionally bound to the client certificate
 //!   that requested them. Same frames as the Unix domain socket.
 //!
+//! * [`stripe`]: opt-in striping of a TLS session's bodies over several connections (paths that limit each
+//!   TCP connection): the same bytes, cut by a public function of their length.
+//!
 //! Python bindings live in `pgw-fast` (`lane_service.rs`).
 
 pub mod admission;
@@ -40,6 +43,7 @@ pub mod proto;
 pub mod server;
 pub mod shm;
 pub mod stats;
+pub mod stripe;
 mod sync;
 pub mod tls;
 

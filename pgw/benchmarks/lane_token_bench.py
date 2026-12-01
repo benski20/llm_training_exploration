@@ -26,18 +26,19 @@ and prints per trip: GPU (the stub, as the provider reports ``compute_us``), net
 trip's bytes on the wire (plain - ping - stub), and the lane beyond a plain exchange (tls - plain). Compare with
 the live table in ``benchmarks/results/lane-20261201/README.md``.
 
-``--stripes N`` (plain exchange only; a measurement of the path, not a lane feature): the request and the
-reply are each cut into N parts sent over N TCP connections at once, to see whether a path that carries more
-over several connections than over one (a per-connection limit) delivers a trip's bytes sooner that way. The
-shaped link models such a path with ``--flow-up-mbps`` / ``--flow-down-mbps`` (per connection) under the
-aggregate ``--up-mbps`` / ``--down-mbps``.
+``--lane-stripes N`` (the lane itself, ``rust/pgw-lane/src/stripe.rs``): the lane session runs over N TLS
+connections and bodies of at least ``--stripe-threshold`` bytes (0 = the lane's default) are cut into parts sent
+over them at once. ``--stripes N`` does the same for the plain exchange only (a measurement of the path). Both
+show whether a path that carries more over several connections than over one (a per-connection limit) delivers
+a trip's bytes sooner that way. The shaped link models such a path with ``--flow-up-mbps`` / ``--flow-down-mbps``
+(per connection) under the aggregate ``--up-mbps`` / ``--down-mbps``.
 
 Two machines (the real path between a client pod and a provider pod, no model and no GPU needed)::
 
     provider$ python benchmarks/lane_token_bench.py --serve-remote --bind 0.0.0.0 --port 9443 \
                   --plain-port 9444 --bundle /tmp/lane-bench.json [--stub-us 100] [--read-spin-us 1000]
     client$   python benchmarks/lane_token_bench.py --remote /tmp/lane-bench.json --host <provider address> \
-                  [--gap-us 162] [--spin-auto-us 4000] [--stripes 2] [--sockbuf 4194304]
+                  [--gap-us 162] [--spin-auto-us 4000] [--lane-stripes 4] [--stripes 4] [--sockbuf 4194304]
 
 The bundle holds the bench's throwaway CA certificate and its single-use tickets (copy it to the client; it
 is of no use outside this bench). The split printed for ``remote`` is the live path's.
@@ -215,6 +216,8 @@ def _serve(args: argparse.Namespace) -> None:
                           "tls_key_pem": (td / "server.key").read_bytes()}
     if args.read_spin_us:
         kw["read_spin_us"] = int(args.read_spin_us)
+    if hasattr(fast.LaneService, "stripes"):
+        kw["stripes"] = 8  # offered; a client that does not ask (--lane-stripes) keeps one connection
     svc = fast.LaneService("", **kw)
     svc.set_model(0, [(n, m, kind) for kind, m, n in lins], [("K32A12C27", BPE)])
     tickets = []
@@ -339,8 +342,12 @@ def _measure(args: argparse.Namespace, mode: str, port: int, td: Path, ticket: s
     ch: Any = None
     pl: _Plain | None = None
     if mode == "tls":
+        skw = ({"stripes": int(args.lane_stripes), "stripe_threshold": int(args.stripe_threshold)}
+               if args.lane_stripes > 1 else {})
         ch = fast.TripChannel.connect_service_tls(host, port, "127.0.0.1", (td / "ca.pem").read_bytes(),
-                                                  bytes.fromhex(ticket), 10.0, 8, args.spin_us, None, None)
+                                                  bytes.fromhex(ticket), 10.0, 8, args.spin_us, None, None, **skw)
+        if args.lane_stripes > 1 and ch.stripes != args.lane_stripes:
+            raise SystemExit(f"the lane granted {ch.stripes} connections, not {args.lane_stripes}")
         if args.spin_auto_us:
             ch.set_spin_auto(args.spin_auto_us)
     else:
@@ -394,6 +401,8 @@ def _measure(args: argparse.Namespace, mode: str, port: int, td: Path, ticket: s
         out["compute_us"] = round(compute / (args.tokens * trips), 1)
         out["blocked_frac"] = round(stats["blocked"] / max(1, stats["trips"]), 3)
         out["body_blocked_frac"] = round(stats.get("body_blocked", 0) / max(1, stats["trips"]), 3)
+        out["striped_up_frac"] = round(stats.get("striped_up", 0) / max(1, stats["trips"]), 3)
+        out["striped_down_frac"] = round(stats.get("striped_down", 0) / max(1, stats["trips"]), 3)
     return out
 
 
@@ -526,6 +535,10 @@ def main() -> None:
     ap.add_argument("--queue-kb", type=float, default=4096.0, help="wan link: bottleneck queue")
     ap.add_argument("--stripes", type=int, default=1,
                     help="plain exchange: cut each request and reply over this many TCP connections")
+    ap.add_argument("--lane-stripes", type=int, default=1,
+                    help="tls mode: TLS connections of the lane session (striping; 1 = one connection)")
+    ap.add_argument("--stripe-threshold", type=int, default=0,
+                    help="tls mode with --lane-stripes: bodies below this many bytes use one connection (0 = default)")
     ap.add_argument("--flow-up-mbps", type=float, default=0.0, help="shaped link: limit per connection (0 = none)")
     ap.add_argument("--flow-down-mbps", type=float, default=0.0)
     ap.add_argument("--serve-remote", action="store_true",
@@ -579,6 +592,7 @@ def main() -> None:
     trips = 4 * args.layers + 1
     summary: dict[str, Any] = {"label": args.label, "rows": args.rows, "trips": trips, "stub_us": args.stub_us,
                                "stripes": args.stripes, "sockbuf": args.sockbuf,
+                               "lane_stripes": args.lane_stripes, "stripe_threshold": args.stripe_threshold,
                                "gap_us": args.gap_us, "read_spin_us": args.read_spin_us, "spin_us": args.spin_us,
                                "spin_auto_us": args.spin_auto_us, "repeat": args.repeat, "tokens": args.tokens,
                                "mean_up_bytes": up // trips, "mean_down_bytes": down // trips,
@@ -596,6 +610,8 @@ def main() -> None:
             med["tls"]["blocked_frac"] = round(statistics.median(r["tls"]["blocked_frac"] for r in runs[link]), 3)
             med["tls"]["body_blocked_frac"] = round(
                 statistics.median(r["tls"]["body_blocked_frac"] for r in runs[link]), 3)
+            for k in ("striped_up_frac", "striped_down_frac"):
+                med["tls"][k] = round(statistics.median(r["tls"].get(k, 0.0) for r in runs[link]), 3)
         entry: dict[str, Any] = {"median": med}
         if {"tls", "plain", "ping"} <= set(args.modes):
             entry["split_us"] = split(med, args.stub_us, args.gap_us)
