@@ -21,7 +21,7 @@
 //! The pass state (residual stream, the next trip's input) lives here between calls and is zeroed when
 //! the pass ends ([`DecodeDriver::end`]) or a new one begins.
 
-use crate::attn::{auto_threads, rope_attend, Dims};
+use crate::attn::{auto_threads, auto_threads_work, rope_attend, Dims};
 use crate::finish::{wipe, RoRing, Src};
 use crate::lane::{LaneError, RequestHeader, TripChannel};
 use crate::layer::{add_rows, rms_rows, silu_rows};
@@ -327,7 +327,7 @@ impl DecodeDriver {
                         tree_attend(tr, &p.y[..t * ycols], cos, sin, kl, vl, t, dm, &mut p.x[..t * nh * hd],
                                     cfg.attn_threads, cfg.attn_block);
                     } else {
-                        let threads = auto_threads(t, p.start, cfg.attn_threads);
+                        let threads = auto_threads_work(t, p.start, dm, cfg.attn_threads);
                         rope_attend(&p.y[..t * ycols], cos, sin, kl, vl, t, p.start, dm, &mut p.x[..t * nh * hd],
                                     threads, cfg.attn_block);
                     }
