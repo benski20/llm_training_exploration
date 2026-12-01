@@ -566,6 +566,40 @@ def cmd_retag(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_cancel(args: argparse.Namespace) -> int:
+    """Replace a queued job script that the instance has not fetched yet with a no-op."""
+    _, s3, _ = clients()
+    st = load_state()
+    s3.put_object(Bucket=st["bucket"], Key=f"{args.role}/job-{args.n:03d}.sh", Body=b"#!/bin/bash\necho cancelled\n")
+    st["roles"][args.role].setdefault("job_names", {})[str(args.n)] = "cancelled"
+    save_state(st)
+    print(f"{args.role} job {args.n}: replaced by a no-op (no effect if it had started)")
+    return 0
+
+
+def cmd_extend(args: argparse.Namespace) -> int:
+    """Queue a job that re-arms the instance's shutdown watchdog to ``minutes`` from when the job runs (at most
+    150; the job waits its turn in the role's queue) and book the extra time."""
+    if not 5 <= args.minutes <= MAX_TTL_MIN:
+        raise SystemExit(f"minutes must be 5..{MAX_TTL_MIN}")
+    st = load_state()
+    L = next(x for x in reversed(st["launches"]) if x["role"] == args.role)
+    new_stop = time.time() + args.minutes * 60 + 120
+    extra = PRICES[L["type"]] * max(0.0, new_stop - L["stop_at"]) / 3600
+    if spent(st) + extra > args.budget_usd:
+        raise SystemExit(f"refused: the extension (${extra:.2f}) would pass the budget")
+    tmp = STATE_FILE.parent / "extend.sh"
+    tmp.write_text(f"#!/bin/bash\nshutdown -c; shutdown -h +{args.minutes}\n"
+                   f"echo 'watchdog re-armed: {args.minutes} min'\n")
+    cmd_job(argparse.Namespace(role=args.role, script=str(tmp), var=[]))
+    st = load_state()
+    L = next(x for x in reversed(st["launches"]) if x["role"] == args.role)
+    L["stop_at"] = max(L["stop_at"], new_stop)  # an upper bound: the job may run a little later
+    save_state(st)
+    print(f"{args.role}: watchdog extension queued (+${extra:.2f} at most)")
+    return 0
+
+
 def cmd_peer_rm(args: argparse.Namespace) -> int:
     _, s3, _ = clients()
     st = load_state()
@@ -724,6 +758,15 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("demo-down").set_defaults(fn=cmd_demo_down)
     sub.add_parser("cleanup").set_defaults(fn=cmd_cleanup)
     sub.add_parser("retag").set_defaults(fn=cmd_retag)
+    p = sub.add_parser("extend")
+    p.add_argument("role")
+    p.add_argument("minutes", type=int)
+    p.add_argument("--budget-usd", type=float, default=55.0)
+    p.set_defaults(fn=cmd_extend)
+    p = sub.add_parser("cancel")
+    p.add_argument("role")
+    p.add_argument("n", type=int)
+    p.set_defaults(fn=cmd_cancel)
     p = sub.add_parser("peer-rm")
     p.add_argument("name")
     p.set_defaults(fn=cmd_peer_rm)
