@@ -312,7 +312,8 @@ tokens. Tokens per row and per mask are these numbers divided by `spec_rows`. Th
 With the draft model, on the saved exact chat answers of the 3B model (24 answers, 3,000 tokens; no head exists for
 3B, so the engine ran on lookup and the 0.5B draft): `draft` 1.75 / 2.31 / 2.77 / 3.25 / 3.64, `tree` (from
 `spec_rows` 3) 1.85 / 2.42 / 2.93 / 3.30, `engine` with `engine_draft_model=True` 1.74 / 2.30 / 2.74 / 3.30 / 3.64.
-On open chat a draft model this well aligned leaves a tree nothing to add: the engine equals the chain within 1 %.
+On open chat a draft model this well aligned leaves a tree little to add: the engine is within 1.5 % of the chain
+(just below it up to `spec_rows` 4, at or above it from 6).
 
 Not measured: 7B. The 7B model does not run on the benchmark machine and the repository holds no saved 7B answers
 with their hidden states. The 7B head has the same held-out chat acceptance as the 0.5B head (0.47) and a higher
@@ -336,7 +337,9 @@ only (`tests/engine/test_spec_engine.py`). Remaining timing differences are of t
 (attention grows with the context; a row deeper in the tree attends to a few positions more than a shallow one).
 
 Not available with `kv_cache="int8"` (no tree attention there) or on model variants (their heads are trained on the
-base models; use `"draft"` or `"lookup"`).
+base models; use `"draft"` or `"lookup"`). Rounds that carry a tree or read the hidden state for the head run on
+the ordinary round-trip path, not on the native decode driver (`pgw.engine.decode_native`); this is the same for
+`"draft_head"` and `"tree"`, and its cost at 7B on a fast link has not been measured.
 
 ### Choosing `spec_rows`
 
