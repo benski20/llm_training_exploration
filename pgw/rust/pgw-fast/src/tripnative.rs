@@ -244,8 +244,23 @@ impl LeaseState {
 
 type RJob = Box<dyn FnOnce() + Send + 'static>;
 
+/// How long an idle `r` helper keeps polling for its next job before it sleeps (`PGW_TRIP_R_SPIN_US`, read
+/// once; default 2000 us on machines with 8 or more CPUs, else 0 = sleep at once). A sleeping helper costs
+/// the submitting thread a wake-up system call per job (tens of microseconds on the decode thread, per
+/// trip); a polling one costs it a queue push. The helper polls only while jobs keep coming (a decode in
+/// progress), never on an idle client. Timing only.
+fn r_spin() -> std::time::Duration {
+    static SPIN: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
+    *SPIN.get_or_init(|| {
+        let us = std::env::var("PGW_TRIP_R_SPIN_US").ok().and_then(|v| v.trim().parse::<u64>().ok());
+        let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+        std::time::Duration::from_micros(us.unwrap_or(if cpus >= 8 { 2000 } else { 0 }).min(1_000_000))
+    })
+}
+
 /// The `r` helper threads (persistent; `PGW_TRIP_R_HELPERS`, read once, default 1, at most 8; jobs
-/// taken in submission order): derive the `r` of a lease's next trip ahead.
+/// taken in submission order): derive the `r` of a lease's next trip ahead. `PGW_TRIP_R_CPUS` (a CPU
+/// list such as `6` or `6-7`; default unset) pins helper `i` to the `i`-th CPU of the list.
 fn r_helper() -> &'static Mutex<std::sync::mpsc::Sender<RJob>> {
     static TX: std::sync::OnceLock<Mutex<std::sync::mpsc::Sender<RJob>>> = std::sync::OnceLock::new();
     TX.get_or_init(|| {
@@ -256,16 +271,17 @@ fn r_helper() -> &'static Mutex<std::sync::mpsc::Sender<RJob>> {
             .and_then(|v| v.trim().parse::<usize>().ok())
             .unwrap_or(1)
             .clamp(1, 8);
+        let cpus = std::env::var("PGW_TRIP_R_CPUS").ok().map(|v| crate::prepare::pool::parse_cpu_list(&v)).unwrap_or_default();
         for i in 0..helpers {
             let rx = Arc::clone(&rx);
+            let cpu = if cpus.is_empty() { None } else { Some(cpus[i % cpus.len()]) };
             std::thread::Builder::new()
                 .name(format!("pgw-trip-r{i}"))
-                .spawn(move || loop {
-                    let job = rx.lock().unwrap_or_else(|e| e.into_inner()).recv();
-                    match job {
-                        Ok(job) => job(),
-                        Err(_) => return,
+                .spawn(move || {
+                    if let Some(c) = cpu {
+                        crate::prepare::pool::pin_to(c);
                     }
+                    r_helper_loop(&rx);
                 })
                 .expect("cannot start a trip r thread");
         }
@@ -273,12 +289,53 @@ fn r_helper() -> &'static Mutex<std::sync::mpsc::Sender<RJob>> {
     })
 }
 
+/// One helper: run jobs in order; between jobs poll for [`r_spin`], then sleep on the channel.
+fn r_helper_loop(rx: &Mutex<std::sync::mpsc::Receiver<RJob>>) {
+    use std::sync::mpsc::TryRecvError;
+    let spin = r_spin();
+    let mut last: Option<std::time::Instant> = None;
+    loop {
+        let got = rx.lock().unwrap_or_else(|e| e.into_inner()).try_recv();
+        match got {
+            Ok(job) => {
+                job();
+                last = Some(std::time::Instant::now());
+                continue;
+            }
+            Err(TryRecvError::Disconnected) => return,
+            Err(TryRecvError::Empty) => {}
+        }
+        if last.is_some_and(|t| t.elapsed() < spin) {
+            for _ in 0..4 {
+                std::hint::spin_loop();
+            }
+            continue;
+        }
+        let job = rx.lock().unwrap_or_else(|e| e.into_inner()).recv();
+        match job {
+            Ok(job) => {
+                job();
+                last = Some(std::time::Instant::now());
+            }
+            Err(_) => return,
+        }
+    }
+}
+
+/// Hand `job` to the `r` helper thread (dropped unrun if the helper is gone).
+fn r_submit(job: RJob) {
+    let sent = r_helper().lock().unwrap_or_else(|e| e.into_inner()).send(job);
+    if let Err(e) = sent {
+        drop(e.0); // helper gone: the row is derived inline (the closure's buffers are untouched)
+    }
+}
+
 /// Derive `r` of lease row `row` (segment slot `slot`) on the helper thread; it is stored only if
 /// that row is still the lease's next one when it is ready (else zeroed).
 fn schedule_ahead(core: &Arc<LeaseCore>, key: &[u8; 32], row: usize, slot: u64, n: usize, t: usize, k: u32) {
     let core = Arc::clone(core);
     let key = Zeroizing::new(*key);
-    let job: RJob = Box::new(move || {
+    r_submit(Box::new(move || {
         let mut v = vec![0i64; n * t];
         let ok = fill_ring(&key, slot * n as u64, &mut v, k).is_ok();
         drop(key);
@@ -289,11 +346,19 @@ fn schedule_ahead(core: &Arc<LeaseCore>, key: &[u8; 32], row: usize, slot: u64, 
             drop(g);
             wipe(&mut v);
         }
-    });
-    let sent = r_helper().lock().unwrap_or_else(|e| e.into_inner()).send(job);
-    if let Err(e) = sent {
-        drop(e.0); // helper gone: the row is derived inline (the closure's buffers are untouched)
-    }
+    }));
+}
+
+thread_local! {
+    /// Set by a driver that asks for the next trip's `r` itself, as the trip before it leaves
+    /// ([`TripLease::r_ahead_now`]): a prepare on this thread then schedules nothing for its own lease.
+    static R_BY_DRIVER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Tell prepares on the calling thread whether the driver asks for their lease's next `r` itself
+/// ([`TripLease::r_ahead_now`]); returns the previous setting.
+pub(crate) fn set_r_by_driver(on: bool) -> bool {
+    R_BY_DRIVER.with(|c| c.replace(on))
 }
 
 /// Lease rows `[start, start + rows)` live in chunk rows `[row_off, row_off + rows)` of `hold`.
@@ -788,8 +853,9 @@ impl TripLease {
                 }
                 None => None,
             };
-            // the next trip of this lease (assumed to take as many rows) gets its r derived ahead
-            if self.r_ahead && g.pos + t <= self.rows {
+            // the next trip of this lease (assumed to take as many rows) gets its r derived ahead, unless
+            // the calling driver asks for it itself right before that trip ([`TripLease::r_ahead_now`])
+            if self.r_ahead && !R_BY_DRIVER.with(std::cell::Cell::get) && g.pos + t <= self.rows {
                 schedule_ahead(&self.core, &g.key, g.pos, self.slot0 + g.pos as u64, n, t, self.prm.k);
             }
             (row0, segs, Zeroizing::new(*g.key), pre)
@@ -882,6 +948,43 @@ impl TripLease {
             return Err(e);
         }
         Ok(Some(ticket))
+    }
+}
+
+impl TripLease {
+    /// Derive the `r` of this lease's next `t` rows on the helper thread, now (the decode driver calls it
+    /// for the next trip's lease as a trip's request leaves, so the pad is ready, and fresh in a cache,
+    /// when the reply has been finished). Exactly what a prepare schedules for its own lease: the same
+    /// keystream of the same key and rows, kept only if those rows are still the lease's next ones when
+    /// it is ready and used only by the trip that takes exactly them (zeroed otherwise, and at
+    /// detach/close). Does nothing if that `r` is already there, or without `r_ahead`.
+    pub(crate) fn r_ahead_now(&self, t: usize) {
+        if !self.r_ahead || t == 0 {
+            return;
+        }
+        let core = Arc::clone(&self.core);
+        let (n, k, slot0, rows) = (self.n, self.prm.k, self.slot0, self.rows);
+        r_submit(Box::new(move || {
+            let (row, key) = {
+                let g = core.lock();
+                let have = g.ahead.as_ref().is_some_and(|(r, v)| *r == g.pos && v.len() == t * n);
+                if have || g.closed || g.detached || g.pos + t > rows || g.pieces.is_empty() {
+                    return;
+                }
+                (g.pos, Zeroizing::new(*g.key))
+            };
+            let mut v = vec![0i64; n * t];
+            let ok = fill_ring(&key, (slot0 + row as u64) * n as u64, &mut v, k).is_ok();
+            drop(key);
+            let mut g = core.lock();
+            if ok && !g.closed && !g.detached && g.pos == row {
+                g.drop_ahead(); // a pad derived for other rows is never used: zeroed
+                g.ahead = Some((row, v));
+            } else {
+                drop(g);
+                wipe(&mut v);
+            }
+        }));
     }
 }
 
