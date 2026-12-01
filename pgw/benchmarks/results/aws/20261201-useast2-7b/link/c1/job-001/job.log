@@ -1,0 +1,23 @@
+100 packets transmitted, 100 received, 0% packet loss, time 5016ms
+rtt min/avg/max/mdev = 0.401/0.486/2.614/0.216 ms
+Failed to stop iperf3.service: Unit iperf3.service not loaded.
+
+Running kernel seems to be up-to-date.
+
+No services need to be restarted.
+
+No containers need to be restarted.
+
+No user sessions are running outdated binaries.
+
+No VM guests are running outdated hypervisor (qemu) binaries on this host.
+netprobe-1.json {'down_mbit': 4578.1, 'up_mbit': 4702.3, 'down4_mbit': 12407.7, 'up4_mbit': 12265.6, 'token_ms_7b': 53.9} {'rtt_64B': (0.482, 0.577), 'mean_trip_7b': (0.476, 0.705), 'down_7b': (0.634, 0.885), 'gate_up_7b': (0.594, 0.8)}
+netprobe-2.json {'down_mbit': 4963.2, 'up_mbit': 4962.1, 'down4_mbit': 12320.7, 'up4_mbit': 11219.2, 'token_ms_7b': 36.2} {'rtt_64B': (0.511, 0.611), 'mean_trip_7b': (0.196, 0.612), 'down_7b': (0.481, 0.684), 'gate_up_7b': (0.568, 0.8)}
+netprobe-3.json {'down_mbit': 4960.6, 'up_mbit': 4961.1, 'down4_mbit': 11796.9, 'up4_mbit': 11748.9, 'token_ms_7b': 62.7} {'rtt_64B': (0.51, 0.605), 'mean_trip_7b': (0.553, 0.711), 'down_7b': (0.577, 0.841), 'gate_up_7b': (0.551, 0.778)}
+iperf3-down-P1.json 4.96 Gbit/s, retransmits 0
+iperf3-down-P4.json 12.41 Gbit/s, retransmits 0
+iperf3-down-P8.json 12.41 Gbit/s, retransmits 0
+iperf3-up-P1.json 4.96 Gbit/s, retransmits 0
+iperf3-up-P4.json 12.41 Gbit/s, retransmits 0
+iperf3-up-P8.json 12.41 Gbit/s, retransmits 0
+link test done

@@ -1,0 +1,3 @@
+rtt min/avg/max/mdev = 0.176/0.282/0.343/0.018 ms
+netprobe-1.json {'down_mbit': 4972.8, 'up_mbit': 4972.1, 'down4_mbit': 11949.4, 'up4_mbit': 10714.7, 'token_ms_7b': 35.5} {'rtt_64B': (0.349, 0.42), 'mean_trip_7b': (0.284, 0.442), 'down_7b': (0.244, 0.408), 'gate_up_7b': (0.417, 0.561)}
+netprobe-2.json {'down_mbit': 4974.0, 'up_mbit': 4885.6, 'down4_mbit': 11707.4, 'up4_mbit': 12077.5, 'token_ms_7b': 24.7} {'rtt_64B': (0.252, 0.368), 'mean_trip_7b': (0.168, 0.377), 'down_7b': (0.289, 0.434), 'gate_up_7b': (0.412, 0.556)}
