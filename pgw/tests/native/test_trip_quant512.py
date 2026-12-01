@@ -49,7 +49,7 @@ def _prepare(f: Any, x: np.ndarray, r: np.ndarray, a: int, cap: int, wn: float, 
         else:
             f.trip_prepare_into(x, r, 32, a, cap, wn, buf, sx, None, uw, rhs, 1, field=P31)
         err = None
-    except Exception as exc:
+    except Exception as exc:  # the error type and text are compared
         err = (type(exc).__name__, str(exc))
     return buf.tobytes(), sx.tobytes(), None if rhs is None else rhs.tobytes(), err
 
