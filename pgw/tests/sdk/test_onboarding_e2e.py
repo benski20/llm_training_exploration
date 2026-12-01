@@ -24,7 +24,7 @@ from tests.sdk.conftest import MODEL, ROOT, Provider, start_provider, stop_provi
 pytestmark = [pytest.mark.slow, pytest.mark.e2e, pytest.mark.timeout(1800)]
 
 STEPS = ["1_sign_up_in_browser", "2_api_key_created", "3_quickstart_shows_model_region_three_commands",
-         "no_secret_in_any_url", "no_page_errors", "4_pgw_setup", "5_chat_call_answers", "6_status_shows_mask_stock",
+         "no_secret_in_any_url", "no_page_errors", "4_pgw_setup", "4b_pgw_setup_again_plain_output", "5_chat_call_answers", "6_status_shows_mask_stock",
          "7_no_secret_in_any_output"]
 
 

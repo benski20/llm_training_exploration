@@ -286,7 +286,9 @@ def test_a_wedged_provider_maskgen_fails_waiting_requests_fast(rig: Rig, want: s
 def test_a_slow_healthy_first_fill_is_waited_for(rig: Rig, want: str, tmp_path: Path) -> None:
     """Every provider call of the factory takes long but completes (a slow path, a busy provider): the first fill
     takes several times factory_stall_s, and the first request waits for it instead of failing."""
-    c = _client(rig, rig.prov.new_key("slow"), tmp_path, factory_stall_s=3.0)
+    # mask_autoscale off: this test is about the stall rule alone. With it on (the default since 2026-12-01) a
+    # waiting request makes the client restart its factory with more threads, which is a second start by design
+    c = _client(rig, rig.prov.new_key("slow"), tmp_path, factory_stall_s=3.0, mask_autoscale=False)
     try:
         c.warmup(MODEL)
         rig.http.delay_s = 0.1  # per forwarded read: the factory's maskgen calls take seconds each
