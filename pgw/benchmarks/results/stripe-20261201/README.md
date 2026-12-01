@@ -67,7 +67,7 @@ Packet-level link, **5 Gbit/s per connection, 14 Gbit/s together** (the AWS figu
 | 4 | 989 | 1017 (+3 %) | 835 (-16 %) | 752 / 780 / 598 |
 
 The same link in the threshold run a few minutes later: 1 row 456 -> 411 (-10 %), 2 rows 639 -> 514 (-20 %) with
-four connections. So on this model of the AWS path: little at one row (0 to -45 us per trip), 12 to 20 % of the
+four connections. So on this model of the AWS path: little at one row (0 to -45 us per trip), 7 to 20 % of the
 trip at 2 to 4 rows, noisy. **These understate a real path**: the emulator forwards every packet through one
 thread per direction and the box runs TLS for both ends, so about 6 Gbit/s is all it carries whatever the limit
 says (4 rows, four connections: 336 KB in 598 us is 4.5 Gbit/s). One connection at 5 Gbit/s is already close to
