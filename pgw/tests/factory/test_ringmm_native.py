@@ -148,6 +148,15 @@ def test_gate_times_a_wide_product(monkeypatch: pytest.MonkeyPatch, caplog: pyte
             assert kernels._native_beats_int8() in (True, False)
         line = next(rec.getMessage() for rec in caplog.records if "plain-mask K32 product" in rec.getMessage())
         assert "16 rows, 96 x 128 weight" in line and "GMAC/s" in line and "threads" in line
+        # timed at the factory's thread count when the process was given one, and torch's count is put back
+        before = torch.get_num_threads()
+        monkeypatch.setenv("PGW_FACTORY_CPU_THREADS", "3")
+        kernels._native_beats_int8.cache_clear()
+        caplog.clear()
+        with caplog.at_level(logging.INFO, logger="pgw.factory.kernels"):
+            kernels._native_beats_int8()
+        assert any("3 threads" in rec.getMessage() for rec in caplog.records)
+        assert torch.get_num_threads() == before
         assert f"isa {pgw_pks.ringmm_isa('auto')}" in line
     finally:
         kernels._native_beats_int8.cache_clear()
@@ -200,12 +209,27 @@ def test_probe_passes_and_backend_selection(monkeypatch: pytest.MonkeyPatch) -> 
     assert resolve_backend(CPU, "auto") == "cpu_native"
     assert resolve_backend(CPU, "auto", k=32) == "cpu_native"
     assert resolve_backend(CPU, "auto", k=40) == "cpu_f64"  # wider rings: float64 (the native kernel is mod 2^32)
-    monkeypatch.setattr(kernels, "cpu_int8_fast", lambda: True)  # an exact, fast torch._int_mm: the faster one
+    monkeypatch.setattr(kernels, "cpu_int8_fast", lambda: True)  # an exact, fast torch._int_mm
+    monkeypatch.setattr(kernels, "_native_isa", lambda: "avx512vnni")  # no AMX in the native kernel: the faster one
     monkeypatch.setattr(kernels, "_native_beats_int8", lambda: True)
     assert resolve_backend(CPU, "auto", k=32) == "cpu_native"
     assert resolve_backend(CPU, "auto", k=40) == "cpu_int8"
     monkeypatch.setattr(kernels, "_native_beats_int8", lambda: False)
     assert resolve_backend(CPU, "auto", k=32) == "cpu_int8"
+    # the native AMX kernel wins the whole segment (check vectors in its pass) whatever a product probe would say,
+    # and no product is timed
+    monkeypatch.setattr(kernels, "_native_isa", lambda: "amx")
+
+    def no_probe() -> bool:
+        raise AssertionError("the product probe must not run when the native AMX kernel is available")
+
+    monkeypatch.setattr(kernels, "_native_beats_int8", no_probe)
+    assert resolve_backend(CPU, "auto", k=32) == "cpu_native"
+    assert resolve_backend(CPU, "auto") == "cpu_native"
+    assert resolve_backend(CPU, "auto", k=40) == "cpu_int8"  # wider rings never take the native kernel
+    monkeypatch.setenv(kernels.ENV_FACTORY_BACKEND, "cpu_int8")  # still forceable
+    assert resolve_backend(CPU, "auto", k=32) == "cpu_int8"
+    monkeypatch.delenv(kernels.ENV_FACTORY_BACKEND)
     monkeypatch.setattr(kernels, "cpu_int8_fast", lambda: False)
     monkeypatch.setenv("PGW_RINGMM_NATIVE", "0")
     native_ringmm_ok.cache_clear()

@@ -457,3 +457,31 @@ def test_early_writeback_hint_changes_nothing(monkeypatch: pytest.MonkeyPatch, t
         finally:
             monkeypatch.setattr(segment_io.RawSegmentWriter, "start_writeback", real)
             store.close()
+
+
+def test_generator_logs_its_check_path_and_pool(monkeypatch: pytest.MonkeyPatch,
+                                                caplog: pytest.LogCaptureFixture) -> None:
+    """The factory's start-up log says how the check vectors are computed and how much it may keep for reuse, and
+    the choice of backend says why: what the live log needs to show that the fast path is in use."""
+    import logging
+
+    monkeypatch.delenv("PGW_FACTORY_FUSED_CHECKS", raising=False)
+    monkeypatch.delenv("PGW_VECMAT_AMX", raising=False)
+    monkeypatch.delenv("PGW_FACTORY_OUT_POOL_MB", raising=False)
+    pack = FakePack(layers=1, seed=2)
+    with caplog.at_level(logging.INFO):
+        gen = MaskGenerator(pack, K32, device="cpu", backend="auto", check_field="p31")
+    lines = [rec.getMessage() for rec in caplog.records]
+    want = kernels.check_path(gen.backend, K32)
+    assert gen.check_path == want and want in ("fused", "one-pass", "separate")
+    assert any(f"check vectors: {want}" in ln and "kept for reuse" in ln for ln in lines), lines
+    if HAS_INTO and gen.backend == "cpu_native":
+        assert any("up to 1024 MB" in ln for ln in lines)
+    if pgw_pks.ringmm_isa("auto") == "amx":
+        assert gen.backend == "cpu_native" and (want == "fused") == HAS_EXACT
+        assert any("chosen for the whole segment" in ln for ln in lines)
+    list(gen.generate(bytes(range(32)), 4, checks=1))
+    assert gen.last_stats.extra["checks"] == want  # the log line told the truth
+    monkeypatch.setenv("PGW_FACTORY_FUSED_CHECKS", "0")
+    monkeypatch.setenv("PGW_VECMAT_AMX", "0")
+    assert kernels.check_path("cpu_native", K32) == "separate"
