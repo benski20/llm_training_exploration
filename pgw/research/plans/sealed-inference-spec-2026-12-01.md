@@ -77,6 +77,37 @@ Known weaknesses, stated up front:
 Consequence: the keyed model is treated as a deterrent whose strength is whatever section 8 measures. The value
 encryption of section 4 is the layer that must hold if this one fails.
 
+### 5.1 Findings from the literature read (2026-12-01)
+
+Sources: `native-private-search/10-aloepri-method.md` and `11-attacks-to-resist.md` (agent reports).
+
+* **The transforms in this section do not stop guess-and-compare on a public model.** The vocabulary shuffle,
+  the rotation and the unit permutations all cancel in the attack (compare sorted values, or the Gram matrix of
+  hidden states across positions, which no rotation or permutation changes). Only noise opposes it, and noise
+  alone failed in the published attack (text recovered at ROUGE 0.91-0.93 even at sigma 0.1).
+* **No published design resists on an unmodified public model with independent evidence.** The closest design
+  (covariant obfuscation, arXiv 2603.01499) adds padding dimensions, a non-orthogonal mixing matrix, RoPE-aware
+  attention transforms and noise on the embedding and head only. Its proof covers only that noise and reports no
+  epsilon; its authors did not run guess-and-compare on hidden states; our reader found a likely algebraic break
+  through the noise-free MLP weights (not yet run).
+* **The only measured way to defeat weight alignment is a private model:** a full fine-tune (not LoRA; about 40k
+  updates on models up to 1B in the one paper that reports it) with the embedding table and head kept on the
+  client. Guess-and-compare was not tested after that fine-tune, and nearest-neighbour inversion still recovered
+  24-47% on the fine-tuned model.
+* Per-request randomness (fresh input noise plus a fresh permutation each request) cut recovery to ROUGE 0.07 in
+  the attack paper, which its authors call necessary, not sufficient. Our setting has no party that can apply a
+  fresh permutation to hosted weights per request without revealing it.
+
+### 5.2 Variants to test (replaces "one design")
+
+| Variant | What it adds | Cost | Expectation before testing |
+|---|---|---|---|
+| V1 | Section 5 as written | Minutes of client CPU | Falls to guess-and-compare |
+| V2 | V1 + padding dimensions, non-orthogonal mixing, RoPE-aware attention transforms, embedding and head noise | Minutes of client CPU | Raises key-recovery work; likely still falls to invariant comparisons |
+| V3 | V2 + a private "divergence" fine-tune (outputs kept, hidden states pushed away from the public model) + embedding and head held by the client | GPU-hours per customer; must run where the provider cannot see it | Unknown: the only variant with a reason to resist |
+
+Any security statement for the keyed model is limited to the variant that survives section 8.
+
 ## 6. Compute and Open
 
 * The provider runs the keyed model on a dedicated endpoint for that customer. One keyed copy cannot share a GPU
