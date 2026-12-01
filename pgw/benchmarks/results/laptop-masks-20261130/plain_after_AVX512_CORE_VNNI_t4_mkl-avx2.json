@@ -1,0 +1,81 @@
+{
+ "preset": "qwen2.5-7b",
+ "layers": 2,
+ "model_layers": 28,
+ "ring": "K32A12C27",
+ "slot_mb_full_model": 5.562368,
+ "torch": "2.15.0+cpu",
+ "checks": {
+  "ring": {
+   "ok": true,
+   "ring": "K32A12C27",
+   "check_field": "ring",
+   "device": "cpu",
+   "backend": "cpu_native",
+   "gpu_prng": false,
+   "slots": 259,
+   "chunk_slots": 256,
+   "checks": 7,
+   "linears_checked": [
+    "0.qkv",
+    "0.o",
+    "0.gate_up",
+    "0.down",
+    "1.qkv",
+    "1.o",
+    "1.gate_up",
+    "1.down"
+   ],
+   "rows_per_linear": 4,
+   "wr_elements_compared": 397312,
+   "uw_elements_compared": 415744,
+   "mismatches": [],
+   "generate_seconds": 0.8239453129999674,
+   "reference_seconds": 12.020260383000277,
+   "scrubbed_bytes": 0,
+   "wall_s": 12.85
+  },
+  "p31": {
+   "ok": true,
+   "ring": "K32A12C27",
+   "check_field": "p31",
+   "device": "cpu",
+   "backend": "cpu_native",
+   "gpu_prng": false,
+   "slots": 259,
+   "chunk_slots": 256,
+   "checks": 1,
+   "linears_checked": [
+    "0.qkv",
+    "0.o",
+    "0.gate_up",
+    "0.down",
+    "1.qkv",
+    "1.o",
+    "1.gate_up",
+    "1.down"
+   ],
+   "rows_per_linear": 4,
+   "wr_elements_compared": 397312,
+   "uw_elements_compared": 59392,
+   "mismatches": [],
+   "generate_seconds": 0.7521047360005468,
+   "reference_seconds": 3.549285967000287,
+   "scrubbed_bytes": 0,
+   "wall_s": 4.3
+  }
+ },
+ "rates": {
+  "ring": {
+   "generate_slots_per_s_measured": 336.38811320963026,
+   "generate_slots_per_s_full_model": 24.027722372116447,
+   "generate_stats": "256 slots in 0.76s (336.5 slots/s = 1,211,253/h; rng 0.03s [native], gemm 0.63s, check 0.10s, write 0.00s, throttle 0.00s; chunk 256)"
+  },
+  "p31": {
+   "generate_slots_per_s_measured": 334.49850093382184,
+   "generate_slots_per_s_full_model": 23.89275006670156,
+   "generate_stats": "256 slots in 0.77s (334.6 slots/s = 1,204,543/h; rng 0.04s [native], gemm 0.59s, check 0.13s, write 0.00s, throttle 0.00s; chunk 256)"
+  }
+ },
+ "note": "best of 2 runs (ring field); another workload shared the 4 vCPUs; MKL_ENABLE_INSTRUCTIONS=AVX2 unless the name says mkl-default"
+}

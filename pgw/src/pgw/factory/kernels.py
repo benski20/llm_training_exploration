@@ -299,15 +299,16 @@ def native_ringmm_ok() -> bool:
 
 @functools.cache
 def _native_beats_int8() -> bool:
-    """True if the native kernel computes a factory-shaped K32 product (256 rows, 2048 x 1024 weight) faster than the
+    """True if the native kernel computes a factory-shaped K32 product (256 rows, 4096 x 3584 weight) faster than the
     ``cpu_int8`` digit GEMM path does (interleaved, best of several; cached per process). Both are exact, so this
-    only picks the faster one: an exact ``torch._int_mm`` without AMX (oneDNN AVX-VNNI kernels, measured) is about
-    half as fast as the native kernel, AMX about as fast."""
+    only picks the faster one (``cpu_int8`` must win by 10%): an exact ``torch._int_mm`` without AMX (oneDNN
+    AVX-VNNI, measured) is 1.3-1.7x slower than the native kernel; AMX is ~1.5x faster (a 2048 x 1024 product tied
+    at one thread, so the inner dimension is the 7B one)."""
     import time
 
     gen = torch.Generator().manual_seed(11)
-    w = torch.randint(-128, 128, (2048, 1024), dtype=torch.int8, generator=gen)
-    r = torch.randint(0, 1 << 32, (256, 1024), dtype=torch.int64, generator=gen)
+    w = torch.randint(-128, 128, (4096, 3584), dtype=torch.int8, generator=gen)
+    r = torch.randint(0, 1 << 32, (256, 3584), dtype=torch.int64, generator=gen)
     ring = RingParams(32, 8)
     nat, i8 = RingKernel(w, "cpu_native"), RingKernel(w, "cpu_int8")
 
@@ -320,7 +321,7 @@ def _native_beats_int8() -> bool:
     t_nat = t_i8 = float("inf")
     for _ in range(5):
         t_nat, t_i8 = min(t_nat, once(nat)), min(t_i8, once(i8))
-    faster = t_nat < t_i8
+    faster = t_nat < 1.1 * t_i8  # near-ties go to the native kernel (noise on a shared CPU)
     log.info("plain-mask K32 product: native %.2f ms vs cpu_int8 %.2f ms: using %s", t_nat * 1e3, t_i8 * 1e3,
              "cpu_native" if faster else "cpu_int8")
     return faster
