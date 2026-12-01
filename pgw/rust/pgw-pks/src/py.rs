@@ -518,6 +518,85 @@ fn ringmm_wrap32<'py>(py: Python<'py>, r: PyReadonlyArray2<'py, i64>, w: PyReado
     Ok(Array2::from_shape_vec((b, m), out).map_err(|e| verr(e.to_string()))?.into_pyarray(py))
 }
 
+/// ``ringmm_wrap32_into(r, w, k, out, threads, isa)``: :func:`ringmm_wrap32` written into the caller's C-contiguous
+/// int64 ``(b, m)`` array ``out`` (every element is overwritten): no allocation of the result, so a caller that
+/// reuses its buffers pays no page faults for it.
+#[pyfunction]
+#[pyo3(signature = (r, w, k, out, threads = 1, isa = "auto"))]
+#[allow(clippy::too_many_arguments)]
+fn ringmm_wrap32_into<'py>(py: Python<'py>, r: PyReadonlyArray2<'py, i64>, w: PyReadonlyArray2<'py, i8>, k: u32,
+                           out: &Bound<'py, PyArray2<i64>>, threads: usize, isa: &str) -> PyResult<()> {
+    let (b, n) = (r.shape()[0], r.shape()[1]);
+    let (m, wn) = (w.shape()[0], w.shape()[1]);
+    if wn != n || out.shape() != [b, m] {
+        return Err(verr(format!("r is ({b}, {n}), w is ({m}, {wn}), out is {:?}: out must be ({b}, {m})", out.shape())));
+    }
+    let isa = crate::ringmm::RmIsa::parse(isa)
+        .ok_or_else(|| verr(format!("unknown isa {isa:?} (auto, amx, avx512vnni, avxvnni, avx2, scalar)")))?;
+    let rs = r.as_slice().map_err(|_| verr("r must be C-contiguous"))?;
+    let ws = w.as_slice().map_err(|_| verr("w must be C-contiguous"))?;
+    let mut ow = out.try_readwrite().map_err(|_| verr("out must be writable and not borrowed"))?;
+    let os = ow.as_slice_mut().map_err(|_| verr("out must be C-contiguous"))?;
+    py.allow_threads(|| crate::ringmm::ringmm_wrap32_isa(isa, rs, b, n, ws, m, k, os, threads)).map_err(|e| verr(e.0))
+}
+
+/// ``ringmm_wrap32_checks_into(r, w, k, limbs, out, threads)``: :func:`ringmm_wrap32_checks` with the product
+/// written into the caller's int64 ``(b, m)`` array ``out``; returns ``sums``.
+#[pyfunction]
+#[pyo3(signature = (r, w, k, limbs, out, threads = 1))]
+#[allow(clippy::too_many_arguments)]
+fn ringmm_wrap32_checks_into<'py>(py: Python<'py>, r: PyReadonlyArray2<'py, i64>, w: PyReadonlyArray2<'py, i8>, k: u32,
+                                  limbs: PyReadonlyArray2<'py, i32>, out: &Bound<'py, PyArray2<i64>>, threads: usize)
+                                  -> PyResult<Bound<'py, PyArray2<i64>>> {
+    let (b, n) = (r.shape()[0], r.shape()[1]);
+    let (m, wn) = (w.shape()[0], w.shape()[1]);
+    let (cl, lm) = (limbs.shape()[0], limbs.shape()[1]);
+    if wn != n || lm != m || b == 0 || m == 0 || n == 0 || out.shape() != [b, m] {
+        return Err(verr(format!("r is ({b}, {n}), w is ({m}, {wn}), limbs is ({cl}, {lm}), out is {:?}: shapes must agree and be non-empty", out.shape())));
+    }
+    let rs = r.as_slice().map_err(|_| verr("r must be C-contiguous"))?;
+    let ws = w.as_slice().map_err(|_| verr("w must be C-contiguous"))?;
+    let ls = limbs.as_slice().map_err(|_| verr("limbs must be C-contiguous"))?;
+    let mut ow = out.try_readwrite().map_err(|_| verr("out must be writable and not borrowed"))?;
+    let os = ow.as_slice_mut().map_err(|_| verr("out must be C-contiguous"))?;
+    let mut sums = vec![0i64; cl * n];
+    let done = py.allow_threads(|| crate::ringmm::ringmm_wrap32_checks(rs, b, n, ws, m, k, os, ls, cl, &mut sums, threads))
+        .map_err(|e| verr(e.0))?;
+    if !done {
+        return Err(verr("ringmm_wrap32_checks_into needs the amx path"));
+    }
+    Ok(Array2::from_shape_vec((cl, n), sums).map_err(|e| verr(e.to_string()))?.into_pyarray(py))
+}
+
+/// ``vecmat_exact32(x, w, threads)``: ``x @ w`` as exact integers, int64 ``(c, n)``, for ``x`` ``(c, m)`` uint32 and
+/// the int8 weight ``w`` ``(m, n)``: the factory's check vectors (segment and private) against the weight in one
+/// pass on AMX tiles (``crate::ringmm::checks``). Raises ``ValueError`` where :func:`vecmat_exact32_available` is
+/// false.
+#[pyfunction]
+#[pyo3(signature = (x, w, threads = 1))]
+fn vecmat_exact32<'py>(py: Python<'py>, x: PyReadonlyArray2<'py, u32>, w: PyReadonlyArray2<'py, i8>, threads: usize)
+                       -> PyResult<Bound<'py, PyArray2<i64>>> {
+    let (c, m) = (x.shape()[0], x.shape()[1]);
+    let (wm, n) = (w.shape()[0], w.shape()[1]);
+    if wm != m {
+        return Err(verr(format!("x is ({c}, {m}) but w is ({wm}, {n})")));
+    }
+    let xs = x.as_slice().map_err(|_| verr("x must be C-contiguous"))?;
+    let ws = w.as_slice().map_err(|_| verr("w must be C-contiguous"))?;
+    let mut out = vec![0i64; c * n];
+    let done = py.allow_threads(|| crate::ringmm::vecmat_exact32(xs, c, ws, m, n, &mut out, threads)).map_err(|e| verr(e.0))?;
+    if !done {
+        return Err(verr("vecmat_exact32 needs AMX"));
+    }
+    Ok(Array2::from_shape_vec((c, n), out).map_err(|e| verr(e.to_string()))?.into_pyarray(py))
+}
+
+/// ``vecmat_exact32_available()``: True where :func:`vecmat_exact32` computes (AMX-INT8, Linux).
+#[pyfunction]
+fn vecmat_exact32_available() -> bool {
+    crate::ringmm::vecmat_exact32_available()
+}
+
 /// ``ringmm_wrap32_checks(r, w, k, limbs, threads)``: :func:`ringmm_wrap32` and, in the same pass over the weight,
 /// ``sums = limbs @ w`` for the int32 ``(cl, m)`` check rows ``limbs`` (``cl <= 16``), as ``(out, sums)`` with
 /// ``sums`` int64 ``(cl, n)``: right modulo ``2^32`` for any row, exact for rows with ``|limb| <= 2^16``. AMX only:
@@ -617,6 +696,10 @@ fn pgw_pks(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(check_rows32, m)?)?;
     m.add_function(wrap_pyfunction!(ringmm_wrap32, m)?)?;
     m.add_function(wrap_pyfunction!(ringmm_wrap32_checks, m)?)?;
+    m.add_function(wrap_pyfunction!(ringmm_wrap32_into, m)?)?;
+    m.add_function(wrap_pyfunction!(ringmm_wrap32_checks_into, m)?)?;
+    m.add_function(wrap_pyfunction!(vecmat_exact32, m)?)?;
+    m.add_function(wrap_pyfunction!(vecmat_exact32_available, m)?)?;
     m.add_function(wrap_pyfunction!(ringmm_isa, m)?)?;
     m.add_class::<KHat>()?;
     Ok(())
