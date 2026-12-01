@@ -1039,26 +1039,51 @@ def _capture_device(mgr: LaneManager, device: torch.device, entries: list[tuple[
                                         f"case {case})")
                         return
                 rep.checked += 1
-        cap_mb = _prefetch_mb()
-        if cap_mb and hasattr(mgr.svc, "register_prefetch"):
-            # one prefetch graph per linear, on its own stream: the fused GEMV of the weight's first rows on a
-            # zero input into a scratch output (reads public weights, writes nothing a trip reads)
+        capture_prefetch(mgr, device, [(slot, li, [kern._pw._w_dev]) for slot, li, _ri, kern, _ring in entries],
+                         lambda: _capture_locks(mgr, ex, device), rep, pool=pool)
+
+
+def capture_prefetch(mgr: LaneManager, device: torch.device, items: list[tuple[int, int, list[torch.Tensor]]],
+                     locks: Any, rep: GraphReport, *, pool: Any = None) -> None:  # pragma: no cover - GPU only
+    """``PGW_SERVICE_LANE_PREFETCH``: one prefetch graph per ``(slot, linear)`` of ``items`` on a stream of its
+    own: the fused GEMV of each of the linear's int8 weights (in the order the trip reads them, the megabyte
+    budget spent front to back) on a zero input into a scratch output. It reads public weights and writes
+    nothing a trip reads. ``locks()`` is the context manager a capture holds. Errors leave prefetch off
+    (trips are not affected)."""
+    cap_mb = _prefetch_mb()
+    if not cap_mb or not hasattr(mgr.svc, "register_prefetch") or not items:
+        return
+    from pgw.core.triton_gemv import ring_gemv, self_check
+
+    try:
+        if not self_check(device):
+            return
+        with torch.cuda.device(device):
+            pool = pool if pool is not None else torch.cuda.graph_pool_handle()
             pstream = torch.cuda.Stream(device)  # type: ignore[no-untyped-call]
-            z = torch.zeros((1, n_max), dtype=torch.int32, device=device)
-            scratch = torch.zeros((1, m_max), dtype=torch.int32, device=device)
+            ws = [w for *_, wl in items for w in wl]
+            z = torch.zeros((1, max(int(w.shape[1]) for w in ws)), dtype=torch.int32, device=device)
+            scratch = torch.zeros((1, max(int(w.shape[0]) for w in ws)), dtype=torch.int32, device=device)
             mgr._graphs.extend([pstream, z, scratch])
             done: set[tuple[int, int]] = set()
-            for slot, li, _ri, kern, _ring in entries:
+            for slot, li, wl in items:
                 if (slot, li) in done:
                     continue
                 done.add((slot, li))
-                n, w = int(kern.in_features), kern._pw._w_dev
-                mp = prefetch_rows(int(kern.out_features), int(w.shape[1]), cap_mb)
+                parts: list[tuple[torch.Tensor, int]] = []
+                left = cap_mb * 1_000_000
+                for w in wl:
+                    mp = prefetch_rows(int(w.shape[0]), int(w.shape[1]), left // 1_000_000)
+                    if mp <= 0:
+                        break
+                    parts.append((w, mp))
+                    left -= mp * int(w.shape[1])
 
-                def pre(w: torch.Tensor = w, n: int = n, mp: int = mp) -> None:
-                    ring_gemv(z[:, :n], w, 32, n=n, m=mp, out=scratch[:, :mp])
+                def pre(parts: list[tuple[torch.Tensor, int]] = parts) -> None:
+                    for w, mp in parts:
+                        ring_gemv(z[:, : int(w.shape[1])], w, 32, m=mp, out=scratch[:, :mp])
 
-                with _capture_locks(mgr, ex, device):
+                with locks():
                     pstream.wait_stream(torch.cuda.current_stream(device))
                     with torch.cuda.stream(pstream):
                         pre()
@@ -1066,10 +1091,12 @@ def _capture_device(mgr: LaneManager, device: torch.device, entries: list[tuple[
                     g = torch.cuda.CUDAGraph()
                     with torch.cuda.graph(g, pool=pool, stream=pstream, capture_error_mode="thread_local"):
                         pre()
-                mgr._graphs.extend([g, w])
+                mgr._graphs.extend([g, *wl])
                 mgr.svc.register_prefetch(slot, li, int(device.index or 0), _as_ptr(g.raw_cuda_graph_exec()),
                                           int(pstream.cuda_stream))
                 rep.prefetch += 1
+    except Exception as exc:
+        log.warning("lane weight prefetch off on %s (%s: %s)", device, type(exc).__name__, str(exc)[:200])
 
 
 def _capture_sharded(mgr: LaneManager, entries: list[tuple[int, int, int, Any, RingParams]], rows_list: list[int],

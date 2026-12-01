@@ -171,6 +171,9 @@ pub fn gather_rows(parts: &[(&[u8], usize, usize)], rows: usize, row: usize, out
 
 type Key = (u32, u32, u16, u16); // (model, linear, ring, rows)
 
+/// Metrics label of calls this executor served.
+const BACKEND: &str = "lane_cuda_graph";
+
 /// Executor replaying registered CUDA graphs (see the module docs).
 pub struct GraphExecutor {
     graphs: RwLock<HashMap<Key, GraphSpec>>,
@@ -644,8 +647,7 @@ impl Executor for GraphExecutor {
             self.disable("graph output length differs from the call's");
             return Err(Refusal::new(Status::Internal));
         }
-        self.prefetch.after_trip(call.tenant, call.model, call.linear);
-        Ok(Done { queue_us, compute_us, backend: "lane_cuda_graph" })
+        Ok(Done { queue_us, compute_us, backend: BACKEND })
     }
 
     fn execute_to(
@@ -668,11 +670,16 @@ impl Executor for GraphExecutor {
         let mut delivered = false;
         let mut f = |q: u32, c: u32, y: &[u8]| {
             delivered = true;
-            sink.deliver(Done { queue_us: q, compute_us: c, backend: "lane_cuda_graph" }, y);
+            sink.deliver(Done { queue_us: q, compute_us: c, backend: BACKEND }, y);
         };
         let (queue_us, compute_us) = self.run_key_into(key, call.body, Dest::Sink(&mut f), Some(call.deadline))?;
-        self.prefetch.after_trip(call.tenant, call.model, call.linear);
-        Ok((Done { queue_us, compute_us, backend: "lane_cuda_graph" }, delivered))
+        Ok((Done { queue_us, compute_us, backend: BACKEND }, delivered))
+    }
+
+    fn after_reply(&self, tenant: &str, model: u32, linear: u32, backend: &'static str) {
+        if backend == BACKEND {
+            self.prefetch.after_trip(tenant, model, linear);
+        }
     }
 }
 

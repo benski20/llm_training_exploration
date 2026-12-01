@@ -446,3 +446,24 @@ def test_native_device_lock_is_a_lock_drop_in() -> None:
     assert not lock.locked()
     with pytest.raises(RuntimeError):
         lock.release()
+
+
+def test_prefetch_setting_and_rows(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``PGW_SERVICE_LANE_PREFETCH``: off by default; megabytes; whole 32-row tiles within the budget."""
+    from pgw.core.errors import ConfigError
+    from pgw.service.lane import PREFETCH_DEFAULT_MB, _prefetch_mb, prefetch_rows
+
+    monkeypatch.delenv("PGW_SERVICE_LANE_PREFETCH", raising=False)
+    assert _prefetch_mb() == 0
+    for raw, want in (("0", 0), ("off", 0), ("1", PREFETCH_DEFAULT_MB), ("on", PREFETCH_DEFAULT_MB), ("64", 64),
+                      ("99999", 4096)):
+        monkeypatch.setenv("PGW_SERVICE_LANE_PREFETCH", raw)
+        assert _prefetch_mb() == want
+    monkeypatch.setenv("PGW_SERVICE_LANE_PREFETCH", "lots")
+    with pytest.raises(ConfigError):
+        _prefetch_mb()
+    assert prefetch_rows(3584, 3584, 80) == 3584  # the whole 12.8 MB weight
+    assert prefetch_rows(37888, 3584, 80) == 22304  # 80 MB of a 136 MB weight, a multiple of 32 rows
+    assert prefetch_rows(37888, 3584, 80) * 3584 <= 80_000_000
+    assert prefetch_rows(3584, 18944, 1) == 32  # at least one tile
+    assert prefetch_rows(8, 16, 80) == 8 and prefetch_rows(100, 16, 0) == 0
