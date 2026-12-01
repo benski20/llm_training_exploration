@@ -6,6 +6,7 @@ set -uo pipefail
 cd /opt/pgw-src/current
 export PYTHONPATH=/opt/pgw-src/current/src:/opt/pgw-src/current
 pkill -f pgw.sdk._factory_child || true
+/opt/pgw/bin/pip install -q pytest >/dev/null 2>&1 || true   # benchmarks/decode_cpu_bench.py imports tests.conftest
 out="$PGW_JOB_RESULT_DIR/$(basename "$SCRIPT" .py)-${NAME:-x}"; mkdir -p "$out"
 args="${ARGS:-}"; args="${args//\{out\}/$out}"
 env | grep -E "^PGW_(FACTORY|RINGMM)" | tee "$out/env.txt"

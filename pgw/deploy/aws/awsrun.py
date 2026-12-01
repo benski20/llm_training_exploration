@@ -1170,9 +1170,21 @@ def build_parser() -> argparse.ArgumentParser:
     return ap
 
 
+#: Commands that only read (or wait): they do not take the state lock.
+READ_ONLY = ("cmd_status", "cmd_log", "cmd_wait", "cmd_fetch", "cmd_console", "cmd_demo_wait", "cmd_demo_status")
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    return int(args.fn(args))
+    if args.fn.__name__ in READ_ONLY:
+        return int(args.fn(args))
+    # one writer of the state file at a time (a capacity retry loop beside a session queueing jobs lost updates)
+    import fcntl
+
+    STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    with open(STATE_FILE.with_suffix(".lock"), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return int(args.fn(args))
 
 
 if __name__ == "__main__":
