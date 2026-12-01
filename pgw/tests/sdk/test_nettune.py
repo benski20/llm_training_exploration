@@ -5,8 +5,13 @@ touches this machine: the commands go to a fake runner and the kernel files are 
 from __future__ import annotations
 
 import json
+import os
+import signal
+import subprocess
+import sys
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -132,7 +137,7 @@ def test_apply_records_and_restore_puts_back(tmp_path: Path) -> None:
     assert bp.state == "set" and bp.line().startswith("busy polling: sockets poll up to 50 us before they sleep")
     assert _busy(core) == (50, 50) and card.state["ens5"]["rx-usecs"] == "0"
     saved = json.loads(rec.read_text())
-    assert saved == {"busy_poll": {"busy_read": 0, "busy_poll": 0},
+    assert saved == {"busy_poll": {"busy_read": 0, "busy_poll": 0}, "busy_set": 50,
                      "coalesce": {"ens5": {"adaptive-rx": "on", "rx-usecs": "20", "tx-usecs": "64"}}}
     # again (another process, or the helper restarted): nothing is run, the first record stays
     co, bp = nettune.apply(["ens5"], runner=card, env={}, admin=True, state_file=rec, proc_core=core, which=_eth)
@@ -258,3 +263,276 @@ def test_helper_unit_and_options(devices: tuple[str, ...]) -> None:
     assert "--install" in out and "--uninstall" in out and "--device" in out
     bad = CliRunner().invoke(cli, ["sdk", "hold-idle", "--device", "ens5;reboot"])
     assert bad.exit_code != 0 and "not a network device name" in bad.output
+
+
+# ---- who holds the settings, and the way back ---------------------------------------------------------------------
+DEFAULTS = {"adaptive-rx": "on", "rx-usecs": "20", "tx-usecs": "64"}  # the ENA card as found on AWS
+OFF = {"adaptive-rx": "off", "rx-usecs": "0", "tx-usecs": "0"}
+
+
+@pytest.fixture
+def procs() -> Any:
+    """Running processes that stand for other pgw processes of the machine (a second client, the root helper)."""
+    started: list[subprocess.Popen[bytes]] = []
+
+    def start() -> int:
+        started.append(subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"]))
+        return started[-1].pid
+
+    yield start
+    for p in started:
+        p.kill()
+        p.wait()
+
+
+def _ended_pid() -> int:
+    p = subprocess.Popen([sys.executable, "-c", "pass"])
+    p.wait()
+    return p.pid
+
+
+def test_the_last_holder_restores_exactly(tmp_path: Path, procs: Any) -> None:
+    card, core, rec = Card(), _proc(tmp_path), tmp_path / "run" / "net-tune.json"
+    kw: dict[str, Any] = {"runner": card, "state_file": rec, "proc_core": core}
+    akw: dict[str, Any] = {**kw, "env": {}, "admin": True, "which": _eth}
+    a, b = procs(), procs()
+    co, bp = nettune.apply(["ens5"], holder="client", pid=a, **akw)  # the first client sets them
+    assert (co.state, bp.state) == ("set", "set") and co.active and bp.active and nettune.effective(co, bp)
+    co, bp = nettune.apply(["ens5"], holder="client", pid=b, **akw)  # the second finds them set and joins
+    assert (co.state, bp.state) == ("on", "on") and len(card.sets()) == 1
+    assert sorted(str(h) for h in nettune.holders(rec)) == sorted([f"client (pid {a})", f"client (pid {b})"])
+    assert oct(rec.stat().st_mode & 0o777) == "0o644"  # any user's `pgw status` reads who holds them
+    # the first client ends: the other still runs, so nothing is put back
+    assert nettune.release(pid=a, **kw) == []
+    assert card.state["ens5"] == OFF and _busy(core) == (50, 50) and len(card.sets()) == 1
+    assert [h.pid for h in nettune.holders(rec)] == [b]
+    assert nettune.release(pid=a, **kw) == [] and card.state["ens5"] == OFF  # again: still nothing
+    # the last one ends: the recorded values, exactly
+    assert nettune.release(pid=b, **kw) == [
+        "interrupt coalescing: ens5 back to adaptive-rx on, rx-usecs 20, tx-usecs 64",
+        "busy polling: back to net.core.busy_read 0, net.core.busy_poll 0"]
+    assert card.state["ens5"] == DEFAULTS and _busy(core) == (0, 0)
+    assert card.sets()[-1] == ["ethtool", "-C", "ens5", "adaptive-rx", "on", "rx-usecs", "20", "tx-usecs", "64"]
+    assert not rec.exists() and nettune.holders(rec) == [] and nettune.release(pid=b, **kw) == []
+
+
+def test_a_holder_that_has_ended_is_ignored(tmp_path: Path, procs: Any) -> None:
+    card, core, rec = Card(), _proc(tmp_path), tmp_path / "net-tune.json"
+    kw: dict[str, Any] = {"runner": card, "state_file": rec, "proc_core": core}
+    akw: dict[str, Any] = {**kw, "env": {}, "admin": True, "which": _eth}
+    dead, live = _ended_pid(), procs()
+    nettune.apply(["ens5"], holder="client", pid=live, **akw)
+    state = json.loads(rec.read_text())
+    state["holders"][str(dead)] = {"role": "client", "start": 12345}  # killed: it never took itself off
+    # a process id used again by another process is not the holder either (the start time differs)
+    state["holders"][str(os.getpid())] = {"role": "helper", "start": 1}
+    rec.write_text(json.dumps(state))
+    assert [h.pid for h in nettune.holders(rec)] == [live]
+    co, bp = nettune.check(["ens5"], runner=card, env={}, admin=False, proc_core=core, which=_eth)
+    assert nettune.owner_line(co, bp, rec) == (
+        f"network settings: applied (interrupt coalescing off, busy polling) by pgw, held by client (pid {live}); "
+        f"previous values in {rec}, put back when the last of them stops, or now with 'sudo pgw sdk net-restore'")
+    assert nettune.release(pid=live, **kw) != [] and card.state["ens5"] == DEFAULTS and _busy(core) == (0, 0)
+
+
+def test_a_killed_holder_leaves_a_record_the_next_process_adopts(tmp_path: Path, procs: Any) -> None:
+    card, core, rec = Card(), _proc(tmp_path), tmp_path / "net-tune.json"
+    kw: dict[str, Any] = {"runner": card, "state_file": rec, "proc_core": core}
+    akw: dict[str, Any] = {**kw, "env": {}, "admin": True, "which": _eth}
+    nettune.apply(["ens5"], holder="client", pid=_ended_pid(), **akw)  # set, then killed before it could restore
+    assert rec.exists() and nettune.holders(rec) == [] and card.state["ens5"] == OFF
+    co, bp = nettune.check(["ens5"], runner=card, env={}, admin=False, proc_core=core, which=_eth)
+    line = nettune.owner_line(co, bp, rec)
+    assert "by a pgw process that ended without putting them back" in line and "sudo pgw sdk net-restore" in line
+    nxt = procs()
+    nettune.apply(["ens5"], holder="client", pid=nxt, **akw)  # the next client adopts the record ...
+    assert [h.pid for h in nettune.holders(rec)] == [nxt] and len(card.sets()) == 1
+    assert json.loads(rec.read_text())["coalesce"] == {"ens5": DEFAULTS}  # ... with the first values
+    nettune.release(pid=nxt, **kw)  # ... and puts them back when it ends
+    assert card.state["ens5"] == DEFAULTS and _busy(core) == (0, 0) and not rec.exists()
+    # the explicit way back (pgw sdk net-restore) does not wait for holders
+    nettune.apply(["ens5"], holder="client", pid=nxt, **akw)
+    assert len(nettune.restore(**kw)) == 2 and card.state["ens5"] == DEFAULTS and not rec.exists()
+    assert nettune.release(pid=nxt, **kw) == []  # the holder's own exit afterwards changes nothing
+
+
+def test_the_helper_is_a_holder_and_a_client_never_fights_it(tmp_path: Path, procs: Any) -> None:
+    card, core, rec = Card(), _proc(tmp_path), tmp_path / "net-tune.json"
+    kw: dict[str, Any] = {"runner": card, "state_file": rec, "proc_core": core}
+    akw: dict[str, Any] = {**kw, "env": {}, "admin": True, "which": _eth}
+    helper, client = procs(), procs()
+    nettune.apply(["ens5"], holder="helper", pid=helper, **akw)  # pgw sdk hold-idle
+    nettune.apply(["ens5"], holder="client", pid=client, **akw)  # a root client starts and ends
+    assert [str(h) for h in nettune.holders(rec)] == [f"helper (pid {helper})", f"client (pid {client})"]
+    assert nettune.release(pid=client, **kw) == [] and card.state["ens5"] == OFF and _busy(core) == (50, 50)
+    assert len(card.sets()) == 1  # the client ran no ethtool -C at all, at start or at exit
+    # a process that is not a holder (a client without the rights, PGW_PROFILE=off) restores nothing under it
+    assert nettune.release(pid=procs(), **kw) == [] and card.state["ens5"] == OFF
+    # the helper stops while a client still runs: the client keeps them and restores at its own exit
+    nettune.apply(["ens5"], holder="client", pid=client, **akw)
+    assert nettune.release(pid=helper, **kw) == [] and card.state["ens5"] == OFF
+    assert [str(h) for h in nettune.holders(rec)] == [f"client (pid {client})"]
+    assert len(nettune.release(pid=client, **kw)) == 2 and card.state["ens5"] == DEFAULTS and _busy(core) == (0, 0)
+
+
+def test_values_pgw_did_not_set_are_never_restored(tmp_path: Path, procs: Any) -> None:
+    core, rec = _proc(tmp_path, 50, 50), tmp_path / "net-tune.json"
+    card = Card()
+    card.state["ens5"] = dict(OFF)  # the operator (or the image) set everything before pgw ran
+    kw: dict[str, Any] = {"runner": card, "state_file": rec, "proc_core": core}
+    me = procs()
+    co, bp = nettune.apply(["ens5"], holder="client", pid=me, env={}, admin=True, which=_eth, **kw)
+    assert (co.state, bp.state) == ("on", "on") and co.active and bp.active
+    assert not card.sets() and not rec.exists() and nettune.holders(rec) == []  # nothing changed: no owner
+    assert nettune.owner_line(co, bp, rec).startswith(
+        "network settings: applied (interrupt coalescing off, busy polling), not by pgw (no record in ")
+    assert nettune.release(pid=me, **kw) == [] and nettune.restore(**kw) == []
+    assert card.state["ens5"] == OFF and _busy(core) == (50, 50)
+    # pgw set them, then somebody changed two of them: those two are left as found, the others go back
+    (tmp_path / "b").mkdir()
+    card2, core2, rec2 = Card(), _proc(tmp_path / "b"), tmp_path / "b" / "net-tune.json"
+    kw2: dict[str, Any] = {"runner": card2, "state_file": rec2, "proc_core": core2}
+    nettune.apply(["ens5"], holder="client", pid=me, env={}, admin=True, which=_eth, **kw2)
+    card2.state["ens5"]["rx-usecs"] = "10"
+    (core2 / "busy_read").write_text("100\n")
+    lines = nettune.release(pid=me, **kw2)
+    assert lines == ["interrupt coalescing: ens5 back to adaptive-rx on, tx-usecs 64",
+                     "interrupt coalescing: ens5 rx-usecs 10 left as found (changed by someone else after pgw set it)",
+                     "busy polling: back to net.core.busy_poll 0",
+                     "busy polling: net.core.busy_read 100 left as found (changed by someone else after pgw set it)"]
+    assert card2.state["ens5"] == {"adaptive-rx": "on", "rx-usecs": "10", "tx-usecs": "64"}
+    assert _busy(core2) == (100, 0) and not rec2.exists()
+
+
+def test_nothing_is_changed_when_no_owner_can_be_recorded(tmp_path: Path) -> None:
+    card, core = Card(), _proc(tmp_path)
+    (tmp_path / "file").write_text("")  # the record's directory cannot be made (as a read-only /run)
+    co, bp = nettune.apply(["ens5"], holder="service", runner=card, env={}, admin=True, proc_core=core, which=_eth,
+                           state_file=tmp_path / "file" / "net-tune.json", fix="run X")
+    assert (co.state, bp.state) == ("denied", "denied") and not co.active and not bp.active
+    assert "where the previous values and their owner are recorded" in co.detail and co.fix == "run X"
+    assert not card.sets() and card.state["ens5"] == DEFAULTS and _busy(core) == (0, 0)
+
+
+def test_adaptive_rx_is_the_option_that_matters_and_one_setting_is_enough(tmp_path: Path) -> None:
+    # the driver refuses adaptive-rx off: static values under adaptive-rx on do nothing, so they are not touched
+    card, core, rec = Card(refuse=["adaptive-rx"]), _proc(tmp_path), tmp_path / "net-tune.json"
+    co, bp = nettune.apply(["ens5"], runner=card, env={}, admin=True, state_file=rec, proc_core=core, which=_eth)
+    assert co.state == "unsupported" and not co.active and card.state["ens5"] == DEFAULTS
+    assert "the driver refused adaptive-rx, rx-usecs, tx-usecs" in co.detail
+    assert "adaptive-rx stays on, so the static values were left alone" in co.detail
+    assert "coalesce" not in json.loads(rec.read_text())
+    assert bp.active and nettune.effective(co, bp)  # busy polling alone gives the gain
+    # the other way round: busy polling switched off, coalescing set
+    core2 = _proc(tmp_path)
+    co, bp = nettune.apply(["ens5"], runner=Card(), env={"PGW_BUSY_POLL": "0"}, admin=True,
+                           state_file=tmp_path / "c.json", proc_core=core2, which=_eth)
+    assert co.active and not bp.active and nettune.effective(co, bp)
+    co, bp = nettune.check(["ens5"], runner=Card(), env={}, admin=False, proc_core=core2, which=_eth)
+    assert not nettune.effective(co, bp)
+    assert nettune.owner_line(co, bp, tmp_path / "none.json") == "network settings: not applied on this machine"
+    # a driver that keeps refusing tx-usecs: a second process still reads the card as off
+    kw: dict[str, Any] = {"runner": Card(refuse=["tx-usecs"]), "env": {}, "admin": True,
+                          "state_file": tmp_path / "d.json", "proc_core": core2, "which": _eth}
+    assert nettune.apply(["ens5"], **kw)[0].active
+    co, _ = nettune.apply(["ens5"], **kw)
+    assert co.state == "on" and co.active and co.detail.startswith("off on ens5")
+
+
+CLIENT = """
+import json, sys, time
+from pathlib import Path
+from pgw.core import nettune
+
+tmp = Path(sys.argv[1])
+card = tmp / "card.json"
+
+
+def runner(argv):  # a fake ethtool whose card is a file, shared with the test
+    st = json.loads(card.read_text())
+    if argv[1] == "-c":
+        return 0, (f"Adaptive RX: {st['adaptive-rx']}  TX: n/a\\nrx-usecs:\\t{st['rx-usecs']}\\n"
+                   f"tx-usecs:\\t{st['tx-usecs']}\\n")
+    st.update(dict(zip(argv[3::2], argv[4::2])))
+    card.write_text(json.dumps(st))
+    return 0, ""
+
+
+co, bp = nettune.apply(["ens5"], holder="client", runner=runner, env={}, admin=True,
+                       state_file=tmp / "run" / "net-tune.json", proc_core=tmp / "core",
+                       which=lambda name: "/usr/sbin/ethtool")
+print(co.state, bp.state, flush=True)
+if sys.argv[2] != "exit":
+    time.sleep(120)
+"""
+
+
+def _client(tmp_path: Path, mode: str) -> subprocess.Popen[str]:
+    script = tmp_path / "client.py"
+    script.write_text(CLIENT)
+    env = {**os.environ, "PYTHONPATH": str(Path(nettune.__file__).resolve().parents[2])}
+    p = subprocess.Popen([sys.executable, str(script), str(tmp_path), mode],  # noqa: S603
+                         stdout=subprocess.PIPE, text=True, env=env)
+    assert p.stdout is not None and p.stdout.readline().split() == ["on" if mode == "join" else "set"] * 2
+    return p
+
+
+def _card_file(tmp_path: Path) -> Path:
+    f = tmp_path / "card.json"
+    f.write_text(json.dumps(DEFAULTS))
+    return f
+
+
+def test_a_client_process_restores_at_clean_exit(tmp_path: Path) -> None:
+    """The live defect: a root client set them, ended with rc 0, and they were still set."""
+    card, core, rec = _card_file(tmp_path), _proc(tmp_path), tmp_path / "run" / "net-tune.json"
+    p = _client(tmp_path, "exit")
+    assert p.wait(30) == 0
+    assert json.loads(card.read_text()) == DEFAULTS and _busy(core) == (0, 0) and not rec.exists()
+
+
+def test_a_client_process_restores_on_sigterm_and_is_a_holder_while_it_runs(tmp_path: Path) -> None:
+    card, core, rec = _card_file(tmp_path), _proc(tmp_path), tmp_path / "run" / "net-tune.json"
+    p = _client(tmp_path, "wait")
+    try:
+        assert json.loads(card.read_text()) == OFF and _busy(core) == (50, 50)
+        assert [str(h) for h in nettune.holders(rec)] == [f"client (pid {p.pid})"]
+        p.send_signal(signal.SIGTERM)
+        assert p.wait(30) == -signal.SIGTERM  # the signal still ends the process as it would have
+    finally:
+        p.kill()
+    assert json.loads(card.read_text()) == DEFAULTS and _busy(core) == (0, 0) and not rec.exists()
+
+
+def test_a_client_process_leaves_them_to_the_helper_and_sigkill_leaves_the_record(tmp_path: Path, procs: Any) -> None:
+    card, core, rec = _card_file(tmp_path), _proc(tmp_path), tmp_path / "run" / "net-tune.json"
+    first = _client(tmp_path, "wait")
+    try:
+        state = json.loads(rec.read_text())
+        helper = procs()
+        state["holders"][str(helper)] = {"role": "helper", "start": nettune._proc_start(helper)}
+        rec.write_text(json.dumps(state))
+        first.send_signal(signal.SIGTERM)
+        first.wait(30)
+    finally:
+        first.kill()
+    assert json.loads(card.read_text()) == OFF and _busy(core) == (50, 50)  # the helper still holds them
+    assert [str(h) for h in nettune.holders(rec)] == [f"helper (pid {helper})"]
+    second = _client(tmp_path, "join")  # a second client next to the helper; killed, it cannot clean up
+    second.kill()
+    second.wait(30)
+    assert json.loads(card.read_text()) == OFF and [h.role for h in nettune.holders(rec)] == ["helper"]
+    lines = nettune.restore(runner=Card(), state_file=rec, proc_core=core)  # pgw sdk net-restore
+    assert "busy polling: back to net.core.busy_read 0, net.core.busy_poll 0" in lines and not rec.exists()
+
+
+def test_net_restore_command() -> None:
+    from click.testing import CliRunner
+
+    from pgw.cli import cli
+
+    out = CliRunner().invoke(cli, ["sdk", "net-restore", "--help"]).output
+    assert "needs root" in out and "interrupt coalescing" in out
+    if not nettune.STATE_FILE.exists():  # this machine: pgw never changed anything
+        res = CliRunner().invoke(cli, ["sdk", "net-restore"])
+        assert res.exit_code == 0 and "nothing to restore: no record in /run/pgw/net-tune.json" in res.output

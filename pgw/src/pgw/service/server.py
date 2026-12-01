@@ -409,13 +409,58 @@ def _start_maskgen_bulk(settings: ServiceSettings, state: Any, loop: asyncio.Abs
 #: The lane's read poll under the latency profile, microseconds (measured with a same-zone client: with the
 #: client's 4000 us reply poll and the idle states held on both ends, 13.9 tokens/s at 7B).
 LATENCY_READ_SPIN_US = 1000
-#: Fewest CPUs for ``latency_profile = "auto"`` (each answering lane connection keeps one core busy).
+#: Fewest CPUs for the lane's read poll under ``latency_profile = "auto"`` (each answering lane connection keeps
+#: one core busy). Only the poll needs spare cores: the idle-state hold and the network settings burn no CPU at
+#: rest (0.3-0.6 % busy measured on a 4-vCPU provider, the same as the defaults) and are set on any host.
 LATENCY_MIN_CPUS = 8
+#: The one root command for a service that may not change the machine's network settings itself.
+LATENCY_ROOT_COMMAND = "sudo pgw sdk hold-idle --install"
+#: What :func:`apply_latency_profile` did in this process (``/readyz`` shows it under ``latency_profile``).
+_latency_state: dict[str, Any] = {}
+
+
+def latency_state() -> dict[str, Any]:
+    """The record of :func:`apply_latency_profile` with the network settings read again now (whoever set them:
+    this service, the root helper, the operator), for ``/readyz``. Public values only; empty before the first
+    apply (an app built without ``pgw service serve``)."""
+    import time
+
+    from pgw.core import nettune
+
+    out = dict(_latency_state)
+    if not out.get("applied"):
+        return out
+    now = time.monotonic()
+    if _latency_live and now - float(_latency_live.get("at", -1e9)) < LATENCY_RECHECK_S:
+        return {**out, **_latency_live["view"]}
+    view: dict[str, Any] = {}
+    try:
+        co, bp = nettune.check(nettune.route_devices(None))
+        view["network"] = "applied" if nettune.effective(co, bp) else "not applied"
+        view["nic_coalesce"], view["busy_poll"] = _net_word(co), _net_word(bp)
+        view["network_holders"] = [str(h) for h in nettune.holders()]
+        view["network_fix"] = None if view["network"] == "applied" else out.get("network_fix") or LATENCY_ROOT_COMMAND
+    except Exception:  # noqa: S110 - readiness never fails over a machine setting
+        pass
+    _latency_live.update(at=now, view=view)
+    return {**out, **view}
+
+
+#: Seconds between two reads of the machine's network settings for ``/readyz`` (each read runs ``ethtool -c``).
+LATENCY_RECHECK_S = 30.0
+_latency_live: dict[str, Any] = {}
+
+
+def _net_word(st: Any) -> str:
+    """A setting as ``/readyz`` shows it: in effect now or not, whoever set it."""
+    return ("applied" if st.active else "not applied" if st.state in ("denied", "on", "set") else
+            "switched off" if st.state == "off" else str(st.state))
 
 
 def apply_latency_profile(s: ServiceSettings) -> dict[str, Any]:
     """Apply ``ServiceSettings.latency_profile`` to this process before the lane starts; one log line per setting.
-    Returns what was done (``{"applied": False, ...}`` when the profile does not apply)."""
+    Returns what was done (``{"applied": False, ...}`` when the profile does not apply). The lane's read poll needs
+    spare cores (:data:`LATENCY_MIN_CPUS` under ``auto``); the idle-state hold and the network settings do not."""
     import os
 
     from pgw.core import latency, nettune
@@ -423,29 +468,54 @@ def apply_latency_profile(s: ServiceSettings) -> dict[str, Any]:
 
     mode = s.latency_profile
     cpus = available_cpus()
-    if mode == "off" or (mode == "auto" and (s.lane == "off" or cpus < LATENCY_MIN_CPUS)):
-        why = "latency_profile = off" if mode == "off" else (
-            "no lane is configured" if s.lane == "off" else f"{cpus} CPU(s) is fewer than {LATENCY_MIN_CPUS}")
+    _latency_state.clear()
+    _latency_live.clear()
+    if mode == "off" or (mode == "auto" and s.lane == "off"):
+        why = "latency_profile = off" if mode == "off" else "no lane is configured"
         log.info("latency profile: not applied (%s)", why)
-        if mode == "off":  # put back the network settings an earlier start of this service changed
-            for line in nettune.restore():
+        if mode == "off":  # put back the network settings an earlier start of this service changed, unless held
+            for line in nettune.release():
                 log.info("latency profile: %s (restored)", line)
-        return {"applied": False, "reason": why}
+        _latency_state.update(applied=False, reason=why)
+        return dict(_latency_state)
+    spin: str | None = None
     had = os.environ.get("PGW_SERVICE_LANE_READ_SPIN_US", "").strip()
-    os.environ.setdefault("PGW_SERVICE_LANE_READ_SPIN_US", str(LATENCY_READ_SPIN_US))
-    spin = os.environ["PGW_SERVICE_LANE_READ_SPIN_US"]
-    log.info("latency profile: the lane polls for the next request up to %s us%s", spin,
-             " (PGW_SERVICE_LANE_READ_SPIN_US from the environment)" if had else
-             " (one busy core per answering connection; PGW_SERVICE_LATENCY_PROFILE=off turns it off)")
+    if mode == "on" or had or cpus >= LATENCY_MIN_CPUS:
+        os.environ.setdefault("PGW_SERVICE_LANE_READ_SPIN_US", str(LATENCY_READ_SPIN_US))
+        spin = os.environ["PGW_SERVICE_LANE_READ_SPIN_US"]
+        log.info("latency profile: the lane polls for the next request up to %s us%s", spin,
+                 " (PGW_SERVICE_LANE_READ_SPIN_US from the environment)" if had else
+                 " (one busy core per answering connection; PGW_SERVICE_LATENCY_PROFILE=off turns it off)")
+    else:
+        log.info("latency profile: the lane does not poll for the next request (%d CPU(s) is fewer than the %d "
+                 "the poll needs; PGW_SERVICE_LATENCY_PROFILE=on forces it); the idle-state hold and the network "
+                 "settings need no spare CPU and follow", cpus, LATENCY_MIN_CPUS)
     idle = latency.hold_idle_states()
     (log.info if idle.ok else log.warning)("latency profile: %s", idle.line())
-    # the network card of the default route (the clients' addresses are not known yet) and socket busy polling
-    net = nettune.apply(nettune.route_devices(None), fix="start the service as root or with CAP_NET_ADMIN, or run "
-                        "'sudo pgw sdk hold-idle --install' once on this host")
-    for st in net:
-        (log.warning if st.state == "denied" else log.info)("latency profile: %s", st.line())
-    return {"applied": True, "read_spin_us": spin, "idle_states": idle.state, "nic_coalesce": net[0].state,
-            "busy_poll": net[1].state}
+    # the network card of the default route (the clients' addresses are not known yet) and socket busy polling;
+    # either one in effect is enough
+    fix = f"run '{LATENCY_ROOT_COMMAND}' once as root on this host"
+    co, bp = nettune.apply(nettune.route_devices(None), holder="service", fix=fix)
+    enough = nettune.effective(co, bp)
+    for st in (co, bp):
+        if st.state != "denied":
+            log.info("latency profile: %s", st.line())
+    rec: dict[str, Any] = {"applied": True, "read_spin_us": spin, "idle_states": idle.state,
+                           "nic_coalesce": co.state, "busy_poll": bp.state,
+                           "network": "applied" if enough else "not applied"}
+    if not enough and "denied" in (co.state, bp.state):
+        uid = os.geteuid() if hasattr(os, "geteuid") else -1
+        log.warning("latency profile: network settings NOT applied: this service (uid %d) may not change the "
+                    "network card's interrupt coalescing or socket busy polling (%s). Run once as root on this "
+                    "host: %s   (it sets them for the whole machine and puts them back with --uninstall; no "
+                    "restart of the service is needed)", uid,
+                    "; ".join(st.detail for st in (co, bp) if st.state == "denied"), LATENCY_ROOT_COMMAND)
+        rec["network_fix"] = LATENCY_ROOT_COMMAND
+    elif "denied" in (co.state, bp.state):
+        log.info("latency profile: %s (not needed: the other network setting is in effect and either one gives "
+                 "the whole gain)", next(st for st in (co, bp) if st.state == "denied").line())
+    _latency_state.update(rec)
+    return rec
 
 
 def serve(settings: ServiceSettings | None = None) -> None:

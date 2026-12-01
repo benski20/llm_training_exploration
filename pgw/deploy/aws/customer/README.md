@@ -138,7 +138,9 @@ machine settings by itself at every start: the mask factory keeps to its own CPU
 ones, the connection polls for replies instead of sleeping, and the CPUs are kept out of their deep idle states.
 The root helper also turns the network card's interrupt coalescing off and sets socket busy polling to 50 us
 (measured together at Qwen2.5-32B only; they cost kernel CPU time while a socket waits and more interrupts under
-bulk traffic; `sudo /opt/pgw/bin/pgw sdk hold-idle --uninstall` puts the previous values back).
+bulk traffic; `sudo /opt/pgw/bin/pgw sdk hold-idle --uninstall` removes the helper and puts the previous values
+back when no client still holds them, `sudo /opt/pgw/bin/pgw sdk net-restore` puts them back at once;
+`pgw status --verbose` says whether they are in effect and which processes hold them).
 `pgw status` on the instance shows the speed, the masks ready and anything to fix; `pgw status --verbose` shows
 every detail. See `docs/sdk/onboarding.md`.
 

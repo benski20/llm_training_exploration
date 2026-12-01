@@ -44,6 +44,31 @@ major version is 0, minor versions may change interfaces, and such changes are l
   Switches: `PGW_NIC_COALESCE=0`, `PGW_BUSY_POLL=0`, `PGW_BUSY_POLL_US`. **Changed:** `pgw sdk hold-idle` now
   also applies these two (and gains `--uninstall` and `--device`); run `sudo pgw sdk hold-idle --install` again
   on machines where an earlier version installed it.
+* **The network settings have an owner and a way back.** Found live on AWS: a client running as root set them
+  and left them set after a clean exit. Now `/run/pgw/net-tune.json` also lists the pgw processes that hold the
+  settings (clients, the helper, a provider that runs as root; a process that has ended is ignored), and the
+  last holder puts the recorded values back at its clean exit and on SIGTERM. A client never undoes what the
+  helper or another client still holds, values that were set before pgw ran are never changed back, and
+  nothing is changed when the record cannot be written. New: `sudo pgw sdk net-restore` puts them back at
+  once; `pgw status --verbose` and `pgw setup --verbose` say whether they are in effect and who holds them.
+  Either setting alone gives the whole gain (measured live), so nothing asks for the helper when one of them is
+  in effect; `adaptive-rx off` is the option that matters on the card, and the static values are left alone when
+  a driver refuses it. See [Onboarding](onboarding.md#who-owns-the-network-settings-and-the-way-back).
+* **The provider's network settings no longer depend on its CPU count.** A 4-vCPU GPU host used to log "not
+  applied (4 CPU(s) is fewer than 8)" and change nothing. Only the lane's polling needs spare cores; the
+  idle-state hold and the two network settings are now applied on any host. A provider that does not run as
+  root logs one line with the one root command (`sudo pgw sdk hold-idle --install`), `/readyz` shows
+  `latency_profile.network`, and the AWS provider job installs the helper before it starts the service. See
+  [Configuration](configuration.md#the-providers-side).
+* **`pgw setup` uses the profile it has just measured** for the clients it starts itself, instead of logging
+  "performance profile: standard (pgw setup has not measured this link)" until its record was saved.
+* **The mask stock fits the machine's memory.** Found live on AWS: on a 61 GB client with 33 GB of 32B model
+  files the stock grew to 40 GB (2112 slots), the model's files were pushed out of the file cache and the chat
+  fell from 6.75 to 4.66 tokens/s. The stock target is now kept under what 85 % of the memory leaves beside the
+  model's files and the client (829 slots, 15.9 GB, on that machine; never under one typical request), at
+  setup and at every client start; a smaller `PGW_MASK_STORE_GB` asked for later wins over the size a setup
+  saved; `pgw setup --verbose` and `pgw status --verbose` show the size and what set it. Not yet measured live
+  with the new rule. See [Onboarding](onboarding.md#the-mask-rule).
 * **`pgw setup` expects the right speed next to our GPUs**: on a same-data-centre link it measures the round
   trip again with the CPUs kept awake (as the running client keeps them) and takes the speed from the split
   measured on AWS; a 32-CPU server that printed 10.6 tokens/s and then did 18 now prints about 18 to 20.

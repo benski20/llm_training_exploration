@@ -56,12 +56,36 @@ def stop_old() -> None:
     time.sleep(3)
 
 
+def root_machine_step() -> bool:
+    """The root part of the provider's latency profile, before the service starts: the product's own helper
+    (``pgw sdk hold-idle --install``, a systemd unit) holds the CPU idle states and sets the network card's
+    interrupt coalescing and socket busy polling for the whole instance. The service itself runs as uid 10001
+    with no capability (``pod_boot._demote``) and can set none of them; giving it CAP_NET_ADMIN would hand a
+    network-facing process the right to reconfigure the host's network, so the root step stays outside it. The
+    previous values are in ``/run/pgw/net-tune.json``; ``pgw sdk hold-idle --uninstall`` puts them back."""
+    if os.geteuid() != 0:
+        print("provider: not root, so the root helper is not installed; the service logs the one command to run",
+              flush=True)
+        return False
+    try:
+        r = subprocess.run([sys.executable, "-m", "pgw.cli", "sdk", "hold-idle", "--install"], cwd=PGW,
+                           capture_output=True, text=True, timeout=240, check=False)
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f"provider: root helper not installed ({exc}); the service logs the one command to run", flush=True)
+        return False
+    tail = " ".join((r.stdout + r.stderr).split())[-300:]
+    print(f"provider: root helper pgw-idle-hold {'installed' if r.returncode == 0 else 'NOT installed'} ({tail})",
+          flush=True)
+    return r.returncode == 0
+
+
 def cmd_provider(args: argparse.Namespace) -> int:
     import launch
     import pod_boot
 
     RUN.mkdir(parents=True, exist_ok=True)
     stop_old()
+    root_machine_step()
     ip = private_ip()
     admin = "pgwa-" + secrets.token_urlsafe(32)
     env = {k: v for k, v in os.environ.items() if not k.startswith(("PGW_JOB_", "PGW_AGENT"))}

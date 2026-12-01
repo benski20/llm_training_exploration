@@ -258,7 +258,12 @@ def test_status_lines_show_stock_rates_method_and_the_fix() -> None:
     text = "\n".join(lines)
     assert "120 of 2000 slots in stock" in text and "method plain, 1 worker(s) x 3 thread(s)" in text
     assert "making 9.0 slots/s, demand 15.0 slots/s" in text and "scaled automatically: 1 x 1 -> 1 x 3" in text
-    assert f"WARNING: {warn}" in text and "plan (pgw setup): plain, 1 x 3" in text
+    assert f"WARNING: {warn}" in text and "plan (pgw setup): plain, 1 x 3, target 2000 slots; about" in text
+    sized = supply_lines("m", {}, {"plan": {"scheme": "plain", "workers": 1, "threads": 12, "target_slots": 829,
+                                            "target_bytes": 829 * 19_220_480,
+                                            "target_reason": "limited by memory: 61 GB RAM, 33 GB model"}})
+    assert ("plan (pgw setup): plain, 1 x 12, target 829 slots (15.9 GB; limited by memory: 61 GB RAM, 33 GB "
+            "model); about") in sized[0]
     old = supply_lines("m", {"mask_supply": {**sup, "updated_at": time.time() - 3600}})
     assert "no client running" in old[0] and not any(x.startswith("WARNING") for x in old)
 
@@ -416,7 +421,12 @@ def test_setup_lines_for_a_fast_and_a_slow_link(provider: Provider, tmp_path: Pa
         "busy_poll": "on"}
     assert "      interrupt coalescing: can be turned off on ens5 (the client does it at start)" in full
     assert "      busy polling: can be set to 50 us (the client does it at start)" in full
-    # the same machine without the rights: two check lines with the exact fix; the default output is no longer
+    # in effect now or not, set by whom, and the way back: one line on the same-zone profile
+    assert "      network settings: not applied on this machine" in full
+    # the stock's size and what set it
+    step4 = next(x for x in full if x.startswith("[4/6]"))
+    assert f"stock target {saved['plan']['target_slots']} slots (" in step4
+    assert saved["plan"]["target_reason"] in step4 and saved["plan"]["target_bytes"] > 0    # the same machine without the rights: two check lines with the exact fix; the default output is no longer
     short_nr, full_nr, _, saved_nr = out["fast-no-rights"]
     assert len(short_nr) == len(short) + 1 and sum(x.startswith("Warning: ") for x in short_nr) == 1  # idle states
     assert not any("coalescing" in x or "busy poll" in x for x in short + short_nr)
@@ -436,6 +446,7 @@ def test_setup_lines_for_a_fast_and_a_slow_link(provider: Provider, tmp_path: Pa
     assert "profile: standard (round trip 18.30 ms is above 0.5 ms" in text
     assert "interrupt coalescing: not changed (set on the same-zone server profile only)" in text
     assert "busy polling: not changed (set on the same-zone server profile only)" in text
+    assert "network settings:" not in text
     assert "Fix: run 'sudo pgw sdk hold-idle --install' once" in text
     assert saved["profile"] == {"name": "standard", "reason": "round trip 18.30 ms is above 0.5 ms"}
     assert saved["plan"]["threads"] == 15  # the standard rule
