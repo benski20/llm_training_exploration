@@ -62,22 +62,33 @@ def test_plain_exchange_over_several_connections(stripes: int) -> None:
         listener.close()
 
 
-def test_one_token_over_loopback() -> None:
-    """The bench end to end on loopback with a 2-layer token: the real lane on both ends, the split printed."""
+@pytest.mark.parametrize("lane_stripes", [1, 3])
+def test_one_token_over_loopback(lane_stripes: int) -> None:
+    """The bench end to end on loopback with a 2-layer token: the real lane on both ends, the split printed;
+    with ``--lane-stripes`` the lane session runs over several connections and the larger bodies are cut."""
     fast = pytest.importorskip("pgw_fast")
     if not hasattr(fast, "LaneService") or not hasattr(fast.TripChannel, "connect_service_tls"):
         pytest.skip("pgw_fast without the TCP+TLS trip lane")
+    if lane_stripes > 1 and not hasattr(fast.TripChannel, "stripes"):
+        pytest.skip("pgw_fast without lane striping")
     env = {**os.environ, "PYTHONPATH": os.pathsep.join([str(ROOT / "src"), os.environ.get("PYTHONPATH", "")])}
     out = subprocess.run([sys.executable, str(ROOT / "benchmarks" / "lane_token_bench.py"), "--link", "loopback",  # noqa: S603
-                          "--layers", "2", "--tokens", "2", "--warm-tokens", "1", "--repeat", "1", "--stub-us", "50"],
+                          "--layers", "2", "--tokens", "2", "--warm-tokens", "1", "--repeat", "1", "--stub-us", "50",
+                          "--lane-stripes", str(lane_stripes)],
                          capture_output=True, text=True, timeout=300, env=env, check=True)
     summary = json.loads(out.stdout[out.stdout.index("{\n"):])
     entry = summary["links"]["loopback"]
+    assert summary["lane_stripes"] == lane_stripes
+    # of the 9 trips, the 76 KB request (down) and the 152 KB and 608 KB replies (gate_up, head) reach the threshold
+    tls = entry["median"]["tls"]
+    assert (tls["striped_up_frac"], tls["striped_down_frac"]) == ((0.222, 0.333) if lane_stripes > 1 else (0.0, 0.0))
     assert summary["trips"] == 9 and summary["mean_up_bytes"] > 20000
     s = entry["split_us"]
     assert s["gpu_us"] >= 45  # the stand-in's device time (50 us busy wait), as the provider reports it
     assert s["round_trip_us"] > 0 and s["plain_trip_us"] > s["gpu_us"]
-    assert abs(s["gpu_us"] + s["round_trip_us"] + s["bytes_us"] + s["lane_beyond_plain_us"]
+    # the parts add up to the trip; the bytes are taken net of the configured 50 us, the device time is the one
+    # the provider reported (a loaded host reports a few microseconds more)
+    assert abs(50 + s["round_trip_us"] + s["bytes_us"] + s["lane_beyond_plain_us"]
                - (s["trip_us"] - s["client_gap_us"])) < 1.0
     assert set(entry["median"]["tls"]["kind_us"]) == {"qkv", "o", "gate_up", "down", "lm_head"}
     assert "body_blocked_frac" in entry["median"]["tls"]

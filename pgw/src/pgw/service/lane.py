@@ -316,35 +316,6 @@ def _multi_items() -> int:
         raise ConfigError(f"PGW_SERVICE_LANE_MULTI must be on, off or an item count, got {raw!r}") from exc
 
 
-#: Connections of a striped lane session when ``PGW_SERVICE_LANE_STRIPES`` is just "on".
-STRIPES_DEFAULT = 4
-#: Most connections of a striped lane session (``rust/pgw-lane/src/stripe.rs``: ``MAX_STRIPES``).
-STRIPES_MAX = 8
-
-
-def _stripes() -> int:
-    """``PGW_SERVICE_LANE_STRIPES`` (default off): the TCP lane lets a client carry one session's message bodies
-    over several TLS connections at once (``rust/pgw-lane/src/stripe.rs``), for network paths that limit each TCP
-    connection (AWS outside a placement group: about 5 Gbit/s per flow). ``on`` / ``1`` = up to 4 connections per
-    session, a number 2..8 = up to that many, ``0`` / ``off`` = no striping. The ticket then offers ``"stripes"``;
-    a client that does not ask (``PGW_LANE_STRIPES``) is served on one connection as before. Every connection of
-    a session is its own TLS 1.3 connection to this listener (the same client-certificate checks; joined with a
-    secret sent inside the session's first connection) and counts against ``max_inflight_requests`` connections.
-    The bytes of every message are unchanged; how a body is cut is a function of its length alone."""
-    raw = os.environ.get("PGW_SERVICE_LANE_STRIPES", "").strip().lower()
-    if raw in ("", "0", "off", "false", "no"):
-        return 0
-    if raw in ("1", "on", "true", "yes"):
-        return STRIPES_DEFAULT
-    try:
-        n = int(raw)
-    except ValueError as exc:
-        raise ConfigError(f"PGW_SERVICE_LANE_STRIPES must be on, off or 2..{STRIPES_MAX}, got {raw!r}") from exc
-    if not 2 <= n <= STRIPES_MAX:
-        raise ConfigError(f"PGW_SERVICE_LANE_STRIPES must be on, off or 2..{STRIPES_MAX}, got {raw!r}")
-    return n
-
-
 #: Megabytes of a weight a prefetch reads when ``PGW_SERVICE_LANE_PREFETCH`` is just "on" (an L40S keeps about
 #: this much of the last-read weight in its cache: measured 64, 80 and 96 MB equal, the whole 136 MB worse)
 PREFETCH_DEFAULT_MB = 80
@@ -512,8 +483,10 @@ class LaneManager:
                       "tls_cert_pem": tls.cert_file.read_bytes(), "tls_key_pem": tls.key_file.read_bytes(),
                       "tls_client_ca_pem": tls.ca_file.read_bytes() if tls.ca_file is not None else None,
                       "require_client_cert": bool(tls.require_client_cert)}
-            if hasattr(fast.LaneService, "stripes") and (ns := _stripes()):
-                opt["stripes"] = ns  # TLS only: several connections per session (PGW_SERVICE_LANE_STRIPES)
+            if hasattr(fast.LaneService, "stripes") and (ns := int(getattr(s, "lane_stripes", 0) or 0)) >= 2:
+                # TLS only: several connections per session (ServiceSettings.lane_stripes,
+                # PGW_SERVICE_LANE_STRIPES; rust/pgw-lane/src/stripe.rs)
+                opt["stripes"] = ns
             path = ""
             wan_tcp_check()
         else:

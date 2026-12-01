@@ -48,7 +48,8 @@ client certificate on each; the further ones join with a secret the service sent
 bodies of at least ``stripe_threshold`` bytes travel in contiguous parts, one per connection, at the same time.
 The request and reply bytes, their checks and the order of trips are unchanged; a failure of any connection
 fails the trip and closes the session, as a dropped single connection does. A ticket without ``"stripes"``
-(an older service, or one with it off) keeps one connection.
+(an older service, or one with it off) keeps one connection, and so does a client whose striped session could
+not be set up (it then opens its lane sessions on one connection, with a warning in the log).
 
 ``build_lane_client`` is what the gateway uses (``GatewayModelConfig.lane``: ``auto`` / ``required`` accept
 UDS tickets only, ``tls`` TCP tickets only).
@@ -59,6 +60,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import os
 import socket
 import struct
@@ -241,6 +243,9 @@ class ServiceLaneChannel:
             self._close_locked()
 
 
+_log = logging.getLogger(__name__)
+
+
 class ServiceLaneOpener:
     """A :class:`~pgw.wire.client.ComputeClient` whose ``lane_open`` asks the A1 route for a ticket.
 
@@ -257,6 +262,8 @@ class ServiceLaneOpener:
         self._used_lock = threading.Lock()
         #: the event loop of the first async lane_open (the client's HTTP pool may be bound to it)
         self._home: asyncio.AbstractEventLoop | None = None
+        #: set once a striped session could not be set up: this client's lane sessions then use one connection
+        self._stripes_off = False
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._client, name)
@@ -373,8 +380,28 @@ class ServiceLaneOpener:
             if native is None:
                 raise ProtocolError("the TCP service lane needs the native pgw_fast.TripChannel")
             assert ticket.port is not None
-            return tune_channel(_connect_tls(native, self._client.config, ticket, use, timeout, int(cfg.spin_us),
-                                             int(cfg.stripes), int(cfg.stripe_threshold)), cfg)
+            stripes = 0 if self._stripes_off else min(int(cfg.stripes), int(getattr(ticket, "stripes", 0) or 0))
+            try:
+                ch = _connect_tls(native, self._client.config, ticket, use, timeout, int(cfg.spin_us), stripes,
+                                  int(cfg.stripe_threshold))
+            except (OSError, ValueError) as exc:
+                if stripes < 2:
+                    raise
+                # The session's further connections could not be opened or joined (the provider's connection
+                # limit, a middlebox): the session is closed as a whole. Use one connection from now on, on a
+                # fresh ticket (this one is spent).
+                self._stripes_off = True
+                _log.warning("lane striping could not be set up (%s); using one connection per lane session",
+                             type(exc).__name__)
+                time.sleep(0.3)  # once: the provider releases the failed session's connections within 0.1 s
+                ring = ticket.rings[0] if ticket.rings else ""
+                t = self.lane_open_sync(ticket.fingerprint, ring, transports=(ticket.transport,))
+                if (t.transport, t.path, t.port) != (ticket.transport, ticket.path, ticket.port):
+                    raise ProtocolError("a fresh lane ticket names another socket") from exc
+                with self._used_lock:
+                    self._used.add(hashlib.sha256(bytes(t.ticket)).digest())
+                ch = _connect_tls(native, self._client.config, ticket, t.ticket, timeout, int(cfg.spin_us))
+            return tune_channel(ch, cfg)
         assert ticket.path is not None
         if native is not None and cfg.native is not False:
             return tune_channel(native.connect_service_uds(ticket.path, use, timeout, int(ticket.max_rows),
@@ -432,12 +459,12 @@ def _connect_tls(native: Any, config: Any, ticket: LaneTicket, secret: bytes | b
 
 
 def lane_stripes_from_env() -> int:
-    """``PGW_LANE_STRIPES``: connections per TCP lane session. Unset / ``0`` / ``off`` = one (no striping),
-    ``on`` / ``1`` = 4, a number 2..8 = that many (used only when the service's ticket offers striping)."""
+    """``PGW_LANE_STRIPES``: connections per TCP lane session. Unset / ``0`` / ``1`` / ``off`` = one (no
+    striping), ``on`` = 4, a number 2..8 = that many (used only when the service's ticket offers striping)."""
     raw = os.environ.get("PGW_LANE_STRIPES", "").strip().lower()
-    if raw in ("", "0", "off", "false", "no"):
+    if raw in ("", "0", "1", "off", "false", "no"):
         return 0
-    if raw in ("1", "on", "true", "yes"):
+    if raw in ("on", "true", "yes"):
         return _DEFAULT_STRIPES
     try:
         n = int(raw)
@@ -461,7 +488,7 @@ def build_lane_client(client: Any, *, uds_dir: str | None = None, pool_wait_s: f
     ``tcp_ports``: the only TCP lane ports accepted from a ticket (the gateway passes the ports its egress
     allowlist allows on the service host); ``None`` = any port (tests and tools without an allowlist).
     ``stripes`` / ``stripe_threshold``: striping of the TCP lane (see the module docs); ``None`` = from
-    ``PGW_LANE_STRIPES`` (off by default; ``on`` = 4 connections, or a number 2..8) and
+    ``PGW_LANE_STRIPES`` (off by default; ``on`` = 4 connections, or a number 2..8; the SDK's ``lane_stripes``) and
     ``PGW_LANE_STRIPE_THRESHOLD`` (bytes; unset = the default)."""
     if spin_us is None:  # PGW_LANE_SPIN_US (default 50): the native channel's busy-poll before blocking
         raw = os.environ.get("PGW_LANE_SPIN_US", "").strip()

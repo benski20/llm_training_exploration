@@ -30,8 +30,8 @@ the live table in ``benchmarks/results/lane-20261201/README.md``.
 connections and bodies of at least ``--stripe-threshold`` bytes (0 = the lane's default) are cut into parts sent
 over them at once. ``--stripes N`` does the same for the plain exchange only (a measurement of the path). Both
 show whether a path that carries more over several connections than over one (a per-connection limit) delivers
-a trip's bytes sooner that way. The shaped link models such a path with ``--flow-up-mbps`` / ``--flow-down-mbps``
-(per connection) under the aggregate ``--up-mbps`` / ``--down-mbps``.
+a trip's bytes sooner that way. The shaped link and the wan link model such a path with ``--flow-up-mbps`` /
+``--flow-down-mbps`` (per connection) under the aggregate ``--up-mbps`` / ``--down-mbps``.
 
 Two machines (the real path between a client pod and a provider pod, no model and no GPU needed)::
 
@@ -437,7 +437,8 @@ def _wan_link(args: argparse.Namespace) -> Any:
     wan_emu.CLIENT_IP, wan_emu.SERVER_IP = "10.79.0.1", "10.79.0.2"
     w = wan_emu.WanLink(cc=args.cc, ssai=1, mtu=args.mtu)
     w.up()
-    w.set(rtt_ms=2 * args.delay_ms, rate_mbit=args.down_mbps, up_mbit=args.up_mbps, queue_kb=args.queue_kb)
+    w.set(rtt_ms=2 * args.delay_ms, rate_mbit=args.down_mbps, up_mbit=args.up_mbps, queue_kb=args.queue_kb,
+          flow_mbit=args.flow_down_mbps, flow_up_mbit=args.flow_up_mbps)
     for kv in args.ns_sysctl:  # e.g. net.ipv4.tcp_moderate_rcvbuf=0: a path whose receive windows do not grow
         key, _, value = kv.partition("=")
         for ns in (wan_emu.CLIENT_NS, wan_emu.SERVER_NS):
@@ -539,7 +540,8 @@ def main() -> None:
                     help="tls mode: TLS connections of the lane session (striping; 1 = one connection)")
     ap.add_argument("--stripe-threshold", type=int, default=0,
                     help="tls mode with --lane-stripes: bodies below this many bytes use one connection (0 = default)")
-    ap.add_argument("--flow-up-mbps", type=float, default=0.0, help="shaped link: limit per connection (0 = none)")
+    ap.add_argument("--flow-up-mbps", type=float, default=0.0,
+                    help="shaped and wan links: limit per connection (0 = none)")
     ap.add_argument("--flow-down-mbps", type=float, default=0.0)
     ap.add_argument("--serve-remote", action="store_true",
                     help="provider side of a two-machine run: serve until interrupted and write --bundle")
@@ -620,7 +622,7 @@ def main() -> None:
             entry["link"] = {"host": "(the provider)"}
         elif link != "loopback":
             entry["link"] = {"delay_ms": args.delay_ms, "up_mbps": args.up_mbps, "down_mbps": args.down_mbps}
-        if link == "shaped" and (args.flow_up_mbps or args.flow_down_mbps):
+        if link in ("shaped", "wan") and (args.flow_up_mbps or args.flow_down_mbps):
             entry["link"].update(flow_up_mbps=args.flow_up_mbps, flow_down_mbps=args.flow_down_mbps)
         if link == "wan":
             entry["link"].update(mtu=args.mtu, cc=args.cc, emulator=runs[link][-1].get("_link_stats"))

@@ -396,6 +396,12 @@ class SDKOptions:
             it is unavailable); ``"torch"`` = the pgw draft pack only. Answers are the same either way.
         draft_pack_path: Your own draft model pack (a pgw pack directory of the target's tokenizer) for
             ``speculation="draft"`` / ``"tree"`` (default: the pinned Qwen2.5-0.5B-Instruct pack).
+        lane_stripes: Carry each round trip's larger messages over this many TLS connections at once
+            [``PGW_LANE_STRIPES``: ``on`` = 4, or 2 to 8]. Default 0: one connection. For networks that limit every
+            single connection (a cloud network outside a placement group); used only when the provider offers it.
+            Every connection is verified like the first (the pinned CA, your client certificate); the messages,
+            their checks and the answers are unchanged, and how a message is cut depends on its length alone.
+            Process-wide: it applies to the connections opened from then on, for every client of the process.
         spec_pass_gap_ms: With ``speculation``: the least time from the end of one pass to the start of the next
             (default 8 ms; 0 = off). The client work between passes (sampling, drafting, handing tokens to the
             application, and the application waking up when the answer is complete) differs a little between the
@@ -489,6 +495,7 @@ class SDKOptions:
     draft_pack_path: Path | None = None
     draft_engine: Literal["auto", "llamacpp", "torch"] = "auto"
     spec_pass_gap_ms: float = 8.0
+    lane_stripes: int = 0
     log_level: str | None = None
     schedule: Literal["standard", "fused", "auto"] = "standard"
     schedule_auto_rtt_ms: float = 3.0
@@ -556,6 +563,10 @@ class SDKOptions:
         sch = os.environ.get("PGW_SCHEDULE", "").strip()
         if sch:
             base["schedule"] = sch
+        if os.environ.get("PGW_LANE_STRIPES", "").strip():
+            from pgw.wire.service_lane import lane_stripes_from_env
+
+            base["lane_stripes"] = lane_stripes_from_env()
         rt = os.environ.get("PGW_ROUTING", "").strip()
         if rt:
             base["routing"] = rt
@@ -660,6 +671,8 @@ class SDKOptions:
                 self.speculation == "engine" and self.engine_draft_model):
             raise ValueError("draft_pack_path is used only with speculation='draft' or 'tree' (or 'engine' with "
                              "engine_draft_model)")
+        if isinstance(self.lane_stripes, bool) or not 0 <= int(self.lane_stripes) <= 8:
+            raise ValueError("lane_stripes must be between 0 and 8 (0 or 1: one connection)")
         if not 0.0 <= float(self.spec_pass_gap_ms) <= 1000.0:
             raise ValueError("spec_pass_gap_ms must be between 0 and 1000")
         if not 1.0 <= float(self.factory_stall_s) <= 86400.0:

@@ -147,15 +147,20 @@ class WanLink:
         return out
 
     def set(self, rtt_ms: float = 0.0, jitter_ms: float = 0.0, loss: float = 0.0, burst: float = 1.0,
-            rate_mbit: float = 0.0, up_mbit: float | None = None, queue_kb: float = 4096.0) -> None:
+            rate_mbit: float = 0.0, up_mbit: float | None = None, queue_kb: float = 4096.0,
+            flow_mbit: float = 0.0, flow_up_mbit: float | None = None) -> None:
         """Symmetric delay (``rtt_ms / 2`` each way), per-direction jitter and loss; ``rate_mbit`` the download
-        (provider -> client) bottleneck, ``up_mbit`` the upload (default: the same)."""
+        (provider -> client) bottleneck, ``up_mbit`` the upload (default: the same). ``flow_mbit`` /
+        ``flow_up_mbit``: a limit per TCP connection under the bottleneck (0 = none; upload default: the same):
+        a path that carries more over several connections than over one."""
         one = rtt_ms / 2.0
         up = rate_mbit if up_mbit is None else up_mbit
+        fup = flow_mbit if flow_up_mbit is None else flow_up_mbit
+        flow = (lambda v: f" flow_mbit={v}") if (flow_mbit or fup) else (lambda v: "")
         self._cmd(f"set down delay_ms={one} jitter_ms={jitter_ms} loss={loss} burst={burst} "
-                  f"rate_mbit={rate_mbit} queue_kb={queue_kb}")
+                  f"rate_mbit={rate_mbit} queue_kb={queue_kb}" + flow(flow_mbit))
         self._cmd(f"set up delay_ms={one} jitter_ms={jitter_ms} loss={loss} burst={burst} "
-                  f"rate_mbit={up} queue_kb={queue_kb}")
+                  f"rate_mbit={up} queue_kb={queue_kb}" + flow(fup))
 
     def stats(self) -> dict[str, Any]:
         return dict(json.loads(self._cmd("stats")))

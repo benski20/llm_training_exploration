@@ -25,10 +25,18 @@ major version is 0, minor versions may change interfaces, and such changes are l
 * **New: an AWS launch template** for the customer side (`deploy/aws/customer`): one stack, four choices. Not yet
   launched for real.
 * The provider applies the matching settings itself (`PGW_SERVICE_LATENCY_PROFILE`, default `auto`).
-* New environment variables: `PGW_PROFILE`, `PGW_IDLE_HOLD`, `PGW_PIN`.
+* New environment variables: `PGW_PROFILE`, `PGW_IDLE_HOLD`, `PGW_PIN`, `PGW_LANE_STRIPES`,
+  `PGW_LANE_STRIPE_THRESHOLD`.
 
 ## Unreleased: round trips on a data-centre link
 
+* **New option `lane_stripes`** (`PGW_LANE_STRIPES`, off by default): each round trip's larger messages travel
+  over several TLS connections at once (`lane_stripes=4`), for networks that limit every single connection, such
+  as a cloud network outside a placement group. Used only when the provider offers it
+  (`PGW_SERVICE_LANE_STRIPES`); every connection is verified like the first, the messages, their checks and the
+  answers are unchanged, and how a message is cut depends on its length alone. If the extra connections cannot be
+  opened the client continues on one connection and says so in the log. Measured on emulated paths only, not yet
+  on a real one. See [WAN](wan.md#the-other-extreme-a-link-inside-one-data-centre).
 * **New option `engine_draft_ahead`** (`PGW_ENGINE_DRAFT_AHEAD`, off by default; with `speculation="engine"` and
   `engine_draft_model`): the draft model's steps run while a round's round trips are in flight instead of between
   two rounds. The time between two rounds no longer includes the draft model and does not depend on your text.
