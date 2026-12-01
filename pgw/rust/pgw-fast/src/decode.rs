@@ -400,6 +400,16 @@ fn r_next_enabled() -> bool {
     !matches!(std::env::var("PGW_TRIP_R_NEXT").ok().as_deref().map(str::trim), Some("0" | "false" | "no" | "off"))
 }
 
+/// `PGW_TRIP_R_WAIT` (read at each driver call; default on, with `PGW_TRIP_R_NEXT`): the next trip's `r` is
+/// derived by the decode thread itself inside the current trip's wait for the provider (after the request
+/// has left), not on the `r` helper thread: the pad is then in this core's cache when the prepare reads it
+/// (a pad made on another core arrives line by line from that core's cache) and no thread is woken per
+/// trip. The derivation (8-45 us at 32B widths) is shorter than any provider call. `0`: the helper thread.
+/// Timing only.
+fn r_in_wait() -> bool {
+    !matches!(std::env::var("PGW_TRIP_R_WAIT").ok().as_deref().map(str::trim), Some("0" | "false" | "no" | "off"))
+}
+
 /// `PGW_TRIP_WAIT_PREFETCH_WIDE` (read once; default on, with `PGW_LANE_WAIT_PREFETCH`): a trip's wait also
 /// warms the finish's rescale constants, the next norm's weights and, for a qkv trip, the layer's keys and
 /// values of the context. Cache hints only.
@@ -449,6 +459,7 @@ fn run_loop<T: crate::attn::Kv>(
     // only the first trip of a call, which no trip of this call precedes, keeps the lease's own schedule
     // (made by that lease's previous prepare). PGW_TRIP_R_NEXT=0: every lease schedules its own.
     let r_by_driver = lane.is_some() && r_next_enabled();
+    let r_wait = r_by_driver && r_in_wait();
     struct RestoreR(bool);
     impl Drop for RestoreR {
         fn drop(&mut self) {
@@ -601,9 +612,14 @@ fn run_loop<T: crate::attn::Kv>(
             }
         }
         if r_by_driver {
-            // the next trip's one-time pad: derived on the helper thread while this trip is away
+            // the next trip's one-time pad, derived while this trip is away: on this thread inside the
+            // trip's wait (after the request has left), or on the helper thread (PGW_TRIP_R_WAIT=0)
             if let Some(nx) = trips.get(pos + 1 - base) {
-                nx.lease.r_ahead_now(t);
+                if !r_wait {
+                    nx.lease.r_ahead_now(t);
+                } else if let Some(job) = nx.lease.r_ahead_job(t) {
+                    crate::lane::wait_prefetch::set_job(job);
+                }
             }
         }
         let res = lane.ch.trip_raw(&hdr, &p.payload, &mut p.reply, lane.timeout);

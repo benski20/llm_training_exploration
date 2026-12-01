@@ -242,7 +242,7 @@ impl LeaseState {
     }
 }
 
-type RJob = Box<dyn FnOnce() + Send + 'static>;
+pub(crate) type RJob = Box<dyn FnOnce() + Send + 'static>;
 
 /// How long an idle `r` helper keeps polling for its next job before it sleeps (`PGW_TRIP_R_SPIN_US`, read
 /// once; default 2000 us on machines with 8 or more CPUs, else 0 = sleep at once). A sleeping helper costs
@@ -959,12 +959,24 @@ impl TripLease {
     /// it is ready and used only by the trip that takes exactly them (zeroed otherwise, and at
     /// detach/close). Does nothing if that `r` is already there, or without `r_ahead`.
     pub(crate) fn r_ahead_now(&self, t: usize) {
+        if let Some(job) = self.r_ahead_job(t) {
+            r_submit(job);
+        }
+    }
+
+    /// The work of [`TripLease::r_ahead_now`] as a job the caller runs where it likes: the decode driver
+    /// runs it on its own thread inside the wait of the trip before (`lane::wait_prefetch::set_job`), so
+    /// the pad is in that core's cache when the prepare reads it and no helper thread is woken per trip.
+    /// The same rule either way: kept only if those rows are still the lease's next ones when it is ready,
+    /// used only by the trip that takes exactly them, zeroed otherwise and at detach/close. A job dropped
+    /// unrun derives nothing (the prepare derives its pad itself). `None` without `r_ahead`.
+    pub(crate) fn r_ahead_job(&self, t: usize) -> Option<RJob> {
         if !self.r_ahead || t == 0 {
-            return;
+            return None;
         }
         let core = Arc::clone(&self.core);
         let (n, k, slot0, rows) = (self.n, self.prm.k, self.slot0, self.rows);
-        r_submit(Box::new(move || {
+        Some(Box::new(move || {
             let (row, key) = {
                 let g = core.lock();
                 let have = g.ahead.as_ref().is_some_and(|(r, v)| *r == g.pos && v.len() == t * n);
@@ -984,7 +996,7 @@ impl TripLease {
                 drop(g);
                 wipe(&mut v);
             }
-        }));
+        }))
     }
 }
 

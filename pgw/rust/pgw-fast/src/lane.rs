@@ -56,6 +56,17 @@ pub mod wait_prefetch {
 
     thread_local! {
         static REGIONS: RefCell<Vec<(usize, usize)>> = const { RefCell::new(Vec::new()) };
+        /// Work the calling thread does itself inside its next lane call's wait ([`set_job`]).
+        static JOB: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    }
+
+    /// Register work for the calling thread's next lane call: it runs on this thread **after** the request
+    /// has left (after the prefetches) and before the wait for the reply, in time the provider and the
+    /// network take anyway. It must be short against the provider's time for the call and must not depend
+    /// on the reply. A lane call that fails before its request left never runs it ([`clear`] drops it
+    /// unrun). The decode driver derives the next trip's one-time pad here (`decode.rs`); timing only.
+    pub fn set_job(job: Box<dyn FnOnce()>) {
+        JOB.with(|j| *j.borrow_mut() = Some(job));
     }
 
     /// `PGW_LANE_WAIT_PREFETCH` (read once; default off).
@@ -80,13 +91,22 @@ pub mod wait_prefetch {
         add(s.as_ptr().cast::<u8>(), std::mem::size_of_val(s));
     }
 
-    /// Forget the registered regions without prefetching them.
+    /// Forget the registered regions without prefetching them, and drop a registered job unrun.
     pub fn clear() {
         REGIONS.with(|r| r.borrow_mut().clear());
+        drop(JOB.with(|j| j.borrow_mut().take()));
     }
 
-    /// Prefetch the registered regions (at most `MAX_BYTES`) and forget them.
+    /// Prefetch the registered regions (at most `MAX_BYTES`) and forget them; then run the registered job.
     pub fn run() {
+        prefetch_regions();
+        let job = JOB.with(|j| j.borrow_mut().take());
+        if let Some(job) = job {
+            job();
+        }
+    }
+
+    fn prefetch_regions() {
         REGIONS.with(|r| {
             let mut v = r.borrow_mut();
             let mut budget = MAX_BYTES;
