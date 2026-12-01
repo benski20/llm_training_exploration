@@ -371,6 +371,16 @@ client = OpenAI(
   `PGW_DECODE_NATIVE_MULTI` (several-answer steps in the native decode driver), `PGW_TRIP_LEASE_AHEAD` (trip leases
   of several-answer steps prepared on a background thread: about 1.5-2 ms of CPU per token moves off the plaintext
   thread, the total stays about the same).
+* Client time between round trips of one stream (on by default; timing only, the same rows, bytes, checks and
+  outputs; `0` turns each off): `PGW_DECODE_LEASE_AHEAD` (one-answer passes also renew their mask leases on the
+  lease-ahead thread), `PGW_TRIP_R_NEXT` (the next trip's one-time pad is derived on the pad helper thread while a
+  trip is away; `PGW_TRIP_R_SPIN_US`, default 2000 with 8 or more CPUs, keeps that thread polling between trips of
+  a running decode, and `PGW_TRIP_R_CPUS` pins it: give it an idle core that is not the decode thread's sibling),
+  `PGW_TRIP_WAIT_PREFETCH_WIDE` (a trip's wait also warms the rescale constants, the next norm's weights and the
+  layer's keys and values), `PGW_TRIP_QUANT512` (AVX-512 quantize / mask / pack kernel) and `PGW_ATTN_MIN_WORK`
+  (default 1048576: a one-row pass attends on several threads once context x heads x head size reaches it, about
+  205 tokens of context at 32B widths and 293 at 7B; at most 8 threads and half the CPUs). Measurements:
+  `benchmarks/results/client-32b-20261201/README.md`.
 
 ## When the stock runs short (bursts)
 
