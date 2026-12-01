@@ -45,6 +45,35 @@ except ValueError:  # pragma: no cover - bad environment value: automatic
     WRITER_THREADS = 0
 
 
+#: ``sync_file_range(fd, 0, 0, SYNC_FILE_RANGE_WRITE)`` after every batch of chunks (Linux): the kernel starts
+#: writing the segment's pages while the factory computes the next linears, instead of all at the ``fsync`` of
+#: :meth:`RawSegmentWriter.publish` (a 2.4 GB segment is about 3 s of a 750 MB/s volume, during which the factory
+#: would do nothing else). Opt-in (``PGW_MASKSTORE_EARLY_WRITEBACK=1``) until it is measured on a throughput-bound
+#: volume. Durability is unchanged either way: publish still fsyncs the file and its directory before the segment
+#: exists for anyone.
+EARLY_WRITEBACK = os.environ.get("PGW_MASKSTORE_EARLY_WRITEBACK", "0").strip().lower() in ("1", "true", "yes", "on")
+_SYNC_FILE_RANGE_WRITE = 2
+_sync_file_range: Any = None
+
+
+def _start_writeback(fd: int) -> bool:
+    """Start (do not wait for) the write-out of ``fd``'s dirty pages; False where that is not available."""
+    global _sync_file_range
+    if _sync_file_range is None:
+        try:
+            import ctypes
+
+            fn = ctypes.CDLL(None, use_errno=True).sync_file_range
+            fn.argtypes = [ctypes.c_int, ctypes.c_int64, ctypes.c_int64, ctypes.c_uint]
+            fn.restype = ctypes.c_int
+            _sync_file_range = fn
+        except (OSError, AttributeError):  # not Linux / no libc symbol
+            _sync_file_range = False
+    if _sync_file_range is False:
+        return False
+    return bool(_sync_file_range(fd, 0, 0, _SYNC_FILE_RANGE_WRITE) == 0)
+
+
 class RawSegmentWriter:
     """Writes encrypted chunks of one segment into a temp file, then publishes it atomically.
 
@@ -173,6 +202,14 @@ class RawSegmentWriter:
         if ok:
             self._written.update(j[0] for j in raw)
         return bool(ok)
+
+    def start_writeback(self) -> bool:
+        """Ask the kernel to start writing out what was written so far, without waiting (see
+        :data:`EARLY_WRITEBACK`). A hint only: False when it is off, not available, or the writer keeps no
+        ``fsync`` (nothing would wait for the device anyway)."""
+        if self._closed or self._fd is None or not self.fsync or not EARLY_WRITEBACK:
+            return False
+        return _start_writeback(self._fd)
 
     def _wipe_key(self) -> None:
         if self._key:

@@ -83,6 +83,11 @@ class RegisteredModel:
     placement: dict[int, str] = field(default_factory=dict)
     loaded_at: float = field(default_factory=time.time)
     base_fingerprint: str | None = None
+    #: Row split (``PGW_SERVICE_ROW_SHARD``, :mod:`pgw.core.rowsplit`): ``(i, n)``, this service holds output-row
+    #: slice ``i`` of ``n`` of every linear (``specs`` and ``kernels`` are the slices'). ``(0, 1)``: whole weights.
+    row_shard: tuple[int, int] = (0, 1)
+    #: ``{linear_id: m}`` of the whole weights (equal to ``specs`` without a row split).
+    full_out_features: dict[str, int] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         self._dims: dict[str, tuple[int, int]] = {s.id.key: (s.out_features, s.in_features) for s in self.specs}
@@ -207,10 +212,16 @@ class ModelRegistry:
         triton_gemv: bool = True,
         tp_devices: Sequence[str] | None = None,
         masked_head: str = "off",
+        row_shard: tuple[int, int] | str = (0, 1),
     ):
         if masked_head not in ("off", "also", "only"):
             raise ConfigError(f"unknown masked_head {masked_head!r}; use 'off', 'also' or 'only'")
         self.masked_head = masked_head
+        from pgw.core.rowsplit import format_row_shard, parse_row_shard
+
+        #: Row split: ``(i, n)``; this registry loads output-row slice ``i`` of ``n`` of every weight.
+        self.row_shard: tuple[int, int] = parse_row_shard(
+            row_shard if isinstance(row_shard, str) else format_row_shard(row_shard))
         if placement not in ("single", "by_layer"):
             raise ConfigError(f"unknown placement {placement!r}; use 'single' or 'by_layer'")
         if verify not in ("full", "fingerprint"):
@@ -271,28 +282,32 @@ class ModelRegistry:
                     f"for inner dimension {pack.max_in_features()}",
                     details={"rings": list(self.rings), "max_in_features": pack.max_in_features()},
                 )
-            specs = pack.linear_specs()
+            full_specs = pack.linear_specs()
+            full_out = {s.id.key: int(s.out_features) for s in full_specs}
+            specs = [self._shard_spec(s) for s in full_specs]
             self._memory_preflight(pack, specs)
             placement = self._placement(specs, pack.num_layers)
             kernels: dict[str, ComputeKernel | ShardedKernel] = {}
             for spec in specs:
                 lw = pack.load_linear(spec.id)
+                w8 = self._shard_rows(lw.w8)
                 if self.tp_group is not None:
                     kernels[spec.id.key] = ShardedKernel(
-                        spec, lw.w8, self.tp_group, backend=self.backend, cache_float=self.cache_float,
+                        spec, w8, self.tp_group, backend=self.backend, cache_float=self.cache_float,
                         cuda_graphs=self.cuda_graphs, graph_buckets=self.cuda_graph_buckets,
                         triton_gemv=self.triton_gemv,
                     )
                 else:
                     kernels[spec.id.key] = ComputeKernel(
-                        spec, lw.w8, device=placement[spec.id.layer], backend=self.backend,
+                        spec, w8, device=placement[spec.id.layer], backend=self.backend,
                         cache_float=self.cache_float, cuda_graphs=self.cuda_graphs,
                         graph_buckets=self.cuda_graph_buckets, triton_gemv=self.triton_gemv,
                     )
-                del lw
+                del lw, w8
             entry = RegisteredModel(
                 name=pack.name, fingerprint=fp, specs=tuple(specs), kernels=kernels, rings=rings,
-                pack_path=Path(pack_path), placement=placement,
+                pack_path=Path(pack_path), placement=placement, row_shard=self.row_shard,
+                full_out_features=full_out,
             )
             head_entry = self._masked_head_entry(pack, entry) if self.masked_head != "off" else None
         finally:
@@ -319,12 +334,37 @@ class ModelRegistry:
                      "; base fingerprint not served" if self.masked_head == "only" else "")
         entry = entries[0]
         log.info(
-            "loaded model %s fp=%s linears=%d rings=%s devices=%s backend=%s bytes=%d in %.2fs",
+            "loaded model %s fp=%s linears=%d rings=%s devices=%s backend=%s bytes=%d in %.2fs%s",
             entry.name, entry.short_fingerprint, len(entry.kernels), ",".join(entry.rings),
             ",".join(entry.devices()), next(iter(entry.kernels.values())).backend if entry.kernels else "-",
             entry.device_bytes, time.perf_counter() - t0,
+            f" (row shard {self.row_shard[0]}/{self.row_shard[1]}: this service holds one slice of the output "
+            "rows of every weight)" if self.row_shard[1] > 1 else "",
         )
         return entry
+
+    def _shard_spec(self, spec: LinearSpec) -> LinearSpec:
+        """``spec`` of this registry's output-row slice (``spec`` itself without a row split)."""
+        i, n = self.row_shard
+        if n == 1:
+            return spec
+        from dataclasses import replace
+
+        from pgw.core.rowsplit import shard_bounds
+
+        m0, m1 = shard_bounds(int(spec.out_features), n)[i]
+        return replace(spec, out_features=m1 - m0)
+
+    def _shard_rows(self, w8: Any) -> Any:
+        """This registry's output-row slice of a whole ``(m, n)`` int8 weight (a view: only its rows are read
+        from the pack's memory map and copied to the device)."""
+        i, n = self.row_shard
+        if n == 1:
+            return w8
+        from pgw.core.rowsplit import shard_bounds
+
+        m0, m1 = shard_bounds(int(w8.shape[0]), n)[i]
+        return w8[m0:m1]
 
     def _memory_preflight(self, pack: Any, specs: Sequence[LinearSpec]) -> None:
         """Log an error before loading when the provider memory plan (:mod:`pgw.service.memplan`) says the pack
@@ -388,7 +428,10 @@ class ModelRegistry:
             raise ConfigError(f"masked_head: cannot derive the int8 LM head of {pack.name}: {exc.message} (the "
                               "service needs the pack's plain head tensor for it)") from exc
         dev = entry.placement.get(spec.id.layer - 1) or str(self.devices[-1])
-        kern = ComputeKernel(spec, lw.w8, device=dev, backend=self.backend, cache_float=self.cache_float,
+        full_m = int(spec.out_features)
+        spec = self._shard_spec(spec)  # a plain int8 product like every other linear: split by rows too
+        kern = ComputeKernel(spec, self._shard_rows(lw.w8), device=dev, backend=self.backend,
+                             cache_float=self.cache_float,
                              cuda_graphs=self.cuda_graphs, graph_buckets=self.cuda_graph_buckets,
                              triton_gemv=self.triton_gemv)
         del lw
@@ -398,7 +441,8 @@ class ModelRegistry:
         return RegisteredModel(
             name=entry.name, fingerprint=hp.fingerprint, specs=(*entry.specs, spec),
             kernels={**entry.kernels, spec.id.key: kern}, rings=entry.rings, pack_path=entry.pack_path,
-            placement=placement, base_fingerprint=entry.fingerprint,
+            placement=placement, base_fingerprint=entry.fingerprint, row_shard=entry.row_shard,
+            full_out_features={**entry.full_out_features, spec.id.key: full_m},
         )
 
     def register(self, entry: RegisteredModel) -> RegisteredModel:

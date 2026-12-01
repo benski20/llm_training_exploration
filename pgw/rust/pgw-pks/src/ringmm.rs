@@ -27,6 +27,36 @@ use zeroize::Zeroize;
 
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 mod amx;
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+pub mod checks;
+
+/// `out[c][k] = sum_j x[c][j] w[j][k]` as exact integers (`x` `(c, m)` uint32, `w` `(m, n)` int8, `out` `(c, n)`):
+/// the factory's check vectors against the weight in one pass on AMX tiles ([`checks`]). `Ok(false)`, with nothing
+/// written, where that path is not available (no AMX, or not Linux).
+pub fn vecmat_exact32(x: &[u32], c: usize, w: &[i8], m: usize, n: usize, out: &mut [i64], threads: usize)
+                      -> Result<bool, RingMmError> {
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    {
+        checks::vecmat_exact32(x, c, w, m, n, out, threads)
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
+    {
+        let _ = (x, c, w, m, n, out, threads);
+        Ok(false)
+    }
+}
+
+/// True where [`vecmat_exact32`] computes (AMX-INT8 granted to this process).
+pub fn vecmat_exact32_available() -> bool {
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    {
+        checks::exact_available()
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
+    {
+        false
+    }
+}
 
 /// Instruction sets of this kernel (each includes the ones below it).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]

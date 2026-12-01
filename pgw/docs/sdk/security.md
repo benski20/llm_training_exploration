@@ -35,6 +35,11 @@ The model weights are public. Their secrecy is not a goal.
   started near you on demand, must chain to that same pinned CA (each pod has its own short-lived certificate;
   no private key is shared), and the list of endpoints is signed with a second pinned key, expires, and can never
   be rolled back to an older version ([placement](../operations/placement.md#signed-endpoint-directory)).
+* **Several providers for one model** ([row split](row-split.md), opt-in). Each provider holds a slice of the
+  output rows of every weight and receives exactly what a single provider receives: the same masked
+  activations. Providers that pool what they received hold nothing more than one of them holds alone, and the
+  integrity check still covers every value of the assembled result before it is used. Each provider's
+  credentials are sent to that provider only.
 * **Your credentials.** The client private key is generated on your machine and never leaves it. The SDK
   key is revocable by us at your request.
 

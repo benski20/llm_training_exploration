@@ -167,9 +167,9 @@ pub(super) fn run(r: &[i64], b: usize, n: usize, w: &[i8], m: usize, k: u32, out
 
 /// Check vectors multiplied with the weight during the product's own pass over it: `limbs` is `(cl, m)` int32
 /// (row-major), `sums` `(cl, n)` receives `sums[l][i] = sum_j limbs[l][j] w[j][i]` as int64. A row of `limbs`
-/// is either a ring vector read modulo `2^32` (then `sums` is right modulo `2^32`: the products and partial sums
-/// wrap in 32-bit lanes and are added sign-extended) or a limb with `|limb| <= 2^16` (then `sums` is the exact
-/// integer: every 32-bit partial sum covers at most 128 weight rows, `128 * 2^16 * 2^7 = 2^30`).
+/// is either a ring vector read modulo `2^32` (then `sums` is right modulo `2^32`) or a limb with
+/// `0 <= limb < 2^31` (then `sums` is the exact integer). They are computed on tiles from the weight block the
+/// product has just packed (`super::checks::fused_block`).
 pub(super) struct Checks<'a> {
     pub(super) limbs: &'a [i32],
     pub(super) cl: usize,
@@ -413,68 +413,6 @@ unsafe fn pack_w(w: &[i8], m: usize, n: usize, j0: usize, groups: usize, ks0: us
 /// bytes) and `n` bytes apart, a pattern the hardware prefetchers do not follow.
 const AHEAD: usize = 12;
 
-/// The check vectors over one weight block (rows `j0..j1`, inner positions `k0 ..+ kn`), read from the weight
-/// itself (not from the packed tiles the product uses: its own addressing and its own loads), before the block is
-/// packed: `tot[l][k0 + i] += sum_j limbs[l][j] w[j][k0 + i]`. `win` (`cl` rows of `kw >= kn` rounded up to 16)
-/// holds the 32-bit partial sums of at most 128 rows.
-///
-/// # Safety
-/// AVX-512 F and BW; `j1 <= m`, `k0 + kn <= n`, `w` is `m * n`, `limbs` `cl * m`, `tot` `cl * n`, `win` `cl * kw`.
-#[allow(clippy::too_many_arguments)]
-#[target_feature(enable = "avx512f,avx512bw")]
-unsafe fn check_block(w: &[i8], m: usize, n: usize, j0: usize, j1: usize, k0: usize, kn: usize, limbs: &[i32],
-                      cl: usize, win: &mut [i32], kw: usize, tot: &mut [i64]) {
-    assert!(j1 <= m && k0 + kn <= n && w.len() == m * n && limbs.len() == cl * m && tot.len() == cl * n);
-    assert!(cl <= 16 && kn.div_ceil(16) * 16 <= kw && win.len() >= cl * kw);
-    let mut mult = [_mm512_setzero_si512(); 16];
-    let mut since = 0;
-    let mut tail = [0i8; 16];
-    for j in j0..j1 {
-        if j + AHEAD < m {
-            let p = w.as_ptr().wrapping_add((j + AHEAD) * n + k0);
-            let mut off = 0;
-            while off < kn + 63 {
-                _mm_prefetch::<_MM_HINT_T0>(p.wrapping_add(off.min(kn - 1)));
-                off += 64;
-            }
-        }
-        for (l, mu) in mult.iter_mut().enumerate().take(cl) {
-            *mu = _mm512_set1_epi32(limbs[l * m + j]);
-        }
-        let src = w[j * n + k0..j * n + k0 + kn].as_ptr();
-        let mut o = 0;
-        while o < kn {
-            // SAFETY: 16 bytes at `src + o` are inside the row segment, or the last `kn - o` are copied out.
-            let x = if o + 16 <= kn {
-                _mm512_cvtepi8_epi32(_mm_loadu_si128(src.add(o) as *const _))
-            } else {
-                tail = [0; 16];
-                std::ptr::copy_nonoverlapping(src.add(o), tail.as_mut_ptr(), kn - o);
-                _mm512_cvtepi8_epi32(_mm_loadu_si128(tail.as_ptr() as *const _))
-            };
-            for (l, mu) in mult.iter().enumerate().take(cl) {
-                // SAFETY: `o + 16 <= kw`: inside row `l` of `win` (asserted above).
-                let a = win.as_mut_ptr().add(l * kw + o) as *mut __m512i;
-                _mm512_storeu_si512(a, _mm512_add_epi32(_mm512_loadu_si512(a as *const _), _mm512_mullo_epi32(x, *mu)));
-            }
-            o += 16;
-        }
-        since += 1;
-        if since == 128 || j + 1 == j1 {
-            for l in 0..cl {
-                let (wrow, trow) = (&mut win[l * kw..l * kw + kn], &mut tot[l * n + k0..l * n + k0 + kn]);
-                for (t, v) in trow.iter_mut().zip(wrow.iter_mut()) {
-                    *t = t.wrapping_add(i64::from(*v));
-                    *v = 0;
-                }
-            }
-            since = 0;
-        }
-    }
-    mult.zeroize();
-    tail.zeroize();
-}
-
 struct OutPtr(*mut i64, usize);
 // SAFETY: each thread writes the columns of its own weight rows of every output row only (disjoint ranges).
 unsafe impl Send for OutPtr {}
@@ -508,7 +446,7 @@ fn run_rows(r: &[i64], b: usize, n: usize, w: &[i8], m: usize, k: u32, out: &mut
     assert!(out.len() == b * m && w.len() == m * n);
     let op = OutPtr(out.as_mut_ptr(), out.len());
     let rps: &[Line] = &rp;
-    let (limbs, cl): (&[i32], usize) = checks.as_ref().map_or((&[], 0), |c| (c.limbs, c.cl));
+    let fused = checks.as_ref().map(|c| super::checks::Fused::new(c.limbs, c.cl, m));
     let body = |j0: usize, j1: usize| -> Vec<i64> {
         let cfg = tile_cfg();
         // SAFETY: AMX is available and granted (`available()`); the configuration is a valid palette-1 one.
@@ -520,8 +458,7 @@ fn run_rows(r: &[i64], b: usize, n: usize, w: &[i8], m: usize, k: u32, out: &mut
         let mut wp = vec![ZERO_LINE; gmax * ks * 2 * TL];
         let mut c = [ZERO_LINE; 8 * TL];
         let kw = ks * 64;
-        let mut tot: Vec<i64> = vec![0; cl * n];
-        let mut win: Vec<i32> = vec![0; cl * kw];
+        let mut ft = fused.as_ref().map(|f| f.thread(n, kw));
         let mut jc0 = j0;
         while jc0 < j1 {
             let jcn = (gmax * 32).min(j1 - jc0);
@@ -533,11 +470,12 @@ fn run_rows(r: &[i64], b: usize, n: usize, w: &[i8], m: usize, k: u32, out: &mut
                 // SAFETY: AMX implies AVX-512 F and BW here (`available()`); the block's rows end at `j1 <= m` and
                 // its positions inside `n`.
                 unsafe {
-                    if cl > 0 {
-                        let (k0, kn) = (ks0 * 64, (n - ks0 * 64).min(steps * 64));
-                        check_block(w, m, n, jc0, jc0 + jcn, k0, kn, limbs, cl, &mut win, kw, &mut tot);
-                    }
                     pack_w(w, m, n, jc0, ng, ks0, steps, &mut wp);
+                    if let (Some(f), Some(t)) = (fused.as_ref(), ft.as_mut()) {
+                        // the check rows over this block, from the tiles just packed (in cache)
+                        let (k0, kn) = (ks0 * 64, (n - ks0 * 64).min(steps * 64));
+                        super::checks::fused_block(f, t, wp.as_ptr() as *const u8, ng, steps, jc0, jcn, k0, kn);
+                    }
                 }
                 let mut sb0 = 0;
                 while sb0 < nsb {
@@ -581,10 +519,12 @@ fn run_rows(r: &[i64], b: usize, n: usize, w: &[i8], m: usize, k: u32, out: &mut
         }
         wipe(&mut acc);
         wipe(&mut c);
-        win.zeroize();
         // SAFETY: AMX available; releases this thread's tile state (the tiles hold partial products).
         unsafe { asm!("tilerelease", options(nostack, nomem)) };
-        tot
+        match (fused.as_ref(), ft) {
+            (Some(f), Some(t)) => t.finish(f),
+            _ => Vec::new(),
+        }
     };
     let mut parts: Vec<Vec<i64>> = if threads <= 1 {
         vec![body(0, m)]

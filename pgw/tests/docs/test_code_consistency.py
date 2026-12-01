@@ -145,6 +145,15 @@ _NON_FIELD_ENV = {
     "PGW_PKS_WIRE_FUSED",  # pks-v3 upload written in place into the request (pgw.hemask.pks_backend)
     "PGW_PKS_OUT_REUSE",  # pks-v3 decryption outputs reused (pgw.hemask.pks_backend)
     "PGW_FACTORY_R_REUSE",  # the factory's r buffers reused (pgw.factory.generator)
+    "PGW_FACTORY_OUT_POOL_MB",  # the factory's W r buffers reused across segments (pgw.factory.generator)
+    "PGW_FACTORY_FUSED_CHECKS",  # check vectors in the product's pass (pgw.factory.kernels.RingKernel.supports_checks)
+    "PGW_VECMAT_AMX",  # the one-pass AMX check-vector kernel (pgw.factory.kernels.exact_vecmat)
+    "PGW_RINGMM_ISA",  # pgw_pks (Rust): caps the ISA of the plain-mask kernel
+    "PGW_RINGMM_AMX_KS",  # pgw_pks (Rust): the AMX kernel's block length (tuning)
+    "PGW_RINGMM_AMX_SG",
+    "PGW_RINGMM_AMX_JC",
+    "PGW_RINGMM_AMX_SC",
+    "PGW_MASKSTORE_EARLY_WRITEBACK",  # early write-out of segment chunks (pgw.maskstore.segment_io)
     "PGW_FAST_CHACHA512",  # pgw_fast (Rust): the AVX-512 ChaCha20 of the mask ring stream
     "PGW_VECMAT_NATIVE",  # native vecmat switch read by pgw.factory.kernels
     "PGW_WRITER_THREADS",  # segment writer threads read by pgw.maskstore.segment_io
@@ -195,6 +204,9 @@ _NON_FIELD_ENV = {
     "PGW_LANE_STRIPE_THREADS",  # a thread per further connection (rust/pgw-fast/src/lane.rs: stripe_threads_env)
     "PGW_LANE_STRIPE_SPIN_US",  # how long those threads poll before they sleep (lane.rs: stripe_spin_env)
     "PGW_SERVICE_LANE_STRIPE_THREADS",  # the same on the service's listener (rust/pgw-fast/src/lane_service.rs)
+    "PGW_ROW_PROVIDER_KEYS",  # SDKOptions.row_provider_keys: the further providers of a row split (docs/sdk/row-split.md)
+    "PGW_ROW_SPLIT_THREADS",  # a thread per further provider connection (rust/pgw-fast/src/rowgroup.rs)
+    "PGW_ROW_SPLIT_SPIN_US",  # how long those threads poll before they sleep (rowgroup.rs: idle_spin_env)
     "PGW_LANE_TLS_CRYPTO",  # ring instead of AWS-LC for the lane's TLS records (pgw_lane::tls::crypto_provider)
     "PGW_SYNC_MULTI",  # several-answer decode passes on the plaintext thread (MaskedBackend; NATIVE_ENV sets it)
     "PGW_TRIP_NATIVE_MULTI",  # one native lease per answer in a shared trip (MaskedBackend; NATIVE_ENV sets it)

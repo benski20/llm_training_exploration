@@ -69,6 +69,44 @@ $A terminate-all && $A cleanup                 # verifies that zero tagged insta
 `jobs/tune.sh --var WHAT=cstate` matters: with the default CPU idle states a 64-byte round trip between two idle
 instances in one zone takes 0.4-0.5 ms; with `/dev/cpu_dma_latency` held at 0 on both it takes 0.10 ms.
 
+## A row split: one model on several GPU instances
+
+Each GPU instance runs one provider that holds one slice of the output rows of every weight
+([docs/sdk/row-split.md](../../docs/sdk/row-split.md)); the client sends every round trip to all of them. The
+client needs the rebuilt native extension (`jobs/setup.sh` or `jobs/update.sh` builds it); the providers need
+no native change.
+
+`launch` refuses a second GPU instance (limit: one GPU and two client instances up). Running two or more
+providers needs that limit raised in `awsrun.py` by whoever owns the tool; it is unchanged here.
+
+```bash
+# n = 2: the same commands as the 7B run for init / bundle / the client launch, then per GPU instance
+$A launch g1 --type g6e.xlarge --az us-east-2b --ttl-min 150 --max-usd 6 --disk-gb 220
+$A launch g2 --type g6e.xlarge --az us-east-2b --ttl-min 150 --max-usd 6 --disk-gb 220      # the same zone
+for g in g1 g2; do
+  $A job $g deploy/aws/jobs/setup.sh --var BUNDLE=bundle-01 --var ROLE=gpu
+  $A job $g deploy/aws/jobs/tune.sh --var WHAT=cstate
+done
+E='"PGW_SERVICE_LANE_READ_SPIN_US": "1000", "PGW_SERVICE_LANE_PREFETCH": "1", "PGW_SERVICE_LANE_ZERO_COPY": "1"'
+$A job g1 deploy/aws/jobs/provider.sh --var MODEL=qwen2.5-32b-instruct --var PEER=peer-11 \
+    --var "SERVICE_ENV={\"PGW_SERVICE_ROW_SHARD\": \"0/2\", $E}"
+$A job g2 deploy/aws/jobs/provider.sh --var MODEL=qwen2.5-32b-instruct --var PEER=peer-12 \
+    --var "SERVICE_ENV={\"PGW_SERVICE_ROW_SHARD\": \"1/2\", $E}"
+$A job c1 deploy/aws/jobs/bench_rowsplit.sh --var PEERS=peer-11,peer-12 --var MODEL=qwen2.5-32b-instruct \
+    --var NAME=row2 --var SPEC=off --var STAGES=setup,spec --var PROBE=1 \
+    --var PGW_LANE_SPIN_AUTO_US=4000 --var PGW_MASK_THREADS=12 --var PGW_PROFILE=off
+```
+
+For `n` providers use `PGW_SERVICE_ROW_SHARD=i/n` with `i` from 0 to `n - 1`, one new `PEER` each, and list all
+of them in `PEERS` (any order). `bench_rowsplit.sh` reads one test key from each peer file into `PGW_API_KEY`
+and `PGW_ROW_PROVIDER_KEYS` of the bench process; it prints no key. Every provider downloads and packs the
+whole model (the slice is taken when the weights are loaded), so each GPU instance needs the same disk as a
+single provider. Add `--var PGW_ROW_SPLIT_THREADS=1` to the client job to give each further connection its own
+thread (the client has the cores for it); compare both.
+
+To compare with one provider in the same session, start a third provider job without `PGW_SERVICE_ROW_SHARD`
+on a new `PEER` after the split's run (`AFTER=` / `DONE=`) and run `bench.sh` against it.
+
 ## More commands
 
 | command | what |

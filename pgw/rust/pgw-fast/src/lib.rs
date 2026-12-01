@@ -46,6 +46,8 @@ pub mod noise;
 pub mod p61;
 pub mod prepare;
 pub mod prime;
+#[cfg(unix)]
+pub mod rowgroup;
 pub mod sampling;
 pub mod store;
 pub mod trip;

@@ -201,6 +201,9 @@ class ModelInfo:
     #: A model variant (``pgw.modelpack.variant``): the base pack's fingerprint it is served from (msgpack
     #: ``"variant_of"``, only when set; its linears are the base's, its fused tables a lane entry of its own).
     variant_of: str = ""
+    #: Row split (:mod:`pgw.core.rowsplit`): ``(i, n)``, the service holds output-row slice ``i`` of ``n`` of
+    #: every linear and ``linears`` lists the slices' sizes (msgpack ``"row_shard": [i, n]``, only when ``n > 1``).
+    row_shard: tuple[int, int] = (0, 1)
 
     def linear_dims(self) -> dict[str, tuple[int, int]]:
         """``{linear_id: (out_features m, in_features n)}``."""

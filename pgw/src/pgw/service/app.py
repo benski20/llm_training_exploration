@@ -115,7 +115,9 @@ class ServiceState:
             "draining": self.draining,
             "models": [
                 {"name": m.name, "fp": m.short_fingerprint, "rings": list(m.rings), "devices": m.devices(),
-                 **({"masked_head": True, "base_fp": m.base_fingerprint[:12]} if m.base_fingerprint else {})}
+                 **({"masked_head": True, "base_fp": m.base_fingerprint[:12]} if m.base_fingerprint else {}),
+                 **({"row_shard": f"{m.row_shard[0]}/{m.row_shard[1]}"}
+                    if getattr(m, "row_shard", (0, 1))[1] > 1 else {})}
                 for m in self.registry.models()
             ],
             "inflight": self.handler.inflight,
@@ -209,7 +211,7 @@ def _build_state(
             verify=s.verify_packs, cache_float=s.cache_float_weights, warmup=s.warmup,
             cuda_graphs=s.cuda_graphs, cuda_graph_buckets=s.cuda_graph_buckets, triton_gemv=s.triton_gemv,
             tp_devices=s.tp_devices or None,
-            masked_head=s.masked_head,
+            masked_head=s.masked_head, row_shard=s.row_shard,
         )
     has_creds = s.tokens_file is not None or s.mtls_tenants_file is not None
     if authenticator is None and (has_creds or not s.allow_unauthenticated):
@@ -331,6 +333,11 @@ def create_app(
     # middleware added below (e.g. the trusted client-cert header) still runs first.
     app.add_middleware(ComputeFastPath, endpoint=getattr(wire_router, "pgw_compute_endpoint", None),
                        stream=getattr(wire_router, "pgw_stream_app", None))
+    from pgw.service.row_shard import RowShardGuard
+
+    # outermost: a request that names another row-split layout than this service's is refused before anything
+    # else looks at it (pgw.service.row_shard)
+    app.add_middleware(RowShardGuard, shard=tuple(getattr(state.registry, "row_shard", (0, 1))))
 
     async def healthz(request: Request) -> Response:
         return PlainTextResponse("ok")

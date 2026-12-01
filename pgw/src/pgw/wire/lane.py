@@ -705,9 +705,12 @@ class LaneComputeClient:
 
     def channel_stats(self) -> dict[str, Any]:
         """Sums of the idle native channels' counters (``TripChannel.stats()``: trips, spin hits, blocking
-        waits, wait / trip / service queue / service compute microseconds) and their transports."""
+        waits, wait / trip / service queue / service compute microseconds) and their transports. With a row
+        split (:mod:`pgw.wire.rowsplit`) also ``row_providers``: the same sums for each provider, in shard order
+        (``TripChannel.shard_stats()``: trips, time to its complete reply, its reported queue and compute time)."""
         out: dict[str, Any] = {}
         transports: dict[str, int] = {}
+        shards: dict[int, list[dict[str, Any]]] = {}
         with self._cv:
             chans = list(self._idle)
         for ch in chans:
@@ -718,7 +721,16 @@ class LaneComputeClient:
                 out[k] = out.get(k, 0) + v
             t = str(getattr(ch, "transport", "?"))
             transports[t] = transports.get(t, 0) + 1
+            if int(getattr(ch, "row_shards", 1) or 1) > 1:  # a row split: the same sums per provider
+                per = shards.setdefault(int(ch.row_shards), [])
+                for i, sd in enumerate(ch.shard_stats()):
+                    if i == len(per):
+                        per.append({})
+                    for k, v in sd.items():
+                        per[i][k] = v if k == "shard" else per[i].get(k, 0) + v
         out["transports"] = transports
+        if shards:
+            out["row_providers"] = shards[max(shards)]
         return out
 
     # ---------------------------------------------------------------- open / close
