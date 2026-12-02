@@ -4,6 +4,26 @@
 tested; this page is the part that needs you: an account, a key, a decision. Each step says exactly what to
 type. Commands run from `pgw/`.
 
+## One tree, two distributions
+
+| distribution | what is in it | who gets it | how it is built |
+|---|---|---|---|
+| `pgw-sdk` (the client) | the client library, its engine, mask factory and mask store, the client side of the wire and lane, `pgw setup` / `pgw sdk serve` / `pgw doctor` / `pgw verify-release`, the chat app, the mask box, the self-hosted gateway, the three native extensions | customers | `PGW_DIST=client` (every release recipe sets it) |
+| `pgw-provider` | the compute service, the developer platform, placement, the service's side of enrollment and mask generation, experiments: the modules of `provider-modules.txt` (69 of 305), pure Python. Requires `pgw-sdk` of the same version and installs into the same `pgw` package | our own machines only; never a customer, never an index | `python scripts/build_provider_wheel.py` |
+| the full tree | both | our own deployments from a checkout (`pip install .` in the provider images and jobs, `pip install -e ".[dev]"`): unchanged | `PGW_DIST` unset |
+
+`provider-modules.txt` is the only list. `scripts/check_wheel.py` refuses a `pgw-sdk` wheel that contains one
+of its modules, and `scripts/release.py` runs that check before it signs, so a build of the full tree cannot be
+released as `pgw-sdk`. `python scripts/client_boundary.py` shows what the client's entry points import and
+every import that crosses the boundary; the tests in `tests/packaging/test_client_boundary.py` fail when a
+client module starts to import provider code, or when a module is shipped that no client entry point reaches.
+
+What still crosses, stated plainly: the native extension `pgw_fast` in the client wheel contains the compiled
+bindings of the service's trip lane (`rust/pgw-fast/src/lane_service.rs` and the server half of `rust/pgw-lane`),
+as machine code, not as source. Taking them out needs a cargo feature and a second build of that extension for
+the provider; it is not done. The client wheel also keeps the extras `service` and `gpu` in its metadata (they
+only name dependencies; the full tree uses them).
+
 State on 2026-12-02: no release has been signed with a real key, the package is on no index, and customers
 install from the address the developer platform shows (step 5a).
 
@@ -21,15 +41,17 @@ install from the address the developer platform shows (step 5a).
 | Amazon Linux 2023 recipe with the `manylinux_2_34` tag | `deploy/aws/customer/build_wheel.sh` | **no**: the tagging step was added and is not yet run on Amazon Linux 2023 |
 | signature check on the managed endpoint's servers | `deploy/aws/customer/bootstrap.sh` (`PackageSigner`) | with stubs and a real `gpg`; **not on a server** |
 | CI: x86_64, aarch64, macOS arm64 wheels, tests, signatures, gated publish | `.github/workflows/wheels.yml` | **no, never run**; aarch64 and macOS wheels have never been built |
+| the client wheel has no provider code and runs alone | `PGW_DIST=client`, `scripts/client_boundary.py`, `tests/packaging/test_client_boundary.py`, `tests/sdk/test_base_install.py` | yes: client wheel + provider wheel = the full wheel, file for file; the client wheel alone in a new environment ran the client, its mask factory and the `pgw sdk serve` port against a local provider, and `pgw service` there says it needs the provider package |
+| provider installs from the tree are unchanged | default build (`PGW_DIST` unset) | a build from the files the provider images copy (`pyproject.toml`, `README.md`, `src`) gives the full package as before; **no image was built and no pod or job was started** |
 
 ## Decisions only you can make
 
-**D1. Public index or private delivery.** The wheel is not only compiled code: it contains the Python source
-of the whole product, including the provider's service and platform (`pgw/service`, `pgw/platform`), because the
-project is one package. On the public index anyone can download and read it; the licence forbids use without
-an agreement, it does not prevent reading. Recommendation until you decide otherwise: **private delivery**
-(step 5a or 5b), and register the name on the public index anyway (step 1) so that nobody else can publish a
-`pgw-sdk` that a customer's `pip` might pick up.
+**D1. Public index or private delivery.** The customer's wheel no longer contains the provider's code (the
+service, the platform, placement: see above). It still contains the Python source of the client: the engine,
+the mask factory, the protocol's client side. On the public index anyone can download and read that; the
+licence forbids use without an agreement, it does not prevent reading. Recommendation until you decide
+otherwise: **private delivery** (step 5a or 5b), and register the name on the public index anyway (step 1) so
+that nobody else can publish a `pgw-sdk` that a customer's `pip` might pick up.
 
 **D2. The signing identity** (step 3): an OpenPGP key you hold (works offline, works on the managed endpoint's
 servers, you must protect the key), Sigstore keyless from CI (no key to protect; the repository's name and each
@@ -95,14 +117,15 @@ Before: `src/pgw/__init__.py` has the new version; `docs/sdk/changelog.md` has i
 `scripts/lock-client.sh` was run and its diff reviewed; `python scripts/third_party_notices.py --check` passes.
 
 ```bash
-scripts/release_check.sh --tests                               # builds, checks, installs, tests: about 10 minutes
-W=build/release-check/wheelhouse
+scripts/release_check.sh --tests                               # the CLIENT wheel: builds, checks, installs, tests
+W=build/release-check/wheelhouse                               # (the provider wheel goes to build/release-check/provider)
 PGW_RELEASE_GPG_KEY=<FINGERPRINT> python scripts/release.py $W  # SHA256SUMS, signatures, locked requirements
 python scripts/release.py $W --verify-only --signer <FINGERPRINT>
 ```
 
 `release.py` stops with one line, and writes nothing, when there is no signing identity, when a wheel does not
-keep its tag, or when a source distribution is in the directory. From CI instead: start the workflow by hand
+keep its tag, when a wheel contains provider code or is the provider wheel, or when a source distribution is in
+the directory. From CI instead: start the workflow by hand
 with `sign` ticked, approve the `release` environment, download the artefact `release`.
 
 Then deliver the directory `$W`:

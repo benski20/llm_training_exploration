@@ -69,6 +69,9 @@ alone are in the documentation page *Installing and verifying a release* that co
 The wheel carries three native extensions (`pgw_fast`, `pgw_ntt`, `pgw_pks`). `pgw doctor` says whether they
 loaded; every native function gives bit-identical results to its Python fallback.
 
+The wheel is the client only: what runs on your machines. The PGW compute service and developer platform are
+not in it.
+
 ## Licence
 
 Proprietary: `LicenseRef-Proprietary`, the text is the `LICENSE` file inside the wheel. In short: with a
