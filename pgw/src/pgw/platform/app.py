@@ -132,6 +132,10 @@ class PlatformSettings(PGWSettings):
     service_zone_id: str | None = None
     #: This service's public address as ``a.b.c.d/32`` (optional): narrows the customer server's outbound rule.
     provider_cidr: str | None = None
+    #: This service's AWS region (``us-east-2``): the quickstart's region for organisations that have none.
+    service_region: str | None = None
+    #: More pre-filled launch-template parameters, ``Name=value&Name=value`` (never a secret).
+    launch_params: str | None = None
 
     def quickstart_config(self) -> pages.QuickstartConfig:
         """The quickstart's settings, checked (:class:`pgw.platform.pages.QuickstartConfig`)."""
@@ -151,7 +155,10 @@ class PlatformSettings(PGWSettings):
             template_url=val("customer_template_url", url, "an https:// address (the template's S3 URL)"),
             zone_id=val("service_zone_id", r"[a-z]{2,5}[0-9]-az[0-9]", "an availability zone ID such as use2-az2"),
             provider_cidr=val("provider_cidr", r"(\d{1,3}\.){3}\d{1,3}/\d{1,2}",
-                              "an address range such as 203.0.113.7/32"))
+                              "an address range such as 203.0.113.7/32"),
+            region=val("service_region", r"[a-z]{2}(-gov)?-[a-z]+-\d", "an AWS region such as us-east-2"),
+            launch_params=val("launch_params", r"[A-Za-z0-9]+=[A-Za-z0-9._:/-]+(&[A-Za-z0-9]+=[A-Za-z0-9._:/-]+)*",
+                              "Name=value pairs joined by & (letters, digits and . _ : / - only)"))
         if cfg.package_sha256 and not cfg.package_url:
             raise ConfigError("package_sha256 needs package_url (the wheel it is the hash of)")
         return cfg

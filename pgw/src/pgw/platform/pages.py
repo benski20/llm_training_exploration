@@ -11,7 +11,7 @@ from collections import defaultdict
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
-from urllib.parse import urlencode
+from urllib.parse import parse_qsl, urlencode
 
 from pgw.platform.client import AuditEvent, CreatedKey, ModelInfo, Org, Principal, RequestPage, SdkKey, UsageRow
 from pgw.platform.ui import (
@@ -548,6 +548,11 @@ class QuickstartConfig:
     template_url: str | None = None
     zone_id: str | None = None
     provider_cidr: str | None = None
+    #: The AWS region of this service: used for an organisation that has no region of its own.
+    region: str | None = None
+    #: More pre-filled, non-secret parameters of the launch template, as ``Name=value&Name=value`` (for example the
+    #: VPC and subnet next to a provider that is reached on a private address).
+    launch_params: str | None = None
 
     @property
     def package(self) -> str:
@@ -618,6 +623,8 @@ def aws_launch_url(config: QuickstartConfig, region: str | None, model: str, def
          "param_Model": model if model != default and model in AWS_MODELS else "default",
          "param_ProviderCidr": config.provider_cidr, "param_PackageVersion": config.package_version,
          "param_PackageUrl": config.package_url, "param_PackageSha256": config.package_sha256}
+    for name, value in parse_qsl(config.launch_params or "", keep_blank_values=False):
+        q["param_" + name] = value
     query = urlencode({k: v for k, v in q.items() if v})
     return f"https://console.aws.amazon.com/cloudformation/home?region={region}#/stacks/quickcreate?{query}"
 
@@ -800,7 +807,7 @@ def quickstart_page(ctx: Ctx, *, models: Sequence[ModelInfo], has_keys: bool, mo
     chosen = model in ids
     model = model if model in ids and model is not None else default
     path = "need" if path == "need" else "have"
-    region_name = ctx.org.region or ""
+    region_name = ctx.org.region or config.region or ""
     region = f"<strong>{e(region_name)}</strong>" if region_name else "the region of this service"
     aws = bool(_AWS_REGION.match(region_name))
     head = page_head("Quickstart", "Two steps to a first private answer.")
@@ -854,7 +861,7 @@ def quickstart_page(ctx: Ctx, *, models: Sequence[ModelInfo], has_keys: bool, mo
     else:
         need = _step(1, "Start a server next to this service",
                      '<p class="qs-lead">One Linux server '
-                     + (f'in {region}, ' if ctx.org.region else 'in ')
+                     + (f'in {region}, ' if region_name else 'in ')
                      + 'the same cloud region as this service: '
                      '16 vCPUs, 32 GB of memory, 30 GB of free disk, Python 3.11 or newer. No GPU.</p>'
                      '<p class="qs-note">It has to be in the same data center as this service: ask us which provider '
