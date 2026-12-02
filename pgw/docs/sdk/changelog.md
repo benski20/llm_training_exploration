@@ -23,6 +23,11 @@ major version is 0, minor versions may change interfaces, and such changes are l
   * Not yet: no release has been signed with a real release key, and `pgw-sdk` is not on the public package
     index ([what is signed and what is not](installing.md#what-is-signed-and-what-is-not)).
 
+* **The developer platform has its own address for browsers.** Sign-up links and the platform now use the
+  provider's web listener (port 8442 by default), which never asks a browser for a client certificate. Before, the
+  platform was on the port SDK clients use, and Chrome on macOS could ask for an administrator password when the
+  page opened. SDK keys are unchanged: they keep the service address.
+
 * **Onboarding in two steps.** `pip install pgw-sdk && pgw setup`, then the code it prints. `pgw setup` without
   `PGW_API_KEY` asks for the key at a hidden prompt, checks it with our service and stores it for your user
   (`~/.local/state/pgw/api-key`, 0600 in a 0700 directory), so `OpenAI()`, `pgw sdk serve`, `pgw sdk doctor`,

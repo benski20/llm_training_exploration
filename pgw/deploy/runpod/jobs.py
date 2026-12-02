@@ -383,7 +383,10 @@ def gpu_spec(name: str, cfg: dict[str, Any], *, dc: str, stop_at: float, env: di
             "gpuCount": cfg["gpu_count"], "cloudType": "SECURE", "dataCenterIds": [dc],
             "containerDiskInGb": 60, "volumeInGb": cfg["volume_gb"], "volumeMountPath": "/workspace",
             "ports": [f"{CONTROL_PORT}/http", f"{pod_boot.SERVICE_PORT}/tcp", f"{pod_boot.LANE_PORT}/tcp",
-                      *([f"{NETPROBE_PORT}/tcp"] if any(s["kind"] == "netprobe" for s in cfg["steps"]) else [])],
+                      *([f"{NETPROBE_PORT}/tcp"] if any(s["kind"] == "netprobe" for s in cfg["steps"]) else []),
+                      # the platform's listener for browsers (no client-certificate request; pod_boot.WEB_PORT)
+                      *([f"{pod_boot.WEB_PORT}/tcp"] if any(
+                          (s.get("service_env") or {}).get("PGW_PLATFORM_ENABLED") for s in cfg["steps"]) else [])],
             "supportPublicIp": True, "dockerStartCmd": ["bash", "-c", BOOT_CMD], "interruptible": False,
             "allowedCudaVersions": CUDA_VERSIONS, "env": {**env, "PGW_JOB_STOP_AT": str(int(stop_at))}}
 
@@ -1368,7 +1371,8 @@ def operator_tokens(orgs: list[str], data: Path, res: Path, py: str, boot: dict[
     CA fingerprint and each org's sign-in token for the developer platform."""
     import tempfile
 
-    out: dict[str, Any] = {"platform_url": boot["service_url"].rstrip("/") + "/platform/",
+    # the address for browsers: the web listener (no client-certificate request), never the API port
+    out: dict[str, Any] = {"platform_url": (boot.get("web_url") or boot["service_url"]).rstrip("/") + "/platform/",
                            "ca_sha256": boot["ca_sha256"], "tokens": {}}
     tmp = Path(tempfile.mkdtemp(prefix="pgw-operator-"))
     uid = pod_boot.SERVICE_UID if os.geteuid() == 0 else None
@@ -1399,7 +1403,7 @@ def signup_link(data: Path, py: str, boot: dict[str, Any]) -> str | None:
     printed; it reaches the client pod only through the pair-token peer channel)."""
     uid = pod_boot.SERVICE_UID if os.geteuid() == 0 else None
     r = subprocess.run([py, "-m", "pgw.cli", "service", "signup-link", "create", "--max-uses", "1",  # noqa: S603
-                        "--expires-in", "12h", "--service-url", boot["service_url"].rstrip("/"),
+                        "--expires-in", "12h", "--web-url", (boot.get("web_url") or boot["service_url"]).rstrip("/"),
                         "--accounts-db", str(data / "state" / "accounts.db")], preexec_fn=pod_boot._demote(uid),
                        capture_output=True, text=True, timeout=120, cwd=PGW, check=False)
     link = r.stdout.strip()
@@ -1420,7 +1424,8 @@ def gpu_sdk(step: dict[str, Any], res: Path, py: str) -> int:
     env = {k: v for k, v in os.environ.items() if not k.startswith("PGW_JOB_")}
     if step.get("loopback"):  # a client on this pod over loopback (no NIC): the provider's own ports on 127.0.0.1
         env.update(PGW_RUNPOD_PUBLIC_HOST="127.0.0.1",
-                   **{f"RUNPOD_TCP_PORT_{p}": str(p) for p in (pod_boot.SERVICE_PORT, pod_boot.LANE_PORT)})
+                   **{f"RUNPOD_TCP_PORT_{p}": str(p) for p in (pod_boot.SERVICE_PORT, pod_boot.LANE_PORT,
+                                                               pod_boot.WEB_PORT)})
     env.update(PGW_RUNPOD_MODELS=model, PGW_RUNPOD_DATA=str(data), PGW_RUNPOD_KEY_ENV="test",
                PGW_RUNPOD_ADMIN_TOKEN_SHA256=hashlib.sha256(admin.encode()).hexdigest(),
                PGW_RUNPOD_STOP_AT=os.environ.get("PGW_JOB_STOP_AT", ""),

@@ -3,7 +3,10 @@
 <!-- Sender: fill in every <angle-bracket> field before sending. Create the client's sign-up link on the provider
 (developer platform on: PGW_PLATFORM_ENABLED=1; one use, valid 7 days by default):
     pgw service signup-link create [--expires-in 7d] [--org-quota TOKENS_PER_DAY] [--models qwen2.5-7b-instruct-fast,...]
-It prints <PROVIDER URL>/platform/signup#pgws-... Send that link separately, through a secret-sharing channel,
+It prints <PLATFORM URL>/platform/signup#pgws-... <PLATFORM URL> is the address browsers use: the provider's web
+listener (PGW_SERVICE_WEB_PUBLIC_URL; by default the provider's host on port 8442), which never asks a browser for a
+certificate. It is not the <PROVIDER URL> inside SDK keys (port 8443), which does: never send a client a link to
+that port. Open TCP 8442 to the client's people. Send that link separately, through a secret-sharing channel,
 never in the same message as this page: whoever opens it first creates the organisation. `pgw service
 signup-link list` shows whether it was used; `revoke` withdraws it. (The older route still works: `pgw service
 admin-token create --name console --org <ORG ID> --create-org --org-name "<CLIENT NAME>" --out console.token`
@@ -14,7 +17,7 @@ ever seeing your prompts or the answers. This page is all you need to start.
 
 ## What you get
 
-* **The developer platform** at **`<PROVIDER URL>/platform`** and a **sign-up link** for it, sent to you
+* **The developer platform** at **`<PLATFORM URL>/platform`** and a **sign-up link** for it, sent to you
   separately. Open the link, enter your organisation's name, and you are signed in: the platform shows your
   **access token** (starts with `pgwa-`) once; save it in your password manager, it is how you sign in later. The
   link works once and expires after `<LINK VALIDITY, e.g. 7 days>`. In the platform you create and revoke your
@@ -56,7 +59,7 @@ ever seeing your prompts or the answers. This page is all you need to start.
 
 3. **Check the machine:** `pgw doctor` must report no `FAIL` and `pgw_fast, pgw_ntt, pgw_pks loaded`.
    After step 4, `pgw sdk doctor --online` checks your key and reaches our service.
-4. **Create and set your key.** Open your sign-up link (later: `<PROVIDER URL>/platform`, sign in with your
+4. **Create and set your key.** Open your sign-up link (later: `<PLATFORM URL>/platform`, sign in with your
    access token), choose **Create an API key** and copy the key (it is shown once). Then, on the CPU pod (do not store it in files you
    share, and never put it in a URL):
 

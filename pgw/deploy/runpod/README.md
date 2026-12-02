@@ -111,7 +111,10 @@ packs, PKI and keys across pods, use a network volume: `--network-volume pgw-pro
   `--service-env PGW_PLATFORM_ENABLED=1` and sign in with an organisation admin token. Onboarding a client is one
   command on the pod, `pgw service admin-token create --name console --org ORG --create-org --org-name NAME --out
   console.token` (organisation and token; send the token separately); the client signs in at
-  `https://<pod>/platform`, creates SDK keys and follows the quickstart there.
+  `https://<pod>:<public port of 8442>/platform`, creates SDK keys and follows the quickstart there. Browsers use
+  the web listener (TCP 8442, exposed by the launcher when the platform is on; `web_url` in `state/boot.json`):
+  it never asks for a client certificate, which the service port (8443) does, and a browser asked for one prompts
+  its user (Chrome on macOS: for an administrator password).
 
 ## Bootstrap trust
 

@@ -19,7 +19,9 @@ use: [benchmarks/results/aws/20261201-useast2-7b](../../benchmarks/results/aws/2
 * The provider instance hands the client its connection file (private URL, CA SHA-256, a **test** SDK key, pack
   fingerprint) through a `peer-NN` object in the private bucket; `cleanup` deletes the bucket.
 * The provider is started by `aws_job.py provider`, which runs `deploy/runpod/pod_boot.py` unchanged (pack from the
-  pinned public checkpoint, service CA, TLS on 8443, the trip lane over TLS 1.3 on 8444) but published at the
+  pinned public checkpoint, service CA, TLS on 8443, the trip lane over TLS 1.3 on 8444, and with the platform on
+  (`PGW_PLATFORM_ENABLED=1` in SERVICE_ENV) the web listener for browsers on 8442: open that port to the people
+  who test the platform and pass `SIGNUP_URL=https://<public ip>:8442`) but published at the
   instance's private address. The client verifies the pinned CA as any customer does.
 * The service runs as uid 10001 with no capability and cannot change the machine's network settings or hold the
   CPU idle states. `aws_job.py provider` therefore installs the product's root helper first
