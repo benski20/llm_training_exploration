@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from urllib.parse import parse_qsl, urlencode
 
+from pgw.platform import diagrams, papers
 from pgw.platform.client import AuditEvent, CreatedKey, ModelInfo, Org, Principal, RequestPage, SdkKey, UsageRow
 from pgw.platform.ui import (
     badge,
@@ -135,7 +136,7 @@ def overview(ctx: Ctx, *, rng: str, usage: Sequence[UsageRow], prev: Sequence[Us
     active = [k for k in keys if k.active]
     by_key = {k.id: k for k in keys}
     head = page_head(
-        "Overview", f"Private inference for {e(ctx.org.name)}, last {RANGES[rng]} days.",
+        "Overview", f"Activity for {e(ctx.org.name)} over the last {RANGES[rng]} days.",
         segmented([(r, ctx.url("/", range=r), r == rng) for r in RANGES], "Time range"))
 
     verified_rate = cur.verified_rate
@@ -176,18 +177,22 @@ def overview(ctx: Ctx, *, rng: str, usage: Sequence[UsageRow], prev: Sequence[Us
                  f'Usage {icon("arrow-right", 12)}</a>')
 
     if recent is None:
-        recent_html = empty_state("Request log not available", "This provider does not keep a per-request log; "
-                                  "usage is metered per key, model and day.")
+        recent_html = empty_state("Request log not available", "This service does not keep a log of single "
+                                  "requests. Usage is counted per key, model and day.", icon_name="list")
     elif recent.records:
         rows = "".join(
             f'<tr><td>{time_tag(r.ts, ctx.now)}</td><td class="hide-sm">{e(_key_label(by_key, r.key_id))}</td>'
             f'<td class="hide-sm"><code class="cell-model">{e(r.model)}</code></td><td>{private_pill(r.verified, r.private)}</td>'
+            f'<td class="al-right num hide-sm">{integer(r.prompt_tokens)}<span class="muted"> → </span>'
+            f'{integer(r.completion_tokens)}</td>'
             f'<td class="al-right num">{e(fmt_ms(r.latency_ms))}</td></tr>' for r in recent.records)
-        recent_html = table([("Time", ""), ("Key", "hide-sm"), ("Model", "hide-sm"), ("Privacy", ""), ("Latency", "al-right")],
+        recent_html = table([("Time", ""), ("Key", "hide-sm"), ("Model", "hide-sm"), ("Privacy", ""),
+                             ("Tokens in → out", "al-right hide-sm"), ("Latency", "al-right")],
                             [rows], caption="Most recent requests")
     else:
-        recent_html = empty_state("No requests yet", "Requests made with your keys appear here within seconds.")
-    recent_card = card(recent_html, title="Recent requests", flush=True,
+        recent_html = empty_state("No requests yet", "Requests made with your keys appear here within seconds.",
+                                  icon_name="list")
+    recent_card = card(recent_html, title="Recent requests", desc="Metadata only", flush=True,
                        aside=f'<a class="card-link" href="{e(ctx.url("/requests"))}">View all {icon("arrow-right", 12)}</a>')
 
     key_req: dict[str, int] = defaultdict(int)
@@ -201,7 +206,7 @@ def overview(ctx: Ctx, *, rng: str, usage: Sequence[UsageRow], prev: Sequence[Us
             f'<span class="num muted">{compact(n)}</span></div>{share_bar(n / total)}</li>' for kid, n in top)
         top_html = f'<ul class="rank">{items}</ul>'
     else:
-        top_html = empty_state("No usage yet", "Create a key and make your first request.", icon_name="key")
+        top_html = empty_state("No usage yet", "Usage appears here after your first request.", icon_name="chart")
     top_card = card(top_html, title="Top keys", desc=f"By {what.lower()}",
                     aside=f'<a class="card-link" href="{e(ctx.url("/keys"))}">Keys {icon("arrow-right", 12)}</a>')
 
@@ -209,15 +214,34 @@ def overview(ctx: Ctx, *, rng: str, usage: Sequence[UsageRow], prev: Sequence[Us
     down = [m for m in models if m.status in ("degraded", "unavailable")]
     if down:
         notice = callout(", ".join(f"<strong>{e(m.name)}</strong> is {e(m.status)}" for m in down) + ".", tone="warn")
-    start = ""
-    if not keys:
-        first = (f'<a href="{e(ctx.url("/keys/new"))}">Create an API key</a>' if ctx.admin
-                 else "Ask an admin of your organisation for an API key")
-        start = callout(f'{first}, then follow the <a href="{e(ctx.url("/quickstart"))}">quickstart</a>: one '
-                        "command on your server, then your first private request.", tone="info",
-                        title="Get started")
-    return (head + notice + start + posture + stats + chart
-            + f'<div class="grid-2 grid-wide-left">{recent_card}{top_card}</div>')
+    if not keys and not usage:  # a new organisation: one thing to do, nothing to read off empty charts
+        return head + notice + start_card(ctx) + posture + learn_strip(ctx)
+    return (head + notice + posture + stats + f'<div class="grid-2 grid-wide-left">{chart}{top_card}</div>'
+            + recent_card + learn_strip(ctx))
+
+
+def start_card(ctx: Ctx) -> str:
+    """The first screen of a new organisation: the one next action."""
+    key = (f'<a class="card-link" href="{e(ctx.url("/keys/new"))}">Create an API key {icon("arrow-right", 12)}</a>'
+           if ctx.admin else '<span class="muted">Ask an admin of your organisation for an API key.</span>')
+    return (
+        '<section class="card start" aria-labelledby="start-title"><div>'
+        '<h2 class="start-title" id="start-title">Start with one command</h2>'
+        '<p class="start-text">Run one line on a server in the same cloud region as this service. Then make your '
+        'first private request.</p>'
+        f'<div class="start-actions"><a class="btn btn-primary btn-lg" href="{e(ctx.url("/quickstart"))}">'
+        f'Open the quickstart{icon("arrow-right", 14)}</a>{key}</div></div>'
+        f'{diagrams.two_ways()}</section>'
+    )
+
+
+def learn_strip(ctx: Ctx) -> str:
+    """Three links to the papers, at the foot of the overview."""
+    items = "".join(
+        f'<a class="learn-item" href="{e(ctx.url("/resources/" + p.slug))}"><span class="learn-kicker">Paper</span>'
+        f'<span class="learn-title">{e(p.title)}</span><span class="learn-text">{e(p.teaser)}</span></a>'
+        for p in papers.PAPERS)
+    return f'<section class="card" aria-label="Papers"><div class="learn">{items}</div></section>'
 
 
 # =====================================================================================================
@@ -227,8 +251,8 @@ def keys_page(ctx: Ctx, *, keys: Sequence[SdkKey], created: CreatedKey | None = 
               flash: str | None = None, welcome: str = "") -> str:
     action = (f'<a class="btn btn-primary" href="{e(ctx.url("/keys/new"))}">{icon("plus", 14)}Create key</a>'
               if ctx.admin else "")
-    head = page_head("API keys", "Keys authenticate the PGW client library. The full key is shown once, when it is "
-                     "created; PGW stores only a hash.", action) + welcome
+    head = page_head("API keys", "Your code signs in to PGW with an API key. A key is shown once, when you create "
+                     "it. PGW stores only a hash of it.", action) + welcome
     reveal = ""
     if created is not None:
         reveal = (
@@ -246,8 +270,9 @@ def keys_page(ctx: Ctx, *, keys: Sequence[SdkKey], created: CreatedKey | None = 
         )
     msg = callout(e(flash), tone="ok") if flash else ""
     if not keys:
-        body = card(empty_state("No API keys yet", "Create a key to start making private requests.",
-                                action, icon_name="key"))
+        hint = ("Create a key, then follow the quickstart." if ctx.admin
+                else "Ask an admin of your organisation to create one.")
+        body = card(empty_state("No API keys yet", hint, action, icon_name="key"))
         return head + reveal + msg + body
     rows = []
     for k in keys:
@@ -273,7 +298,7 @@ def keys_page(ctx: Ctx, *, keys: Sequence[SdkKey], created: CreatedKey | None = 
 
 def key_new_page(ctx: Ctx, *, models: Sequence[ModelInfo], error: str | None = None, name: str = "",
                  env: str = "live", scoped: Sequence[str] = ()) -> str:
-    head = page_head("Create API key", "Give the key a name you will recognise in the usage and request logs.")
+    head = page_head("Create API key", "Name the key so that you recognise it in the usage and request logs.")
     err = callout(e(error), tone="bad") if error else ""
     model_opts = "".join(
         f'<label class="check"><input type="checkbox" name="models" value="{e(m.id)}"'
@@ -285,7 +310,8 @@ def key_new_page(ctx: Ctx, *, models: Sequence[ModelInfo], error: str | None = N
         f'<label class="radio-card"><input type="radio" name="env" value="{v}"{" checked" if env == v else ""}>'
         f'<span class="radio-card-body"><span class="radio-card-title">{t}</span><span class="radio-card-text">{d}'
         f'</span></span></label>'
-        for v, t, d in (("live", "Live", "Production traffic."), ("test", "Test", "Development and CI; same privacy.")))
+        for v, t, d in (("live", "Live", "For production traffic."),
+                        ("test", "Test", "For development and CI. The same privacy.")))
     form = (
         f'<form class="form" method="post" action="{e(ctx.url("/keys"))}">{_hidden_csrf(ctx)}'
         '<div class="field"><label class="field-label" for="key-name">Name</label>'
@@ -294,7 +320,7 @@ def key_new_page(ctx: Ctx, *, models: Sequence[ModelInfo], error: str | None = N
         f'<fieldset class="fieldset"><legend class="field-label">Environment</legend><div class="radio-cards">{env_opts}'
         '</div></fieldset>'
         '<fieldset class="fieldset"><legend class="field-label">Models</legend>'
-        '<p class="field-hint">Leave all unchecked to allow every model, including ones added later.</p>'
+        '<p class="field-hint">Leave all unchecked to allow every model, including models added later.</p>'
         f'<div class="check-list">{model_opts}</div></fieldset>'
         f'<div class="form-actions"><a class="btn btn-ghost" href="{e(ctx.url("/keys"))}">Cancel</a>'
         '<button class="btn btn-primary" type="submit">Create key</button></div></form>'
@@ -327,7 +353,8 @@ def usage_page(ctx: Ctx, *, rng: str, by: str, usage: Sequence[UsageRow], keys: 
     controls = (segmented([(r, ctx.url("/usage", range=r, by=by), r == rng) for r in RANGES], "Time range")
                 + f'<a class="btn btn-secondary btn-sm" href="{e(ctx.url("/usage.csv", range=rng))}" download>'
                 f'{icon("download", 14)}Export CSV</a>')
-    head = page_head("Usage", "Usage per UTC day. Counts are final about a minute after a request ends.", controls)
+    head = page_head("Usage", "Requests and tokens per UTC day. Counts are final about a minute after a request "
+                     "ends.", controls)
     if split:
         tok_stats = (stat("Input tokens", compact(t.prompt), integer(t.prompt))
                      + stat("Output tokens", compact(t.completion), _n(t.completion)))
@@ -399,7 +426,8 @@ def usage_page(ctx: Ctx, *, rng: str, by: str, usage: Sequence[UsageRow], keys: 
     if rows:
         tbl = table(cols, rows, caption="Usage breakdown")
     else:
-        tbl = empty_state("No usage in this period", "Requests made with your keys are counted here.")
+        tbl = empty_state("No usage in this period", "Choose a longer period, or make a request with one of your "
+                          "keys.", icon_name="chart")
     breakdown = (f'<section class="card"><div class="card-head card-head-bar">{tabs}</div>'
                  f'<div class="card-body-flush">{tbl}</div></section>')
     return head + stats + chart + breakdown
@@ -427,8 +455,8 @@ def usage_csv(usage: Sequence[UsageRow], keys: Sequence[SdkKey]) -> str:
 def requests_page(ctx: Ctx, *, page: RequestPage | None, keys: Sequence[SdkKey], models: Sequence[ModelInfo],
                   key_id: str | None, model: str | None, status: str | None, before: str | None) -> str:
     by_key = {k.id: k for k in keys}
-    head = page_head("Requests", "Metadata of every request made with your keys. Prompts and completions never reach "
-                     "PGW in readable form, so there is nothing to show or store.")
+    head = page_head("Requests", "One line of metadata for every request made with your keys. Prompts and "
+                     "completions never reach PGW in readable form, so there is nothing to show or store.")
 
     def opts(values: Sequence[tuple[str, str]], cur: str | None, all_label: str) -> str:
         o = [f'<option value="">{e(all_label)}</option>']
@@ -453,8 +481,8 @@ def requests_page(ctx: Ctx, *, page: RequestPage | None, keys: Sequence[SdkKey],
     )
     if page is None:
         return head + card(empty_state(
-            "Request log not available", "This provider meters usage per key, model and day but does not keep a "
-            "per-request log. Usage has the daily figures.", f'<a class="btn btn-secondary btn-sm" '
+            "Request log not available", "This service does not keep a log of single requests. Usage is counted "
+            "per key, model and day.", f'<a class="btn btn-secondary btn-sm" '
             f'href="{e(ctx.url("/usage"))}">Open usage</a>', icon_name="list"))
     if page.records:
         rows = []
@@ -473,7 +501,8 @@ def requests_page(ctx: Ctx, *, page: RequestPage | None, keys: Sequence[SdkKey],
                      ("Tokens in → out", "al-right hide-sm"), ("TTFT", "al-right hide-sm"), ("Latency", "al-right")], rows,
                     caption="Request log")
     else:
-        tbl = empty_state("No matching requests", "Try a different filter, or make a request with one of your keys.")
+        tbl = empty_state("No matching requests", "Change the filters, or make a request with one of your keys.",
+                          icon_name="list")
     pager = ""
     if before or page.next_before:
         newest = (f'<a class="btn btn-secondary btn-sm" href="{e(ctx.url("/requests", key=key_id, model=model, status=status))}">'
@@ -491,7 +520,8 @@ def models_page(ctx: Ctx, *, models: Sequence[ModelInfo]) -> str:
     head = page_head("Models", "Open-weight models served privately: the weights are public, your data stays masked. "
                      "Outputs are identical to the reference model.")
     if not models:
-        return head + card(empty_state("No models available", "Your organisation has no models enabled yet."))
+        return head + card(empty_state("No models yet", "No model is enabled for your organisation. Ask your PGW "
+                                       "contact to enable one.", icon_name="cube"))
     cards = []
     for i, m in enumerate(models):
         label, tone = _MODEL_STATUS.get(m.status, (m.status.capitalize(), "neutral"))
@@ -809,7 +839,8 @@ def _details(ctx: Ctx, *, model: str, default: str, models: Sequence[ModelInfo],
             "<code>AccessTokenSecret</code> (the secret, for applications that read it themselves) and "
             "<code>TryIt</code>, a ready <code>curl</code> line.</p>"))
     sections += [
-        ("How it works", how),
+        ("How it works", how + diagrams.request_flow()),
+        ("Read more", papers.links(ctx.prefix)),
         ("If something is off",
          "<p><code>pgw setup</code> and <code>pgw status</code> say what to fix in one sentence each; <code>pgw "
          "doctor</code> checks the installation, and <code>--verbose</code> on either shows every detail.</p>"),
@@ -921,7 +952,7 @@ def quickstart_page(ctx: Ctx, *, models: Sequence[ModelInfo], has_keys: bool, mo
 def settings_page(ctx: Ctx, *, auth: str, expires_at: float | None, audit: Sequence[AuditEvent] | None = None,
                   keys: Sequence[SdkKey] = ()) -> str:
     o, p = ctx.org, ctx.principal
-    head = page_head("Settings", "Your organisation, your session and how the platform looks.")
+    head = page_head("Settings", "Your organisation, your session and the appearance of this platform.")
 
     def rows(items: Sequence[tuple[str, str]]) -> str:
         return '<dl class="desc">' + "".join(f'<div class="desc-row"><dt>{e(k)}</dt><dd>{v}</dd></div>'
@@ -949,12 +980,12 @@ def settings_page(ctx: Ctx, *, auth: str, expires_at: float | None, audit: Seque
         f'<label class="radio-card"><input type="radio" name="theme" value="{v}" data-theme-choice>'
         f'<span class="radio-card-body"><span class="theme-swatch theme-swatch-{v}" aria-hidden="true"></span>'
         f'<span class="radio-card-title">{t}</span></span></label>'
-        for v, t in (("system", "System"), ("light", "Light"), ("dark", "Dark")))
+        for v, t in (("light", "Light"), ("dark", "Dark"), ("system", "Match my device")))
     appearance = card(
         f'<fieldset class="fieldset"><legend class="sr-only">Theme</legend><div class="radio-cards radio-cards-3">'
-        f'{theme_opts}</div></fieldset><noscript><p class="field-hint">Theme selection needs JavaScript; the platform '
-        'follows your system setting.</p></noscript>',
-        title="Appearance", desc="Saved in this browser.")
+        f'{theme_opts}</div></fieldset><noscript><p class="field-hint">Choosing a theme needs JavaScript. Without it the '
+        'platform is light.</p></noscript>',
+        title="Appearance", desc="Light is the default. Your choice is saved in this browser.")
     activity = ""
     if audit is not None:
         names = {k.id: k.name for k in keys}
@@ -966,7 +997,8 @@ def settings_page(ctx: Ctx, *, auth: str, expires_at: float | None, audit: Seque
             body = table([("Time", ""), ("Event", ""), ("Key", "hide-sm"), ("By", "hide-sm")], audit_rows,
                          caption="Audit log")
         else:
-            body = empty_state("No activity yet", "Key changes and sign-ins of your organisation appear here.")
+            body = empty_state("No activity yet", "Key changes and sign-ins of your organisation appear here.",
+                               icon_name="list")
         activity = card(body, title="Audit log", desc="Key, enrollment and quota events of your organisation.",
                         flush=True)
     return head + f'<div class="settings-grid">{org}{you}{appearance}</div>' + activity
@@ -1019,6 +1051,7 @@ def login_page(*, prefix: str, token_enabled: bool, sso_label: str | None, error
         f'<div class="login-callout">{err}</div>{body}'
         f'<div class="login-foot">{icon("lock", 14)}<span>This console shows metadata only. Prompts and completions '
         'are masked in your process and never stored by PGW.</span></div>'
+        f'<p class="login-links"><a href="{e(prefix)}/resources/security">Read the security and privacy paper</a></p>'
         '</div></main>'
     )
 
@@ -1082,7 +1115,7 @@ def welcome_card(ctx: Ctx, *, token: str, org_name: str) -> str:
 
 def error_page(*, prefix: str, title: str, message: str) -> str:
     return (f'<main class="login" id="main"><div class="login-card"><h1 class="login-title">{e(title)}</h1>'
-            f'<p class="login-sub">{e(message)}</p><div class="login-foot"><a href="{e(prefix)}/">Back to the platform'
+            f'<p class="login-sub">{e(message)}</p><div class="login-foot"><a href="{e(prefix)}/">Back to the overview'
             '</a></div></div></main>')
 
 

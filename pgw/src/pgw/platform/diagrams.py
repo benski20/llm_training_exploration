@@ -1,5 +1,5 @@
 # HTML/SVG templates: long markup lines are intended.
-# ruff: noqa: E501, RUF001
+# ruff: noqa: E501
 """Inline SVG diagrams of the developer platform (static, no customer data).
 
 Three drawings, each in a wide form and a tall form for narrow screens (CSS shows one):
