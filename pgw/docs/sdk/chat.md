@@ -132,3 +132,92 @@ through `deploy/runpod/chat_check.py`, the browser check a live run uses on a cl
 (`PGW_API_KEY=... python deploy/runpod/chat_check.py --model M --out DIR`: two streamed turns in headless Chromium,
 time to first token, phone and laptop layouts, console errors, the key nowhere in the page or logs, peak memory;
 `results.json` and screenshots in `DIR`).
+
+## On your endpoint
+
+`pgw sdk serve` (and therefore a [managed endpoint](managed-endpoint.md)) serves the same app under `/chat/`, on
+the port of the OpenAI-compatible API: `http://server.internal:8000/chat/`, or the stack's `ChatUrl` output. People in your
+network open it in a browser; nothing is installed on their machines. `pgw sdk serve --no-chat` turns it off.
+
+**Who serves what.** The chat's pages, its conversations, the reading of uploaded documents and the client
+library all run on your server. The PGW platform has a *Chat* page that only holds a link to your address (kept in
+your browser's local storage, never sent to us) and opens it in a new tab; it unlocks once a server of yours has
+connected with an API key. Nothing of your chat is loaded from, or
+embedded in, a page of ours.
+
+**Sign-in.** The page asks once for the endpoint's access token (the `--token-file` token, the one your
+applications send as `api_key`). The server answers with a session cookie: `HttpOnly`, `SameSite=Strict`, limited
+to `/chat`, and `Secure` when the page was loaded over TLS. The token is not stored in the browser. Sessions live
+in the server's memory: 12 hours without use or 7 days end one, and a restart of the service signs everyone out.
+Eight wrong tokens from one address within five minutes (200 from all addresses) block further attempts for that
+window. Everyone who signs in sees the same conversations: the chat has one access token, not user accounts.
+
+Without `--token-file` the chat is off on any address but `127.0.0.1`; on `127.0.0.1` it makes a token of its own
+and prints the path of the 0600 file that holds it.
+
+**Requests.** State-changing calls need the session's CSRF token and an `Origin` that is the host the browser
+used; cross-site requests and CORS preflights are refused; every response carries a strict Content Security
+Policy (scripts, styles and connections from the page's own origin only; no framing).
+
+**TLS.** The server speaks plain HTTP; a load balancer or HTTPS front door in front ends TLS (`CertificateArn` on
+a managed endpoint). The page judges the connection by the address the browser itself used: loaded over `https`
+its cookie is `Secure`; loaded over plain `http` from another machine it shows a red banner on every screen, the
+sign-in included, because the token and your text then cross the network in clear. Use that for a test only.
+
+**Behind a reverse proxy.** When every request comes through a proxy of your own that ends TLS and sets
+`X-Forwarded-Proto`, `X-Forwarded-Host` and `X-Forwarded-For`, start the service with `pgw sdk serve
+--trusted-proxy` (or `PGW_SERVE_TRUSTED_PROXY=1`). The chat then takes the scheme from the proxy (the `Secure`
+flag; an `http` origin is refused on an `https` deployment), checks `Origin` against the forwarded host when the
+proxy rewrites `Host`, and counts wrong sign-ins per forwarded address. Do not set it when clients can reach the
+port directly: they could then send those headers themselves. Without the setting the headers are ignored.
+Answers are written and flushed token by token as `text/event-stream` with `Cache-Control: no-store,
+no-transform` and `X-Accel-Buffering: no`; a proxy that buffers responses must have that turned off for
+`/chat/api/chat` and `/v1/chat/completions`.
+
+**One server.** Conversations, documents and sessions are kept by the server that received them. With more than
+one server behind the load balancer (`Servers` above 1) a browser may reach a different one and find itself
+signed out or without its conversations: use the chat with one server.
+
+## Documents
+
+Attach files to a message with the paperclip, by dropping them on the page or by pasting them. Up to 8 files per
+message, 20 MB each.
+
+| type | how it is read |
+|---|---|
+| text, Markdown, CSV, JSON, YAML, source code and similar | decoded as UTF-8 (UTF-16 with a byte-order mark; old Windows text as a fallback); binary files are refused |
+| PDF | `pypdf` (pure Python, part of the base install); the first 400 pages; password-protected files and scans without a text layer are refused |
+| Word (`.docx`) | the standard library (`zipfile` and its XML parser); headers, footers and footnotes are not read |
+
+The file is read on the machine that runs the chat (your computer with `pgw chat`, your server on an endpoint),
+in a short-lived child process with a CPU-time limit, a memory limit and a time limit, so a damaged or hostile
+file can only fail itself. A DOCX with a document type declaration is refused (no entity expansion, no external
+entities); archives are size-checked while they are unpacked. **The original file is not kept**: only its name,
+size, SHA-256 and extracted text, in a 0600 file under `<state_dir>/chat/documents/`. Deleting a conversation
+deletes its documents; *Clear all data* deletes everything; a file that was attached but never sent is removed
+after a day.
+
+**How much the model reads.** Qwen2.5 7B reads 32,768 tokens at most, and every prompt token costs masked
+compute, so a message brings at most 4,000 tokens of documents by default (`pgw sdk serve
+--chat-document-tokens N`), and never more than half of what the model's context leaves after the answer. Each
+attachment shows its size in tokens (the model's own tokenizer once the model is loaded, an estimate marked
+"about" before).
+
+* Documents that fit are sent whole.
+* Larger ones are cut into passages of about 220 tokens and the passages closest to your message are sent, in
+  reading order. "Closest" is lexical (BM25: shared words, rare words count more); there is no embedding model.
+* When your message shares no word with the document ("summarise this"), the beginning is sent.
+
+The message then says exactly what was used, for example "9 of 84 passages used, the ones closest to your
+question (pages 2, 5-7)", and that notice stays with the conversation and its export. A question about a part
+that was not sent cannot be answered from the document: ask more specifically, or raise the budget.
+
+## What the app can do
+
+Conversations with search (titles and messages), rename and delete; streaming answers with a stop button (or
+Esc); regenerate; edit the last message and send it again; copy for messages, answers and code blocks; Markdown
+with tables and code; instructions (a system prompt) per conversation; a model picker (on an endpoint: the models
+your key serves); temperature and answer length under *Chat options, Advanced*; tokens per second under each
+answer; light and dark; phone widths; export of a conversation as Markdown or JSON (written by the page, sent
+nowhere); *Clear all data*. Enter sends, Shift+Enter starts a new line.
+

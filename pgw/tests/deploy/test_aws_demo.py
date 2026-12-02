@@ -117,6 +117,18 @@ def test_routes() -> None:
     assert proxy.route("/api/chat") == "chat-api" and proxy.route("/api/status?model=m") == "chat-api"
     assert proxy.route("/") == "chat-static" and proxy.route("/assets/app.js") == "chat-static"
     assert proxy.route("/v1x") == "chat-static" and proxy.route("/apix") == "chat-static"
+    # the chat that pgw sdk serve itself serves (what a customer's endpoint has)
+    assert proxy.route("/chat") == "serve-chat" and proxy.route("/chat/api/login?x=1") == "serve-chat"
+    assert proxy.route("/chatx") == "chat-static"
+
+
+def test_the_endpoints_own_chat_keeps_its_host_origin_and_cookie() -> None:
+    hdr = [("Host", "52.14.3.9"), ("Origin", "https://52.14.3.9"), ("Cookie", "pgw_chat_session=abc"),
+           ("X-PGW-CSRF", "tok"), ("Connection", "keep-alive"), ("X-Forwarded-Proto", "http"),
+           ("Content-Type", "application/json")]
+    h = proxy.upstream_headers(hdr, "serve-chat", "127.0.0.1:8000", None)
+    assert h == {"Host": "52.14.3.9", "Origin": "https://52.14.3.9", "Cookie": "pgw_chat_session=abc",
+                 "X-PGW-CSRF": "tok", "Content-Type": "application/json", "X-Forwarded-Proto": "https"}
 
 
 def test_bearer_check() -> None:

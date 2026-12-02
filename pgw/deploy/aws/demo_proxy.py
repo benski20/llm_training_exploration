@@ -10,6 +10,9 @@ Routes:
 
 * ``/kit/healthz``: no token; ``{"ok": true, "api": bool, "chat": bool}`` (whether each upstream port accepts).
 * ``/v1/...`` and ``/healthz``: need ``Authorization: Bearer <access token>``; passed to ``pgw sdk serve``.
+* ``/chat`` and below: the chat that ``pgw sdk serve`` itself serves next to the API (what a customer's endpoint
+  has). Passed on as it is, with the browser's ``Host``, ``Origin`` and cookies: that chat has its own sign-in,
+  which takes the access token and answers with a session cookie, so the proxy asks for no token here.
 * ``/api/...``: PGW Chat's API. Needs the access token as bearer; the proxy swaps it for the app's own per-launch
   token (read from the link ``pgw chat`` printed) and rewrites ``Host`` / ``Origin`` to the app's localhost
   origin, which is the only one the app answers to.
@@ -44,10 +47,13 @@ _LINK = re.compile(r"http://127\.0\.0\.1:\d+/?#token=([A-Za-z0-9_-]{32,})")
 
 # ---- pure logic (tests/deploy/test_aws_demo.py) ----------------------------------------------------------------
 def route(path: str) -> str:
-    """``kit`` (the proxy's own health), ``api`` (the OpenAI port), ``chat-api`` or ``chat-static``."""
+    """``kit`` (the proxy's own health), ``api`` (the OpenAI port), ``serve-chat`` (the chat on the OpenAI port),
+    ``chat-api`` or ``chat-static``."""
     p = path.split("?", 1)[0]
     if p == "/kit/healthz":
         return "kit"
+    if p == "/chat" or p.startswith("/chat/"):
+        return "serve-chat"
     if p == "/healthz" or p == "/v1" or p.startswith("/v1/"):
         return "api"
     if p == "/api" or p.startswith("/api/"):
@@ -76,6 +82,12 @@ def upstream_headers(headers: list[tuple[str, str]], kind: str, upstream: str,
     """The request headers sent upstream: hop-by-hop ones dropped, ``Host`` set to the upstream; for PGW Chat the
     origin rewritten to the app's own and, on its API, the bearer swapped for the app's token."""
     out: dict[str, str] = {}
+    if kind == "serve-chat":
+        # the endpoint's own chat checks that Origin names the Host the browser used and reads its session
+        # cookie: both pass unchanged; the proxy ends TLS, which the chat needs to know for the cookie
+        out = {k: v for k, v in headers if k.lower() not in HOP - {"host"} and k.lower() != "x-forwarded-proto"}
+        out["X-Forwarded-Proto"] = "https"
+        return out
     for k, v in headers:
         lk = k.lower()
         if lk in HOP or lk in ("referer", "cookie"):
@@ -210,7 +222,7 @@ class _Handler(BaseHTTPRequestHandler):
             self._json(413 if n > MAX_BODY else 411, {"error": {"message": "send a Content-Length of at most 8 MB"}})
             return
         body = self.rfile.read(n) if n else None
-        upstream = srv.api if kind == "api" else srv.chat
+        upstream = srv.api if kind in ("api", "serve-chat") else srv.chat
         chat_token = srv.chat_token() if kind == "chat-api" else None
         if kind == "chat-api" and not chat_token:
             self._json(503, {"error": {"message": "PGW Chat has not started yet"}})
@@ -219,8 +231,10 @@ class _Handler(BaseHTTPRequestHandler):
         conn = http.client.HTTPConnection(host, int(port), timeout=900)
         try:
             try:
-                conn.request(self.command, self.path, body=body,
-                             headers=upstream_headers(self.headers.items(), kind, upstream, chat_token))
+                hdrs = upstream_headers(self.headers.items(), kind, upstream, chat_token)
+                if kind == "serve-chat" and srv.tls is None:
+                    hdrs.pop("X-Forwarded-Proto", None)  # a plain-HTTP front door (tests) ends no TLS
+                conn.request(self.command, self.path, body=body, headers=hdrs)
                 resp = conn.getresponse()
             except (OSError, http.client.HTTPException):
                 self._json(502, {"error": {"message": "the service behind this port is not answering yet"}})
