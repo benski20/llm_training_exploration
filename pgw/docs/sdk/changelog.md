@@ -5,6 +5,24 @@ major version is 0, minor versions may change interfaces, and such changes are l
 
 ## Unreleased: automatic machine settings, a short setup, an AWS launch template
 
+* **Installing and verifying a release** ([new page](installing.md)).
+  * `pip install pgw-sdk` alone is now enough for `pgw setup` and `pgw sdk serve`. Before, `pgw setup` stopped
+    with `No module named 'fastapi'` unless the `gateway` extra was installed.
+  * `pgw verify-release FILE --signer ...` checks a wheel or a locked requirements file against the release's
+    signed `SHA256SUMS` (OpenPGP by key fingerprint, or Sigstore by workflow identity).
+  * Each release carries one hash-locked requirements file per supported Python
+    (`pip install --require-hashes --find-links . -r pgw-sdk-<version>-py312-linux-x86_64.txt`): the exact
+    files of every dependency, with the CPU build of PyTorch, in one command.
+  * Linux wheels carry a `manylinux` tag that states the oldest glibc they run on, and the build refuses a wheel
+    whose native extensions need a newer one. Platforms are now listed as what has been built and run: Linux
+    x86_64; Linux aarch64 and macOS on Apple silicon are planned (earlier pages named them as available).
+  * `pgw doctor` says in its `packages` line when the CUDA build of PyTorch is installed on a machine without
+    a GPU, and its `extras` warning says that it concerns server roles only.
+  * The managed endpoint's servers check the release's signature before they install when the template
+    parameter `PackageSigner` is set, and then install the dependencies hash-locked.
+  * Not yet: no release has been signed with a real release key, and `pgw-sdk` is not on the public package
+    index ([what is signed and what is not](installing.md#what-is-signed-and-what-is-not)).
+
 * **Onboarding in two steps.** `pip install pgw-sdk && pgw setup`, then the code it prints. `pgw setup` without
   `PGW_API_KEY` asks for the key at a hidden prompt, checks it with our service and stores it for your user
   (`~/.local/state/pgw/api-key`, 0600 in a 0700 directory), so `OpenAI()`, `pgw sdk serve`, `pgw sdk doctor`,
@@ -333,9 +351,9 @@ First release of the client library for pilot customers.
   authority and a local cache.
 * Mask schemes: `pks-v3` (default, **pending external review**), `mlwe` and `plain`.
 * Integrity check (Freivalds and range check) of every result; self-check of all provider-assisted mask material.
-* Prebuilt wheels with native extensions (`pgw_fast`, `pgw_ntt`, `pgw_pks`) for Linux x86_64 and aarch64
-  (manylinux 2.28) and macOS arm64, one wheel per platform for CPython 3.11 to 3.13 (stable ABI); a
-  pure-Python fallback when no wheel matches.
+* Prebuilt wheels with native extensions (`pgw_fast`, `pgw_ntt`, `pgw_pks`) for Linux x86_64, one wheel for
+  CPython 3.11 to 3.13 (stable ABI). Linux aarch64 and macOS arm64 are planned (corrected on 2026-12-02: this
+  line named them as available; no such wheel has been built).
 * `pgw doctor` reports which native extensions are loaded; `pgw sdk status` and `pgw sdk doctor` show the
   enrolled keys, prepared models, mask stock and last integrity check (no secrets).
 * Fingerprint pins for every supported model in the library; the one-time mask setup is built locally by

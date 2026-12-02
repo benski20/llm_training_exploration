@@ -27,8 +27,11 @@ from pgw import OpenAI                  # drop-in for openai.OpenAI (also AsyncO
 ```
 
 The distribution is `pgw-sdk` (`pgw` on PyPI is an unrelated project); the import name is `pgw`. Wheels carry
-the native extensions (`pgw_fast`, `pgw_ntt`, `pgw_pks`; abi3, CPython 3.11-3.13) for Linux x86_64/aarch64
-(manylinux_2_28) and macOS arm64; elsewhere a source install falls back to pure Python (same results, slower).
+the native extensions (`pgw_fast`, `pgw_ntt`, `pgw_pks`; abi3, CPython 3.11-3.13). Built and run so far: Linux
+x86_64 (manylinux_2_28 with cargo-zigbuild, manylinux_2_34 on Amazon Linux 2023); Linux aarch64 and macOS arm64 are
+configured in CI and not yet built. From a checkout without Rust the package falls back to pure Python (same
+results, slower). Releases: [RELEASING.md](RELEASING.md); the page customers see on a package index is
+[README.sdk.md](README.sdk.md).
 
 From a checkout (servers and development):
 

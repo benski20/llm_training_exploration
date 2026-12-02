@@ -95,13 +95,33 @@ We will update this page and the [changelog](changelog.md) when the external rev
   per key (its client certificate and service token, 0600) are separate from it and are replaced on
   re-enrollment; revoking the key in the developer platform stops all of them within a minute.
 
+## Releases: what is signed
+
+How to check a release is on [Installing and verifying a release](installing.md). In short:
+
+* **The signing key is not in the package and not on our servers' disks.** An OpenPGP release key lives on a
+  hardware token held by the release owner (or, for releases signed in CI, in the protected `release`
+  environment of the release workflow); a Sigstore signature has no long-lived key at all: it is bound to the
+  identity of the release workflow and recorded in Sigstore's public log. What you pin is a **fingerprint** or
+  a **workflow identity**, which we give you outside the release itself.
+* **Signed:** the release's `SHA256SUMS`, which names every wheel and every hash-locked requirements file by
+  SHA-256, and each wheel on its own. `pgw verify-release` (or `gpg` / `cosign` with `sha256sum`) accepts a file
+  only when the signature is by the signer you named and the file's hash is in the signed list. The managed
+  endpoint's servers do the same check before they install (`PackageSigner`).
+* **Locked, not signed by us:** the dependencies. `pip install --require-hashes` with the release's locked file
+  installs only files whose SHA-256 the signed list fixes; it cannot tell you more about a dependency than that
+  it is the file we resolved.
+* **Not yet, stated plainly (2026-12-02):** no release has been signed with a real release key or workflow
+  identity; the tooling was exercised with a test key. `pgw-sdk` is not on the public package index. Builds are
+  not reproducible. An install by name, without hashes, trusts the index it comes from.
+
 ## Operational recommendations
 
 * Keep the SDK key in a secret manager or environment variable, never in code or images. Ask us to revoke a
   key you suspect is exposed; a new key is issued at once.
 * Protect the [cache directory](configuration.md#cache-directory) like an SSH key directory, and do not
   share it between machines.
-* Install from the package source we name, check the file hashes we send you, and use a dedicated virtual
-  environment.
+* Install from the package source we name, [verify the release](installing.md#the-locked-verified-install) and
+  install it with `pip install --require-hashes`, in a dedicated virtual environment.
 * Treat `integrity_check_failed` and `mask_reuse` errors as security events: do not retry automatically;
   report them to us with the time and request id.

@@ -14,7 +14,8 @@
 #   PGW_ZIG=0       on Linux, do not use cargo-zigbuild (the wheel then gets the host's glibc tag)
 #   MANYLINUX       manylinux tag to target with zig (default manylinux_2_28)
 #
-# Output: dist files in $WORK/wheelhouse, sizes, and SMOKE TEST PASSED. Exit code 0 = releasable.
+# Output: the wheel in $WORK/wheelhouse, sizes, and SMOKE TEST PASSED. Exit code 0 = releasable: sign it with
+# scripts/release.py $WORK/wheelhouse (RELEASING.md).
 # Needs: a Rust toolchain (cargo >= 1.89), network access to PyPI (and the PyTorch CPU index).
 set -euo pipefail
 
@@ -71,8 +72,7 @@ else
     (cd "$SRC" && PGW_REQUIRE_NATIVE=1 "$B/python" -m build --wheel --no-isolation --outdir "$WORK/dist" . \
         >"$WORK/build.log" 2>&1) || { tail -40 "$WORK/build.log"; exit 1; }
 fi
-mkdir -p "$WORK/wheelhouse"
-cp "$SDIST" "$WORK/wheelhouse/"
+mkdir -p "$WORK/wheelhouse"   # wheels only: the sdist stays in $WORK/dist, it is a build check and never released
 if [ "$OS" = "Linux" ]; then
     PLAT="$MANYLINUX"_"$(uname -m)"
     [ "$USE_ZIG" = 1 ] || PLAT="$("$B/auditwheel" show "$WORK"/dist/*.whl 2>/dev/null | grep -o 'manylinux_[0-9_]*_[a-z0-9_]*' | head -1)"
@@ -81,7 +81,9 @@ else
     cp "$WORK"/dist/*.whl "$WORK/wheelhouse/"
 fi
 WHEEL="$(ls "$WORK"/wheelhouse/*.whl)"
-"$B/twine" check --strict "$WORK"/wheelhouse/*
+"$B/twine" check --strict "$WORK"/wheelhouse/* "$SDIST"
+# the tag must be one the extensions keep (macOS: tags and contents only)
+"$B/python" "$ROOT/scripts/check_wheel.py" "$WHEEL"
 
 say "wheel contents"
 "$B/python" - "$WHEEL" <<'EOF'

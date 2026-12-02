@@ -1,24 +1,49 @@
 # PGW client library wheels (pgw-sdk): native extensions prebuilt, one abi3 wheel per platform.
 #
+# UNTESTED: this workflow has never run. GitHub reads workflows only from the repository root's
+# .github/workflows, and this file lives under pgw/. It was written and read, not executed (2026-12-02); expect
+# to fix details on its first run. What it does was run by hand on one Linux x86_64 machine: the build with
+# glibc 2.28 as the floor, auditwheel, scripts/check_wheel.py, scripts/release.py with an OpenPGP key, and the
+# locked install (RELEASING.md lists what was and was not run).
+#
 #   build    cibuildwheel: linux x86_64 + aarch64 (manylinux_2_28, native arm runner), macOS arm64.
 #            Rust stable is installed in the build environment; PGW_REQUIRE_NATIVE=1 fails the build
-#            if any of pgw_fast / pgw_ntt / pgw_pks does not compile. Each wheel is smoke-tested.
-#   sdist    source distribution, plus a build of it without Rust (pure-Python fallback must build).
+#            if any of pgw_fast / pgw_ntt / pgw_pks does not compile. Each wheel is smoke-tested and checked
+#            (scripts/check_wheel.py: no extension needs a newer glibc than the wheel's tag says).
+#   sdist    a source distribution is built only to prove that it builds, with and without Rust. It is NOT an
+#            artefact and is never published: the source of this package is proprietary.
 #   test     every wheel x CPython 3.11 / 3.12 / 3.13 in a fresh venv: smoke test + native bit-identity tests.
-#   publish  only for tags pgw-v*, after manual approval of the `pypi` environment (trusted publishing).
+#   release  SHA256SUMS, signatures and the locked requirements files (scripts/release.py), as the artefact
+#            `release`. Runs only when someone starts the workflow by hand with `sign` ticked, and only after the
+#            `release` environment's reviewers approve. Signing is Sigstore keyless (the identity is this
+#            workflow; note that this writes the repository's name and the files' hashes to Sigstore's PUBLIC
+#            transparency log) and, when the environment holds a release key, OpenPGP as well.
+#   publish  uploads the wheels to the package index. Runs only when started by hand with `publish` ticked,
+#            after `release`, and only after the `pypi` environment's reviewers approve (trusted publishing: no
+#            token is stored). A tag push never signs and never publishes; it builds and tests.
 #
+# The owner's part (environments, reviewers, the index's trusted publisher, the optional release key): RELEASING.md.
 # Configuration of cibuildwheel lives in pyproject.toml ([tool.cibuildwheel]). Local equivalent of one
 # platform: `make release-check` (scripts/release_check.sh).
 #
-# GitHub reads workflows only from the repository root's .github/workflows. While PGW lives in the `pgw/`
-# subdirectory of a larger repository, copy this file there (PGW_DIR points the jobs at the project).
-# When PGW becomes its own repository set PGW_DIR to ".".
+# While PGW lives in the `pgw/` subdirectory of a larger repository, copy this file to the root's
+# .github/workflows/pgw-wheels.yml (PGW_DIR points the jobs at the project). When PGW becomes its own repository
+# set PGW_DIR to ".".
 name: pgw-wheels
 
 on:
   push:
-    tags: ["pgw-v*"]
-  workflow_dispatch: {}
+    tags: ["pgw-v*"]          # builds and tests only
+  workflow_dispatch:
+    inputs:
+      sign:
+        description: "Make the release files (SHA256SUMS, signatures); needs approval of the `release` environment"
+        type: boolean
+        default: false
+      publish:
+        description: "Also upload the wheels to the package index; needs `sign` and approval of the `pypi` environment"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -58,7 +83,7 @@ jobs:
           if-no-files-found: error
 
   sdist:
-    name: sdist (+ build without Rust)
+    name: sdist builds (never published)
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
@@ -82,11 +107,7 @@ jobs:
           names = zipfile.ZipFile(sys.argv[1]).namelist()
           assert "pgw/__init__.py" in names and not [n for n in names if n.endswith((".so", ".pyd"))]
           EOF
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
-        with:
-          name: sdist
-          path: dist/*.tar.gz
-          if-no-files-found: error
+      # no upload: the sdist is a build check, not a release file
 
   test:
     name: test (${{ matrix.os }}, py${{ matrix.python }})
@@ -132,23 +153,75 @@ jobs:
             tests/native tests/hemask/test_ntt.py tests/hemask/test_pks.py \
             --deselect tests/native/test_scale32_knobs.py::test_fused2_driver_with_split_and_prefetch
 
-  publish:
-    name: publish to PyPI
-    if: startsWith(github.ref, 'refs/tags/pgw-v')
+  release:
+    name: release files (checksums, signatures, locked requirements)
+    if: github.event_name == 'workflow_dispatch' && inputs.sign
     needs: [build, sdist, test]
     runs-on: ubuntu-24.04
-    environment: pypi            # requires manual approval; PyPI trusted publisher configured for this repo
+    environment: release         # required reviewers: nothing is signed without a person's approval
+    permissions:
+      contents: read
+      id-token: write            # the OIDC identity Sigstore signs under
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: wheel-*
+          path: release
+          merge-multiple: true
+      - name: the ref's version is the wheels' version
+        run: |
+          v="$(sed -n 's/^__version__ = "\(.*\)"$/\1/p' "$PGW_DIR/src/pgw/__init__.py")"
+          ls release/pgw_sdk-"$v"-*.whl
+          case "$GITHUB_REF_NAME" in pgw-v*) [ "$GITHUB_REF_NAME" = "pgw-v$v" ] || { echo "tag $GITHUB_REF_NAME is not version $v"; exit 1; } ;; esac
+      - name: import the OpenPGP release key (only if the environment has one)
+        env:
+          KEY: ${{ secrets.PGW_RELEASE_GPG_PRIVATE_KEY }}
+        run: if [ -n "$KEY" ]; then printf '%s' "$KEY" | gpg --batch --import; fi
+      - name: checksums and signatures (stops if nothing can sign)
+        env:
+          PGW_RELEASE_GPG_KEY: ${{ vars.PGW_RELEASE_GPG_KEY }}
+        run: |
+          pip install sigstore
+          python "$PGW_DIR/scripts/release.py" release --sigstore
+      - name: verify what was signed, as a customer would
+        env:
+          PGW_RELEASE_GPG_KEY: ${{ vars.PGW_RELEASE_GPG_KEY }}
+        run: |
+          python "$PGW_DIR/scripts/release.py" release --verify-only \
+            --signer "https://github.com/${{ github.workflow_ref }}" \
+            --issuer https://token.actions.githubusercontent.com
+          if [ -n "$PGW_RELEASE_GPG_KEY" ]; then
+            python "$PGW_DIR/scripts/release.py" release --verify-only --signer "$PGW_RELEASE_GPG_KEY"
+          fi
+          echo "Sigstore identity of this release: https://github.com/${{ github.workflow_ref }}" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
+        with:
+          name: release
+          path: release/*
+          if-no-files-found: error
+
+  publish:
+    name: publish the wheels to the package index
+    if: github.event_name == 'workflow_dispatch' && inputs.sign && inputs.publish
+    needs: [release]
+    runs-on: ubuntu-24.04
+    environment: pypi            # required reviewers; the index's trusted publisher is bound to this environment
     permissions:
       id-token: write
     steps:
       - uses: actions/download-artifact@v4
         with:
-          path: dist
-          merge-multiple: true
-      - name: tag matches pgw.__version__
+          name: release
+          path: release
+      - name: wheels only (no source distribution, no signature files)
         run: |
-          v="${GITHUB_REF_NAME#pgw-v}"
-          ls dist | grep -q "pgw_sdk-${v}" || { echo "tag $GITHUB_REF_NAME does not match the built version"; exit 1; }
+          mkdir dist && cp release/pgw_sdk-*.whl dist/
+          if ls release/*.tar.gz >/dev/null 2>&1; then echo "a source distribution is in the release"; exit 1; fi
+          (cd release && sha256sum -c SHA256SUMS)
       - uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: dist

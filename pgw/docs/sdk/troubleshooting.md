@@ -17,25 +17,24 @@ pip install pgw-sdk --extra-index-url https://download.pytorch.org/whl/cpu
 
 If PyTorch is already installed with CUDA in a shared environment, PGW works with it; it only costs disk.
 
-### pip tries to compile Rust, or fails with "can't find Rust compiler"
+### pip says "No matching distribution found" or "is not a supported wheel on this platform"
 
-pip found no prebuilt wheel for your platform and fell back to the source distribution. Prebuilt wheels
-exist for Linux x86_64 and aarch64 (glibc 2.28 or newer) and macOS on Apple silicon, for Python 3.11 to
-3.13. Check:
+There is no wheel for your platform, and we do not publish a source distribution, so there is nothing for pip
+to build. Wheels exist for Linux x86_64 and Python 3.11 to 3.13 ([platforms](installing.md#platforms)). Check:
 
 * `python --version` is 3.11, 3.12 or 3.13, and is CPython;
 * `pip --version` is recent (`pip install --upgrade pip`); old pip versions do not recognise current wheel tags;
-* on Linux, `ldd --version` reports glibc 2.28 or newer (Alpine/musl is not supported).
-
-Without a Rust toolchain, a source install still completes and runs on the pure-Python path (see the next
-section). To build the native extensions from source, install Rust 1.89 or newer from rustup and reinstall.
+* on Linux, `ldd --version` reports a glibc at least as new as the wheel's name says (`manylinux_2_28`: 2.28;
+  `manylinux_2_34`: 2.34). Alpine/musl is not supported;
+* the package is published where pip looks: while `pgw-sdk` is not on the public package index, install the
+  address the Quickstart page of your developer platform shows.
 
 ### Native extensions not loaded
 
 `pgw doctor` shows `[WARN] native ... pure-Python fallback`. Results are identical, but generation is much
 slower. Causes, in order of likelihood:
 
-* the package was installed from source without Rust (previous section);
+* the package was installed from a source checkout without a Rust toolchain (Rust 1.89 or newer, from rustup);
 * `PGW_NATIVE=0` is set in the environment;
 * the wheel is for a different platform than the interpreter (for example an x86_64 Python under Rosetta on an
   Apple silicon Mac: use a native arm64 Python).

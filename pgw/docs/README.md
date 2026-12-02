@@ -31,6 +31,7 @@ Client library (`pip install pgw-sdk`, `from pgw import OpenAI`: the gateway run
 | audience | document | contents |
 |---|---|---|
 | Developers | [Quickstart](sdk/quickstart.md) | install, key, first call, streaming, async |
+| Operators, security reviewers | [Installing and verifying a release](sdk/installing.md) | what one install pulls, the hash-locked and signature-verified install (`pgw verify-release`, `pip install --require-hashes`), delivery without the public index, platforms that are built and run, what is signed and what is not |
 | Developers, operators | [Onboarding](sdk/onboarding.md) | the shortest path from sign-up to the first answer: one command (`pip install pgw-sdk && pgw setup`), the stored key, the same-region requirement with speeds by link, the automatic mask rule, `pgw status` |
 | Administrators, architects | [Managed private endpoint](sdk/managed-endpoint.md) | no server of your own: one click creates the OpenAI-compatible endpoint in your own AWS account (not launched yet): what it creates, cost, what we can and cannot see, updating, removing |
 | Developers, architects | [Concepts](sdk/concepts.md) | what stays private, verification, what runs where, why the application runs near the GPU |

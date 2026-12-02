@@ -43,12 +43,12 @@ answer; most of that time is the one-time model preparation on first use.
 | | |
 |---|---|
 | Python | 3.11, 3.12 or 3.13 (CPython) |
-| Operating system | Linux x86_64 or aarch64 (glibc 2.28 or newer: Ubuntu 20.04+, Debian 11+, RHEL 8+), macOS on Apple silicon |
+| Operating system | Linux x86_64 with glibc 2.34 or newer (Amazon Linux 2023, Ubuntu 22.04+, Debian 12, RHEL 9). Linux aarch64, older Linux (glibc 2.28) and macOS on Apple silicon are planned, not yet released: [platforms](installing.md#platforms) |
 | Hardware | CPU only. No GPU, no CUDA. See [Supported models](models.md) for the CPU, memory and disk to plan per model |
 | Network | outbound HTTPS to the provider address encoded in your key. Run in the **same data center** as our GPU service (see [Concepts](concepts.md#why-your-application-should-run-near-our-gpu)) |
 | Key | an SDK key that starts with `pgw_`: create it in the developer platform (`<provider URL>/platform`, sign in with the access token we send you), or we issue one to you |
 
-Alpine Linux (musl) and Windows are not supported in this release.
+Alpine Linux (musl) and Windows are not supported in this release. For an install where every file is named and checked in advance, see [Installing and verifying a release](installing.md).
 
 ## 2. Install
 
@@ -67,14 +67,14 @@ pip install --upgrade pip
 pip install pgw-sdk --extra-index-url https://download.pytorch.org/whl/cpu
 ```
 
-On macOS, `pip install pgw-sdk` is enough (PyTorch for macOS has no CUDA). With
+With
 the `uv` installer: `uv pip install pgw-sdk --torch-backend=cpu`.
 
 The distribution is called `pgw-sdk`; the Python import name is `pgw`. (The name `pgw` on PyPI belongs to
 an unrelated project. Do not install it.)
 
-What you get: a wheel of about 4 MB with prebuilt native extensions for your platform, plus its
-dependencies. Measured on Linux x86_64 with the CPU build of PyTorch (Python 3.11 and 3.13), the whole
+What you get: a wheel of 23 MB with prebuilt native extensions for your platform, plus its
+50 dependencies. Nothing more is needed for `pgw setup` and `pgw sdk serve`: no extra. Measured on Linux x86_64 with the CPU build of PyTorch (Python 3.11 and 3.13), the whole
 environment takes about 1.3 GB on disk, of which PyTorch is about 0.8 GB and Hugging Face `transformers`
 about 0.13 GB. Model data is downloaded later, on first use, into a cache directory
 ([Configuration](configuration.md#cache-directory)).
