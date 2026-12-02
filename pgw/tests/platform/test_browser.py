@@ -28,7 +28,7 @@ PAGES = [("overview", "/"), ("quickstart", "/quickstart"), ("quickstart-need", "
          ("key-revoke", "/keys/key_prod01/revoke"), ("models", "/models"), ("usage", "/usage"),
          ("usage-by-key", "/usage?by=key&range=90d"), ("requests", "/requests"),
          ("requests-empty", "/requests?status=error&model=qwen2.5-0.5b-instruct&key=key_ci03"),
-         ("settings", "/settings"), ("resources", "/resources"),
+         ("settings", "/settings"), ("chat", "/chat"), ("resources", "/resources"),
          *((f"paper-{p.slug}", f"/resources/{p.slug}") for p in papers.PAPERS)]
 VIEWPORTS = [(1440, 900), (1366, 768), (390, 844)]
 THEMES = ["light", "dark"]
@@ -127,11 +127,12 @@ def test_every_page_fits_and_is_quiet(browser: object, base: str, theme: str, wi
     page.goto(base + "/keys/new")
     page.fill("#key-name", f"Browser walk {theme} {width}")
     page.click("form.form button[type=submit]")
-    assert page.is_visible("#new-key") and page.is_visible('[data-copy="#new-key"]')
+    page.wait_for_selector("#new-key", state="visible")
+    page.wait_for_selector('[data-copy="#new-key"]', state="visible")
     check("key-created")
     page.goto(base + "/quickstart")
     page.click("#qs-have button[type=submit]")
-    assert page.is_visible("#qs-key")
+    page.wait_for_selector("#qs-key", state="visible")
     check("quickstart-key")
     # keyboard: the first Tab reaches the skip link, and focus is visible
     page.goto(base + "/keys")
