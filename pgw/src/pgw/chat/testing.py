@@ -118,6 +118,12 @@ class FakeBackend:
         self.streams: list[Any] = []
         self.warmed: list[str] = []
         self.line_checks = 0
+        self.last_messages: list[dict[str, str]] = []
+        #: the context length this pretend model has (tests of the document budget change it)
+        self.context = 32768
+
+    def context_tokens(self, model: str) -> int | None:
+        return self.context
 
     def settings(self) -> dict[str, Any]:
         return {"mask_scheme": "pks-v3", "masked_head": "auto", "prefix_cache": "auto", "speculation": "off",
@@ -147,7 +153,9 @@ class FakeBackend:
                conversation_id: str | None) -> _Stream:
         self.requests.append({"model": model, "n_messages": len(messages), "params": dict(params),
                               "conversation_id": conversation_id})
-        last = messages[-1]["content"].strip()
+        self.last_messages = [dict(m) for m in messages]  # tests look at what the model was given
+        # the user's own words come last in a message that carries documents
+        last = messages[-1]["content"].strip().rsplit("\n\n", 1)[-1].strip()
         exc, delay, text = None, self.delay, CANNED
         if last.startswith("/error"):
             exc = _error(last.split(" ", 1)[1].strip() if " " in last else "")

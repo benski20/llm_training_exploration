@@ -56,9 +56,25 @@ def _summary(conv: dict[str, Any]) -> dict[str, Any]:
             "messages": len(conv.get("messages") or [])}
 
 
+def _find(conv: dict[str, Any], needle: str) -> dict[str, Any] | None:
+    """Where ``needle`` (already case-folded) occurs in a conversation: its title, else its first matching message."""
+    if needle in str(conv.get("title") or "").casefold():
+        return {"match": "title"}
+    for msg in conv.get("messages") or []:
+        text = str(msg.get("content") or "")
+        i = text.casefold().find(needle)
+        if i >= 0:
+            a, b = max(0, i - 30), min(len(text), i + len(needle) + 50)
+            return {"match": "message", "snippet": ("…" if a else "") + " ".join(text[a:b].split())
+                    + ("…" if b < len(text) else "")}
+    return None
+
+
 class ConversationStore:
-    """Conversations as plain dicts: ``{"id", "title", "model", "created_at", "updated_at", "messages": [
-    {"id", "role": "user"|"assistant", "content", "created_at", ...}]}``. Thread-safe."""
+    """Conversations as plain dicts: ``{"id", "title", "model", "instructions"?, "created_at", "updated_at",
+    "messages": [{"id", "role": "user"|"assistant", "content", "created_at", ...}]}``. A user message with
+    attached documents also has ``attachments`` (what was used of each) and ``context`` (the document text that
+    was put in front of it for the model). Thread-safe."""
 
     persistent = False
 
@@ -77,10 +93,53 @@ class ConversationStore:
     def _all(self) -> list[dict[str, Any]]:
         raise NotImplementedError
 
-    def summaries(self) -> list[dict[str, Any]]:
+    def summaries(self, query: str | None = None) -> list[dict[str, Any]]:
+        """Every conversation, newest first. With ``query``: those whose title or a message contains it (case
+        does not matter), each with ``match`` (``"title"`` or ``"message"``) and, for a message, a ``snippet``."""
         with self._mu:
-            convs = [_summary(c) for c in self._all()]
-        return sorted(convs, key=lambda c: float(c.get("updated_at") or 0.0), reverse=True)
+            convs = self._all()
+        out = []
+        needle = query.casefold().strip() if query else ""
+        for c in convs:
+            s = _summary(c)
+            if needle:
+                hit = _find(c, needle)
+                if hit is None:
+                    continue
+                s.update(hit)
+            out.append(s)
+        return sorted(out, key=lambda c: float(c.get("updated_at") or 0.0), reverse=True)
+
+    def update(self, cid: str, *, title: str | None = None, instructions: str | None = None) -> dict[str, Any] | None:
+        """Rename a conversation and / or set its instructions (the system prompt; ``""`` clears them)."""
+        if not valid_id(cid):
+            return None
+        with self._mu:
+            conv = self._load(cid)
+            if conv is None:
+                return None
+            if title is not None:
+                conv["title"] = title_from(title)
+                conv["title_set"] = True  # a name the user chose is never replaced
+            if instructions is not None:
+                conv["instructions"] = instructions.strip()
+            self._save(conv)
+            return conv
+
+    def drop_last_turn(self, cid: str) -> None:
+        """Drop the last user message and everything after it (the user edits it and sends it again)."""
+        with self._mu:
+            conv = self._load(cid)
+            if conv is None:
+                raise KeyError(cid)
+            msgs = conv["messages"]
+            while msgs and msgs[-1].get("role") != "user":
+                msgs.pop()
+            if msgs:
+                msgs.pop()
+            if not msgs and not conv.get("title_set"):
+                conv["title"] = ""  # the title came from the message that is being replaced
+            self._save(conv)
 
     def get(self, cid: str) -> dict[str, Any] | None:
         if not valid_id(cid):

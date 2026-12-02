@@ -11,6 +11,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import secrets
 import shutil
 import sys
 import time
@@ -940,17 +941,24 @@ def join_mask_box_cmd(pairing: str | None, state_dir: Path | None, check: bool, 
 @click.option("--state-dir", type=click.Path(path_type=Path), default=None, help="Default: PGW_STATE_DIR")
 @click.option("--pin", "pins", multiple=True, metavar="MODEL=FINGERPRINT",
               help="Extra fingerprint pin, as the client's model_fingerprints (repeatable)")
+@click.option("--chat/--no-chat", "chat", default=True, show_default=True,
+              help="Serve PGW Chat (the web chat with document upload) under /chat on the same port; its sign-in "
+              "takes the bearer token")
+@click.option("--chat-document-tokens", type=click.IntRange(min=0), default=None,
+              help="Tokens of attached documents one chat message may bring (default 4000, and never more than "
+              "half the model's context; larger documents are searched for the passages closest to the question)")
 def serve_cmd(model: str | None, host: str, port: int, api_key_file: Path | None, token_file: Path | None,
-              cache_dir: Path | None, state_dir: Path | None, pins: tuple[str, ...]) -> None:
+              cache_dir: Path | None, state_dir: Path | None, pins: tuple[str, ...], chat: bool,
+              chat_document_tokens: int | None) -> None:
     """Serve the client library on an OpenAI-compatible HTTP port (POST /v1/chat/completions, GET /v1/models,
-    GET /healthz) for applications on this machine or in your network. Run 'pgw setup' first. Prompts and answers
-    are plaintext on this port: keep it inside your own network."""
+    GET /healthz) for applications on this machine or in your network, and PGW Chat under /chat for people. Run
+    'pgw setup' first. Prompts and answers are plaintext on this port: keep it inside your own network."""
     from pgw.core.proc_tuning import apply_malloc_tuning
     from pgw.sdk import profile
     from pgw.sdk.client import OpenAI
     from pgw.sdk.keys import parse_key
     from pgw.sdk.options import SDKOptions, canonical_model
-    from pgw.sdk.serve import make_server
+    from pgw.sdk.serve import make_chat, make_server
 
     apply_malloc_tuning()
     if api_key_file is not None:
@@ -984,11 +992,41 @@ def serve_cmd(model: str | None, host: str, port: int, api_key_file: Path | None
     if host not in ("127.0.0.1", "::1", "localhost") and not token:
         click.echo(f"note: listening on {host} without a token: anyone who can reach this port can read answers; "
                    "keep it inside your own network", err=True)
-    srv = make_server(client, host, port, model=name, token=token)
+    local = host in ("127.0.0.1", "::1", "localhost")
+    chat_app, chat_note = None, ""
+    if chat:
+        from pgw.sdk.cache import CacheLayout
+
+        state = CacheLayout(cache_dir, state_dir).state
+        chat_token = token
+        if not chat_token and local:  # nobody chose a token: one of our own, readable by this user only
+            from pgw.core.fileio import atomic_write_text
+            from pgw.sdk.cache import ensure_private_dir
+
+            chat_token = secrets.token_urlsafe(32)
+            ensure_private_dir(state / "chat")
+            atomic_write_text(state / "chat" / "access-token", chat_token + "\n", mode=0o600)
+            chat_note = f"; sign in with the token in {state / 'chat' / 'access-token'}"
+        if not chat_token:
+            click.echo("note: the chat under /chat is off: on an address other than 127.0.0.1 it needs "
+                       "--token-file (its sign-in takes that token)", err=True)
+        elif len(chat_token) < 32:
+            click.echo("note: the chat under /chat is off: its sign-in needs a token of at least 32 characters",
+                       err=True)
+        else:
+            try:
+                chat_app = make_chat(client, token=chat_token, model=name, state_dir=state,
+                                     doc_tokens=chat_document_tokens)
+            except Exception as exc:  # the API must not fail to start because of the chat
+                click.echo(f"note: the chat under /chat is off ({type(exc).__name__})", err=True)
+    srv = make_server(client, host, port, model=name, token=token, chat=chat_app)
     try:
         click.echo(f"preparing {name} ...", err=True)
         client.warmup(name)
         click.echo(f"ready: http://{host}:{srv.server_address[1]}/v1 (model {name})", err=True)
+        if chat_app is not None:
+            click.echo(f"chat:  http://{host}:{srv.server_address[1]}/chat/{chat_note or '; sign in with the token'}",
+                       err=True)
         srv.serve_forever()
     except KeyboardInterrupt:
         pass

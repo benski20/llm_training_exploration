@@ -3,8 +3,10 @@ written in Python or that run on other machines of the customer's network (the A
 ``deploy/aws/customer`` runs it as a service).
 
 Routes: ``POST /v1/chat/completions`` (streaming and not; the request is passed to
-:meth:`pgw.OpenAI.chat.completions.create` unchanged), ``GET /v1/models``, ``GET /healthz``. One process, one
-client: concurrent requests share its in-process gateway. The standard library's threaded HTTP server; no TLS.
+:meth:`pgw.OpenAI.chat.completions.create` unchanged), ``GET /v1/models``, ``GET /healthz``, and under ``/chat/``
+PGW Chat (the web app of ``pgw chat``, :class:`pgw.chat.server.ChatApp`, with a sign-in that takes the same
+bearer token; off with ``--no-chat``). One process, one client: concurrent requests and the chat share its
+in-process gateway. The standard library's threaded HTTP server; no TLS (a load balancer in front ends it).
 
 **Who may call it.** Prompts and answers are plaintext on this port. It listens on 127.0.0.1 unless ``--host``
 says otherwise; on another address restrict it with the network (a security group that admits only your own
@@ -20,13 +22,17 @@ from __future__ import annotations
 import hmac
 import json
 import logging
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import ThreadingHTTPServer
 from typing import Any
 
-__all__ = ["MAX_BODY", "GatewayServer", "make_server"]
+from pgw.chat.server import ChatApp, ChatHandler
+
+__all__ = ["CHAT_MOUNT", "MAX_BODY", "GatewayServer", "make_server"]
 
 log = logging.getLogger(__name__)
 MAX_BODY = 8 << 20
+#: where PGW Chat lives on the port
+CHAT_MOUNT = "/chat"
 
 
 def _plain(obj: Any) -> Any:
@@ -37,32 +43,74 @@ class GatewayServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
-    def __init__(self, addr: tuple[str, int], client: Any, *, model: str | None = None, token: str | None = None):
+    def __init__(self, addr: tuple[str, int], client: Any, *, model: str | None = None, token: str | None = None,
+                 chat: ChatApp | None = None):
         super().__init__(addr, _Handler)
         self.client = client
         self.model = model
         self.token = token or None
+        #: PGW Chat under :data:`CHAT_MOUNT` (``None``: off, the path answers 404)
+        self.chat = chat
+        if chat is not None and chat.mount != CHAT_MOUNT:
+            raise ValueError(f"the chat must be mounted at {CHAT_MOUNT}")
+
+    def server_close(self) -> None:
+        if self.chat is not None:
+            self.chat.stop_all()
+        super().server_close()
 
     def handle_error(self, request: Any, client_address: Any) -> None:  # no tracebacks (they could quote content)
         log.info("request from %s ended early", client_address[0] if client_address else "?")
 
 
-class _Handler(BaseHTTPRequestHandler):
+class _Handler(ChatHandler):
+    """The API's handler. It is also PGW Chat's (:class:`pgw.chat.server.ChatHandler`, unchanged): a request under
+    ``/chat`` is handed to the chat's own dispatch, with its own sign-in, Origin and CSRF checks and headers."""
+
     protocol_version = "HTTP/1.1"
+    server_version = "pgw"
     server: GatewayServer
+
+    @property
+    def app(self) -> ChatApp:  # type: ignore[override]
+        chat = self.server.chat
+        assert chat is not None
+        return chat
 
     def log_message(self, format: str, *args: Any) -> None:
         return
+
+    def _is_chat(self) -> bool:
+        path = self.path.split("?", 1)[0]
+        return path == CHAT_MOUNT or path.startswith(CHAT_MOUNT + "/")
+
+    def _chat_or_404(self) -> None:
+        if self.server.chat is None or not self._is_chat():
+            self.close_connection = True  # a body that was not read must not be taken for the next request
+            self._oai_error(404, "not found", "not_found")
+        else:
+            self._dispatch()
+
+    do_DELETE = do_HEAD = do_PUT = do_PATCH = _chat_or_404  # noqa: N815 - only the chat has these methods
+
+    def do_OPTIONS(self) -> None:  # noqa: N802
+        if self.server.chat is not None and self._is_chat():
+            self._preflight()
+        else:
+            self.close_connection = True
+            self._oai_error(404, "not found", "not_found")
 
     def _send(self, status: int, data: Any) -> None:
         raw = json.dumps(data).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(raw)))
+        if self.close_connection:
+            self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(raw)
 
-    def _error(self, status: int, message: str, code: str = "invalid_request_error") -> None:
+    def _oai_error(self, status: int, message: str, code: str = "invalid_request_error") -> None:
         self._send(status, {"error": {"message": message, "type": code, "code": code}})
 
     def _authorised(self) -> bool:
@@ -72,12 +120,14 @@ class _Handler(BaseHTTPRequestHandler):
         got = self.headers.get("Authorization", "")
         if hmac.compare_digest(got.encode(), f"Bearer {want}".encode()):
             return True
-        self._error(401, "missing or wrong bearer token", "invalid_api_key")
+        self._oai_error(401, "missing or wrong bearer token", "invalid_api_key")
         return False
 
-    def do_GET(self) -> None:
+    def do_GET(self) -> None:  # noqa: N802
         path = self.path.split("?", 1)[0]
-        if path == "/healthz":
+        if self._is_chat():
+            self._chat_or_404()
+        elif path == "/healthz":
             self._send(200, {"status": "ok", "model": self.server.model})
         elif path == "/v1/models":
             if self._authorised():
@@ -86,28 +136,31 @@ class _Handler(BaseHTTPRequestHandler):
                 except Exception as exc:
                     self._fail(exc)
         else:
-            self._error(404, "not found", "not_found")
+            self._oai_error(404, "not found", "not_found")
 
-    def do_POST(self) -> None:
+    def do_POST(self) -> None:  # noqa: N802
+        if self._is_chat():
+            self._chat_or_404()
+            return
         if self.path.split("?", 1)[0] != "/v1/chat/completions":
-            self._error(404, "not found", "not_found")
+            self._oai_error(404, "not found", "not_found")
             return
         if not self._authorised():
             return
         try:
             n = int(self.headers.get("Content-Length", ""))
         except ValueError:
-            self._error(411, "Content-Length is required")
+            self._oai_error(411, "Content-Length is required")
             return
         if not 0 < n <= MAX_BODY:
-            self._error(413, f"the request body must be 1 to {MAX_BODY} bytes")
+            self._oai_error(413, f"the request body must be 1 to {MAX_BODY} bytes")
             return
         try:
             body = json.loads(self.rfile.read(n))
         except ValueError:
             body = None
         if not isinstance(body, dict):
-            self._error(400, "the request body must be a JSON object")
+            self._oai_error(400, "the request body must be a JSON object")
             return
         if self.server.model:
             body.setdefault("model", self.server.model)
@@ -126,7 +179,7 @@ class _Handler(BaseHTTPRequestHandler):
         if isinstance(exc, TypeError | ValueError) and not status:
             status = 400
         message = str(getattr(exc, "message", None) or exc) if status else "internal error"
-        self._error(status or 500, message, str(getattr(exc, "code", None) or "error"))
+        self._oai_error(status or 500, message, str(getattr(exc, "code", None) or "error"))
 
     def _stream(self, body: dict[str, Any]) -> None:
         stream = self.server.client.chat.completions.create(**body)  # errors before the first byte: a JSON error
@@ -153,7 +206,32 @@ class _Handler(BaseHTTPRequestHandler):
                 close()
 
 
+def make_chat(client: Any, *, token: str, model: str | None, state_dir: Any, history: bool = True,
+              doc_tokens: int | None = None, max_tokens: int = 1024) -> ChatApp:
+    """PGW Chat over ``client`` for this port: sign-in with ``token`` (the port's bearer token), conversations and
+    documents under ``<state_dir>/chat`` (0600 files; ``history=False``: in memory only), the model picker limited
+    to what the key serves."""
+    from pathlib import Path
+
+    from pgw.chat.backend import SDKBackend
+    from pgw.chat.documents import DiskDocuments, MemoryDocuments
+    from pgw.chat.server import DEFAULT_DOC_TOKENS
+    from pgw.chat.store import DiskStore, MemoryStore
+    from pgw.sdk.cache import ensure_private_dir
+
+    root = Path(state_dir) / "chat"
+    if history:
+        ensure_private_dir(root)
+    return ChatApp(SDKBackend(client, served_only=True),
+                   DiskStore(root / "conversations") if history else MemoryStore(),
+                   documents=DiskDocuments(root / "documents") if history else MemoryDocuments(),
+                   token=token, auth="cookie", mount=CHAT_MOUNT, deployment="endpoint", default_model=model,
+                   max_tokens=max_tokens, history_dir=root / "conversations" if history else None,
+                   doc_tokens=DEFAULT_DOC_TOKENS if doc_tokens is None else doc_tokens)
+
+
 def make_server(client: Any, host: str = "127.0.0.1", port: int = 8000, *, model: str | None = None,
-                token: str | None = None) -> GatewayServer:
-    """The HTTP server over ``client`` (a :class:`pgw.OpenAI`); call ``serve_forever()``."""
-    return GatewayServer((host, port), client, model=model, token=token)
+                token: str | None = None, chat: ChatApp | None = None) -> GatewayServer:
+    """The HTTP server over ``client`` (a :class:`pgw.OpenAI`); call ``serve_forever()``. ``chat``: PGW Chat under
+    ``/chat`` (:func:`make_chat`)."""
+    return GatewayServer((host, port), client, model=model, token=token, chat=chat)

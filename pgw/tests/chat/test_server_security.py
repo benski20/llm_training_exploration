@@ -144,7 +144,10 @@ def test_security_headers_on_every_response(running: Running) -> None:
 
 def test_static_files_and_traversal(running: Running) -> None:
     assert running.http.get("/").status_code == 200
-    assert running.http.get("/c/c_0123456789abcdef01234567").text.startswith("<!doctype html>")
+    old = running.http.get("/c/c_0123456789abcdef01234567")  # a link of an earlier version: now ?c=
+    assert old.status_code == 302 and old.headers["location"] == "/?c=c_0123456789abcdef01234567"
+    assert running.http.get("/c/..%2f..%2fetc").headers["location"] == "/"
+    assert running.http.get("/?c=c_0123456789abcdef01234567").text.startswith("<!doctype html>")
     for p in ("/../server.py", "/%2e%2e/%2e%2e/etc/passwd", "/assets/../../conftest.py", "/.hidden", "/etc/passwd"):
         assert running.http.get(p).status_code == 404, p
     assert running.http.post("/", headers=running.h(), content=b"{}").status_code == 405
@@ -281,7 +284,7 @@ def test_line_check_only_on_request_and_behind_the_guard(running: Running) -> No
     assert {"idle_rtt_ms", "loaded_down_rtt_ms", "loaded_up_rtt_ms", "down_mbit", "up_mbit"} <= set(rep)
     assert running.backend.line_checks == 1
     info = running.http.get("/api/info", headers=running.h()).json()
-    assert info["features"] == {"line_check": True, "alternatives": True} and info["limits"]["max_alternatives"] == 4
+    assert info["features"] == {"line_check": True, "alternatives": True, "documents": True} and info["limits"]["max_alternatives"] == 4
     with running.server._linecheck:  # one at a time
         assert running.http.post("/api/linecheck", headers=running.h(), json={}).json()["error"]["code"] == "busy"
 

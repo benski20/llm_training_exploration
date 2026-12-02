@@ -1,6 +1,9 @@
-"""The localhost server of ``pgw chat``: the built web app plus a small JSON / SSE API over the client library.
+"""The HTTP side of PGW Chat: the built web app plus a small JSON / SSE API over the client library.
 
-Security model (the user's own machine; the browser on it is the only intended client):
+The same code serves two deployments (:class:`ChatApp` is the application, :class:`ChatHandler` the request
+handling; neither is forked):
+
+**``pgw chat``** (:class:`ChatServer`): the user's own machine; the browser on it is the only intended client.
 
 * **Loopback only.** The socket is bound to ``127.0.0.1``; :class:`ChatServer` refuses any other address.
 * **Per-launch token.** 256 random bits drawn at start. Every ``/api/`` call must carry ``Authorization: Bearer
@@ -8,30 +11,53 @@ Security model (the user's own machine; the browser on it is the only intended c
   the token in the URL *fragment* (``/#token=...``), which browsers never send to a server, keeps it in
   ``sessionStorage`` and removes it from the address bar.
 * **DNS rebinding.** Every request (static files included) must name this server in ``Host`` (``127.0.0.1:<port>``
-  or ``localhost:<port>``). ``/api/`` requests that carry ``Origin`` must come from this origin; state-changing ones
-  (``POST``, ``DELETE``) must carry it; ``Sec-Fetch-Site``, when sent, must be ``same-origin`` or ``none``; bodies
-  must be ``application/json``. There is no CORS: preflights are refused.
+  or ``localhost:<port>``).
+
+**A customer's endpoint** (``pgw sdk serve`` mounts a :class:`ChatApp` under ``/chat`` next to the OpenAI-compatible
+API, on the same port; :mod:`pgw.sdk.serve`): people on other machines of the customer's network open it, usually
+through a load balancer, so the server cannot know its public name and a fragment token cannot be handed over.
+
+* **Sign-in.** ``POST api/login {token}`` with the endpoint's access token (the bearer token of the API); wrong
+  tokens are rate limited per client address and overall. The answer sets a session cookie (``HttpOnly``,
+  ``SameSite=Strict``, limited to the mount path, ``Secure`` when the page was loaded over TLS); the page never
+  stores the token (:mod:`pgw.chat.auth`).
+* **CSRF.** Every state-changing call needs the session's CSRF token in ``X-PGW-CSRF`` (a page of another origin
+  cannot read it) on top of the Origin rules below.
+* **DNS rebinding** gains nothing here: a page that reaches this server under another name has that name's cookies,
+  not the session.
+
+Both deployments:
+
+* ``api/`` requests that carry ``Origin`` must come from the page's own origin (``pgw chat``: the loopback origin;
+  an endpoint: the ``Origin`` host must be the ``Host`` the request names); state-changing ones (``POST``,
+  ``DELETE``) must carry it; ``Sec-Fetch-Site``, when sent, must be ``same-origin`` or ``none``; bodies must be
+  ``application/json`` (an upload: ``application/octet-stream``). There is no CORS: preflights are refused.
 * **Strict CSP** on every response (no inline script or style, nothing from another origin), framing denied,
   ``no-referrer``, ``nosniff``; API replies ``no-store``.
 * **No content in logs.** The request log of :mod:`http.server` is off; errors are logged by type only.
 * Nothing is sent anywhere by this module: prompts go to the client library only, which masks them before they
-  leave the process.
+  leave the process. Uploaded documents are read on this machine (:mod:`pgw.chat.documents`).
 
-API (JSON; ``/api/chat`` answers with Server-Sent Events, ``data:`` lines of ``{"type": ...}``):
-``GET /api/info``, ``GET /api/status?model=``, ``POST /api/warmup {model}``, ``GET /api/conversations``,
-``GET|DELETE /api/conversations/<id>``, ``DELETE /api/conversations``,
-``POST /api/chat {conversation_id?, model, message | regenerate: true, temperature?, max_tokens?, seed?,
-alternatives?}`` (events ``start``, ``delta {text, index?}``, ``done {message}``, ``error {error, message}``;
-``alternatives`` = 2-4: that many alternative answers decoded together, ``n`` in the client library, each delta
-naming its ``index`` and the stored answer keeping every variant), ``POST /api/chat/<gen>/stop``,
-``POST /api/conversations/<id>/select {message_id, index}`` (the variant the conversation continues from),
-``POST /api/linecheck`` (the line check, ``pgw sdk netcheck``: probe traffic to the provider, only when the user asks).
+API (JSON, relative to the mount; ``api/chat`` answers with Server-Sent Events, ``data:`` lines of ``{"type": ...}``):
+``GET api/session``, ``POST api/login {token, secure?}``, ``POST api/logout``,
+``GET api/info``, ``GET api/status?model=``, ``POST api/warmup {model}``, ``GET api/conversations[?q=]``,
+``GET|DELETE api/conversations/<id>``, ``POST api/conversations/<id> {title?, instructions?}``,
+``DELETE api/conversations`` (every conversation and every document),
+``POST api/documents?model=`` (the file as the body, its name percent-encoded in ``X-PGW-Filename``),
+``GET|DELETE api/documents/<id>``,
+``POST api/chat {conversation_id?, model, message | regenerate: true, edit?, attachments?, instructions?,
+temperature?, max_tokens?, seed?, alternatives?}`` (events ``start``, ``delta {text, index?}``, ``done {message}``,
+``error {error, message}``; ``edit``: replace the last user message and answer it again; ``attachments``: document
+ids, see :func:`pgw.chat.documents.build_context`; ``alternatives`` = 2-4: that many alternative answers decoded
+together, ``n`` in the client library, each delta naming its ``index`` and the stored answer keeping every
+variant), ``POST api/chat/<gen>/stop``,
+``POST api/conversations/<id>/select {message_id, index}`` (the variant the conversation continues from),
+``POST api/linecheck`` (the line check, ``pgw sdk netcheck``: probe traffic to the provider, only when the user asks).
 """
 
 from __future__ import annotations
 
 import contextlib
-import hmac
 import json
 import logging
 import queue
@@ -42,13 +68,17 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
+from pgw.chat import documents as docs
+from pgw.chat.auth import COOKIE, RateLimiter, Session, Sessions, token_matches
 from pgw.chat.backend import Backend, device_profile, recommended_model
+from pgw.chat.extract import TEXT_EXTENSIONS, ExtractError
 from pgw.chat.status import error_view
 from pgw.chat.store import ConversationStore, valid_id
 
-__all__ = ["CSP", "DEFAULT_STATIC_DIR", "SECURITY_HEADERS", "ChatServer"]
+__all__ = ["CSP", "DEFAULT_DOC_TOKENS", "DEFAULT_STATIC_DIR", "SECURITY_HEADERS", "ChatApp", "ChatHandler",
+           "ChatServer"]
 
 log = logging.getLogger("pgw.chat")
 
@@ -74,10 +104,18 @@ _MEDIA = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=
 
 MAX_BODY = 1 << 20
 MAX_MESSAGE_CHARS = 32_000
+MAX_INSTRUCTIONS_CHARS = 8_000
 MAX_TOKENS_LIMIT = 8192
+#: tokens of attached documents one message may bring by default (``pgw sdk serve --chat-document-tokens``): every
+#: prompt token costs masked compute, so the default is well below the model's context
+DEFAULT_DOC_TOKENS = 4000
 #: the most alternative answers one request of the app may ask for (the client library allows up to 8)
 MAX_ALTERNATIVES = 4
+#: uploads being read at once (each is a child process with its own CPU and memory limit)
+MAX_CONCURRENT_UPLOADS = 2
 _GEN_RE = re.compile(r"g_[0-9a-f]{16}")
+#: what an endpoint accepts as ``Host``: a name or an address with an optional port
+_HOST_RE = re.compile(r"(?:[a-z0-9](?:[a-z0-9.-]{0,253}[a-z0-9])?|\[[0-9a-f:.]{2,45}\])(?::\d{1,5})?")
 _NOT_BUILT = (b"<!doctype html><meta charset=utf-8><title>PGW Chat</title><p>PGW Chat is not built in this "
               b"installation (pgw/chat/static is missing). Build it with scripts/build-chat.sh.")
 
@@ -89,33 +127,48 @@ class _Generation:
         self.stop = threading.Event()
 
 
-class ChatServer:
-    """The ``pgw chat`` HTTP server.
+class ChatApp:
+    """PGW Chat without a socket: what :class:`ChatHandler` serves. ``pgw chat`` wraps it in :class:`ChatServer`;
+    ``pgw sdk serve`` mounts it under ``/chat`` on its own port.
 
     Args:
         backend: The SDK (:class:`pgw.chat.backend.SDKBackend`) or a test double.
         store: Where conversations live (:class:`DiskStore` or :class:`MemoryStore`).
-        port: TCP port on 127.0.0.1 (0 = a free one).
-        host: Must be ``127.0.0.1`` (any other value raises ``ValueError``).
-        token: The API token (default: 256 fresh random bits).
+        documents: Where attached documents live (default: memory only).
+        token: The secret of this app. ``auth="bearer"``: the per-launch API token (default: 256 fresh random
+            bits). ``auth="cookie"``: the endpoint's access token, which the sign-in page asks for (required).
+        auth: ``"bearer"`` (``pgw chat``) or ``"cookie"`` (an endpoint: sign-in, session cookie, CSRF token).
+        mount: Path prefix the app is served under (``""`` or e.g. ``"/chat"``).
+        deployment: ``"local"`` (the user's own computer) or ``"endpoint"`` (a server of the customer); the page
+            words its privacy statements accordingly.
         static_dir: The built web app.
         default_model: The model the UI selects first (default: the one recommended for this machine).
         heartbeat_s: Interval of SSE keep-alive comments (they also detect a closed browser tab).
         history_dir: Shown on the privacy screen (where conversations are kept).
         demo: The backend gives canned answers (the page shows a banner).
+        doc_tokens: Tokens of attached documents one message may bring (see :func:`pgw.chat.documents.document_budget`).
     """
 
-    def __init__(self, backend: Backend, store: ConversationStore, *, port: int = 0, host: str = "127.0.0.1",
-                 token: str | None = None, static_dir: Path | None = None, default_model: str | None = None,
-                 heartbeat_s: float = 1.0, max_tokens: int = 1024, history_dir: Path | None = None,
-                 demo: bool = False):
-        if host != "127.0.0.1":
-            raise ValueError("pgw chat binds to 127.0.0.1 only")
+    def __init__(self, backend: Backend, store: ConversationStore, *, documents: docs.DocumentStore | None = None,
+                 token: str | None = None, auth: str = "bearer", mount: str = "", deployment: str = "local",
+                 static_dir: Path | None = None, default_model: str | None = None, heartbeat_s: float = 1.0,
+                 max_tokens: int = 1024, history_dir: Path | None = None, demo: bool = False,
+                 doc_tokens: int = DEFAULT_DOC_TOKENS):
+        if auth not in ("bearer", "cookie"):
+            raise ValueError("auth must be 'bearer' or 'cookie'")
+        if auth == "cookie" and not token:
+            raise ValueError("an endpoint's chat needs the access token its sign-in asks for")
+        if mount and (not mount.startswith("/") or mount.endswith("/") or not re.fullmatch(r"(/[a-z0-9_-]+)+", mount)):
+            raise ValueError("mount must look like /chat")
         self.backend = backend
         self.store = store
+        self.documents = documents if documents is not None else docs.MemoryDocuments()
         self.token = token or secrets.token_urlsafe(32)
         if len(self.token) < 32:
             raise ValueError("the token must have at least 32 characters")
+        self.auth = auth
+        self.mount = mount
+        self.deployment = deployment
         self.static_dir = Path(static_dir or DEFAULT_STATIC_DIR)
         self.device = device_profile()
         self.default_model = default_model or recommended_model(self.device)
@@ -125,47 +178,22 @@ class ChatServer:
         self.max_tokens = max_tokens
         self.history_dir = history_dir
         self.demo = demo
+        self.doc_tokens = max(0, int(doc_tokens))
+        self.sessions = Sessions()
+        self.limiter = RateLimiter()
+        #: ``Host`` values accepted (``None``: any well-formed one; an endpoint does not know its public name)
+        self.allowed_hosts: set[str] | None = None
         self._gens: dict[str, _Generation] = {}
         self._gmu = threading.Lock()
         self._linecheck = threading.Lock()
-        handler = type("Handler", (_Handler,), {"app": self})
-        self.httpd = _Server((host, port), handler)
-        self.port = int(self.httpd.server_address[1])
-        self.allowed_hosts = {f"127.0.0.1:{self.port}", f"localhost:{self.port}"}
-        self.allowed_origins = {f"http://{h}" for h in self.allowed_hosts}
-        self._thread: threading.Thread | None = None
+        self._uploads = threading.BoundedSemaphore(MAX_CONCURRENT_UPLOADS)
 
-    @property
-    def url(self) -> str:
-        return f"http://127.0.0.1:{self.port}/"
-
-    @property
-    def open_url(self) -> str:
-        """The URL that hands the browser its token (in the fragment, never sent to the server)."""
-        return f"{self.url}#token={self.token}"
-
-    def start(self) -> ChatServer:
-        self._thread = threading.Thread(target=self.httpd.serve_forever, kwargs={"poll_interval": 0.2},
-                                        name="pgw-chat-http", daemon=True)
-        self._thread.start()
-        return self
-
-    def serve_forever(self) -> None:
-        self.httpd.serve_forever(poll_interval=0.2)
-
+    # ---- generation registry ------------------------------------------------------------------------
     def stop_all(self) -> None:
         with self._gmu:
             for g in self._gens.values():
                 g.stop.set()
 
-    def shutdown(self) -> None:
-        self.stop_all()
-        self.httpd.shutdown()
-        self.httpd.server_close()
-        if self._thread is not None:
-            self._thread.join(timeout=10)
-
-    # ---- generation registry ------------------------------------------------------------------------
     def _begin(self, cid: str) -> _Generation | None:
         with self._gmu:
             if any(g.conversation_id == cid for g in self._gens.values()):
@@ -196,6 +224,81 @@ class ChatServer:
         with self._gmu:
             return [g.conversation_id for g in self._gens.values()]
 
+    # ---- documents ----------------------------------------------------------------------------------
+    def token_counter(self, model: str) -> tuple[Any, bool]:
+        """``(count(text) -> tokens, exact)``: the model's tokenizer when the backend has it loaded, else the
+        estimate of :func:`pgw.chat.documents.estimate_tokens`."""
+        fn = getattr(self.backend, "token_counter", None)
+        counter = None
+        if callable(fn):
+            with contextlib.suppress(Exception):
+                counter = fn(model)
+        return (counter, True) if counter is not None else (docs.estimate_tokens, False)
+
+    def context_tokens(self, model: str) -> int | None:
+        fn = getattr(self.backend, "context_tokens", None)
+        if callable(fn):
+            with contextlib.suppress(Exception):
+                v = fn(model)
+                return int(v) if v else None
+        return None
+
+    def doc_budget(self, model: str) -> int:
+        return docs.document_budget(self.context_tokens(model), self.max_tokens, self.doc_tokens)
+
+
+class ChatServer(ChatApp):
+    """The ``pgw chat`` HTTP server: a :class:`ChatApp` on a loopback port of its own.
+
+    Args:
+        port: TCP port on 127.0.0.1 (0 = a free one).
+        host: Must be ``127.0.0.1`` (any other value raises ``ValueError``).
+        token: The API token (default: 256 fresh random bits).
+
+    The other arguments are :class:`ChatApp`'s.
+    """
+
+    def __init__(self, backend: Backend, store: ConversationStore, *, port: int = 0, host: str = "127.0.0.1",
+                 token: str | None = None, static_dir: Path | None = None, default_model: str | None = None,
+                 heartbeat_s: float = 1.0, max_tokens: int = 1024, history_dir: Path | None = None,
+                 demo: bool = False, documents: docs.DocumentStore | None = None,
+                 doc_tokens: int = DEFAULT_DOC_TOKENS):
+        if host != "127.0.0.1":
+            raise ValueError("pgw chat binds to 127.0.0.1 only")
+        super().__init__(backend, store, documents=documents, token=token, static_dir=static_dir,
+                         default_model=default_model, heartbeat_s=heartbeat_s, max_tokens=max_tokens,
+                         history_dir=history_dir, demo=demo, doc_tokens=doc_tokens)
+        handler = type("Handler", (ChatHandler,), {"app": self})
+        self.httpd = _Server((host, port), handler)
+        self.port = int(self.httpd.server_address[1])
+        self.allowed_hosts = {f"127.0.0.1:{self.port}", f"localhost:{self.port}"}
+        self._thread: threading.Thread | None = None
+
+    @property
+    def url(self) -> str:
+        return f"http://127.0.0.1:{self.port}/"
+
+    @property
+    def open_url(self) -> str:
+        """The URL that hands the browser its token (in the fragment, never sent to the server)."""
+        return f"{self.url}#token={self.token}"
+
+    def start(self) -> ChatServer:
+        self._thread = threading.Thread(target=self.httpd.serve_forever, kwargs={"poll_interval": 0.2},
+                                        name="pgw-chat-http", daemon=True)
+        self._thread.start()
+        return self
+
+    def serve_forever(self) -> None:
+        self.httpd.serve_forever(poll_interval=0.2)
+
+    def shutdown(self) -> None:
+        self.stop_all()
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        if self._thread is not None:
+            self._thread.join(timeout=10)
+
 
 class _Server(ThreadingHTTPServer):
     daemon_threads = True
@@ -218,8 +321,19 @@ class _FailedError(Exception):
         self.exc = exc
 
 
-class _Handler(BaseHTTPRequestHandler):
-    app: ChatServer
+def _public_message(msg: dict[str, Any] | None) -> dict[str, Any] | None:
+    """A stored message as the browser gets it: without ``context`` (the document text that was put in front of a
+    user message; its ``attachments`` say what was used)."""
+    if msg is None or "context" not in msg:
+        return msg
+    return {k: v for k, v in msg.items() if k != "context"}
+
+
+class ChatHandler(BaseHTTPRequestHandler):
+    """Request handling of a :class:`ChatApp`. ``app`` is a class attribute (``pgw chat``) or a property of a
+    subclass (``pgw sdk serve``, whose handler calls :meth:`_dispatch` for paths under the mount)."""
+
+    app: ChatApp
     protocol_version = "HTTP/1.1"
     server_version = "pgw-chat"
     sys_version = ""
@@ -240,26 +354,54 @@ class _Handler(BaseHTTPRequestHandler):
             self.send_header(k, v)
         self.end_headers()
 
-    def _json(self, status: int, data: Any) -> None:
+    def _json(self, status: int, data: Any, headers: dict[str, str] | None = None) -> None:
         body = json.dumps(data, ensure_ascii=False).encode("utf-8")
-        extra = {"Cache-Control": "no-store"}
+        extra = {"Cache-Control": "no-store", **(headers or {})}
         if self.close_connection:
             extra["Connection"] = "close"
         self._headers(status, "application/json; charset=utf-8", len(body), extra)
         if self.command != "HEAD":
             self.wfile.write(body)
 
-    def _error(self, status: int, code: str, message: str) -> None:
+    def _error(self, status: int, code: str, message: str, headers: dict[str, str] | None = None) -> None:
         self.close_connection = True  # an unread request body must not be parsed as the next request
-        self._json(status, {"error": {"code": code, "message": message}})
+        self._json(status, {"error": {"code": code, "message": message}}, headers)
+
+    def _host(self) -> str:
+        return (self.headers.get("Host") or "").strip().lower()
 
     def _host_ok(self) -> bool:
-        return (self.headers.get("Host") or "").strip().lower() in self.app.allowed_hosts
+        host, allowed = self._host(), self.app.allowed_hosts
+        if allowed is not None:
+            return host in allowed
+        return _HOST_RE.fullmatch(host) is not None
 
-    def _api_guard(self, unsafe: bool) -> bool:
-        """Origin, fetch-site and token checks of an ``/api/`` call; answers the request when one fails."""
+    def _bad_host(self) -> None:
+        self.close_connection = True
+        self._error(421 if self.headers.get("Host") else 400, "bad_host",
+                    "this server answers only to 127.0.0.1 and localhost" if self.app.auth == "bearer"
+                    else "malformed Host header")
+
+    def _origin_ok(self, origin: str) -> bool:
+        o = origin.strip().lower()
+        if self.app.auth == "bearer":
+            return o in {f"http://{h}" for h in (self.app.allowed_hosts or ())}
+        parts = urlsplit(o)
+        # an endpoint does not know its public name: the page's origin must be the host this request names
+        return parts.scheme in ("http", "https") and bool(parts.netloc) and parts.netloc == self._host()
+
+    def _session(self) -> Session | None:
+        for part in (self.headers.get("Cookie") or "").split(";"):
+            name, _, value = part.strip().partition("=")
+            if name == COOKIE:
+                return self.app.sessions.get(value.strip())
+        return None
+
+    def _api_guard(self, unsafe: bool, parts: list[str]) -> bool:
+        """Origin, fetch-site and token / session checks of an ``api/`` call; answers the request when one fails."""
+        app = self.app
         origin = self.headers.get("Origin")
-        if origin is not None and origin.strip().lower() not in self.app.allowed_origins:
+        if origin is not None and not self._origin_ok(origin):
             self._error(403, "forbidden_origin", "cross-origin requests are refused")
             return False
         if unsafe and origin is None:
@@ -269,23 +411,35 @@ class _Handler(BaseHTTPRequestHandler):
         if site is not None and site.strip().lower() not in ("same-origin", "none"):
             self._error(403, "forbidden_origin", "cross-site requests are refused")
             return False
-        auth = self.headers.get("Authorization") or ""
-        given = auth[7:].strip() if auth[:7].lower() == "bearer " else ""
-        if not given or not hmac.compare_digest(given.encode("utf-8", "replace"), self.app.token.encode()):
-            self._error(401, "unauthenticated", "missing or wrong token: open the link pgw chat printed")
+        if parts in (["session"], ["login"]) and (app.auth == "cookie" or parts == ["session"]):
+            return True  # how a browser finds out whether it is signed in, and signs in
+        if app.auth == "bearer":
+            auth = self.headers.get("Authorization") or ""
+            given = auth[7:].strip() if auth[:7].lower() == "bearer " else ""
+            if not token_matches(given, app.token):
+                self._error(401, "unauthenticated", "missing or wrong token: open the link pgw chat printed")
+                return False
+            return True
+        sess = self._session()
+        if sess is None:
+            self._error(401, "unauthenticated", "sign in with the access token of this endpoint")
+            return False
+        if unsafe and not token_matches(self.headers.get("X-PGW-CSRF"), sess.csrf):
+            self._error(403, "bad_csrf", "the page's session token did not match: reload the page")
             return False
         return True
 
-    def _read_body(self) -> bool:
+    def _read_body(self, limit: int = MAX_BODY) -> bool:
         """Read the whole request body now (an unread body would be parsed as the next request on this
-        connection); refuses one above :data:`MAX_BODY`."""
+        connection); refuses one above ``limit``."""
         self._raw = b""
         try:
             n = int(self.headers.get("Content-Length") or 0)
         except ValueError:
             n = -1
-        if n < 0 or n > MAX_BODY:
-            self._error(413, "payload_too_large", "request body too large")
+        if n < 0 or n > limit:
+            self._error(413, "payload_too_large", "request body too large" if limit == MAX_BODY else
+                        f"a file may have at most {limit >> 20} MB")
             return False
         if self.headers.get("Transfer-Encoding"):
             self._error(411, "length_required", "send a Content-Length")
@@ -293,9 +447,11 @@ class _Handler(BaseHTTPRequestHandler):
         self._raw = self.rfile.read(n) if n else b""
         return True
 
+    def _ctype(self) -> str:
+        return (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+
     def _body(self) -> dict[str, Any] | None:
-        ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
-        if ctype != "application/json":
+        if self._ctype() != "application/json":
             self._error(415, "unsupported_media_type", "send JSON (Content-Type: application/json)")
             return None
         try:
@@ -310,20 +466,32 @@ class _Handler(BaseHTTPRequestHandler):
 
     # ---- dispatch ------------------------------------------------------------------------------------
     def _dispatch(self) -> None:
+        app = self.app
         if not self._host_ok():
-            self.close_connection = True
-            self._error(421 if self.headers.get("Host") else 400, "bad_host",
-                        "this server answers only to 127.0.0.1 and localhost")
+            self._bad_host()
             return
-        if not self._read_body():
+        url = urlsplit(self.path)
+        path = url.path
+        if app.mount:
+            if path == app.mount:  # /chat -> /chat/ (the page's relative links need the slash)
+                self.close_connection = True
+                self._headers(308, "text/plain; charset=utf-8", 0, {
+                    "Location": app.mount + "/" + (f"?{url.query}" if url.query else ""), "Connection": "close"})
+                return
+            if not path.startswith(app.mount + "/"):
+                self._error(404, "not_found", "not found")
+                return
+            path = path[len(app.mount):]
+        upload = path == "/api/documents" and self.command == "POST"
+        if not self._read_body(docs.MAX_UPLOAD_BYTES if upload else MAX_BODY):
             return
-        path = urlsplit(self.path).path
         if path.startswith("/api/") or path == "/api":
-            if not self._api_guard(self.command in ("POST", "DELETE", "PUT", "PATCH")):
+            parts = [p for p in path.split("/")[2:] if p]
+            if not self._api_guard(self.command in ("POST", "DELETE", "PUT", "PATCH"), parts):
                 self.close_connection = True
                 return
             try:
-                self._api(path)
+                self._api(parts)
             except (_ClientGoneError, BrokenPipeError, ConnectionResetError):
                 self.close_connection = True
             return
@@ -351,9 +519,12 @@ class _Handler(BaseHTTPRequestHandler):
         self._dispatch()
 
     def do_OPTIONS(self) -> None:
+        self._preflight()
+
+    def _preflight(self) -> None:
         self.close_connection = True
         if not self._host_ok():
-            self._error(421, "bad_host", "this server answers only to 127.0.0.1 and localhost")
+            self._bad_host()
             return
         self._error(403, "forbidden_origin", "cross-origin requests are refused")
 
@@ -361,8 +532,15 @@ class _Handler(BaseHTTPRequestHandler):
     def _static(self, path: str) -> None:
         root = self.app.static_dir
         rel = path.lstrip("/")
-        if rel == "" or rel.startswith("c/"):
-            rel = "index.html"  # the single-page app's routes
+        if rel.startswith("c/"):  # links of earlier versions (/c/<conversation>): the page now keeps it in ?c=
+            cid = rel[2:]
+            self.close_connection = True
+            self._headers(302, "text/plain; charset=utf-8", 0, {
+                "Location": f"{self.app.mount}/" + (f"?c={cid}" if valid_id(cid) else ""), "Connection": "close",
+                "Cache-Control": "no-store"})
+            return
+        if rel == "":
+            rel = "index.html"
         parts = Path(rel).parts
         target = (root / rel).resolve()
         try:
@@ -383,11 +561,67 @@ class _Handler(BaseHTTPRequestHandler):
         if self.command != "HEAD":
             self.wfile.write(data)
 
+    # ---- sign-in (an endpoint) -------------------------------------------------------------------------
+    def _cookie(self, value: str, max_age: int, secure: bool) -> str:
+        return (f"{COOKIE}={value}; Path={self.app.mount or '/'}; Max-Age={max_age}; HttpOnly; SameSite=Strict"
+                + ("; Secure" if secure else ""))
+
+    def _over_tls(self, body: dict[str, Any] | None = None) -> bool:
+        """Whether the browser reached this page over TLS. The server cannot see that behind a load balancer that
+        ends TLS, so it takes the page's word (``secure`` in the sign-in request: the page's own protocol) or a
+        proxy's ``X-Forwarded-Proto``. It only decides the cookie's ``Secure`` flag; a client that lies about it
+        weakens its own cookie and nobody else's."""
+        return ((body or {}).get("secure") is True
+                or (self.headers.get("X-Forwarded-Proto") or "").strip().lower() == "https")
+
+    def _session_view(self, sess: Session | None) -> dict[str, Any]:
+        app = self.app
+        if app.auth == "bearer":
+            auth = self.headers.get("Authorization") or ""
+            ok = token_matches(auth[7:].strip() if auth[:7].lower() == "bearer " else "", app.token)
+            return {"app": "PGW Chat", "auth": "bearer", "deployment": app.deployment, "signed_in": ok}
+        out: dict[str, Any] = {"app": "PGW Chat", "auth": "cookie", "deployment": app.deployment,
+                               "signed_in": sess is not None}
+        if sess is not None:
+            out["csrf"] = sess.csrf
+        return out
+
+    def _login(self) -> None:
+        app = self.app
+        body = self._body()
+        if body is None:
+            return
+        who = str(self.client_address[0]) if self.client_address else "?"
+        wait = app.limiter.blocked(who)
+        if wait > 0:
+            self._error(429, "too_many_attempts", "too many wrong tokens: wait a few minutes and try again",
+                        {"Retry-After": str(int(wait) + 1)})
+            return
+        if not token_matches(body.get("token"), app.token):
+            app.limiter.fail(who)
+            self._error(401, "wrong_token", "that is not the access token of this endpoint")
+            return
+        sess = app.sessions.create()
+        self._json(200, self._session_view(sess), {
+            "Set-Cookie": self._cookie(sess.id, int(app.sessions.max_age_s), self._over_tls(body))})
+
+    def _logout(self) -> None:
+        if self._body() is None:
+            return
+        sess = self._session()
+        self.app.sessions.drop(sess.id if sess else None)
+        self._json(200, {"signed_in": False}, {"Set-Cookie": self._cookie("", 0, self._over_tls())})
+
     # ---- API -----------------------------------------------------------------------------------------
-    def _api(self, path: str) -> None:
+    def _api(self, parts: list[str]) -> None:
         app, m = self.app, self.command
-        parts = [p for p in path.split("/")[2:] if p]
-        if parts == ["info"] and m == "GET":
+        if parts == ["session"] and m == "GET":
+            self._json(200, self._session_view(self._session() if app.auth == "cookie" else None))
+        elif parts == ["login"] and m == "POST" and app.auth == "cookie":
+            self._login()
+        elif parts == ["logout"] and m == "POST" and app.auth == "cookie":
+            self._logout()
+        elif parts == ["info"] and m == "GET":
             self._json(200, self._info())
         elif parts == ["status"] and m == "GET":
             q = parse_qs(urlsplit(self.path).query)
@@ -417,22 +651,38 @@ class _Handler(BaseHTTPRequestHandler):
                 app.backend.warmup(str(body["model"]))
                 self._json(202, {"ok": True})
         elif parts == ["conversations"] and m == "GET":
-            self._json(200, {"conversations": app.store.summaries(), "active": app.active()})
+            needle = (parse_qs(urlsplit(self.path).query).get("q") or [""])[0].strip()[:200]
+            self._json(200, {"conversations": app.store.summaries(needle or None), "active": app.active()})
         elif parts == ["conversations"] and m == "DELETE":
             app.stop_all()
-            self._json(200, {"deleted": app.store.delete_all()})
-        elif len(parts) == 2 and parts[0] == "conversations" and m in ("GET", "DELETE"):
+            n = app.store.delete_all()
+            self._json(200, {"deleted": n, "documents": app.documents.delete_all()})
+        elif len(parts) == 2 and parts[0] == "conversations" and m in ("GET", "DELETE", "POST"):
             cid = parts[1]
             conv = app.store.get(cid) if valid_id(cid) else None
             if conv is None:
                 self._error(404, "not_found", "no such conversation")
             elif m == "GET":
+                conv["messages"] = [_public_message(x) for x in conv["messages"]]
                 self._json(200, conv)
+            elif m == "POST":
+                self._update(cid)
             else:
                 app._stop_conversation(cid)
+                app.documents.delete_conversation(cid)
                 self._json(200, {"deleted": app.store.delete(cid)})
         elif len(parts) == 3 and parts[0] == "conversations" and parts[2] == "select" and m == "POST":
             self._select(parts[1])
+        elif parts == ["documents"] and m == "POST":
+            self._upload()
+        elif len(parts) == 2 and parts[0] == "documents" and m in ("GET", "DELETE"):
+            doc = app.documents.get(parts[1])
+            if doc is None:
+                self._error(404, "not_found", "no such document")
+            elif m == "GET":
+                self._json(200, {"document": docs.public(doc)})
+            else:
+                self._json(200, {"deleted": app.documents.delete(parts[1])})
         elif parts == ["chat"] and m == "POST":
             self._chat()
         elif len(parts) == 3 and parts[0] == "chat" and parts[2] == "stop" and m == "POST":
@@ -450,6 +700,7 @@ class _Handler(BaseHTTPRequestHandler):
         return True
 
     def _info(self) -> dict[str, Any]:
+        import importlib.util
         import shutil
 
         from pgw import __version__
@@ -460,22 +711,78 @@ class _Handler(BaseHTTPRequestHandler):
             free = round(shutil.disk_usage(app.history_dir or Path.home()).free / 2**30, 1)
         models = app.backend.models()
         rec = recommended_model(app.device, free, served={m["id"] for m in models})  # variants: only when served
-        return {"app": "PGW Chat", "version": __version__, "deployment": "local", "demo": app.demo,
-                "default_model": rec if app.auto_default else app.default_model, "models": models,
+        default = rec if app.auto_default else app.default_model
+        pdf = importlib.util.find_spec("pypdf") is not None
+        return {"app": "PGW Chat", "version": __version__, "deployment": app.deployment, "auth": app.auth,
+                "demo": app.demo, "default_model": default, "models": models,
                 "device": {**app.device, "free_disk_gb": free},
                 "recommended_model": rec,
                 "settings": app.backend.settings(),
                 "history": {"persistent": app.store.persistent,
                             "location": str(app.history_dir) if app.history_dir and app.store.persistent else None},
                 "limits": {"max_message_chars": MAX_MESSAGE_CHARS, "max_tokens": app.max_tokens,
-                           "max_alternatives": MAX_ALTERNATIVES},
+                           "max_tokens_limit": MAX_TOKENS_LIMIT, "max_alternatives": MAX_ALTERNATIVES,
+                           "max_instructions_chars": MAX_INSTRUCTIONS_CHARS,
+                           "max_upload_bytes": docs.MAX_UPLOAD_BYTES, "max_attachments": docs.MAX_ATTACHMENTS,
+                           "document_tokens": app.doc_budget(default), "context_tokens": app.context_tokens(default)},
+                "documents": {"extensions": sorted({*TEXT_EXTENSIONS, "docx", *(["pdf"] if pdf else [])}), "pdf": pdf},
                 "features": {"line_check": callable(getattr(app.backend, "line_check", None)),
-                             "alternatives": self._alternatives_ok()}}
+                             "alternatives": self._alternatives_ok(), "documents": True}}
 
     def _alternatives_ok(self) -> bool:
         """Alternatives need the backend's n-choice stream and a client without speculation."""
         b = self.app.backend
         return callable(getattr(b, "stream_alternatives", None)) and b.settings().get("speculation", "off") == "off"
+
+    def _update(self, cid: str) -> None:
+        """Rename a conversation and / or set its instructions (the system prompt)."""
+        body = self._body()
+        if body is None:
+            return
+        title, instructions = body.get("title"), body.get("instructions")
+        if title is not None and (not isinstance(title, str) or not title.strip()):
+            self._error(400, "bad_request", "title must be a non-empty string")
+            return
+        if instructions is not None and (not isinstance(instructions, str)
+                                         or len(instructions) > MAX_INSTRUCTIONS_CHARS):
+            self._error(400, "bad_request", f"instructions may have at most {MAX_INSTRUCTIONS_CHARS} characters")
+            return
+        if instructions is not None and cid in self.app.active():
+            self._error(409, "busy", "this conversation is answering")
+            return
+        conv = self.app.store.update(cid, title=title, instructions=instructions)
+        if conv is None:
+            self._error(404, "not_found", "no such conversation")
+            return
+        self._json(200, {"id": cid, "title": conv.get("title") or "", "instructions": conv.get("instructions") or ""})
+
+    def _upload(self) -> None:
+        """Read an uploaded file into a document (its text is extracted here and now; the file is not kept)."""
+        app = self.app
+        if self._ctype() != "application/octet-stream":
+            self._error(415, "unsupported_media_type", "send the file as application/octet-stream")
+            return
+        name = unquote(self.headers.get("X-PGW-Filename") or "", errors="replace")
+        if not name.strip() or len(name) > 1024:
+            self._error(400, "bad_request", "the file's name is required (X-PGW-Filename)")
+            return
+        model = (parse_qs(urlsplit(self.path).query).get("model") or [app.default_model])[0]
+        if not self._model_ok(model):
+            return
+        if not app._uploads.acquire(timeout=20):
+            self._error(429, "busy", "other files are being read: try again in a moment")
+            return
+        try:
+            counter, exact = app.token_counter(model)
+            doc = app.documents.add(docs.ingest(name, self._raw, counter, exact=exact))
+        except ExtractError as exc:
+            status = {"too_large": 413, "unsupported_type": 415, "too_many": 507}.get(exc.code, 422)
+            self._error(status, exc.code, exc.message)
+            return
+        finally:
+            app._uploads.release()
+        budget = app.doc_budget(model)
+        self._json(201, {"document": docs.public(doc), "budget": budget, "fits": doc["tokens"] <= budget})
 
     def _select(self, cid: str) -> None:
         body = self._body()
@@ -519,6 +826,21 @@ class _Handler(BaseHTTPRequestHandler):
             p["seed"] = seed
         return p
 
+    def _attachments(self, body: dict[str, Any]) -> list[dict[str, Any]] | None:
+        """The documents a message names (``None``: the request was answered with an error)."""
+        ids = body.get("attachments")
+        if ids is None:
+            return []
+        if (not isinstance(ids, list) or len(ids) > docs.MAX_ATTACHMENTS or len(set(map(str, ids))) != len(ids)
+                or not all(docs.valid_doc_id(i) for i in ids)):
+            self._error(400, "bad_request", f"attachments: at most {docs.MAX_ATTACHMENTS} document ids")
+            return None
+        found = [self.app.documents.get(i) for i in ids]
+        if any(d is None for d in found):
+            self._error(404, "not_found", "an attached document no longer exists: attach it again")
+            return None
+        return [d for d in found if d is not None]
+
     def _chat(self) -> None:
         app = self.app
         body = self._body()
@@ -528,15 +850,27 @@ class _Handler(BaseHTTPRequestHandler):
         if not self._model_ok(model):
             return
         regenerate = body.get("regenerate") is True
+        edit = body.get("edit") is True
         text = body.get("message")
+        if regenerate and edit:
+            self._error(400, "bad_request", "regenerate and edit exclude each other")
+            return
         if not regenerate and (not isinstance(text, str) or not text.strip()):
             self._error(400, "bad_request", "message is required")
             return
         if isinstance(text, str) and len(text) > MAX_MESSAGE_CHARS:
             self._error(413, "payload_too_large", f"a message may have at most {MAX_MESSAGE_CHARS} characters")
             return
+        instructions = body.get("instructions")
+        if instructions is not None and (not isinstance(instructions, str)
+                                         or len(instructions) > MAX_INSTRUCTIONS_CHARS):
+            self._error(400, "bad_request", f"instructions may have at most {MAX_INSTRUCTIONS_CHARS} characters")
+            return
         params = self._params(body)
         if params is None:
+            return
+        attached = [] if regenerate else self._attachments(body)
+        if attached is None:
             return
         alts = body.get("alternatives")
         if alts is not None:
@@ -549,8 +883,8 @@ class _Handler(BaseHTTPRequestHandler):
         n = int(alts or 1)
         cid = body.get("conversation_id")
         if cid is None:
-            if regenerate:
-                self._error(400, "bad_request", "regenerate needs a conversation")
+            if regenerate or edit:
+                self._error(400, "bad_request", "regenerate and edit need a conversation")
                 return
             cid = app.store.create(str(model))["id"]
         elif not valid_id(cid) or app.store.get(cid) is None:
@@ -561,27 +895,43 @@ class _Handler(BaseHTTPRequestHandler):
             self._error(409, "busy", "this conversation is already answering")
             return
         try:
-            self._run_chat(gen, cid, str(model), None if regenerate else text, params, n)
+            if instructions is not None:
+                app.store.update(cid, instructions=instructions)
+            if edit:
+                app.store.drop_last_turn(cid)
+            self._run_chat(gen, cid, str(model), None if regenerate else text, params, n, attached)
         finally:
             app._end(gen)
 
     def _history(self, cid: str) -> list[dict[str, str]]:
         conv = self.app.store.get(cid) or {"messages": []}
         out = []
+        system = conv.get("instructions")
+        if isinstance(system, str) and system.strip():
+            out.append({"role": "system", "content": system.strip()})
         for msg in conv["messages"]:
             role, content = msg.get("role"), msg.get("content")
             if role in ("user", "assistant") and isinstance(content, str) and content:
+                context = msg.get("context") if role == "user" else None
+                if isinstance(context, str) and context:  # the attached documents, as they were used then
+                    content = f"{context}\n\n{content}"
                 out.append({"role": role, "content": content})
         return out
 
     def _run_chat(self, gen: _Generation, cid: str, model: str, text: str | None, params: dict[str, Any],
-                  n: int = 1) -> None:
+                  n: int = 1, attached: list[dict[str, Any]] | None = None) -> None:
         app = self.app
         if text is None:
             app.store.truncate_to_last_user(cid)
             user_msg = None
         else:
-            user_msg = app.store.append(cid, {"role": "user", "content": text}, model=model)
+            record: dict[str, Any] = {"role": "user", "content": text}
+            if attached:
+                context, atts = docs.build_context(attached, text, app.doc_budget(model))
+                record.update(attachments=atts, context=context)
+                for d in attached:
+                    app.documents.attach(d["id"], cid)
+            user_msg = _public_message(app.store.append(cid, record, model=model))
         messages = self._history(cid)
         if not messages or messages[-1]["role"] != "user":
             self._error(400, "bad_request", "nothing to answer")
@@ -672,7 +1022,7 @@ class _Handler(BaseHTTPRequestHandler):
             elapsed = time.monotonic() - t0
             n_out = (usage or {}).get("completion_tokens") or len(parts)
             decode_s = elapsed - (ttft or 0.0)
-            record: dict[str, Any] = {
+            answer: dict[str, Any] = {
                 "role": "assistant", "content": content, "model": model, "status": status,
                 # every token shown passed its integrity checks before the library released it
                 "verified": err is None and bool(content),
@@ -681,17 +1031,17 @@ class _Handler(BaseHTTPRequestHandler):
                 "tokens_per_s": round((n_out - 1) / decode_s, 2) if n_out > 1 and decode_s > 0 else None}
             if n > 1:
                 reasons = list(getattr(stream, "finish_reasons", None) or [None] * n)
-                record["alternatives"] = [{"content": "".join(v), "finish_reason": reasons[i] if i < len(reasons)
+                answer["alternatives"] = [{"content": "".join(v), "finish_reason": reasons[i] if i < len(reasons)
                                            else None} for i, v in enumerate(variants)]
-                record["selected"] = 0
-                record["verified"] = err is None and any(variants)
-                record["finish_reason"] = reasons[0] if reasons else None
+                answer["selected"] = 0
+                answer["verified"] = err is None and any(variants)
+                answer["finish_reason"] = reasons[0] if reasons else None
             saved = None
             if content or err is not None or (n > 1 and any(variants)):
                 with contextlib.suppress(KeyError):
-                    saved = app.store.append(cid, record, model=model)
+                    saved = app.store.append(cid, answer, model=model)
             if not gone:
                 with contextlib.suppress(_ClientGoneError):
-                    send({"type": "error" if err else "done", "message": saved or record, "error": err})
+                    send({"type": "error" if err else "done", "message": saved or answer, "error": err})
             if pump is not None:
                 pump.join(timeout=0.1)

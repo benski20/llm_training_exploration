@@ -173,10 +173,14 @@ class SDKBackend:
     Args:
         client: A :class:`pgw.OpenAI`.
         request_overrides: Extra keyword arguments for every ``create`` call (tests).
+        served_only: List only the models the key serves (an endpoint: ``pgw sdk serve``). ``pgw chat`` on a
+            laptop lists every supported model, as it always did.
     """
 
-    def __init__(self, client: Any, *, request_overrides: dict[str, Any] | None = None):
+    def __init__(self, client: Any, *, request_overrides: dict[str, Any] | None = None, served_only: bool = False):
         self.client = client
+        self.served_only = served_only
+        self._served: list[str] | None = None
         self._overrides = dict(request_overrides or {})
         self._mu = threading.Lock()
         self._warming: dict[str, threading.Thread] = {}
@@ -198,9 +202,49 @@ class SDKBackend:
     def models(self) -> list[dict[str, Any]]:
         from pgw.sdk.options import MODEL_VARIANTS, SUPPORTED_MODELS
 
+        if self.served_only:
+            ids = self._served_models()
+            if ids:
+                return [{"id": m, **MODEL_INFO.get(m, {"label": m})} for m in ids]
         out = [{"id": m, **MODEL_INFO.get(m, {"label": m})} for m in SUPPORTED_MODELS if m not in MODEL_VARIANTS]
         served = self._served_variants()
         return out + [{"id": m, **MODEL_INFO.get(m, {"label": m})} for m in SUPPORTED_MODELS if m in served]
+
+    def _served_models(self) -> list[str]:
+        """The supported models the provider serves to this key, in the library's order (asked until it answers
+        once; empty while the provider cannot be asked, and the picker then lists every supported model)."""
+        from pgw.sdk.options import SUPPORTED_MODELS
+
+        if self._served is None:
+            with contextlib.suppress(Exception):
+                got = {m.id for m in self.client.models.list().data}
+                self._served = [m for m in SUPPORTED_MODELS if m in got]
+        return list(self._served or [])
+
+    def _runtime(self, model: str) -> Any:
+        """The loaded model's runtime inside the client library, or ``None`` (not loaded yet, or a library
+        version that keeps it elsewhere: callers fall back to estimates)."""
+        engine = getattr(self.client, "_engine", None)
+        handle = (getattr(engine, "models", None) or {}).get(model)
+        return getattr(handle, "runtime", None)
+
+    def token_counter(self, model: str) -> Any:
+        """``count(text) -> tokens`` with the model's own tokenizer once the model is loaded, else ``None``."""
+        tok = getattr(self._runtime(model), "tokenizer", None)
+        hf = getattr(tok, "hf", None)
+        if hf is None:
+            return None
+        hf.encode("probe", add_special_tokens=False)  # a tokenizer that cannot do this is not used
+
+        def count(text: str) -> int:
+            return len(hf.encode(text, add_special_tokens=False))
+
+        return count
+
+    def context_tokens(self, model: str) -> int | None:
+        """The loaded model's context length in tokens, or ``None`` before it is loaded."""
+        n = getattr(self._runtime(model), "max_context", None)
+        return int(n) if isinstance(n, int) and n > 0 else None
 
     def _served_variants(self) -> set[str]:
         """Model variants the provider serves to this key (asked once; the picker lists only these)."""
