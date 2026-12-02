@@ -238,6 +238,7 @@ _NON_FIELD_ENV = {
     "PGW_REQUIRE_NATIVE",  # build-time switch read by setup.py (fail when the extensions cannot be compiled)
     "PGW_SERVICE_PKS_COALESCE_MS",  # pks-v3 coalesced device items (pgw.service.pks_provider._Coalescer)
     "PGW_SERVICE_PKS_COALESCE_GROUPS",
+    "PGW_SERVE_TRUSTED_PROXY",  # pgw sdk serve --trusted-proxy (a click option's envvar, pgw.sdk.cli)
     "PGW_PKS_CRS_A",  # the opt-in common upload seed (pgw.hemask.pks.upload_seed)
 }
 
