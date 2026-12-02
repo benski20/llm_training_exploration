@@ -31,9 +31,9 @@ install from the address the developer platform shows (step 5a).
 
 | piece | where | run on the build machine (Ubuntu 24.04, x86_64)? |
 |---|---|---|
-| wheel build with glibc 2.28 as the floor, tagged `manylinux_2_28_x86_64` | `scripts/release_check.sh` (cargo-zigbuild + auditwheel) | yes |
+| client wheel build with glibc 2.28 as the floor, tagged `manylinux_2_28_x86_64` | `scripts/release_check.sh --tests --fallback` (cargo-zigbuild + auditwheel) | yes, in full: 490 native tests against the installed client wheel with the provider wheel on top |
 | wheel check: tag kept by the extensions, licence files, nothing but the package | `scripts/check_wheel.py` | yes; it agrees with auditwheel on a wheel built without the floor (needs glibc 2.38: refused as `manylinux_2_34`) |
-| install into a fresh environment, `pgw --version`, `pgw doctor`, smoke test | `scripts/smoke_installed.py`, `tests/packaging` | yes: Python 3.12 (full locked install, 50 dependencies downloaded) and 3.13; under 3.11 the wheel's extensions were loaded, the full install was not run |
+| install into a fresh environment, `pgw --version`, `pgw doctor`, smoke test | `scripts/smoke_installed.py`, `tests/packaging` | yes: Python 3.11 and 3.12 (new environments, the wheel and its 50 dependencies downloaded, hash-locked and from the index) and 3.13 (the wheel alone over installed dependencies) |
 | the base install runs the client and `pgw sdk serve` (no extra) | `tests/sdk/test_base_install.py` | yes, end to end against a local provider |
 | release files: `SHA256SUMS`, OpenPGP signatures, locked requirements; refusal without a key | `scripts/release.py` | yes, with a throw-away test key |
 | customer verification | `pgw verify-release`, `docs/sdk/installing.md` | yes (OpenPGP). The Sigstore path is written and **not run** (it needs an OIDC identity) |
