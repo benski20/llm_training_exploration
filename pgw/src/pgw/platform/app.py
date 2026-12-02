@@ -4,7 +4,8 @@ Pages (under the mount prefix, ``/platform`` by default): ``/login``, ``/signup`
 ``/quickstart`` (+ ``POST /quickstart/key``: a key created and shown once on that page; ``/customer-template.yaml``:
 the AWS launch template for a customer's own account, public, no secrets),
 ``/keys`` (+ ``/keys/new``, ``/keys/{id}/revoke``), ``/models``, ``/usage`` (+ ``/usage.csv``),
-``/requests``, ``/settings``; static files under ``/assets/``.
+``/requests``, ``/settings``, ``/resources`` (+ ``/resources/{paper}``: the papers, public static text); static files
+under ``/assets/``.
 
 Security model
     * Sign-in with an organisation access token (checked by the accounts service) or single sign-on
@@ -44,7 +45,7 @@ from pydantic_settings import SettingsConfigDict
 from pgw.console.sessions import ConsoleSession, ConsoleSessions, LoginRateLimiter, cookie_secure
 from pgw.core.errors import ConfigError, PGWError, RateLimitedError
 from pgw.core.settings import PGWSettings
-from pgw.platform import pages
+from pgw.platform import pages, papers
 from pgw.platform.client import AccountsClient, AccountsError, Principal, SignedUp
 from pgw.platform.ui import document, shell
 
@@ -75,7 +76,12 @@ _ASSETS: dict[str, tuple[Path, str]] = {
     "favicon.svg": (STATIC_DIR / "favicon.svg", "image/svg+xml"),
     **{f"fonts/{f}": (DESIGN_DIR / "fonts" / f, "font/woff2") for f in (
         "ibm-plex-sans-latin-wght-normal.woff2", "ibm-plex-sans-latin-ext-wght-normal.woff2",
-        "ibm-plex-mono-latin-400-normal.woff2", "ibm-plex-mono-latin-500-normal.woff2")},
+        "ibm-plex-mono-latin-400-normal.woff2", "ibm-plex-mono-latin-500-normal.woff2",
+        "source-serif-4-latin-wght-normal.woff2", "source-serif-4-latin-ext-wght-normal.woff2",
+        "source-serif-4-latin-wght-italic.woff2")},
+    # the fonts' licences (SIL OFL 1.1), served next to them
+    **{f"fonts/{f}": (DESIGN_DIR / "fonts" / f, "text/plain; charset=utf-8") for f in (
+        "LICENSE-IBMPlexSans.txt", "LICENSE-IBMPlexMono.txt", "LICENSE-SourceSerif4.txt")},
 }
 _MAX_FORM = 64 * 1024
 _KEY_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
@@ -370,6 +376,11 @@ def create_platform_app(accounts: AccountsClient | None, settings: PlatformSetti
         if not csrf_ok(sess, f):
             return forbidden(request, "Your session token did not match. Reload the page and try again.")
         return sess, f
+
+    @app.exception_handler(404)
+    async def not_found(request: Request, exc: Any) -> Any:
+        return html(request, pages.error_page(prefix=prefix(request), title="Page not found",
+                                     message="There is nothing at this address."), title="Not found", status=404)
 
     # ---- static ----------------------------------------------------------------------------------------
     @app.get("/assets/{path:path}", include_in_schema=False)
@@ -791,10 +802,23 @@ def create_platform_app(accounts: AccountsClient | None, settings: PlatformSetti
     app.add_api_route("/requests", requests_view, methods=["GET"], include_in_schema=False)
     app.add_api_route("/settings", settings_view, methods=["GET"], include_in_schema=False)
 
-    @app.exception_handler(404)
-    async def not_found(request: Request, exc: Any) -> Any:
-        return html(request, pages.error_page(prefix=prefix(request), title="Page not found",
-                                     message="There is nothing at this address."), title="Not found", status=404)
+    # ---- resources: the papers (static text of the provider, no customer data) --------------------------
+    @page("resources", "Resources")
+    async def resources_view(request: Request, ctx: pages.Ctx, sess: ConsoleSession) -> Any:
+        return papers.index_page(ctx.prefix)
+
+    app.add_api_route("/resources", resources_view, methods=["GET"], include_in_schema=False)
+
+    @app.get("/resources/{slug}", include_in_schema=False)
+    async def paper_view(request: Request, slug: str) -> Any:
+        """One paper in the reading layout. Public, like the launch template: it holds nothing of a customer's,
+        and a reviewer can read it before anyone signs in."""
+        paper = papers.by_slug(slug)
+        if paper is None:
+            return await not_found(request, None)
+        body = papers.render(paper, prefix=prefix(request), signed_in=current(request) is not None)
+        return html(request, body, title=paper.title)
+
 
     return app
 

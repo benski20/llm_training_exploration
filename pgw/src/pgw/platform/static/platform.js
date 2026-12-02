@@ -1,6 +1,7 @@
 // PGW platform: progressive enhancements only (every page works without JavaScript).
 //   * copy buttons ([data-copy="#id"]), announced to screen readers
-//   * theme toggle in the top bar and the theme choice in Settings
+//   * theme toggle in the top bar and the theme choice in Settings (light is the default)
+//   * the papers' print button ([data-print])
 //   * filter selects that submit on change ([data-autosubmit])
 (function () {
   "use strict";
@@ -60,24 +61,30 @@
   });
 
   // ---- theme -----------------------------------------------------------------------------------
+  // Light unless the visitor chose "dark" or "system" (kept in this browser only).
   var media = window.matchMedia ? window.matchMedia("(prefers-color-scheme: dark)") : null;
-  function stored() {
-    try { var t = localStorage.getItem(KEY); return t === "light" || t === "dark" ? t : null; } catch (e) { return null; }
+  var choice = "light";
+  try {
+    var saved = localStorage.getItem(KEY);
+    if (saved === "dark" || saved === "system") choice = saved;
+  } catch (e) { /* storage unavailable: light, and a choice lasts for this page */ }
+  function effective() {
+    if (choice === "system") return media && media.matches ? "dark" : "light";
+    return choice;
   }
-  function effective() { return stored() || (media && media.matches ? "dark" : "light"); }
-  function setTheme(choice) {
-    try {
-      if (choice === "system") localStorage.removeItem(KEY); else localStorage.setItem(KEY, choice);
-    } catch (e) { /* this page only */ }
-    if (choice === "system") root.removeAttribute("data-theme"); else root.setAttribute("data-theme", choice);
-    syncChoices();
-  }
-  function syncChoices() {
-    var cur = stored() || "system";
-    document.querySelectorAll("[data-theme-choice]").forEach(function (r) { r.checked = r.value === cur; });
+  function apply() {
+    root.setAttribute("data-theme", effective());
+    document.querySelectorAll("[data-theme-choice]").forEach(function (r) { r.checked = r.value === choice; });
     document.querySelectorAll(".theme-toggle").forEach(function (b) {
       b.setAttribute("aria-label", effective() === "dark" ? "Switch to light theme" : "Switch to dark theme");
     });
+  }
+  function setTheme(next) {
+    choice = next;
+    try {
+      if (next === "light") localStorage.removeItem(KEY); else localStorage.setItem(KEY, next);
+    } catch (e) { /* this page only */ }
+    apply();
   }
   document.querySelectorAll(".theme-toggle").forEach(function (b) {
     b.hidden = false;
@@ -86,7 +93,14 @@
   document.querySelectorAll("[data-theme-choice]").forEach(function (r) {
     r.addEventListener("change", function () { if (r.checked) setTheme(r.value); });
   });
-  syncChoices();
+  if (media && media.addEventListener) media.addEventListener("change", apply);
+  apply();
+
+  // ---- print (the papers) ------------------------------------------------------------------------
+  document.querySelectorAll("[data-print]").forEach(function (b) {
+    b.hidden = false;
+    b.addEventListener("click", function () { window.print(); });
+  });
 
   // ---- sign-up link ----------------------------------------------------------------------------
   // The code travels in the URL fragment (/signup#pgws-...), which the browser never sends to a server or puts in a

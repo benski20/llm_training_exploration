@@ -3,9 +3,9 @@
 """HTML building blocks of the developer platform (server-rendered, no template engine).
 
 Every dynamic value goes through :func:`e` (HTML escaping). Pages run under a strict CSP
-(``script-src 'self'; style-src 'self'``): no inline scripts, no ``style`` attributes; charts are SVG
-with geometry in attributes only. Class names are those of the shared design system
-(``pgw/design/pgw.css``), so the platform and the gateway console look like one product.
+(``script-src 'self'; style-src 'self'``): no inline scripts, no ``style`` attributes; charts and diagrams are SVG
+with geometry in attributes only. Class names are those of the shared design system (``pgw/design/pgw.css``);
+``static/platform.css`` redefines its tokens for the platform's own look (white paper, warm ink, one accent).
 """
 
 from __future__ import annotations
@@ -122,6 +122,9 @@ ICONS: dict[str, str] = {
             'a1.5 1.5 0 0 1-1.5-1.5z"/>',
     "circle": '<circle cx="8" cy="8" r="5.2"/>',
     "bolt": '<path d="M9 1.8 3.5 9h4l-.5 5.2L12.5 7h-4z"/>',
+    "file": '<path d="M4 1.8h5.2L12.5 5v9.2H4z"/><path d="M9 1.8V5.2h3.5M6.2 8.2h4M6.2 10.8h4"/>',
+    "print": '<path d="M4.5 6V2.2h7V6M4.5 11.5h-2V6h11v5.5h-2"/><rect x="4.5" y="9.5" width="7" height="4.3"/>',
+    "external": '<path d="M9 2.5h4.5V7M13.5 2.5 7.5 8.5M11.5 9.5v3a1 1 0 0 1-1 1h-7a1 1 0 0 1-1-1v-7a1 1 0 0 1 1-1h3"/>',
 }
 
 
@@ -132,10 +135,15 @@ def icon(name: str, size: int = 16, cls: str = "") -> str:
             f'focusable="false">{ICONS[name]}</svg>')
 
 
-LOGO = ('<svg class="logo-mark" width="22" height="22" viewBox="0 0 32 32" aria-hidden="true" focusable="false">'
-        '<rect width="32" height="32" rx="3" class="logo-bg"/><path d="M10 23V9.5h6.6a4.6 4.6 0 0 1 0 9.2H13.4" '
-        'fill="none" class="logo-fg" stroke-width="2.6" stroke-linecap="square" stroke-linejoin="miter"/>'
-        '<rect x="20.4" y="20.2" width="4.4" height="4.4" class="logo-dot"/></svg>')
+#: The mark: an ink square with the letter and one dot (the masked value). The same drawing is the favicon.
+LOGO = ('<svg class="logo-mark" width="24" height="24" viewBox="0 0 32 32" aria-hidden="true" focusable="false">'
+        '<rect width="32" height="32" rx="6" class="logo-bg"/><path d="M11 23.5V9h6.1a4.55 4.55 0 0 1 0 9.1H11" '
+        'fill="none" class="logo-fg" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>'
+        '<circle cx="22" cy="22.3" r="1.9" class="logo-dot"/></svg>')
+
+
+#: The mark with the name, for the sign-in sheet and the papers' bar.
+WORDMARK = LOGO + '<span class="brand-name">PGW <span class="brand-sub">Platform</span></span>'
 
 
 # ---- components --------------------------------------------------------------------------------------
@@ -321,6 +329,7 @@ NAV_GROUPS: list[tuple[str, list[Nav]]] = [
                Nav("keys", "API keys", "/keys", "key"), Nav("models", "Models", "/models", "cube"),
                Nav("chat", "Chat", "/chat", "chat")]),
     ("Observe", [Nav("usage", "Usage", "/usage", "chart"), Nav("requests", "Requests", "/requests", "list")]),
+    ("Learn", [Nav("resources", "Resources", "/resources", "book")]),
     ("Organisation", [Nav("settings", "Settings", "/settings", "settings")]),
 ]
 
@@ -329,7 +338,7 @@ def document(*, title: str, body: str, prefix: str, body_class: str = "") -> str
     a = f"{prefix}/assets"
     cls = f' class="{e(body_class)}"' if body_class else ""
     return (
-        '<!doctype html><html lang="en"><head><meta charset="utf-8">'
+        '<!doctype html><html lang="en" data-theme="light"><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width, initial-scale=1">'
         '<meta name="robots" content="noindex"><meta name="color-scheme" content="light dark">'
         f'<title>{e(title)} · PGW</title>'
@@ -357,15 +366,11 @@ def shell(*, prefix: str, active: str, title: str, content: str, org_name: str, 
                        f'<span class="nav-icon">{icon(it.icon)}</span><span class="nav-label">{e(it.label)}</span>'
                        f'</a></li>')
         groups.append(f'<div class="nav-group"><div class="nav-group-label">{e(group)}</div><ul>{"".join(lis)}</ul></div>')
-    initials = "".join(w[0] for w in org_name.split()[:2]).upper() or "O"
-    plan_html = f'<span class="org-plan">{e(plan)}</span>' if plan else ""
-    role_badge = badge("Admin", "accent") if role == "admin" else badge("Viewer", title="Read-only access")
+    role_badge = badge("Admin") if role == "admin" else badge("Viewer", title="Read-only access")
+    plan_html = f'<span class="crumb-plan">{e(plan)}</span>' if plan else ""
     sidebar = (
         '<aside class="sidebar" aria-label="Primary">'
-        f'<a class="brand" href="{e(prefix)}/">{LOGO}<span class="brand-name">PGW <span class="brand-sub">Platform'
-        '</span></span></a>'
-        f'<div class="org" title="{e(org_name)}"><span class="org-avatar" aria-hidden="true">{e(initials)}</span>'
-        f'<span class="org-text"><span class="org-name">{e(org_name)}</span>{plan_html}</span></div>'
+        f'<a class="brand" href="{e(prefix)}/">{WORDMARK}</a>'
         f'<nav class="nav" aria-label="Platform">{"".join(groups)}</nav>'
         '<div class="sidebar-foot"><div class="privacy-note">'
         f'{icon("shield", 14)}<span>Prompts and completions are masked in your process and never stored.</span>'
@@ -373,7 +378,7 @@ def shell(*, prefix: str, active: str, title: str, content: str, org_name: str, 
     )
     topbar = (
         '<header class="topbar">'
-        f'<div class="topbar-title"><span class="crumb">{e(org_name)}</span><span class="crumb-sep" aria-hidden="true">'
+        f'<div class="topbar-title"><span class="crumb">{e(org_name)}</span>{plan_html}<span class="crumb-sep" aria-hidden="true">'
         f'/</span><span class="crumb-cur">{e(title)}</span></div>'
         '<div class="topbar-right">'
         f'<span class="topbar-user hide-sm">{e(user)}</span>{role_badge}'

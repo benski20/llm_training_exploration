@@ -189,7 +189,7 @@ def test_client_onboards_through_the_platform(prov: Provider, sdk_pack_dir: Path
         page.fill("#token", token)
         submit("button[type=submit]")
         page.wait_for_url(f"{prov.web_url}/platform/")
-        assert "NewCo Ltd" in page.content() and "Get started" in page.content()
+        assert "NewCo Ltd" in page.content() and "Start with one command" in page.content()
         shot("02-overview-new-org")
 
         submit("text=Create an API key")
