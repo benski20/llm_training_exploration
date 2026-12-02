@@ -249,6 +249,15 @@ def test_quickstart_need_a_server_launches_the_aws_template() -> None:
               "\"Stacks[0].Outputs[?OutputKey=='Connect'].OutputValue\" --output text)\""):
         assert s in need.replace("&quot;", '"').replace("&#x27;", "'"), s
     assert "ACCESS_TOKEN" not in need and "this conversation" not in html  # nothing to paste by hand; no test narrative
+    assert "on a machine inside your network (the endpoint has a private address)" in need
+    # the operator presets the public choice: the link carries it, and the first call is "from anywhere"
+    public = _aws("us-east-2", **LAUNCH, launch_params="Access=public").get("/platform/quickstart").text
+    link2 = re.search(r'id="qs-launch" href="([^"]+)"', public).group(1).replace("&amp;", "&")  # type: ignore[union-attr]
+    assert parse_qs(link2.split("quickcreate?", 1)[1])["param_Access"] == ["public"]
+    need2 = public.split('id="qs-need">', 1)[1].split("<details", 1)[0]
+    assert "an https address that works from anywhere (at Amazon CloudFront in your account" in need2
+    assert "from anywhere (the endpoint has an https address; the access token protects it)" in need2
+    assert "inside your network (the endpoint has a private address)" not in need2 and "internal address" not in need2
     assert "not launched" not in html.lower() and "never been launched" not in html.lower()
     # every parameter the link fills in exists in the template, none of them is secret, and the name is allowed
     import yaml

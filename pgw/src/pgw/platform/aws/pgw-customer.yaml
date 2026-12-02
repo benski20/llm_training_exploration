@@ -1,8 +1,9 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Description: >-
-  PGW managed private endpoint (template version 2): an OpenAI-compatible endpoint inside your own AWS account and
-  network, on servers this stack sizes, places, replaces and updates. Your prompts and answers stay on those
-  servers; PGW gets no role, login or data access. NOT YET LAUNCHED FOR REAL: validated offline only (README.md).
+  PGW managed endpoint (template version 3): an OpenAI-compatible endpoint inside your own AWS account and
+  network, on servers this stack sizes, places, replaces and updates; private by default, or with Access public
+  at an https address that works from anywhere. Your prompts and answers stay in your account; PGW gets no role,
+  login or data access. Access public has NOT BEEN LAUNCHED YET - validated offline only (README.md).
 
 Metadata:
   cfn-lint:
@@ -20,13 +21,15 @@ Metadata:
                      PackageUrl, PackageSha256, PackageSigner, ProviderServiceName, ProviderPrivateDns]
       - Label: {default: "Your network (leave empty and the stack creates a small one)"}
         Parameters: [VpcId, SubnetId, NewSubnetCidr, NewVpcCidr, PublicIp]
-      - Label: {default: "Who can reach the endpoint (default: your private network only)"}
-        Parameters: [AllowedCidr, CertificateArn, DomainName, HostedZoneId, InternetFacing, AllowUnencryptedTest]
+      - Label: {default: "Who can reach the endpoint (private - your network only, or public - an https address that works from anywhere)"}
+        Parameters: [Access, AllowedCidr, CertificateArn, DomainName, HostedZoneId, InternetFacing, AllowUnencryptedTest,
+                     WebAclArn, AccessLogs, CloudFrontPrefixListId]
       - Label: {default: "Servers and updates (the defaults are right for most installations)"}
         Parameters: [Servers, MaxServers, UpdatePolicy, UpdateSchedule, DrainSeconds, RequireToken,
                      AccessTokenSecretArn, EnableSessionManager, EndpointPort, LogRetentionDays, ImageId]
     ParameterLabels:
       ApiKey: {default: "Your PGW API key"}
+      Access: {default: "Access - private or public"}
       ServiceZoneId: {default: "Availability zone ID of the PGW service"}
       VpcId: {default: "Your VPC (empty: create one)"}
       SubnetId: {default: "Your subnet in that zone (empty: create one)"}
@@ -142,6 +145,14 @@ Parameters:
     Default: 10.77.0.0/24
     AllowedPattern: "(\\d{1,3}\\.){3}\\d{1,3}/\\d{1,2}"
     Description: The address range of the VPC the stack creates when VpcId is empty.
+  Access:
+    Type: String
+    Default: private
+    AllowedValues: [private, public]
+    Description: >-
+      private (default): the endpoint is reachable only inside your network. public: reachable from the internet
+      over HTTPS at an address AWS gives it (https://....cloudfront.net, no domain or certificate needed),
+      protected by the access token; choose private to keep it inside your network.
   AllowedCidr:
     Type: String
     Default: ""
@@ -151,7 +162,8 @@ Parameters:
       Who may call the endpoint: up to eight address ranges, separated by commas without spaces. Empty
       (default): private addresses only (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16). Set your VPC's range to
       admit nothing but your VPC. Required with InternetFacing yes (the public addresses of your offices and
-      applications).
+      applications). With Access public: optional; empty admits any address that has the access token, a list
+      admits only those public addresses.
   InternetFacing:
     Type: String
     Default: "no"
@@ -168,6 +180,30 @@ Parameters:
     Description: >-
       Leave at no. yes lets InternetFacing yes start without a certificate, for a functional test with made-up
       prompts only: requests, answers and the access token then cross the internet unencrypted.
+  WebAclArn:
+    Type: String
+    Default: ""
+    AllowedPattern: "(|arn:[a-z-]+:wafv2:us-east-1:[0-9]{12}:global/webacl/[A-Za-z0-9_-]+/[0-9a-f-]+)"
+    Description: >-
+      Optional, with Access public: the ARN of an AWS WAF web ACL of your own (scope CloudFront, which AWS keeps
+      in us-east-1), for example one rate limit per caller address. AWS charges for it (about 6 USD a month for
+      a web ACL with one rule, plus 0.60 USD per million requests). Empty: none.
+  AccessLogs:
+    Type: String
+    Default: "no"
+    AllowedValues: ["no", "yes"]
+    Description: >-
+      With Access public. yes: CloudFront writes one line per request (time, caller address, path, status,
+      bytes; never a request or answer body, a cookie or the Authorization header) to an S3 bucket this stack
+      creates in your account, kept for LogRetentionDays. The bucket stays when the stack is deleted.
+  CloudFrontPrefixListId:
+    Type: String
+    Default: ""
+    AllowedPattern: "(|pl-[0-9a-f]{8,17})"
+    Description: >-
+      Only with Access public, and only in a region the template does not know: the ID in this region of the
+      AWS prefix list com.amazonaws.global.cloudfront.origin-facing (VPC console, Managed prefix lists). Empty:
+      the template's own value for us-east-1, us-east-2, us-west-2, eu-central-1, ap-southeast-1, ap-northeast-1.
   PublicIp:
     Type: String
     Default: auto
@@ -239,7 +275,7 @@ Parameters:
     Description: >-
       yes: the stack makes a random access token (in Secrets Manager) that every request must carry as its
       OpenAI api_key. no: anyone the network admits may call the endpoint, and you cannot tell callers apart or
-      shut one out without changing the network rules. Not allowed with InternetFacing yes.
+      shut one out without changing the network rules. Not allowed with InternetFacing yes or Access public.
   AccessTokenSecretArn:
     Type: String
     Default: ""
@@ -301,6 +337,20 @@ Rules:
     Assertions:
       - Assert: !And [!Equals [!Ref InternetFacing, "yes"], !Equals [!Ref CertificateArn, ""]]
         AssertDescription: AllowUnencryptedTest yes is only for InternetFacing yes without a certificate. Leave it at no.
+  PublicAccessIsItsOwnChoice:
+    RuleCondition: !Equals [!Ref Access, public]
+    Assertions:
+      - Assert: !Equals [!Ref RequireToken, "yes"]
+        AssertDescription: Access public needs RequireToken yes - the access token is what protects a public address.
+      - Assert: !And [!Equals [!Ref InternetFacing, "no"], !Equals [!Ref AllowUnencryptedTest, "no"]]
+        AssertDescription: Access public replaces InternetFacing - leave InternetFacing and AllowUnencryptedTest at no.
+      - Assert: !Equals [!Ref CertificateArn, ""]
+        AssertDescription: Access public uses the AWS address and certificate - leave CertificateArn empty (for your own name and certificate use InternetFacing yes instead).
+  FrontDoorOptionsNeedPublicAccess:
+    RuleCondition: !Equals [!Ref Access, private]
+    Assertions:
+      - Assert: !And [!Equals [!Ref WebAclArn, ""], !Equals [!Ref AccessLogs, "no"]]
+        AssertDescription: WebAclArn and AccessLogs yes are for Access public.
   DomainNameNeedsACertificate:
     RuleCondition: !Not [!Equals [!Ref DomainName, ""]]
     Assertions:
@@ -348,18 +398,30 @@ Conditions:
   WithPublicIp: !Or [!Equals [!Ref PublicIp, "yes"], !And [!Equals [!Ref PublicIp, auto], !Condition CreateVpc]]
   PrivateRangesOnly: !Equals [!Ref AllowedCidr, ""]
   Public: !Equals [!Ref InternetFacing, "yes"]
+  ViaCloudFront: !Equals [!Ref Access, public]
+  Https: !Or [!Condition WithTls, !Condition ViaCloudFront]
+  AllowListAtCloudFront: !And [!Condition ViaCloudFront, !Not [!Equals [!Ref AllowedCidr, ""]]]
+  WithWebAcl: !Not [!Equals [!Ref WebAclArn, ""]]
+  WithAccessLogs: !And [!Condition ViaCloudFront, !Equals [!Ref AccessLogs, "yes"]]
+  OwnPrefixList: !Not [!Equals [!Ref CloudFrontPrefixListId, ""]]
+  InUsEast1: !Equals [!Ref "AWS::Region", us-east-1]
+  InUsEast2: !Equals [!Ref "AWS::Region", us-east-2]
+  InUsWest2: !Equals [!Ref "AWS::Region", us-west-2]
+  InEuCentral1: !Equals [!Ref "AWS::Region", eu-central-1]
+  InApSoutheast1: !Equals [!Ref "AWS::Region", ap-southeast-1]
+  InApNortheast1: !Equals [!Ref "AWS::Region", ap-northeast-1]
   WithToken: !Equals [!Ref RequireToken, "yes"]
   MakeToken: !And [!Condition WithToken, !Equals [!Ref AccessTokenSecretArn, ""]]
   WithName: !Not [!Equals [!Ref DomainName, ""]]
   WithRecord: !Not [!Equals [!Ref HostedZoneId, ""]]
   GovCloud: !Equals [!Ref "AWS::Partition", aws-us-gov]
-  Range2: !Not [!Equals [!Select [1, !Split [",", !Sub "${AllowedCidr},,,,,,,"]], ""]]
-  Range3: !Not [!Equals [!Select [2, !Split [",", !Sub "${AllowedCidr},,,,,,,"]], ""]]
-  Range4: !Not [!Equals [!Select [3, !Split [",", !Sub "${AllowedCidr},,,,,,,"]], ""]]
-  Range5: !Not [!Equals [!Select [4, !Split [",", !Sub "${AllowedCidr},,,,,,,"]], ""]]
-  Range6: !Not [!Equals [!Select [5, !Split [",", !Sub "${AllowedCidr},,,,,,,"]], ""]]
-  Range7: !Not [!Equals [!Select [6, !Split [",", !Sub "${AllowedCidr},,,,,,,"]], ""]]
-  Range8: !Not [!Equals [!Select [7, !Split [",", !Sub "${AllowedCidr},,,,,,,"]], ""]]
+  Range2: !And [!Not [!Condition ViaCloudFront], !Not [!Equals [!Select [1, !Split [",", !Sub "${AllowedCidr},,,,,,,"]], ""]]]
+  Range3: !And [!Not [!Condition ViaCloudFront], !Not [!Equals [!Select [2, !Split [",", !Sub "${AllowedCidr},,,,,,,"]], ""]]]
+  Range4: !And [!Not [!Condition ViaCloudFront], !Not [!Equals [!Select [3, !Split [",", !Sub "${AllowedCidr},,,,,,,"]], ""]]]
+  Range5: !And [!Not [!Condition ViaCloudFront], !Not [!Equals [!Select [4, !Split [",", !Sub "${AllowedCidr},,,,,,,"]], ""]]]
+  Range6: !And [!Not [!Condition ViaCloudFront], !Not [!Equals [!Select [5, !Split [",", !Sub "${AllowedCidr},,,,,,,"]], ""]]]
+  Range7: !And [!Not [!Condition ViaCloudFront], !Not [!Equals [!Select [6, !Split [",", !Sub "${AllowedCidr},,,,,,,"]], ""]]]
+  Range8: !And [!Not [!Condition ViaCloudFront], !Not [!Equals [!Select [7, !Split [",", !Sub "${AllowedCidr},,,,,,,"]], ""]]]
   WithSessionManager: !Equals [!Ref EnableSessionManager, "yes"]
   AutomaticUpdates: !Equals [!Ref UpdatePolicy, automatic]
   SingleMax: !Equals [!Ref MaxServers, 1]
@@ -466,22 +528,51 @@ Resources:
   LoadBalancerSecurityGroup:
     Type: AWS::EC2::SecurityGroup
     Properties:
-      GroupDescription: PGW endpoint load balancer - in from your own network only, out to the servers only
+      GroupDescription: PGW endpoint load balancer - in from your own network or from CloudFront only, out to the servers only
       VpcId: !If [CreateVpc, !Ref Vpc, !Ref VpcId]
       SecurityGroupIngress: !If
-        - PrivateRangesOnly
-        - - {IpProtocol: tcp, FromPort: !If [WithTls, 443, !Ref EndpointPort], ToPort: !If [WithTls, 443, !Ref EndpointPort],
-             CidrIp: 10.0.0.0/8, Description: the endpoint from private addresses}
-          - {IpProtocol: tcp, FromPort: !If [WithTls, 443, !Ref EndpointPort], ToPort: !If [WithTls, 443, !Ref EndpointPort],
-             CidrIp: 172.16.0.0/12, Description: the endpoint from private addresses}
-          - {IpProtocol: tcp, FromPort: !If [WithTls, 443, !Ref EndpointPort], ToPort: !If [WithTls, 443, !Ref EndpointPort],
-             CidrIp: 192.168.0.0/16, Description: the endpoint from private addresses}
-          - {IpProtocol: tcp, FromPort: !If [WithTls, 443, !Ref EndpointPort], ToPort: !If [WithTls, 443, !Ref EndpointPort],
+        - ViaCloudFront
+        # Access public: CloudFront's origin-facing servers (an AWS-managed prefix list; it counts as 55 of the
+        # group's 60 rules) and the client group; nothing else, and no address range of yours.
+        - - IpProtocol: tcp
+            FromPort: !Ref EndpointPort
+            ToPort: !Ref EndpointPort
+            Description: the endpoint from CloudFront only
+            SourcePrefixListId: !If
+              - OwnPrefixList
+              - !Ref CloudFrontPrefixListId
+              - !If
+                - InUsEast2
+                - pl-b6a144df
+                - !If
+                  - InUsEast1
+                  - pl-3b927c52
+                  - !If
+                    - InUsWest2
+                    - pl-82a045eb
+                    - !If
+                      - InEuCentral1
+                      - pl-a3a144ca
+                      - !If
+                        - InApSoutheast1
+                        - pl-31a34658
+                        - !If [InApNortheast1, pl-58a04531, pl-0000-set-CloudFrontPrefixListId-for-this-region]
+          - {IpProtocol: tcp, FromPort: !Ref EndpointPort, ToPort: !Ref EndpointPort,
              SourceSecurityGroupId: !Ref ClientSecurityGroup, Description: the endpoint from members of the client group}
-        - - {IpProtocol: tcp, FromPort: !If [WithTls, 443, !Ref EndpointPort], ToPort: !If [WithTls, 443, !Ref EndpointPort],
-             CidrIp: !Select [0, !Split [",", !Ref AllowedCidr]], Description: the endpoint from the ranges you allow}
-          - {IpProtocol: tcp, FromPort: !If [WithTls, 443, !Ref EndpointPort], ToPort: !If [WithTls, 443, !Ref EndpointPort],
-             SourceSecurityGroupId: !Ref ClientSecurityGroup, Description: the endpoint from members of the client group}
+        - !If
+          - PrivateRangesOnly
+          - - {IpProtocol: tcp, FromPort: !If [WithTls, 443, !Ref EndpointPort], ToPort: !If [WithTls, 443, !Ref EndpointPort],
+               CidrIp: 10.0.0.0/8, Description: the endpoint from private addresses}
+            - {IpProtocol: tcp, FromPort: !If [WithTls, 443, !Ref EndpointPort], ToPort: !If [WithTls, 443, !Ref EndpointPort],
+               CidrIp: 172.16.0.0/12, Description: the endpoint from private addresses}
+            - {IpProtocol: tcp, FromPort: !If [WithTls, 443, !Ref EndpointPort], ToPort: !If [WithTls, 443, !Ref EndpointPort],
+               CidrIp: 192.168.0.0/16, Description: the endpoint from private addresses}
+            - {IpProtocol: tcp, FromPort: !If [WithTls, 443, !Ref EndpointPort], ToPort: !If [WithTls, 443, !Ref EndpointPort],
+               SourceSecurityGroupId: !Ref ClientSecurityGroup, Description: the endpoint from members of the client group}
+          - - {IpProtocol: tcp, FromPort: !If [WithTls, 443, !Ref EndpointPort], ToPort: !If [WithTls, 443, !Ref EndpointPort],
+               CidrIp: !Select [0, !Split [",", !Ref AllowedCidr]], Description: the endpoint from the ranges you allow}
+            - {IpProtocol: tcp, FromPort: !If [WithTls, 443, !Ref EndpointPort], ToPort: !If [WithTls, 443, !Ref EndpointPort],
+               SourceSecurityGroupId: !Ref ClientSecurityGroup, Description: the endpoint from members of the client group}
       SecurityGroupEgress:
         - {IpProtocol: tcp, FromPort: !Ref EndpointPort, ToPort: !Ref EndpointPort,
            DestinationSecurityGroupId: !Ref ServerSecurityGroup, Description: the servers}
@@ -700,6 +791,7 @@ Resources:
                     PGW_MODEL='${Model}'
                     PGW_PREVIEW_MODELS='${Preview}'
                     PGW_PORT='${EndpointPort}'
+                    PGW_TLS_FRONT_DOOR='${FrontDoor}'
                     PGW_PACKAGE_VERSION='${PackageVersion}'
                     PGW_PACKAGE_URL='${PackageUrl}'
                     PGW_PACKAGE_SHA256='${PackageSha256}'
@@ -716,6 +808,7 @@ Resources:
                       - !If [MakeToken, !Sub "secretsmanager:${EndpointToken}", !Sub "secretsmanager:${AccessTokenSecretArn}"]
                       - ""
                     Preview: !FindInMap [Models, !Ref Model, Preview]
+                    FrontDoor: !If [Https, "yes", "no"]
                 # BEGIN bootstrap.sh (a verbatim copy; refresh it with embed_bootstrap.py)
                 - |
                   #!/bin/bash
@@ -731,6 +824,7 @@ Resources:
                   #   PGW_MODEL           model name, or "default" (the model the key serves)
                   #   PGW_PREVIEW_MODELS  comma list for PGW_SDK_PREVIEW_MODELS (models not yet supported, measurements only)
                   #   PGW_PORT            the OpenAI-compatible port (8000)
+                  #   PGW_TLS_FRONT_DOOR  yes: TLS ends in front of the service (CloudFront, or the load balancer's certificate)
                   #   PGW_PACKAGE_VERSION / PGW_PACKAGE_URL / PGW_PACKAGE_SHA256   the release: pgw-sdk==VERSION from the package
                   #                       index, or the wheel at an https URL; the wheel's sha256 is checked when given and is
                   #                       required with a URL. PGW_PREINSTALLED=1: /opt/pgw exists already (the test kit).
@@ -748,7 +842,7 @@ Resources:
                   : "${PGW_KEY_SOURCE:?PGW_KEY_SOURCE is required}" "${PGW_MODEL:=default}" "${PGW_PORT:=8000}" "${PGW_HOME:=/var/lib/pgw}"
                   : "${PGW_TOKEN_SOURCE:=}" "${PGW_PREVIEW_MODELS:=}" "${PGW_PACKAGE_VERSION:=0.1.0}" "${PGW_PACKAGE_URL:=}"
                   : "${PGW_PACKAGE_SHA256:=}" "${PGW_PREINSTALLED:=0}" "${PGW_SERVICE_ZONE_ID:=}" "${PGW_LOG_GROUP:=}"
-                  : "${PGW_PACKAGE_SIGNER:=}"
+                  : "${PGW_PACKAGE_SIGNER:=}" "${PGW_TLS_FRONT_DOOR:=no}"
                   : "${PGW_METRIC_NAMESPACE:=}" "${PGW_CFN_STACK:=}" "${PGW_CFN_RESOURCE:=}" "${PGW_REGION:=}"
                   install -d -m 0755 /etc/pgw /var/log/pgw
                   exec > >(tee -a /var/log/pgw/bootstrap.log) 2>&1
@@ -850,6 +944,8 @@ Resources:
                   PYTHONUNBUFFERED=1
                   ${PGW_PREVIEW_MODELS:+PGW_SDK_PREVIEW_MODELS=$PGW_PREVIEW_MODELS}
                   ENV
+                  # FRONT DOOR: the one place that tells the service TLS ends in front of it (Secure cookie, forwarded scheme and host)
+                  if [ "$PGW_TLS_FRONT_DOOR" = yes ]; then echo "PGW_SERVE_TRUSTED_PROXY=1" >> /etc/pgw/endpoint.env; fi
                   cat > /usr/local/sbin/pgw-fetch-key <<'SCRIPT'
                   #!/bin/bash
                   # usage: pgw-fetch-key SOURCE NAME REGION  ->  /run/pgw-endpoint/NAME (owner pgw, mode 0600)
@@ -965,6 +1061,185 @@ Resources:
       DefaultActions:
         - {Type: forward, TargetGroupArn: !Ref TargetGroup}
 
+  # ---- Access public: Amazon CloudFront in this account, in front of the (still internal) load balancer -------
+  # A CloudFront "VPC origin" reaches the internal load balancer through a network interface CloudFront keeps in
+  # the subnet: the load balancer and the servers get no public address. The address (dxxxx.cloudfront.net) and
+  # its certificate are AWS's, in this account; PGW is not in the path and holds no name and no key.
+  VpcOrigin:
+    Type: AWS::CloudFront::VpcOrigin
+    Condition: ViaCloudFront
+    DependsOn: Listener
+    Properties:
+      VpcOriginEndpointConfig:
+        Name: !Join ["-", [pgw-ep, !Select [0, !Split ["-", !Select [2, !Split ["/", !Ref "AWS::StackId"]]]]]]
+        Arn: !Ref LoadBalancer
+        HTTPPort: !Ref EndpointPort
+        HTTPSPort: 443
+        OriginProtocolPolicy: http-only  # a load balancer with a TLS listener cannot be a VPC origin
+      Tags:
+        - {Key: Name, Value: !Sub "${AWS::StackName}"}
+        # CloudFront needs the VPC to have an internet gateway. In the VPC this stack creates, this tag makes
+        # CloudFormation attach the gateway first (a DependsOn cannot name a resource that exists only sometimes).
+        - Key: pgw-gateway
+          Value: !If [CreateVpc, !Select [0, !Split ["|", !Ref InternetGatewayAttachment]], yours]
+
+  # What CloudFront passes on: everything the caller sent (the Authorization header, the Host the caller used,
+  # cookies, the query string), plus how the caller connected - for the check in the function below.
+  PassEverything:
+    Type: AWS::CloudFront::OriginRequestPolicy
+    Condition: ViaCloudFront
+    Properties:
+      OriginRequestPolicyConfig:
+        Name: !Join ["-", [pgw-ep, !Select [0, !Split ["-", !Select [2, !Split ["/", !Ref "AWS::StackId"]]]]]]
+        Comment: PGW endpoint - pass every header, cookie and query string to the endpoint
+        HeadersConfig:
+          HeaderBehavior: allViewerAndWhitelistCloudFront
+          Headers: [CloudFront-Viewer-TLS, CloudFront-Forwarded-Proto]
+        CookiesConfig: {CookieBehavior: all}
+        QueryStringsConfig: {QueryStringBehavior: all}
+
+  # Headers CloudFront adds to every answer: HTTPS only from now on (HSTS, one year), no content sniffing, no
+  # referrer. No CORS header is added: a web page of another site cannot read the endpoint's answers. A header
+  # the endpoint sets itself (the chat page's own) is kept.
+  AnswerHeaders:
+    Type: AWS::CloudFront::ResponseHeadersPolicy
+    Condition: ViaCloudFront
+    Properties:
+      ResponseHeadersPolicyConfig:
+        Name: !Join ["-", [pgw-ep, !Select [0, !Split ["-", !Select [2, !Split ["/", !Ref "AWS::StackId"]]]]]]
+        Comment: PGW endpoint - HSTS and no sniffing
+        SecurityHeadersConfig:
+          StrictTransportSecurity: {AccessControlMaxAgeSec: 31536000, IncludeSubdomains: false, Preload: false, Override: true}
+          ContentTypeOptions: {Override: true}
+          ReferrerPolicy: {ReferrerPolicy: no-referrer, Override: false}
+          FrameOptions: {FrameOption: DENY, Override: false}
+
+  # Runs at CloudFront before a request is passed on. It refuses TLS older than 1.2 (the cloudfront.net
+  # certificate itself still accepts 1.0 and 1.1) and, with AllowedCidr, every address not on that list.
+  # It sees the request's headers, never its body.
+  Gate:
+    Type: AWS::CloudFront::Function
+    Condition: ViaCloudFront
+    Properties:
+      Name: !Join ["-", [pgw-ep, !Select [0, !Split ["-", !Select [2, !Split ["/", !Ref "AWS::StackId"]]]]]]
+      AutoPublish: true
+      FunctionConfig:
+        Comment: PGW endpoint - TLS 1.2 or newer and the optional allow-list
+        Runtime: cloudfront-js-2.0
+      FunctionCode: !Sub |
+        var ALLOWED = '${AllowedCidr}';
+        function ip4(s) {
+          var p = String(s).split('.');
+          if (p.length !== 4) { return -1; }
+          var n = 0;
+          for (var i = 0; i < 4; i++) {
+            if (!/^[0-9]{1,3}$/.test(p[i]) || Number(p[i]) > 255) { return -1; }
+            n = n * 256 + Number(p[i]);
+          }
+          return n;
+        }
+        function listed(ip, ranges) {
+          if (ip < 0) { return false; }
+          for (var i = 0; i < ranges.length; i++) {
+            var r = ranges[i].split('/');
+            var base = ip4(r[0]);
+            var size = Math.pow(2, 32 - Number(r[1]));
+            if (base >= 0 && Math.floor(ip / size) === Math.floor(base / size)) { return true; }
+          }
+          return false;
+        }
+        function refuse(message) {
+          return {
+            statusCode: 403,
+            statusDescription: 'Forbidden',
+            headers: {'content-type': {value: 'application/json'}, 'cache-control': {value: 'no-store'}},
+            body: {encoding: 'text', data: JSON.stringify({error: {message: message, type: 'access_denied', code: 'forbidden'}})}
+          };
+        }
+        function handler(event) {
+          var request = event.request;
+          var tls = request.headers['cloudfront-viewer-tls'];
+          if (tls && /^(SSLv3|TLSv1|TLSv1\.1):/.test(tls.value)) {
+            return refuse('This endpoint needs TLS 1.2 or newer.');
+          }
+          if (ALLOWED !== '' && !listed(ip4(event.viewer.ip), ALLOWED.split(','))) {
+            return refuse('This address is not on the allow-list of the endpoint.');
+          }
+          return request;
+        }
+
+  # AccessLogs yes: CloudFront's standard log (one line per request, no bodies, no cookies, no Authorization header)
+  AccessLogBucket:
+    Type: AWS::S3::Bucket
+    Condition: WithAccessLogs
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      OwnershipControls:
+        Rules: [{ObjectOwnership: BucketOwnerPreferred}]  # CloudFront's standard log is delivered through a bucket ACL
+      PublicAccessBlockConfiguration: {BlockPublicAcls: true, BlockPublicPolicy: true, IgnorePublicAcls: true, RestrictPublicBuckets: true}
+      BucketEncryption:
+        ServerSideEncryptionConfiguration: [{ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}}]
+      LifecycleConfiguration:
+        Rules: [{Id: expire, Status: Enabled, ExpirationInDays: !Ref LogRetentionDays}]
+
+  Distribution:
+    Type: AWS::CloudFront::Distribution
+    Condition: ViaCloudFront
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        Comment: !Sub "PGW endpoint ${AWS::StackName}"
+        HttpVersion: http2
+        # with an allow-list of IPv4 ranges, callers must come over IPv4 (an IPv6 caller could not be matched)
+        IPV6Enabled: !If [AllowListAtCloudFront, false, true]
+        PriceClass: PriceClass_All
+        # the AWS name and certificate (dxxxx.cloudfront.net)
+        ViewerCertificate: {CloudFrontDefaultCertificate: true}
+        WebACLId: !If [WithWebAcl, !Ref WebAclArn, !Ref "AWS::NoValue"]
+        # without AccessLogs yes there is no Logging block: CloudFront keeps no access log
+        Logging: !If
+          - WithAccessLogs
+          - {Bucket: !GetAtt AccessLogBucket.DomainName, IncludeCookies: false, Prefix: cloudfront/}
+          - !Ref "AWS::NoValue"
+        Origins:
+          - Id: endpoint
+            DomainName: !GetAtt LoadBalancer.DNSName
+            ConnectionAttempts: 3
+            ConnectionTimeout: 10
+            VpcOriginConfig:
+              VpcOriginId: !GetAtt VpcOrigin.Id
+              # the longest wait for the first byte and between two pieces of an answer: 120 s is the most
+              # CloudFront allows without a quota increase. There is no limit on the length of a whole answer.
+              OriginReadTimeout: 120
+              OriginKeepaliveTimeout: 60
+        DefaultCacheBehavior:
+          TargetOriginId: endpoint
+          ViewerProtocolPolicy: https-only  # plain HTTP is refused (403), not redirected
+          AllowedMethods: [GET, HEAD, OPTIONS, PUT, PATCH, POST, DELETE]
+          CachedMethods: [GET, HEAD]
+          Compress: false
+          CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad  # AWS managed policy CachingDisabled - nothing is cached
+          OriginRequestPolicyId: !Ref PassEverything
+          ResponseHeadersPolicyId: !Ref AnswerHeaders
+          FunctionAssociations:
+            - {EventType: viewer-request, FunctionARN: !GetAtt Gate.FunctionMetadata.FunctionARN}
+        # CloudFront would otherwise remember an error answer for 10 seconds
+        CustomErrorResponses:
+          - {ErrorCode: 400, ErrorCachingMinTTL: 0}
+          - {ErrorCode: 403, ErrorCachingMinTTL: 0}
+          - {ErrorCode: 404, ErrorCachingMinTTL: 0}
+          - {ErrorCode: 405, ErrorCachingMinTTL: 0}
+          - {ErrorCode: 414, ErrorCachingMinTTL: 0}
+          - {ErrorCode: 416, ErrorCachingMinTTL: 0}
+          - {ErrorCode: 500, ErrorCachingMinTTL: 0}
+          - {ErrorCode: 501, ErrorCachingMinTTL: 0}
+          - {ErrorCode: 502, ErrorCachingMinTTL: 0}
+          - {ErrorCode: 503, ErrorCachingMinTTL: 0}
+          - {ErrorCode: 504, ErrorCachingMinTTL: 0}
+      Tags:
+        - {Key: Name, Value: !Sub "${AWS::StackName}"}
+
   DomainRecord:
     Type: AWS::Route53::RecordSet
     Condition: WithRecord
@@ -1057,13 +1332,21 @@ Resources:
 Outputs:
   EndpointUrl:
     Description: >-
-      Your OpenAI client's base_url. Reachable from the networks this stack admits - by default your private
+      Your OpenAI client's base_url. With Access public it is an https address that works from anywhere, with
+      the access token. Otherwise it is reachable from the networks this stack admits - by default your private
       network (this VPC, or over peering, a transit gateway or your VPN).
     Value: !Sub
       - "${Scheme}://${Host}${Port}/v1"
-      - Scheme: !If [WithTls, https, http]
-        Host: !If [WithName, !Ref DomainName, !GetAtt LoadBalancer.DNSName]
-        Port: !If [WithTls, "", !Sub ":${EndpointPort}"]
+      - Scheme: !If [Https, https, http]
+        Host: !If [ViaCloudFront, !GetAtt Distribution.DomainName, !If [WithName, !Ref DomainName, !GetAtt LoadBalancer.DNSName]]
+        Port: !If [Https, "", !Sub ":${EndpointPort}"]
+  ChatUrl:
+    Description: The chat page of the endpoint, for a browser that can reach the endpoint (sign in with the access token).
+    Value: !Sub
+      - "${Scheme}://${Host}${Port}/chat"
+      - Scheme: !If [Https, https, http]
+        Host: !If [ViaCloudFront, !GetAtt Distribution.DomainName, !If [WithName, !Ref DomainName, !GetAtt LoadBalancer.DNSName]]
+        Port: !If [Https, "", !Sub ":${EndpointPort}"]
   Connect:
     Description: >-
       Run this once in a shell; OpenAI clients started from that shell then use the endpoint with no change to
@@ -1071,9 +1354,9 @@ Outputs:
       secret is in this line.
     Value: !Sub
       - export OPENAI_BASE_URL=${Scheme}://${Host}${Port}/v1 OPENAI_API_KEY=${Key}
-      - Scheme: !If [WithTls, https, http]
-        Host: !If [WithName, !Ref DomainName, !GetAtt LoadBalancer.DNSName]
-        Port: !If [WithTls, "", !Sub ":${EndpointPort}"]
+      - Scheme: !If [Https, https, http]
+        Host: !If [ViaCloudFront, !GetAtt Distribution.DomainName, !If [WithName, !Ref DomainName, !GetAtt LoadBalancer.DNSName]]
+        Port: !If [Https, "", !Sub ":${EndpointPort}"]
         Key: !If
           - WithToken
           - !Sub
@@ -1086,9 +1369,9 @@ Outputs:
       - >-
         curl -sS ${Scheme}://${Host}${Port}/v1/chat/completions -H 'Content-Type: application/json'
         ${Auth} -d '{${ModelField}"messages": [{"role": "user", "content": "Hello"}]}'
-      - Scheme: !If [WithTls, https, http]
-        Host: !If [WithName, !Ref DomainName, !GetAtt LoadBalancer.DNSName]
-        Port: !If [WithTls, "", !Sub ":${EndpointPort}"]
+      - Scheme: !If [Https, https, http]
+        Host: !If [ViaCloudFront, !GetAtt Distribution.DomainName, !If [WithName, !Ref DomainName, !GetAtt LoadBalancer.DNSName]]
+        Port: !If [Https, "", !Sub ":${EndpointPort}"]
         Auth: !If
           - WithToken
           - !Sub
@@ -1103,9 +1386,9 @@ Outputs:
         python3 -c 'import boto3, openai; c = openai.OpenAI(base_url="${Scheme}://${Host}${Port}/v1",
         api_key=${Key}); print(c.chat.completions.create(model=c.models.list().data[0].id,
         messages=[{"role": "user", "content": "Hello"}]).choices[0].message.content)'
-      - Scheme: !If [WithTls, https, http]
-        Host: !If [WithName, !Ref DomainName, !GetAtt LoadBalancer.DNSName]
-        Port: !If [WithTls, "", !Sub ":${EndpointPort}"]
+      - Scheme: !If [Https, https, http]
+        Host: !If [ViaCloudFront, !GetAtt Distribution.DomainName, !If [WithName, !Ref DomainName, !GetAtt LoadBalancer.DNSName]]
+        Port: !If [Https, "", !Sub ":${EndpointPort}"]
         Key: !If
           - WithToken
           - !Sub
@@ -1134,12 +1417,30 @@ Outputs:
   Encryption:
     Description: How requests travel between your applications and the endpoint.
     Value: !If
-      - WithTls
-      - TLS 1.2 or newer with your certificate
+      - ViaCloudFront
+      - >-
+        HTTPS only, TLS 1.2 or newer, from the caller to Amazon CloudFront in this account (the AWS certificate of
+        cloudfront.net). From CloudFront to the load balancer and the server inside your VPC - plain HTTP on the
+        AWS network, never on the internet.
       - !If
-        - Public
-        - NONE - plain HTTP on a public address (AllowUnencryptedTest). For a functional test only.
-        - none inside your private network (plain HTTP). Set CertificateArn for TLS.
+        - WithTls
+        - TLS 1.2 or newer with your certificate
+        - !If
+          - Public
+          - NONE - plain HTTP on a public address (AllowUnencryptedTest). For a functional test only.
+          - none inside your private network (plain HTTP). Set CertificateArn for TLS.
+  Access:
+    Description: Who can reach the endpoint.
+    Value: !If
+      - ViaCloudFront
+      - !If
+        - AllowListAtCloudFront
+        - !Sub "public - from the internet over HTTPS, from ${AllowedCidr} only, with the access token"
+        - public - from anywhere on the internet over HTTPS, with the access token
+      - !If [Public, "your own public address - from the ranges in AllowedCidr, with the access token", private - inside your network only]
+  AccessLogBucket:
+    Description: The S3 bucket with CloudFront's access logs (AccessLogs yes); "none" without.
+    Value: !If [WithAccessLogs, !Ref AccessLogBucket, none]
   Logs:
     Description: The CloudWatch Logs group with each server's start-up log (<instance>/bootstrap) and service log (<instance>/endpoint).
     Value: !Ref LogGroup
