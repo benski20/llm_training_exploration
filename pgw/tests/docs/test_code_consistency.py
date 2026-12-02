@@ -123,7 +123,6 @@ _NON_FIELD_ENV = {
     "PGW_MASK_YIELD",  # SDKOptions.mask_yield (pgw.sdk.maskyield: the factory yields to a running answer)
     "PGW_MASK_YIELD_RESERVE_SLOTS",  # SDKOptions.mask_yield_reserve_slots
     "PGW_PROFILE",  # the same-zone server profile (pgw.sdk.profile: auto / off / same-zone)
-    "PGW_SERVE_TRUSTED_PROXY",  # pgw sdk serve --trusted-proxy: behind a TLS front door (forwarded scheme and host)
     "PGW_IDLE_HOLD",  # that profile's idle-state hold (pgw.sdk.profile, pgw.core.latency)
     "PGW_PIN",  # that profile's CPU pinning (pgw.sdk.profile)
     "PGW_NIC_COALESCE",  # that profile's network card setting (pgw.core.nettune; also the provider's profile)
