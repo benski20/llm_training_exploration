@@ -5360,4 +5360,13 @@ Not reached or open:
   install and the "automatic update" promise both depend on decisions about these.
 * A provider restart under a long-running client left the test kit's client at about 7 tokens/s until the client was
   restarted; cause not yet established (a client one or two versions older than the provider stays on the fast path).
+  *Update, 2026-12-02 (local, tiny model, real processes; not yet re-run on AWS):* what reproduces is the lane
+  staying off for a fixed 30 s after every loss or failed ticket request, with every round trip on the stream
+  channel meanwhile, `status()` still saying `lane: open` and nothing logged above INFO; the lane did come back
+  after those 30 s locally, so the permanent loss seen live is **not** reproduced. Fixed: the client re-establishes
+  the lane in the background (0.5 s, back-off to 10 s; 1.1 to 1.5 s after the provider is ready in the test), one
+  WARNING per outage, `lane: down` / `lane_health` / `slow_path` in `status()` and `pgw status`, counters; a lane
+  that is open but refuses every call is reported too; the fused schedule, which failed every request after a
+  provider restart until the client restarted, reconnects. `deploy/aws/jobs/serve_restart.sh` now prints the path
+  flags, the lane's share of the round trips and the fallback reasons before and after, and PASS / FAIL.
 * GPU capacity in us-east-2 was unavailable for long stretches (no `g6e` or `g7e` for 85 minutes in the afternoon).

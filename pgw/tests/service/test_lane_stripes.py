@@ -647,3 +647,41 @@ def test_lane_client_asks_for_stripes_only_when_offered(pki: dict[str, Any], mon
                 ch.close()
     finally:
         svc.stop(2.0)
+
+
+def test_striping_is_not_given_up_when_the_provider_is_down(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A striped set-up that fails while the provider is down (its single-connection retry fails too) says
+    nothing about striping: the next lane session asks for it again. Only a single connection that then works
+    turns striping off for this client."""
+    from types import SimpleNamespace
+
+    import pgw.wire.service_lane as SL
+    from pgw.wire.lane import LaneConfig
+    from pgw.wire.messages import LaneTicket, LinearInfo
+
+    def ticket() -> LaneTicket:
+        return LaneTicket("r", 1, "tcp", secrets.token_bytes(32), 30_000, 4, 8, "fp", ("K32A12C27",),
+                          (LinearInfo("k0", 4, 4),), port=1, stripes=4)
+
+    calls: list[int] = []
+    up = False
+
+    def connect(_native: Any, _config: Any, _ticket: Any, _secret: Any, _timeout: float, _spin: int,
+                stripes: int = 0, _threshold: int = 0) -> Any:
+        calls.append(stripes)
+        if stripes >= 2 or not up:
+            raise ConnectionRefusedError("down")
+        return SimpleNamespace(stripes=1)
+
+    monkeypatch.setattr(SL, "_connect_tls", connect)
+    monkeypatch.setattr(SL.time, "sleep", lambda _s: None)
+    opener = SL.ServiceLaneOpener(SimpleNamespace(config=SimpleNamespace()), LaneConfig(stripes=4, transports=("tcp",)))
+    opener.lane_open_sync = lambda _fp, _ring, **_kw: ticket()  # type: ignore[method-assign]
+    first = ticket()
+    with pytest.raises(ConnectionRefusedError):
+        opener.channel(first, bytearray(first.ticket))
+    assert calls == [4, 0] and not opener._stripes_off  # the provider is down: striping is asked for again
+    up = True
+    second = ticket()
+    assert opener.channel(second, bytearray(second.ticket)).stripes == 1
+    assert calls == [4, 0, 4, 0] and opener._stripes_off  # one connection works where four did not

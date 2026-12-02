@@ -13,10 +13,11 @@ most ``max_rows`` rows (rows are independent; the same elements in total). Every
 
 from __future__ import annotations
 
+import logging
 import secrets
 import threading
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Any, cast
 
 import torch
@@ -25,6 +26,11 @@ from pgw.core.errors import ConfigError, ProtocolError
 from pgw.core.packing import pack_ring, unpack_ring
 
 __all__ = ["LaneFused2Provider", "connect_uds", "items_of"]
+
+log = logging.getLogger(__name__)
+#: Re-establishing a lost channel (:meth:`LaneFused2Provider.ensure_channel`): first wait and longest wait, s.
+REOPEN_MIN_S = 0.5
+REOPEN_MAX_S = 5.0
 
 
 class LaneFused2Provider:
@@ -71,6 +77,65 @@ class LaneFused2Provider:
         self.max_items = int(max_items)
         self.max_multi_rows = int(max_multi_rows)
         self.multi_calls = 0
+        #: Set by the gateway: ``reopen()`` asks the service for a new ticket and returns a connected provider of
+        #: the same items (its channel replaces a closed one). ``None``: a closed channel stays closed.
+        self.reopen: Callable[[], Any] | None = None
+        #: Times the channel was found closed (a provider restart, a reset connection) and times it was replaced.
+        self.outages = 0
+        self.reopens = 0
+        self._down_since: float | None = None
+        self._down_reason = "connection lost"
+        self._reopen_wait = REOPEN_MIN_S
+        self._reopen_after = 0.0
+        self._reopen_lock = threading.Lock()
+
+    def ensure_channel(self) -> None:
+        """Before a trip: a channel that is closed (the trip that found the provider gone closed it) is replaced
+        by a new one on a new ticket (:attr:`reopen`), with bounded back-off between attempts. The trip that
+        failed is never sent again by this class (a pair item is not retried with a new mask; the request fails
+        with a retryable error, as before); only later trips use the new channel. While the lane is down every
+        trip fails at once with :class:`ConnectionError` (retryable, as a dead connection does)."""
+        if not getattr(self.ch, "closed", False):
+            return
+        if self.reopen is None:
+            raise ConnectionError("the fused lane channel is closed")
+        with self._reopen_lock:
+            if not getattr(self.ch, "closed", False):
+                return
+            now = time.monotonic()
+            if self._down_since is None:
+                self._down_since = now
+                self.outages += 1
+                log.warning("the fused lane to the provider is down: requests fail until it is re-established; "
+                            "retrying")
+            if now < self._reopen_after:
+                raise ConnectionError("the fused lane to the provider is down (retrying)")
+            try:
+                new = self.reopen()
+            except Exception as exc:
+                self._reopen_after = time.monotonic() + self._reopen_wait
+                self._reopen_wait = min(REOPEN_MAX_S, self._reopen_wait * 2.0)
+                self._down_reason = str(getattr(exc, "message", None) or type(exc).__name__)[:200]
+                log.debug("fused lane: re-establishing failed", exc_info=True)
+                raise ConnectionError(f"the fused lane to the provider is down ({type(exc).__name__}; "
+                                      "retrying)") from exc
+            self.ch = new.ch
+            self.max_rows, self.max_items, self.max_multi_rows = new.max_rows, new.max_items, new.max_multi_rows
+            self.ring_index = new.ring_index
+            self.reopens += 1
+            log.warning("the fused lane to the provider is back after %.1f s", time.monotonic() - self._down_since)
+            self._down_since, self._reopen_wait, self._reopen_after = None, REOPEN_MIN_S, 0.0
+            self._down_reason = "connection lost"
+
+    def lane_health(self) -> dict[str, Any]:
+        """Public state of the channel for status views (the fused schedule has no slower channel behind it)."""
+        down = self._down_since is not None or bool(getattr(self.ch, "closed", False))
+        return {"state": "down" if down else "open", "retrying": down and self.reopen is not None,
+                "reason": self._down_reason if down else None,
+                "down_for_s": round(time.monotonic() - self._down_since, 1) if self._down_since is not None else None,
+                "down_since": (round(time.time() - (time.monotonic() - self._down_since), 1)
+                               if self._down_since is not None else None),
+                "outages": self.outages, "recoveries": self.reopens, "fused": True}
 
     @property
     def compute_ms(self) -> list[float]:
@@ -80,6 +145,7 @@ class LaneFused2Provider:
     def _call(self, name: str, rows: int, body: bytes, out_len: int) -> bytearray:
         out = bytearray(out_len)
         rid = secrets.token_bytes(16)
+        self.ensure_channel()
         with self._lock:
             t0 = time.perf_counter()
             st, cu = self.ch.trip(self.ring_index, self._ix[name], rows, rid, self.deadline_ms, body, out,
@@ -198,6 +264,7 @@ class LaneFused2Provider:
             outs_len += r * (m1 + m2) * self.bpe
         out = bytearray(outs_len)
         rid = secrets.token_bytes(16)
+        self.ensure_channel()
         with self._lock:
             t0 = time.perf_counter()
             st, cu = self.ch.trip_multi(self.ring_index, [self._ix[n] for n in names], rows, rid, self.deadline_ms,

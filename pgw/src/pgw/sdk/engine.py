@@ -331,6 +331,16 @@ class ModelHandle:
         rt = self.runtime
         if rt is not None:
             out["lane"] = getattr(rt, "lane_state", None)
+            with contextlib.suppress(Exception):
+                # the lane as it is now: "down" while a lane that was open is lost (the answers then take the
+                # slower channel until the client has re-established it), with the reason and the counters
+                out["lane"] = rt.lane_now()
+                health = rt.lane_health()
+                if health is not None:
+                    out["lane_health"] = health
+                    slow = slow_path_line(health)
+                    if slow:
+                        out["slow_path"] = slow
             out["fingerprint"] = getattr(rt, "fingerprint", None)
             pc = getattr(rt, "prefix_cache", None)
             if pc is not None:  # counts and sizes only (no keys, no tokens)
@@ -378,6 +388,19 @@ class ModelHandle:
                 out["mask_box"] = {"lane": self.mask_box_lane, **self.mask_box.lane_state(self.mask_box_lane),
                                    "trouble": self.mask_box.trouble(self.mask_box_lane)}
         return out
+
+
+def slow_path_line(health: Any) -> str | None:
+    """The plain sentence of ``pgw status`` for a lane that is not serving the round trips, else ``None``."""
+    if not isinstance(health, dict) or health.get("state") not in ("down", "not_serving"):
+        return None
+    why = f" ({health['reason']})" if health.get("reason") else ""
+    if health.get("fused"):
+        return f"the fused lane is down, retrying{why} (requests fail with a retryable error until it is back)"
+    if health["state"] == "not_serving":
+        return f"the fast lane is open but the provider does not serve the round trips on it{why}"
+    reason = f"{health['reason']}; " if health.get("reason") else ""
+    return f"the fast lane is down, retrying ({reason}answers continue on the slower channel)"
 
 
 def _hint_source(hint: str, fused: bool, scheme: str) -> str:
@@ -1120,6 +1143,12 @@ class Engine:
         h.state = "ready"
         h.error = None
         h.ready_event.set()
+        lane_client: Any = getattr(h.runtime, "client", None)
+        if lane_client is not None and callable(getattr(lane_client, "lane_health", None)):
+            # the fast lane lost or back: the status file says so at once (written off the calling thread, which
+            # may be the one sending a round trip)
+            lane_client.lane_listener = lambda: threading.Thread(
+                target=self._write_status, name="pgw-sdk-lane-status", daemon=True).start()
         if self._cert_task is None or self._cert_task.done():
             self._cert_task = asyncio.get_running_loop().create_task(self._cert_loop(), name="pgw-sdk-cert")
         if self.options.mask_box is not None and h.mask_box_lane is None:

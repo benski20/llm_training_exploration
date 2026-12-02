@@ -98,20 +98,40 @@ def _lane_warnings(caplog: Any) -> list[str]:
             if r.levelno >= logging.WARNING and r.name == "pgw.wire.lane" and "fast lane" in r.getMessage()]
 
 
-def _status_cli(root: Path) -> str:
+def _report() -> Any:
+    """``deploy/aws/serve_restart_report.py``: what the AWS job prints about the path."""
+    import importlib.util
+
+    from tests.sdk.conftest import ROOT
+
+    spec = importlib.util.spec_from_file_location("serve_restart_report", ROOT / "deploy/aws/serve_restart_report.py")
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _path_record(live: Live, label: str, prev: dict[str, Any]) -> dict[str, Any]:
+    """The AWS job's ``path`` record of the live client, from the status file as ``pgw sdk status --json`` reads it."""
+    from pgw.sdk.cli import status_report
+
+    live.client._engine._write_status()
+    rep = status_report(live.root / "cache", live.root / "state", masks=False)
+    mod = _report()
+    rec = dict(mod.path_record(label, mod.model_status(rep, MODEL), prev))
+    assert label in mod.path_line(rec)
+    return rec
+
+
+def _status_cli(root: Path, *more: str) -> str:
     from click.testing import CliRunner
 
     from pgw.cli.main import cli
 
     r = CliRunner().invoke(cli, ["sdk", "status", "--no-masks", "--cache-dir", str(root / "cache"), "--state-dir",
-                                 str(root / "state")], catch_exceptions=False)
+                                 str(root / "state"), *more], catch_exceptions=False)
     assert r.exit_code == 0, r.output
     return str(r.output)
-
-
-#: before the fix: after a restart the lane stays off for a fixed 30 s (every trip on the slower channel), nothing
-#: is logged above INFO and the status keeps saying ``lane: open``
-_BEFORE_FIX = pytest.mark.xfail(strict=True, reason="the client does not report or leave the slow path by itself")
 
 
 def test_the_fast_lane_is_in_use_before_anything_happens(live: Live) -> None:
@@ -121,12 +141,15 @@ def test_the_fast_lane_is_in_use_before_anything_happens(live: Live) -> None:
     assert live.answer(1) == {"trips": live.trips_per_answer, "fallbacks": 0}
 
 
-@_BEFORE_FIX
 def test_the_fast_lane_returns_after_a_provider_restart(live: Live, caplog: Any) -> None:
     """Stop and start the provider (same ports, same state) under the live client: bit-identical answers, and
     every trip on the native lane again within BACK_S of the provider being ready."""
     caplog.set_level(logging.INFO)
     before = live.model()
+    live.answer(0)
+    rec0 = _path_record(live, "start", {})
+    live.answer(0)
+    rec_before = _path_record(live, "before", rec0)
     live.prov.proc.terminate()
     live.prov.proc.wait(timeout=60)
     time.sleep(1.0)
@@ -142,9 +165,24 @@ def test_the_fast_lane_returns_after_a_provider_restart(live: Live, caplog: Any)
     assert len([w for w in warned if "is down" in w]) == 1, warned  # one WARNING for the outage, not one per trip
     assert len([w for w in warned if "is back" in w]) == 1, warned
     print(f"fast lane back {took:.1f} s after the provider was ready; {live.trips_per_answer} lane trips per answer")
+    # the AWS job's report (deploy/aws/jobs/serve_restart.sh) of this very client: PASS, and FAIL when it should
+    rec_mid = _path_record(live, "after-restart", rec_before)
+    live.answer(0)
+    rec_after = _path_record(live, "after-restart-plus-60s", rec_mid)
+    assert rec_before["lane"] == rec_after["lane"] == "open" and rec_before["lane_share"] == 1.0
+    assert rec_after["lane_trips"] == live.trips_per_answer and rec_after["slow_channel_trips"] == 0
+    assert rec_mid["slow_channel_trips"] > 0 and rec_after["outages"] == rec_after["recoveries"] >= 1
+    assert all(rec_after[k] is True for k in ("trip_engine", "trip_native", "decode_native"))
+    text = "before: median 24.00 tokens/s\nafter-restart: median 23.10 tokens/s\n" \
+           "after-restart-plus-60s: median 23.50 tokens/s\n"
+    ok, line = _report().verdict(text, [rec_before, rec_mid, rec_after])
+    assert ok and line.endswith("PASS") and "before 24.0 tokens/s" in line
+    slow = text.replace("23.50", "6.10")
+    assert not _report().verdict(slow, [rec_before, rec_mid, rec_after])[0]  # slow although on the lane
+    down = {**rec_after, "lane": "down", "slow_channel_trips": 204, "lane_trips": 0}
+    assert not _report().verdict(text, [rec_before, rec_mid, down])[0]  # off the lane
 
 
-@_BEFORE_FIX
 def test_the_slow_path_is_reported_and_left_when_the_lane_is_reachable_again(live: Live, caplog: Any) -> None:
     """Only the lane port is unreachable (the service still answers): answers continue on the slower channel,
     bit-identical; the status, the CLI and the log say so; the client returns to the lane by itself."""
@@ -163,8 +201,11 @@ def test_the_slow_path_is_reported_and_left_when_the_lane_is_reachable_again(liv
         assert m["slow_path"].startswith("the fast lane is down, retrying")
         assert h["state"] == "down" and h["outages"] == h0["outages"] + 1 and h["retrying"] is True
         assert h["recover_attempts"] > h0["recover_attempts"] and h["slow_trips"] > h0["slow_trips"]
-        live.client._engine._write_status()
-        assert "slow path: the fast lane is down, retrying" in _status_cli(live.root)
+        rec = _path_record(live, "during", {})
+        assert rec["lane"] == "down" and rec["slow_channel_trips"] > 0 and rec["slow_path"]
+        assert "SLOW PATH" in _report().path_line(rec) and rec["fallback_reasons"]
+        assert "slow path: the fast lane is down, retrying" in _status_cli(live.root, "--verbose")
+        assert "Slow path: the fast lane is down, retrying" in _status_cli(live.root)
         assert len([w for w in _lane_warnings(caplog) if "is down" in w]) == 1
     finally:
         live.lane.mode = "pass"
@@ -174,10 +215,9 @@ def test_the_slow_path_is_reported_and_left_when_the_lane_is_reachable_again(liv
     assert m["lane"] == "open" and "slow_path" not in m
     assert m["lane_health"]["recoveries"] == m["lane_health"]["outages"]
     live.client._engine._write_status()
-    assert "slow path" not in _status_cli(live.root)
+    assert "low path" not in _status_cli(live.root) and "Everything is healthy." in _status_cli(live.root)
 
 
-@_BEFORE_FIX
 def test_the_degraded_state_is_reported_while_the_provider_is_down(live: Live) -> None:
     from pgw.sdk import PGWAPIError
 
@@ -191,8 +231,69 @@ def test_the_degraded_state_is_reported_while_the_provider_is_down(live: Live) -
         m = live.model()
         assert m["lane"] == "down" and m["lane_health"]["retrying"] is True
         assert m["slow_path"].startswith("the fast lane is down, retrying")
-        assert "slow path: the fast lane is down, retrying" in _status_cli(live.root)
+        # the status file is written when the lane is lost (off the thread that found it): no request needed
+        t0 = time.monotonic()
+        while "Slow path: the fast lane is down, retrying" not in _status_cli(live.root):
+            assert time.monotonic() - t0 < 10.0, _status_cli(live.root)
+            time.sleep(0.2)
     finally:
         _launch(live.prov)
     live.fast_again(BACK_S)
     assert live.answer(2) == {"trips": live.trips_per_answer, "fallbacks": 0}
+
+
+def test_the_fused_schedule_reconnects_after_a_provider_restart(sdk_pack_dir: Path, pki: dict[str, Any],
+                                                                tmp_path_factory: pytest.TempPathFactory) -> None:
+    """``schedule="fused"``: its lane has no slower channel behind it. After a provider restart the live client
+    opens a new lane connection by itself (a request in between fails with a retryable error, never with a wrong
+    answer), answers are bit-identical again within BACK_S, and the status says so while the provider is down."""
+    from pgw.sdk import PGWAPIError
+    from tests.sdk.test_fused_schedule import FUSED_ENV, GREEDY, PROMPT
+    from tests.sdk.test_fused_schedule import _client as fused_client
+
+    prov = start_provider(tmp_path_factory.mktemp("restart-fused-provider"), sdk_pack_dir, pki, extra_env=FUSED_ENV)
+    client: Any = None
+    try:
+        client = fused_client(prov, prov.new_key("restart-fused"), tmp_path_factory.mktemp("restart-fused-client"))
+
+        def text() -> str:
+            r = client.chat.completions.create(model=MODEL, messages=PROMPT, **GREEDY)
+            return str([[c.token, c.logprob] for c in r.choices[0].logprobs.content])
+
+        def model() -> dict[str, Any]:
+            return dict(client.status()["models"][MODEL])
+
+        def back(timeout_s: float) -> float:
+            t0 = time.monotonic()
+            while True:
+                try:
+                    assert text() == want
+                    return time.monotonic() - t0
+                except PGWAPIError as exc:
+                    assert exc.retryable, exc
+                    assert time.monotonic() - t0 < timeout_s, f"fused lane not back: {model().get('lane_health')}"
+                    time.sleep(0.2)
+
+        want = text()
+        m = model()
+        assert m["lane"] == "open" and m["native"]["schedule"] == "fused" and m["native"]["trip_native"]
+        prov.proc.terminate()
+        prov.proc.wait(timeout=60)
+        with pytest.raises(PGWAPIError) as ei:  # down: a retryable error, and the status says why
+            text()
+        assert ei.value.retryable
+        m = model()
+        assert m["lane"] == "down" and m["lane_health"]["retrying"] is True
+        assert m["slow_path"].startswith("the fused lane is down, retrying")
+        _launch(prov)
+        took = back(BACK_S)
+        m = model()
+        h = m["lane_health"]
+        assert m["lane"] == "open" and "slow_path" not in m and m["native"]["trip_native"]
+        assert h["outages"] == 1 and h["recoveries"] == 1
+        assert text() == want
+        print(f"fused lane back {took:.1f} s after the provider was ready")
+    finally:
+        if client is not None:
+            client.close()
+        stop_provider(prov)

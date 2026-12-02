@@ -28,6 +28,7 @@ behind a fault-injection proxy) or `tests/sdk/test_reliability_unit.py`, unless 
 |---|---|---|
 | a connection is reset mid-answer (network blip, load balancer) | usually nothing: the round trip is sent again on a new connection (lane, then the stream channel, then HTTP); else a retryable error | automatic; the next request opens new connections |
 | the provider is killed or restarts mid-answer | `APIConnectionError` or `NotReadyError` (`backend_unavailable` / `unavailable`, `retryable=True`) at once | the same client serves again as soon as the provider is back (new lane ticket, new connections); no restart of your process |
+| the provider restarts, or the fast lane's connections are lost, while your process keeps running | answers stay bit-identical; until the lane is back they take the slower channel (several times slower on a fast link). One WARNING in the log (`the fast lane to the provider is down (...)`), `lane: down` and a `slow_path` sentence in `client.status()`, and `Slow path: the fast lane is down, retrying ...` in `pgw status` | automatic: the client asks for a new lane ticket and connection in the background (first after 0.5 s, then with back-off up to every 10 s, and at once when a round trip succeeds on the slower channel) and logs `the fast lane to the provider is back after N s`. No request has to ask for it, and none waits for an attempt. `PGW_LANE_RECOVER=0` turns the background attempts off (the first request 30 s after the loss then asks) |
 | the provider is down when a request starts | retried `max_retries` times with back-off, then `NotReadyError` | as above |
 | the network path hangs (packets dropped, no reset) | `APITimeoutError` when the request's `timeout` (or the client's) runs out | the next request reconnects |
 | the provider refuses the session's credentials (its token store was lost, the certificate mapping is gone) | that request fails with `AuthenticationError` / `PermissionDeniedError` | the next request reconnects and enrolls again with your key (at most once a minute); no action needed |
@@ -162,3 +163,30 @@ chunks, 1 `AsyncOpenAI` opened and closed with one request and one stream whose 
 * Mask store on disk: segments 2-6 MB (bounded by the stock target); its state database grows by about 2 KB per
   request (closed reservation records, kept 30 days: `PGW_MASKSTORE_AUDIT_RETENTION_DAYS`).
 * `close()` 0.44 s; no child process left afterwards.
+
+## The fast lane after a provider restart
+
+Every round trip of an answer normally travels on the provider's trip lane (TLS 1.3 on its own port, native code
+on both ends). The lane's connections and tickets do not survive a provider restart. What the client does then:
+
+* **An answer in progress** follows the rules of the table above: the round trip that was on the wire is sent again
+  with the same bytes and the same request id on the stream channel or over HTTP (nothing new is revealed, no mask
+  is used for a second input), or the request fails with a retryable error.
+* **Later answers** are served on the slower channel while the lane is down. The client re-establishes the lane by
+  itself, in the background, with bounded back-off, and returns to it as soon as one connection is up; measured on
+  loopback with the test model, every round trip was on the lane again 1.1 to 1.5 s after the restarted provider
+  answered `/readyz`.
+* **You can see it.** `client.status()["models"][name]` has `lane` (`open` or `down`), `lane_health` (`state`,
+  `reason`, `down_for_s`, and the counters `outages`, `recoveries`, `recover_attempts`, `slow_trips`: round trips
+  the lane should have carried and did not) and, while it is not on the lane, `slow_path`. `pgw status` prints
+  that sentence in place of "Everything is healthy."; `pgw status --verbose` prints it per model. The log has one
+  WARNING when the lane is lost and one when it is back, not one per round trip.
+* A lane that is open but refuses call after call (64 in a row) is reported the same way (`state: not_serving`
+  with the provider's reason); the answers stay correct on the slower channel.
+
+The fused schedule (model variants such as `qwen2.5-7b-instruct-fast`, `schedule="fused"`) has its own single
+lane connection and no slower channel behind it. The request that finds the provider gone fails with a retryable
+error (its round trip is never sent again with another mask); the next round trip opens a new connection on a new
+ticket (back-off 0.5 s doubling to 5 s while the provider is down), so the library's own retry or your next
+request is served. Before this release such a client failed every request until its process was restarted.
+`status()` shows `lane: down` and `slow_path: the fused lane is down, retrying ...` meanwhile.

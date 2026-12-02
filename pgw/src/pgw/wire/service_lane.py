@@ -396,10 +396,9 @@ class ServiceLaneOpener:
                     raise
                 # The session's further connections could not be opened or joined (the provider's connection
                 # limit, a middlebox): the session is closed as a whole. Use one connection from now on, on a
-                # fresh ticket (this one is spent).
-                self._stripes_off = True
-                _log.warning("lane striping could not be set up (%s); using one connection per lane session",
-                             type(exc).__name__)
+                # fresh ticket (this one is spent). Striping is given up only once that single connection is
+                # up: when it fails too (the provider is down or restarting) striping was not the cause, and the
+                # next lane session asks for it again.
                 time.sleep(0.3)  # once: the provider releases the failed session's connections within 0.1 s
                 ring = ticket.rings[0] if ticket.rings else ""
                 t = self.lane_open_sync(ticket.fingerprint, ring, transports=(ticket.transport,))
@@ -408,6 +407,9 @@ class ServiceLaneOpener:
                 with self._used_lock:
                     self._used.add(hashlib.sha256(bytes(t.ticket)).digest())
                 ch = _connect_tls(native, self._client.config, ticket, t.ticket, timeout, int(cfg.spin_us))
+                self._stripes_off = True
+                _log.warning("lane striping could not be set up (%s); using one connection per lane session",
+                             type(exc).__name__)
             return tune_channel(ch, cfg)
         assert ticket.path is not None
         if native is not None and cfg.native is not False:
@@ -486,7 +488,7 @@ def build_lane_client(client: Any, *, uds_dir: str | None = None, pool_wait_s: f
                       max_channels: int = 4, transports: tuple[str, ...] = ("uds",), spin_us: int | None = None,
                       native: bool | None = False, tcp_ports: Any = None, stripes: int | None = None,
                       stripe_threshold: int | None = None, row_clients: Any = None,
-                      row_tcp_ports: Any = None) -> LaneComputeClient:
+                      row_tcp_ports: Any = None, recover: bool | None = None) -> LaneComputeClient:
     """Wrap ``client`` (a connected-or-connecting :class:`~pgw.wire.client.ComputeClient`, or a wrapper of one
     such as :class:`~pgw.wire.sync_stream.SyncStreamClient`) so eligible calls use the service's trip lane,
     everything else (and every lane failure) the wrapped client with the byte-identical request.
@@ -501,7 +503,12 @@ def build_lane_client(client: Any, *, uds_dir: str | None = None, pool_wait_s: f
     ``row_clients``: the clients of the further providers of a row split (``client`` being one of them; any
     order: :class:`pgw.wire.rowsplit.RowSplitClient` orders them by the shard each announces);
     ``row_tcp_ports``: the allowed TCP lane ports per provider, ``client`` first (``None`` = ``tcp_ports`` for
-    all)."""
+    all).
+    ``recover``: re-establish a lost lane in the background with bounded back-off
+    (:attr:`~pgw.wire.lane.LaneConfig.recover`); ``None`` = on unless ``PGW_LANE_RECOVER=0`` (then, as before, the
+    next call after ``retry_s`` asks for a new ticket)."""
+    if recover is None:
+        recover = os.environ.get("PGW_LANE_RECOVER", "1").strip().lower() not in ("0", "false", "no", "off")
     if spin_us is None:  # PGW_LANE_SPIN_US (default 50): the native channel's busy-poll before blocking
         raw = os.environ.get("PGW_LANE_SPIN_US", "").strip()
         try:
@@ -531,7 +538,7 @@ def build_lane_client(client: Any, *, uds_dir: str | None = None, pool_wait_s: f
         raise ValueError(f"unknown lane transports {sorted(bad)}")
     cfg = LaneConfig(native=native, uds_dir=uds_dir, pool_wait_s=pool_wait_s, max_channels=max_channels,
                      transports=tuple(transports), spin_us=spin_us, spin_auto_us=spin_auto_us, shm=shm, multi=multi,
-                     stripes=int(stripes), stripe_threshold=int(stripe_threshold))
+                     stripes=int(stripes), stripe_threshold=int(stripe_threshold), recover=bool(recover))
     if row_clients:
         # a row split (pgw.wire.rowsplit): `client` and `row_clients` are the providers' clients; one lane
         # connection per provider, each trip on all of them at the same time

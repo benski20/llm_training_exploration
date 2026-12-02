@@ -907,6 +907,26 @@ class ModelRuntime:
         else:
             log.info("model %s: no trip lane from the service; using the stream channel", self.name)
 
+    def lane_health(self) -> dict[str, Any] | None:
+        """The trip lane as it is now (:meth:`pgw.wire.lane.LaneComputeClient.lane_health`: state, reason,
+        counters), or ``None`` when this runtime has no such lane client."""
+        fn = getattr(self._f2_provider if self.fused2 else self.client, "lane_health", None)
+        if not callable(fn):
+            return None
+        try:
+            return dict(fn())
+        except Exception as exc:  # pragma: no cover - status never fails
+            log.debug("lane health unavailable: %r", exc)
+            return None
+
+    def lane_now(self) -> str:
+        """:attr:`lane_state` as it is now: a lane that was ``open`` at start-up and has since been lost (or does
+        not serve the trips) is ``down`` until it is re-established."""
+        if self.lane_state != "open":
+            return self.lane_state
+        h = self.lane_health()
+        return "down" if h is not None and h.get("state") in ("down", "not_serving") else self.lane_state
+
     async def _open_fused2_lane(self, client: Any) -> None:
         """fused2: a lane ticket for the fused2 lane fingerprint and the native channel to it (no fallback: pair
         items ride the lane only). A service serving other weights is a permanent error; a missing lane is
@@ -934,6 +954,32 @@ class ModelRuntime:
                                           f"({getattr(exc, 'message', None) or type(exc).__name__})") from exc
         self._f2_provider = prov
         self.lane_state = "open"
+        loop = asyncio.get_running_loop()
+
+        def reopen() -> Any:
+            """A new ticket and channel for the same fused2 lane model (after a provider restart or a reset
+            connection); called on the thread that is about to send a trip, never on the event loop."""
+            try:
+                on_loop = asyncio.get_running_loop() is loop
+            except RuntimeError:
+                on_loop = False
+            if on_loop or loop.is_closed():
+                raise ServiceUnavailableError("the fused lane cannot be re-established from the event loop")
+            # the item names and shapes: the gateway's weight-free tables once the public weights were released
+            w = self._f2_weights if self._f2_weights is not None else self._f2_tables
+            fut = asyncio.run_coroutine_threadsafe(
+                open_fused2_ticket(client, self.fingerprint, self.ring, w, transports=transports), loop)
+            try:
+                tk = fut.result(timeout=float(c.service_timeout_s) + 5.0)
+            except BaseException:
+                fut.cancel()
+                raise
+            return connect_fused2_lane(
+                tk, w, self.ring, client_config=client.config, base_url=c.service_url or "",
+                uds_dir=str(c.lane_uds_dir) if c.lane_uds_dir is not None else None,
+                tcp_ports=self._f2_tcp_ports, timeout_s=c.service_timeout_s)
+
+        prov.reopen = reopen
         transport = "tcp" if c.lane == "tls" else ("shm" if getattr(prov.ch, "transport", "") == "shm" else "uds")
         self.fused2_info.update({"lane_transport": transport, "lane_max_rows": int(prov.max_rows)})
         log.info("model %s: fused2 lane open (%s, %d items, up to %d rows per trip)", self.name, transport,
@@ -1990,7 +2036,7 @@ class ModelRuntime:
         c = self.config
         be = self.backend
         out: dict[str, Any] = {
-            "lane": c.lane, "lane_state": self.lane_state,
+            "lane": c.lane, "lane_state": self.lane_now(), "lane_health": self.lane_health(),
             "local_linears": dict(getattr(be, "local_policy", {}) or {"mode": c.local_linears}),
             "lm_head": dict(getattr(self, "lm_head_policy", None) or {"device": "cpu"}),
             "local_gpu_stats": dict(getattr(getattr(be, "_local_gpu", None), "stats", None) or {}),
