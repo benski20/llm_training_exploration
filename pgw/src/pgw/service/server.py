@@ -324,6 +324,8 @@ async def serve_async(settings: ServiceSettings, *, shutdown_event: asyncio.Even
 
     app = app if app is not None else create_app(settings)
     state = app.state.pgw
+    inner_app = app  # what the web listener serves: never behind the peer-certificate wrapper
+    platform_prefix = getattr(app.state, "pgw_platform_prefix", None)
     if settings.server == "hypercorn" and _needs_peer_identity(settings):
         if not peer_cert_supported():
             # Fail closed: without the peer certificate the tenant map rejects everything and the
@@ -368,6 +370,27 @@ async def serve_async(settings: ServiceSettings, *, shutdown_event: asyncio.Even
             await stop.wait()
 
         tasks.append(asyncio.create_task(hyper_serve(create_metrics_app(state), mcfg, shutdown_trigger=mtrigger)))
+    if settings.web_listener_on(platform_prefix is not None):
+        # Browsers get their own listener: the main one asks every connection for a client certificate, and a
+        # browser answers that by prompting its user (pgw.service.web_listener). The main listener is untouched.
+        from pgw.service.web_listener import WebSurface, build_web_config
+
+        wcfg = build_web_config(settings)
+        web = WebSurface(inner_app, str(platform_prefix), api_url=settings.public_url, identity_headers=(
+            settings.trusted_client_cert_header, settings.trusted_client_cert_pem_header))
+
+        async def wtrigger() -> None:
+            await stop.wait()
+
+        tasks.append(asyncio.create_task(hyper_serve(cast(Any, web), wcfg, shutdown_trigger=wtrigger)))
+        log.info("web listener on %s: the developer platform for browsers (no client-certificate request); "
+                 "links: %s", wcfg.bind[0], settings.web_base_url(True) or "set PGW_SERVICE_WEB_PUBLIC_URL")
+    elif settings.web_listener and platform_prefix is None:
+        log.warning("web_listener is set but the developer platform is not mounted (PGW_PLATFORM_ENABLED): "
+                    "no web listener started")
+    elif platform_prefix is not None and settings.tls.enabled and settings.tls.ca_file is not None:
+        log.warning("the developer platform is served on the main listener only, which asks browsers for a client "
+                    "certificate (web_listener is off): browsers may prompt their users")
     try:
         done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_EXCEPTION)
         for t in done:

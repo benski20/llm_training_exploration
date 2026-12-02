@@ -319,6 +319,22 @@ def admin_token_revoke(token_id: str, accounts_db: Path | None) -> None:
 
 
 # ---- sign-up links ------------------------------------------------------------------------------------
+def _web_url_from_env() -> str | None:
+    """The address browsers open the platform at, from the service's environment
+    (:meth:`pgw.service.config.ServiceSettings.web_base_url`): ``PGW_SERVICE_WEB_PUBLIC_URL``; else the public URL
+    with the web listener's port when this environment's service runs one; else the public URL."""
+    explicit = os.environ.get("PGW_SERVICE_WEB_PUBLIC_URL")
+    if explicit:
+        return explicit
+    try:
+        from pgw.platform import PlatformSettings
+        from pgw.service.config import ServiceSettings
+
+        return ServiceSettings().web_base_url(PlatformSettings().enabled)
+    except Exception:  # an incomplete service environment (another shell): the public URL as given
+        return os.environ.get("PGW_SERVICE_PUBLIC_URL")
+
+
 @click.group("signup-link")
 def signup_link() -> None:
     """Sign-up links for the developer platform: a client opens the link, names their organisation and is signed in
@@ -330,21 +346,29 @@ def signup_link() -> None:
 @click.option("--expires-in", default="7d", show_default=True, help="Lifetime, e.g. 12h, 7d (at most 90d)")
 @click.option("--org-quota", type=int, default=None, help="Daily token quota of each organisation it creates")
 @click.option("--models", default="", help="Comma-separated models the organisations' keys may use (default: all)")
-@click.option("--service-url", default=None, help="Provider URL (default PGW_SERVICE_PUBLIC_URL)")
+@click.option("--web-url", default=None, help="Address browsers open the platform at (default: "
+              "PGW_SERVICE_WEB_PUBLIC_URL, else the service's web listener: PGW_SERVICE_PUBLIC_URL with "
+              "PGW_SERVICE_WEB_PORT when the service in this environment runs one, else PGW_SERVICE_PUBLIC_URL)")
+@click.option("--service-url", default=None, help="The same as --web-url (the older name)")
 @click.option("--platform-path", default=None, help="Platform mount path (default PGW_PLATFORM_PATH_PREFIX or "
               "/platform)")
 @_db_opt
 @click.option("--json", "as_json", is_flag=True, help="Machine-readable output (includes the link)")
 @handle_errors
-def signup_link_create(max_uses: int, expires_in: str, org_quota: int | None, models: str, service_url: str | None,
-                       platform_path: str | None, accounts_db: Path | None, as_json: bool) -> None:
+def signup_link_create(max_uses: int, expires_in: str, org_quota: int | None, models: str, web_url: str | None,
+                       service_url: str | None, platform_path: str | None, accounts_db: Path | None,
+                       as_json: bool) -> None:
     """Create a sign-up link (printed once; only a hash of its code is stored). Each use creates one organisation
-    and its access token, as ``admin-token create --name console --org ORG --create-org`` does."""
+    and its access token, as ``admin-token create --name console --org ORG --create-org`` does.
+
+    The link names the address browsers use: the service's web listener, which never asks a browser for a client
+    certificate (PGW_SERVICE_WEB_PORT, default 8442), not the port SDK clients use."""
     from pgw.enroll.code import validate_service_url
 
-    url = service_url or os.environ.get("PGW_SERVICE_PUBLIC_URL")
+    url = web_url or service_url or _web_url_from_env()
     if not url:
-        raise ConfigError("no provider URL: pass --service-url or set PGW_SERVICE_PUBLIC_URL")
+        raise ConfigError("no platform address: pass --web-url or set PGW_SERVICE_WEB_PUBLIC_URL (or "
+                          "PGW_SERVICE_PUBLIC_URL)")
     url = validate_service_url(url).rstrip("/")
     path = "/" + (platform_path or os.environ.get("PGW_PLATFORM_PATH_PREFIX") or "/platform").strip("/")
     code, rec = _store(accounts_db).create_signup_link(

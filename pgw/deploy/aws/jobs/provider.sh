@@ -1,6 +1,6 @@
 #!/bin/bash
 # Start (or restart) the provider on the GPU instance and publish the client's connection file.
-# Vars: MODEL, PEER, SERVICE_ENV (JSON object, optional), SIGNUP (optional: a peer object that gets a sign-up link; SIGNUP_URL: the address in that link when a browser reaches the platform at another address than clients do, e.g. https://<public ip>:8443; SIGNUP_USES: sign-ups it allows, default 1), AFTER (optional: wait for this peer object first, e.g. the
+# Vars: MODEL, PEER, SERVICE_ENV (JSON object, optional), SIGNUP (optional: a peer object that gets a sign-up link; SIGNUP_URL: the address in that link when a browser reaches the platform at another address than clients do, e.g. https://<public ip>:8442 (the web listener: the port browsers use, never 8443); SIGNUP_USES: sign-ups it allows, default 1), AFTER (optional: wait for this peer object first, e.g. the
 # marker a client job writes with DONE=, so a restart does not cut a running measurement).
 set -uo pipefail
 if [ -n "${AFTER:-}" ]; then python3 "$PGW_AGENT" wait "$AFTER" /tmp/after-marker 7200 || exit 1; fi

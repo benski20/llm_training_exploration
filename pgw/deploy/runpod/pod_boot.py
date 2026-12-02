@@ -67,6 +67,9 @@ PGW_ROOT = Path(__file__).resolve().parents[2]
 
 SERVICE_PORT = 8443
 LANE_PORT = 8444
+#: The web listener: the developer platform for browsers, on a TLS port that never asks for a client certificate
+#: (pgw.service.web_listener; PGW_SERVICE_WEB_PORT). Sign-up links and the platform's address name this port.
+WEB_PORT = 8442
 METRICS_PORT = 9090
 SERVICE_UID = SERVICE_GID = 10001
 DEFAULT_DATA = "/workspace/pgw"
@@ -223,6 +226,23 @@ def public_endpoint(env: dict[str, str]) -> tuple[str, int, int | None]:
         raise BootError(f"no public address: start the pod with a public IP and TCP port {SERVICE_PORT} exposed "
                         f"(RUNPOD_PUBLIC_IP / RUNPOD_TCP_PORT_{SERVICE_PORT} are not set)")
     return host, int(port), int(lane) if lane.isdigit() else None
+
+
+def web_endpoint(env: dict[str, str], extra: dict[str, str], host: str) -> str | None:
+    """The address browsers open the developer platform at, or ``None`` when the platform is off: the operator's
+    ``PGW_SERVICE_WEB_PUBLIC_URL``, else the host with the public port of the web listener
+    (``RUNPOD_TCP_PORT_8442``; the listener's own port when the host publishes no mapping for it)."""
+    if (extra.get("PGW_PLATFORM_ENABLED") or "").strip().lower() not in ("1", "true", "yes", "on"):
+        return None
+    if extra.get("PGW_SERVICE_WEB_PUBLIC_URL"):
+        return extra["PGW_SERVICE_WEB_PUBLIC_URL"].rstrip("/")
+    own = (extra.get("PGW_SERVICE_WEB_PORT") or str(WEB_PORT)).strip()
+    port = (env.get(f"RUNPOD_TCP_PORT_{own}") or "").strip()
+    if not port.isdigit():
+        log(f"the platform's web listener (TCP {own}) has no public port mapping: open TCP {own} to the people "
+            "who use the platform; links name that port")
+        port = own
+    return url_for(host, int(port))
 
 
 def url_for(host: str, port: int) -> str:
@@ -627,7 +647,12 @@ def provider_main(env: dict[str, str]) -> int:
     senv = service_env(data=data, pki=pki, packs=packs, public_url=url, lane_public_port=lane_port,
                        admin_token_sha256=admin_hash, key_env=key_env,
                        extra={**extra, **variant_service_env(vdirs, extra)})
-    status = {"service_url": url, "ca_sha256": ca_sha256(pki["service_ca"]), "models": models,
+    web_url = web_endpoint(env, extra, host)
+    if web_url is not None:
+        senv.setdefault("PGW_SERVICE_WEB_PORT", str(WEB_PORT))
+        senv.setdefault("PGW_SERVICE_WEB_PUBLIC_URL", web_url)
+        log(f"developer platform for browsers: {web_url}/platform/ (the web listener: no client-certificate request)")
+    status = {"service_url": url, "web_url": web_url, "ca_sha256": ca_sha256(pki["service_ca"]), "models": models,
               "variants": {v: str(d) for v, d in zip(variants, vdirs, strict=True)}, "lane_port": lane_port,
               "started_at": time.time(), "stop_at": stop_at,
               "pod_id": env.get("RUNPOD_POD_ID")}

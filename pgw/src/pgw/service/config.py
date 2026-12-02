@@ -43,6 +43,31 @@ class ServiceSettings(PGWSettings):
         None, ge=0, le=65535, description="Serve /metrics on a separate plain-HTTP port (recommended)"
     )
     metrics_host: str = "127.0.0.1"
+    # ---- the web listener (browsers: the developer platform) ---------------------------------
+    # A TLS server that verifies client certificates sends a certificate request in every handshake, and a
+    # browser answers one by searching the user's certificate stores (Chrome on macOS: a system dialog asking
+    # for an administrator password for the System keychain). The web listener serves the platform with the
+    # same server certificate and TLS policy and never sends that request; SDK clients stay on ``port``.
+    web_listener: bool | None = Field(
+        None,
+        description="Serve the developer platform on its own TLS listener (web_port) that never asks for a client "
+        "certificate, so browsers never prompt for one. None (default) = on when the platform is mounted "
+        "(PGW_PLATFORM_ENABLED=1) and the main listener verifies client certificates (tls.ca_file); nothing "
+        "changes otherwise. true = on whenever the platform is mounted and TLS is on; false = off (browsers then "
+        "reach the platform on the main port and are asked for a certificate)",
+    )
+    web_port: int = Field(
+        8442, ge=0, le=65535,
+        description="Port of the web listener (the server certificate and key of the main listener, no client CA). "
+        "It serves the platform only: every other path is refused with 421. Open it to the people who use the "
+        "platform",
+    )
+    web_host: str | None = Field(None, description="Bind address of the web listener (default: host)")
+    web_public_url: str | None = Field(
+        None,
+        description="Base URL browsers use to reach the web listener (https://host:port), written into sign-up "
+        "links. Default: public_url with web_port. SDK keys and enrollment codes always carry public_url",
+    )
     metrics_on_main_port: bool = Field(
         False,
         description="Also expose /metrics on the main listener. Off by default: the metrics carry per-tenant "
@@ -489,6 +514,20 @@ class ServiceSettings(PGWSettings):
             raise ValueError("accounts_admin_api needs accounts_db")
         if self.metrics_port is not None and self.metrics_port == self.port and self.port != 0:
             raise ValueError("metrics_port must differ from port")
+        if self.web_public_url is not None:
+            from pgw.enroll.code import validate_service_url
+
+            try:
+                validate_service_url(self.web_public_url)
+            except PGWError as exc:
+                raise ValueError(f"web_public_url: {exc.message}") from exc
+        if self.web_listener is not False and self.web_port != 0:
+            # with web_listener unset the listener may never start: only a clash the operator wrote is an error
+            taken = {"port": self.port, "metrics_port": self.metrics_port, "maskgen_bulk_port": self.maskgen_bulk_port,
+                     "lane_port": self.lane_port if self.lane == "tcp" else None}
+            clash = [k for k, v in taken.items() if v == self.web_port]
+            if clash and (self.web_listener or "web_port" in self.model_fields_set):
+                raise ValueError(f"web_port must differ from {clash[0]}")
         for name, package in PENDING_SPEED_SETTINGS.items():
             value = getattr(self, name)
             if value != type(self).model_fields[name].default:
@@ -509,6 +548,28 @@ class ServiceSettings(PGWSettings):
             if self.lane_port == self.port and self.port != 0:
                 raise ValueError("lane_port must differ from port")
         return self
+
+    def web_listener_on(self, platform_mounted: bool) -> bool:
+        """Whether the web listener runs: the platform is mounted, TLS is on, and either ``web_listener`` is true
+        or (unset) the main listener verifies client certificates, i.e. sends a certificate request."""
+        if not platform_mounted or not self.tls.enabled or self.web_listener is False:
+            return False
+        return bool(self.web_listener) or self.tls.ca_file is not None
+
+    def web_base_url(self, platform_mounted: bool = True) -> str | None:
+        """The address browsers use: ``web_public_url``; else ``public_url`` with ``web_port`` when the web listener
+        runs; else ``public_url`` (the platform is on the main listener)."""
+        if self.web_public_url:
+            return self.web_public_url.rstrip("/")
+        if self.public_url is None:
+            return None
+        if not self.web_listener_on(platform_mounted) or self.web_port == 0:
+            return self.public_url.rstrip("/")
+        from urllib.parse import urlsplit
+
+        u = urlsplit(self.public_url)
+        host = f"[{u.hostname}]" if ":" in (u.hostname or "") else (u.hostname or "")
+        return f"{u.scheme}://{host}:{self.web_port}{u.path}".rstrip("/")
 
     @property
     def compute_requires_client_cert(self) -> bool:

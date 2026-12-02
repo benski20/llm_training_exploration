@@ -481,6 +481,7 @@ def _mount_platform(app: Any, state: ServiceState) -> None:
     else:
         raise ConfigError("PGW_PLATFORM_ENABLED needs accounts (PGW_SERVICE_ACCOUNTS_DB) or PGW_PLATFORM_ACCOUNTS_URL")
     mount_platform(app, client, ps)
+    app.state.pgw_platform_prefix = "/" + ps.path_prefix.strip("/")  # the web listener's surface
     log.info("developer console mounted at %s", "/" + ps.path_prefix.strip("/"))
 
 
