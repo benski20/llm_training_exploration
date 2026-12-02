@@ -1,15 +1,19 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import { ApiError, api, chat, setToken } from "./api/client";
-import type { ChatEvent, ConversationSummary, ErrorView, Info, Message, Status } from "./api/types";
-import { Composer } from "./components/Composer";
-import { IconLock, IconSidebar, Mark } from "./components/Icons";
+import { useCallback, useEffect, useRef, useState, type DragEvent } from "react";
+import { ApiError, api, base, chat, setSession, setToken } from "./api/client";
+import type { ChatEvent, ConversationSummary, ErrorView, Info, Message, SessionInfo, Status } from "./api/types";
+import { Composer, type Pending } from "./components/Composer";
+import { IconLock, IconSidebar, IconSliders, Mark } from "./components/Icons";
 import { ModelPicker } from "./components/ModelPicker";
+import { OptionsPanel, loadSampling, saveSampling, type Sampling } from "./components/OptionsPanel";
 import { PrivacyPanel } from "./components/PrivacyPanel";
 import { SettingsPanel } from "./components/SettingsPanel";
 import { SetupCard, isSettingUp } from "./components/SetupCard";
 import { Sidebar } from "./components/Sidebar";
+import { InsecureBanner, SignIn } from "./components/SignIn";
 import { type Live, Thread } from "./components/Thread";
+import { download, fileName, toJSON, toMarkdown } from "./lib/export";
 import { liveRate } from "./lib/format";
+import { here, onHere, setDeployment } from "./lib/place";
 import { indicator } from "./lib/privacy";
 import { applyTheme, loadTheme, type ThemePref } from "./lib/theme";
 import { takeTokenFromLocation } from "./lib/token";
@@ -26,9 +30,19 @@ function loadAlternatives(): number {
   }
 }
 
-function conversationFromPath(path: string): string | null {
-  const m = /^\/c\/(c_[0-9a-f]{24})$/.exec(path);
-  return m ? m[1] : null;
+/** The open conversation is named in the query (`?c=<id>`), so the page's own path never changes and its relative
+ * links keep working wherever the app is mounted. */
+function conversationFromLocation(loc: Pick<Location, "search">): string | null {
+  const id = new URLSearchParams(loc.search).get("c");
+  return id && /^c_[0-9a-f]{24}$/.test(id) ? id : null;
+}
+
+function hrefFor(id: string | null): string {
+  const q = new URLSearchParams(window.location.search);
+  if (id) q.set("c", id);
+  else q.delete("c");
+  const s = q.toString();
+  return base() + (s ? `?${s}` : "");
 }
 
 function apiErrorView(e: unknown): ErrorView {
@@ -39,7 +53,7 @@ function apiErrorView(e: unknown): ErrorView {
     return { kind: e.code, title: "Request not accepted", message: e.message, retryable: e.status >= 500 };
   }
   if (e instanceof DOMException && e.name === "AbortError") return { kind: "aborted", title: "Stopped", message: "", retryable: true };
-  return { kind: "connection", title: "PGW Chat is not running", message: "The app on this computer did not answer. Start pgw chat again.", retryable: true };
+  return { kind: "connection", title: "PGW Chat is not running", message: `The app ${onHere()} did not answer.`, retryable: true };
 }
 
 export function NoToken() {
@@ -55,40 +69,67 @@ export function NoToken() {
   );
 }
 
+let fileKey = 0;
+
 export function App() {
   const [token] = useState(() => takeTokenFromLocation(window.location, window.history));
+  const [session, setSess] = useState<SessionInfo | null>(null);
   const [info, setInfo] = useState<Info | null>(null);
   const [fatal, setFatal] = useState<ErrorView | null>(null);
   const [status, setStatus] = useState<Status | null>(null);
   const [model, setModel] = useState<string>("");
   const [convs, setConvs] = useState<ConversationSummary[]>([]);
-  const [current, setCurrent] = useState<string | null>(() => conversationFromPath(window.location.pathname));
+  const [query, setQuery] = useState("");
+  const [current, setCurrent] = useState<string | null>(() => conversationFromLocation(window.location));
+  const [title, setTitle] = useState("");
+  const [instructions, setInstructions] = useState("");
   const [messages, setMessages] = useState<Message[]>([]);
   const [live, setLive] = useState<Live | null>(null);
   const [failure, setFailure] = useState<ErrorView | null>(null);
   const [draft, setDraft] = useState("");
+  const [files, setFiles] = useState<Pending[]>([]);
+  const [editing, setEditing] = useState(false);
+  const [dragging, setDragging] = useState(false);
   const [sidebar, setSidebar] = useState(() => window.matchMedia?.("(min-width: 900px)").matches ?? true);
   const [privacy, setPrivacy] = useState(false);
   const [settings, setSettings] = useState(false);
+  const [options, setOptions] = useState(false);
   const [altPref, setAltPref] = useState<number>(loadAlternatives);
+  const [sampling, setSampling] = useState<Sampling>(loadSampling);
   const [theme, setTheme] = useState<ThemePref>(loadTheme);
   const [now, setNow] = useState(Date.now());
   const gen = useRef<string | null>(null);
   const abort = useRef<AbortController | null>(null);
   const scroller = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
+  const queryRef = useRef("");
 
   setToken(token);
+  setSession(session);
+  setDeployment(session?.deployment);
 
   useEffect(() => applyTheme(theme), [theme]);
 
   const refreshList = useCallback(() => {
-    api.conversations().then((r) => setConvs(r.conversations), () => undefined);
+    const q = queryRef.current.trim();
+    api.conversations(q || undefined).then(
+      (r) => {
+        if (queryRef.current.trim() === q) setConvs(r.conversations);
+      },
+      () => undefined,
+    );
   }, []);
+
+  // who am I to this server? (`pgw chat`: the tab's token; an endpoint: a session cookie, or the sign-in page)
+  useEffect(() => {
+    api.session().then(setSess, (e) => setFatal(apiErrorView(e)));
+  }, []);
+
+  const signedIn = session?.signed_in ?? false;
 
   // boot
   useEffect(() => {
-    if (!token) return;
+    if (!signedIn) return;
     api.info().then(
       (i) => {
         setInfo(i);
@@ -105,12 +146,20 @@ export function App() {
       (e) => setFatal(apiErrorView(e)),
     );
     refreshList();
-  }, [token, refreshList]);
+  }, [signedIn, refreshList]);
+
+  // search as you type (the server looks through titles and messages)
+  useEffect(() => {
+    queryRef.current = query;
+    if (!signedIn) return;
+    const t = setTimeout(refreshList, query ? 200 : 0);
+    return () => clearTimeout(t);
+  }, [query, signedIn, refreshList]);
 
   const idle = live === null;
   // status polling: fast while setting up, slow when ready (and once more after each answer)
   useEffect(() => {
-    if (!token || !model) return;
+    if (!signedIn || !model) return;
     let stop = false;
     let timer: ReturnType<typeof setTimeout>;
     const tick = () => {
@@ -120,8 +169,10 @@ export function App() {
           setStatus(s);
           timer = setTimeout(tick, s.phase === "ready" ? 5000 : 1500);
         },
-        () => {
-          if (!stop) timer = setTimeout(tick, 4000);
+        (e) => {
+          if (stop) return;
+          if (e instanceof ApiError && e.status === 401 && session?.auth === "cookie") setSess({ ...session, signed_in: false });
+          else timer = setTimeout(tick, 4000);
         },
       );
     };
@@ -130,27 +181,33 @@ export function App() {
       stop = true;
       clearTimeout(timer);
     };
-  }, [token, model, idle]);
+  }, [signedIn, model, idle, session]);
 
   // open a conversation
   useEffect(() => {
-    if (!token) return;
+    if (!signedIn) return;
     if (!current) {
       setMessages([]);
+      setTitle("");
+      setInstructions("");
       return;
     }
     if (gen.current) return; // the stream fills it in
     api.conversation(current).then(
-      (c) => setMessages(c.messages),
+      (c) => {
+        setMessages(c.messages);
+        setTitle(c.title);
+        setInstructions(c.instructions ?? "");
+      },
       () => {
         setCurrent(null);
-        window.history.replaceState(null, "", "/");
+        window.history.replaceState(null, "", hrefFor(null));
       },
     );
-  }, [token, current]);
+  }, [signedIn, current]);
 
   useEffect(() => {
-    const pop = () => setCurrent(conversationFromPath(window.location.pathname));
+    const pop = () => setCurrent(conversationFromLocation(window.location));
     window.addEventListener("popstate", pop);
     return () => window.removeEventListener("popstate", pop);
   }, []);
@@ -168,15 +225,39 @@ export function App() {
     if (el && stick.current) el.scrollTop = el.scrollHeight;
   }, [messages, live?.text]);
 
+  const stopGen = useCallback(() => {
+    const g = gen.current;
+    if (g && g !== "pending") void api.stop(g).catch(() => abort.current?.abort());
+    else abort.current?.abort();
+  }, []);
+
+  // Esc stops the answer being written (dialogs and menus handle their own Esc first)
+  useEffect(() => {
+    if (idle) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !e.defaultPrevented && !document.querySelector("dialog[open]")) stopGen();
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [idle, stopGen]);
+
+  const dropDraftFiles = (list: Pending[]) => {
+    // files that were read but never sent are removed from the server again
+    for (const f of list) if (f.doc) void api.deleteDocument(f.doc.id).catch(() => undefined);
+  };
+
   const go = (id: string | null) => {
     if (gen.current) return;
     setFailure(null);
+    if (!editing) dropDraftFiles(files);
+    setFiles([]);
+    setEditing(false);
     setCurrent(id);
-    window.history.pushState(null, "", id ? `/c/${id}` : "/");
+    window.history.pushState(null, "", hrefFor(id));
     if (!window.matchMedia?.("(min-width: 900px)").matches) setSidebar(false);
   };
 
-  const run = async (req: { message?: string; regenerate?: boolean; alternatives?: number }) => {
+  const run = async (req: { message?: string; regenerate?: boolean; edit?: boolean; attachments?: string[]; alternatives?: number }) => {
     if (!info || gen.current) return;
     setFailure(null);
     const ctl = new AbortController();
@@ -190,7 +271,14 @@ export function App() {
       ...(nAlt ? { variants: Array.from({ length: nAlt }, () => ""), view: 0 } : {}),
     });
     if (req.message) {
-      setMessages((ms) => [...ms, { id: "pending-user", role: "user", content: req.message!, created_at: t0 / 1000 }]);
+      setMessages((ms) => {
+        const out = [...ms];
+        if (req.edit) {
+          while (out.length && out[out.length - 1].role !== "user") out.pop();
+          out.pop();
+        }
+        return [...out, { id: "pending-user", role: "user", content: req.message!, created_at: t0 / 1000 }];
+      });
     } else {
       setMessages((ms) => {
         const out = [...ms];
@@ -205,8 +293,9 @@ export function App() {
         if (!convId) {
           convId = e.conversation_id;
           setCurrent(convId);
-          window.history.pushState(null, "", `/c/${convId}`);
+          window.history.pushState(null, "", hrefFor(convId));
         }
+        setTitle(e.title);
         if (e.user_message) {
           const um = e.user_message;
           setMessages((ms) => ms.map((m) => (m.id === "pending-user" ? um : m)));
@@ -231,8 +320,14 @@ export function App() {
         setLive(null);
       }
     };
+    const params = {
+      ...(sampling.temperature !== null ? { temperature: sampling.temperature } : {}),
+      ...(sampling.maxTokens !== null ? { max_tokens: sampling.maxTokens } : {}),
+      // a new conversation takes its instructions with its first message
+      ...(!convId && instructions.trim() ? { instructions: instructions.trim() } : {}),
+    };
     try {
-      await chat({ conversation_id: convId, model, ...req }, onEvent, ctl.signal);
+      await chat({ conversation_id: convId, model, ...params, ...req }, onEvent, ctl.signal);
     } catch (e) {
       const v = apiErrorView(e);
       setLive((l) => {
@@ -253,14 +348,62 @@ export function App() {
   const send = () => {
     const text = draft.trim();
     if (!text) return;
+    const ids = files.filter((f) => f.state === "ready" && f.doc).map((f) => f.doc!.id);
     setDraft("");
-    void run({ message: text });
+    setFiles([]);
+    const edit = editing;
+    setEditing(false);
+    void run({ message: text, ...(ids.length ? { attachments: ids } : {}), ...(edit ? { edit: true } : {}) });
   };
 
-  const stopGen = () => {
-    const g = gen.current;
-    if (g && g !== "pending") void api.stop(g).catch(() => abort.current?.abort());
-    else abort.current?.abort();
+  const addFiles = (list: File[]) => {
+    if (!info) return;
+    const max = info.limits.max_attachments ?? 8;
+    const maxBytes = info.limits.max_upload_bytes ?? 20 * 1024 * 1024;
+    const room = Math.max(0, max - files.length);
+    const added: Pending[] = [];
+    for (const file of list.slice(0, room)) {
+      const key = `f${++fileKey}`;
+      if (file.size > maxBytes) {
+        added.push({ key, name: file.name, state: "error", error: `Too large: a file may have at most ${Math.round(maxBytes / (1024 * 1024))} MB.` });
+        continue;
+      }
+      added.push({ key, name: file.name, state: "reading" });
+      api.upload(file, model).then(
+        (r) => setFiles((fs) => fs.map((f) => (f.key === key ? { ...f, state: "ready", doc: r.document, fits: r.fits, budget: r.budget } : f))),
+        (e: unknown) =>
+          setFiles((fs) =>
+            fs.map((f) =>
+              f.key === key
+                ? { ...f, state: "error", error: e instanceof ApiError ? e.message.charAt(0).toUpperCase() + e.message.slice(1) + "." : `The app ${onHere()} did not answer.` }
+                : f,
+            ),
+          ),
+      );
+    }
+    if (list.length > room) added.push({ key: `f${++fileKey}`, name: `${list.length - room} more file${list.length - room === 1 ? "" : "s"}`, state: "error", error: `A message can carry at most ${max} files.` });
+    setFiles((fs) => [...fs, ...added]);
+  };
+
+  const removeFile = (key: string) => {
+    setFiles((fs) => {
+      const f = fs.find((x) => x.key === key);
+      if (f?.doc && !editing) void api.deleteDocument(f.doc.id).catch(() => undefined);
+      return fs.filter((x) => x.key !== key);
+    });
+  };
+
+  const startEdit = (m: Message) => {
+    if (gen.current) return;
+    setDraft(m.content);
+    setFiles((m.attachments ?? []).map((a) => ({ key: `f${++fileKey}`, name: a.name, state: "ready" as const, doc: a, fits: a.mode === "whole" })));
+    setEditing(true);
+  };
+
+  const cancelEdit = () => {
+    setEditing(false);
+    setDraft("");
+    setFiles([]);
   };
 
   const selectModel = (m: string) => {
@@ -302,14 +445,63 @@ export function App() {
     });
   };
 
+  const rename = (id: string, name: string) => {
+    void api.updateConversation(id, { title: name }).then((r) => {
+      if (id === current) setTitle(r.title);
+      refreshList();
+    });
+  };
+
+  const saveInstructions = (text: string) => {
+    setInstructions(text);
+    if (current) void api.updateConversation(current, { instructions: text }).catch(() => undefined);
+  };
+
+  const exportAs = (format: "md" | "json") => {
+    if (!current) return;
+    const c = { id: current, title, model, created_at: messages[0]?.created_at ?? Date.now() / 1000, updated_at: messages[messages.length - 1]?.created_at ?? Date.now() / 1000, messages, instructions };
+    if (format === "md") download(fileName(title, "md"), toMarkdown(c), "text/markdown;charset=utf-8");
+    else download(fileName(title, "json"), toJSON(c), "application/json");
+  };
+
+  // "Clear all data": every conversation and document on the server, and what this browser remembers
   const removeAll = () => {
     void api.deleteAll().then(() => {
+      try {
+        for (const k of [MODEL_KEY, ALT_KEY, "pgw-chat-sampling"]) localStorage.removeItem(k);
+      } catch {
+        // storage blocked
+      }
+      setSampling({ temperature: null, maxTokens: null });
+      setAltPref(1);
+      setQuery("");
+      setFiles([]);
       go(null);
       refreshList();
     });
   };
 
-  if (!token) return <NoToken />;
+  const signOut = () => {
+    void api.logout().finally(() => {
+      setInfo(null);
+      setMessages([]);
+      setConvs([]);
+      setSess((s) => (s ? { ...s, signed_in: false, csrf: undefined } : s));
+    });
+  };
+
+  const onDrag = (e: DragEvent) => {
+    if (!info?.features?.documents || !Array.from(e.dataTransfer?.types ?? []).includes("Files")) return;
+    e.preventDefault();
+    setDragging(e.type !== "dragleave");
+  };
+  const onDrop = (e: DragEvent) => {
+    if (!info?.features?.documents || !e.dataTransfer?.files?.length) return;
+    e.preventDefault();
+    setDragging(false);
+    addFiles(Array.from(e.dataTransfer.files));
+  };
+
   if (fatal)
     return (
       <div className="gate">
@@ -318,6 +510,9 @@ export function App() {
         <p>{fatal.message}</p>
       </div>
     );
+  if (!session) return <div className="gate is-loading" aria-busy="true" />;
+  if (!session.signed_in)
+    return session.auth === "cookie" ? <SignIn onSignedIn={setSess} /> : <NoToken />;
   if (!info) return <div className="gate is-loading" aria-busy="true" />;
 
   const ind = indicator(info, status);
@@ -326,25 +521,32 @@ export function App() {
   const empty = messages.length === 0 && !live;
   const mInfo = info.models.find((x) => x.id === model);
   const altOn = (info.features?.alternatives ?? false) && altPref > 1 ? altPref : 0;
+  const docsOn = info.features?.documents ?? false;
   const hint = setting
     ? "Setup is still running; you can send when it is ready."
     : blocked
       ? "Paused after a failed integrity check."
       : null;
+  const accept = info.documents ? info.documents.extensions.map((x) => `.${x}`).join(",") : undefined;
 
   const composer = (
     <Composer value={draft} onChange={setDraft} onSend={send} onStop={stopGen} streaming={live !== null}
-      disabled={setting || blocked} hint={hint} maxChars={info.limits.max_message_chars} autoFocus />
+      disabled={setting || blocked} hint={hint} maxChars={info.limits.max_message_chars} autoFocus
+      files={docsOn ? files : undefined} onFiles={docsOn ? addFiles : undefined} onRemoveFile={removeFile} accept={accept}
+      editing={editing} onCancelEdit={cancelEdit} />
   );
 
   return (
     <div className={`app${sidebar ? " has-sidebar" : ""}`}>
       {info.demo ? <div className="demo-banner">Demo mode: canned answers, no model and no GPU.</div> : null}
       <Sidebar open={sidebar} conversations={convs} current={current} persistent={info.history.persistent}
-        theme={theme} onTheme={setTheme} onNew={() => go(null)} onOpen={go} onDelete={remove} onDeleteAll={removeAll}
-        onClose={() => setSidebar(false)} onPrivacy={() => setPrivacy(true)} onSettings={() => setSettings(true)} />
+        theme={theme} query={query} onQuery={setQuery} onTheme={setTheme} onNew={() => go(null)} onOpen={go}
+        onRename={rename} onDelete={remove} onDeleteAll={removeAll}
+        onClose={() => setSidebar(false)} onPrivacy={() => setPrivacy(true)} onSettings={() => setSettings(true)}
+        onSignOut={session.auth === "cookie" ? signOut : undefined} />
       {sidebar ? <div className="scrim" onClick={() => setSidebar(false)} aria-hidden="true" /> : null}
-      <main className="main">
+      <main className={`main${dragging ? " is-dragging" : ""}`} onDragEnter={onDrag} onDragOver={onDrag} onDragLeave={onDrag} onDrop={onDrop}>
+        <InsecureBanner />
         <header className="topbar">
           {!sidebar ? (
             <button type="button" className="icon-btn" onClick={() => setSidebar(true)} aria-label="Open sidebar">
@@ -353,6 +555,10 @@ export function App() {
           ) : null}
           <ModelPicker info={info} model={model} onSelect={selectModel} disabled={live !== null} />
           <span className="spacer" />
+          <button type="button" className={`icon-btn${instructions.trim() || sampling.temperature !== null || sampling.maxTokens !== null ? " is-set" : ""}`}
+            onClick={() => setOptions(true)} aria-label="Chat options: instructions, export, advanced" title="Chat options">
+            <IconSliders />
+          </button>
           <button type="button" className={`indicator is-${ind.tone}`} onClick={() => setPrivacy(true)}
             title={ind.detail} aria-label={`${ind.label}: ${ind.detail}. Show privacy details`}>
             <IconLock />
@@ -368,9 +574,10 @@ export function App() {
           {empty ? (
             <div className="welcome">
               <h1 className="welcome-title">What&rsquo;s on your mind?</h1>
-              <p className="welcome-sub">Your words stay on this computer. Our GPUs only see masked numbers.</p>
+              <p className="welcome-sub">Your words stay {onHere()}. Our GPUs only see masked numbers.</p>
               <SetupCard info={info} status={status} onRetry={() => void api.warmup(model)} />
               <div className="welcome-composer">{composer}</div>
+              {docsOn ? <p className="welcome-hint">Attach a PDF, a Word document or a text file to ask about it. Files are read {onHere()}.</p> : null}
             </div>
           ) : (
             <>
@@ -379,7 +586,8 @@ export function App() {
                 <Thread messages={messages} live={live} now={now} tripsPerToken={mInfo?.trips_per_token}
                   onRetry={() => void run({ regenerate: true })} failure={failure}
                   alternatives={altOn} onAlternatives={altOn ? () => void run({ regenerate: true, alternatives: altOn }) : undefined}
-                  onSelect={selectVariant} onLiveView={(i) => setLive((l) => (l ? { ...l, view: i } : l))} />
+                  onSelect={selectVariant} onLiveView={(i) => setLive((l) => (l ? { ...l, view: i } : l))}
+                  onEdit={editing ? undefined : startEdit} />
               </div>
             </>
           )}
@@ -387,13 +595,26 @@ export function App() {
         {!empty ? (
           <div className="dock">
             {composer}
-            <p className="dock-note">Answers can be wrong. Plaintext never leaves this computer.</p>
+            <p className="dock-note">Answers can be wrong. Plaintext never leaves {here()}.</p>
+          </div>
+        ) : null}
+        {dragging ? (
+          <div className="drop-veil" aria-hidden="true">
+            <span>Drop files to attach them</span>
           </div>
         ) : null}
       </main>
       {privacy ? <PrivacyPanel info={info} status={status} onClose={() => setPrivacy(false)} /> : null}
       {settings ? (
         <SettingsPanel info={info} alternatives={altPref} onAlternatives={pickAlternatives} onClose={() => setSettings(false)} />
+      ) : null}
+      {options ? (
+        <OptionsPanel info={info} instructions={instructions} onInstructions={saveInstructions} sampling={sampling}
+          onSampling={(s) => {
+            setSampling(s);
+            saveSampling(s);
+          }}
+          onExport={current && messages.length ? exportAs : undefined} onClose={() => setOptions(false)} />
       ) : null}
     </div>
   );

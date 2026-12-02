@@ -117,6 +117,47 @@ export const IconRight = (p: P) => (
     <path d="M9.5 6.5L15 12l-5.5 5.5" />
   </Svg>
 );
+export const IconClip = (p: P) => (
+  <Svg {...p}>
+    <path d="M19 11.5l-7.2 7.2a4.2 4.2 0 0 1-6-6l7.6-7.6a2.8 2.8 0 0 1 4 4l-7.5 7.5a1.4 1.4 0 0 1-2-2l6.8-6.8" />
+  </Svg>
+);
+export const IconSearch = (p: P) => (
+  <Svg {...p}>
+    <circle cx="11" cy="11" r="6" />
+    <path d="M15.5 15.5L20 20" />
+  </Svg>
+);
+export const IconEdit = (p: P) => (
+  <Svg {...p}>
+    <path d="M4.5 19.5l1-4L16 5a2.1 2.1 0 0 1 3 3L8.5 18.5z" />
+    <path d="M14.5 6.5l3 3" />
+  </Svg>
+);
+export const IconSliders = (p: P) => (
+  <Svg {...p}>
+    <path d="M5 7h9M18 7h1M5 12h3M12 12h7M5 17h9M18 17h1" />
+    <circle cx="16" cy="7" r="2" />
+    <circle cx="10" cy="12" r="2" />
+    <circle cx="16" cy="17" r="2" />
+  </Svg>
+);
+export const IconDownload = (p: P) => (
+  <Svg {...p}>
+    <path d="M12 4.5v10M7.5 10.5L12 15l4.5-4.5M5 19.5h14" />
+  </Svg>
+);
+export const IconFile = (p: P) => (
+  <Svg {...p}>
+    <path d="M7 3.5h7l4 4v13H7z" />
+    <path d="M14 3.5v4h4M9.5 12.5h6M9.5 16h6" />
+  </Svg>
+);
+export const IconLogout = (p: P) => (
+  <Svg {...p}>
+    <path d="M10 4.5H5.5v15H10M14.5 8l4 4-4 4M9.5 12h9" />
+  </Svg>
+);
 
 /** The product mark (our own): a rounded square with a "p" stroke and a dot. */
 export function Mark({ size = 22 }: { size?: number }) {

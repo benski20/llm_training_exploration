@@ -83,8 +83,8 @@ def test_chat_flow_in_a_real_browser(browser: Any, server: ChatServer) -> None:
     text = page.inner_text(".msg-assistant .prose")
     assert "Every linear layer ran on masked data" in text
     assert page.locator(".msg-assistant pre code").inner_text() == "print('hello from a canned answer')"
-    assert page.url.startswith(server.url + "c/c_")
-    page.wait_for_selector(".conv-title:text('What is masking?')")
+    assert page.url.startswith(server.url + "?c=c_")
+    page.wait_for_selector(".conv-title-text:text('What is masking?')")
 
     # stop a slow answer
     page.fill("textarea", "/slow")

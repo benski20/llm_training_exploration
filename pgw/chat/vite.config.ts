@@ -12,7 +12,8 @@ const CSP =
   "connect-src 'self'; manifest-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
 
 export default defineConfig(({ mode }) => ({
-  base: "/",
+  // relative asset links: the same build is served at "/" by `pgw chat` and under "/chat/" by `pgw sdk serve`
+  base: "./",
   plugins: [react()],
   build: {
     outDir,

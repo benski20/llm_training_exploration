@@ -7,7 +7,7 @@
 // **bold**, *italic*, ~~strike~~, [links](https://...), bare https:// links, > quotes, - / 1. lists (nested by
 // indentation), | tables |, --- rules. Unclosed constructs while streaming render as what they are so far.
 
-import { Fragment, type ReactNode } from "react";
+import { Fragment, useState, type ReactNode } from "react";
 
 export type Block =
   | { t: "p"; text: string }
@@ -198,6 +198,22 @@ export function renderInline(text: string, prefix = "i"): ReactNode[] {
   return out;
 }
 
+/** "Copy" on a code block: the code exactly as written, without the fence. */
+export function CopyCode({ text }: { text: string }) {
+  const [done, setDone] = useState(false);
+  return (
+    <button type="button" className="md-code-copy" aria-label={done ? "Copied" : "Copy code"}
+      onClick={() => {
+        void navigator.clipboard?.writeText(text).then(() => {
+          setDone(true);
+          setTimeout(() => setDone(false), 1500);
+        });
+      }}>
+      {done ? "Copied" : "Copy"}
+    </button>
+  );
+}
+
 function renderBlock(b: Block, key: string): ReactNode {
   switch (b.t) {
     case "p":
@@ -208,10 +224,15 @@ function renderBlock(b: Block, key: string): ReactNode {
     }
     case "code":
       return (
-        <pre key={key} className="md-code" data-lang={b.lang || undefined}>
-          {b.lang ? <span className="md-code-lang">{b.lang}</span> : null}
-          <code>{b.text}</code>
-        </pre>
+        <div key={key} className="md-code-wrap">
+          <div className="md-code-bar">
+            <span className="md-code-lang">{b.lang}</span>
+            <CopyCode text={b.text} />
+          </div>
+          <pre className="md-code" data-lang={b.lang || undefined}>
+            <code>{b.text}</code>
+          </pre>
+        </div>
       );
     case "quote":
       return <blockquote key={key}>{b.blocks.map((x, i) => renderBlock(x, `${key}.${i}`))}</blockquote>;

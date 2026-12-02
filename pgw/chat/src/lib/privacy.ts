@@ -4,6 +4,7 @@
 // the data, it does not merely relay it) and we name what the provider does see (metadata).
 
 import type { Info, Status } from "../api/types";
+import { here, isEndpoint, onHere, program } from "./place";
 
 export type Tone = "ok" | "info" | "warn" | "bad";
 
@@ -23,7 +24,7 @@ export function indicator(info: Info | null, st: Status | null): { tone: Tone; l
   return {
     tone: "ok",
     label: "Private",
-    detail: n > 0 ? `${n} answer${n === 1 ? "" : "s"} verified this session` : "Plaintext stays on this computer",
+    detail: n > 0 ? `${n} answer${n === 1 ? "" : "s"} verified this session` : `Plaintext stays ${onHere()}`,
   };
 }
 
@@ -40,17 +41,20 @@ export function facts(info: Info, st: Status | null): Fact[] {
   out.push({
     id: "device",
     tone: "ok",
-    title: "Your words stay on this computer",
-    detail:
-      "Prompts, answers, the model's working memory and its sampling exist only in the pgw chat process on this " +
-      "computer and in this browser tab. No server of ours receives them.",
+    title: isEndpoint() ? "Your words stay on your own server" : "Your words stay on this computer",
+    detail: isEndpoint()
+      ? "Prompts, answers, attached documents, the model's working memory and its sampling exist only on the server in " +
+        "your own account that runs this page, and in this browser tab. The connection between the two is yours " +
+        "(your network, your certificate). No server of the GPU provider receives them."
+      : "Prompts, answers, attached documents, the model's working memory and its sampling exist only in the pgw chat " +
+        "process on this computer and in this browser tab. No server of ours receives them.",
   });
   out.push({
     id: "masked",
     tone: "ok",
     title: "The GPU sees only masked numbers",
     detail:
-      `Every layer's input is hidden with a fresh one-time mask before it leaves this computer` +
+      `Every layer's input is hidden with a fresh one-time mask before it leaves ${here()}` +
       (s.mask_scheme ? ` (mask scheme ${s.mask_scheme})` : "") +
       ". The GPU service computes on those masked values and cannot recover your text from them.",
   });
@@ -64,8 +68,8 @@ export function facts(info: Info, st: Status | null): Fact[] {
       (bad > 0
         ? "A result that fails its check is discarded and the model pauses; nothing unverified is shown. "
         : "") +
-      `Each result is verified on this computer (Freivalds' test and range checks) before it is used. ` +
-      `${n} answer${n === 1 ? "" : "s"} verified since pgw chat started.`,
+      `Each result is verified ${onHere()} (Freivalds' test and range checks) before it is used. ` +
+      `${n} answer${n === 1 ? "" : "s"} verified since ${program()} started.`,
   });
   out.push({
     id: "metadata",
@@ -83,7 +87,7 @@ export function facts(info: Info, st: Status | null): Fact[] {
     tone: pc ? "warn" : "info",
     title: pc ? "Conversation reuse is on" : "Conversation reuse is off",
     detail: pc
-      ? "Earlier turns are kept in this computer's memory and not sent again, so answers start sooner. The GPU service " +
+      ? `Earlier turns are kept in memory ${onHere()} and not sent again, so answers start sooner. The GPU service ` +
         "can then tell that a request continued an earlier one and roughly how long the conversation is. It sees no more text."
       : "Each turn sends the whole conversation again (masked). Turning reuse on (pgw chat --prefix-cache on) is faster " +
         "for long chats, but lets the GPU service tell that two requests belong to one conversation.",
@@ -94,17 +98,19 @@ export function facts(info: Info, st: Status | null): Fact[] {
       tone: "info",
       title: "Speculative decoding is on",
       detail:
-        "A small draft model on this computer guesses several tokens; the GPU checks them in one pass. Answers are " +
+        `A small draft model ${onHere()} guesses several tokens; the GPU checks them in one pass. Answers are ` +
         "identical, and the GPU service sees the same number of passes whatever the guesses.",
     });
   out.push({
     id: "history",
     tone: "info",
-    title: info.history.persistent ? "History is saved on this computer" : "History is not saved",
+    title: info.history.persistent ? `History is saved ${onHere()}` : "History is not saved",
     detail: info.history.persistent
-      ? `Conversations are files readable only by your user account${info.history.location ? ` in ${info.history.location}` : ""}. ` +
-        "They are protected by your disk encryption, not by an extra password. Delete any conversation from the sidebar."
-      : "Conversations live in memory and disappear when pgw chat stops.",
+      ? `Conversations and the text of attached documents are files readable only by ${isEndpoint() ? "the endpoint's service account" : "your user account"}${info.history.location ? ` in ${info.history.location}` : ""}. ` +
+        "They are protected by the disk's encryption, not by an extra password. Delete any conversation from the " +
+        "sidebar; its documents go with it. The original files are never kept." +
+        (isEndpoint() ? " Everyone who signs in to this endpoint with its access token sees the same conversations." : "")
+      : `Conversations live in memory and disappear when ${program()} stops.`,
   });
   return out;
 }

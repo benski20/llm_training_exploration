@@ -20,7 +20,7 @@ function render() {
 if (__MOCK__) {
   void import("./mock").then((m) => {
     m.installMock();
-    if (!window.location.hash.includes("token=")) {
+    if (!window.location.hash.includes("token=") && !window.location.search.includes("state=signin")) {
       try {
         sessionStorage.setItem("pgw-chat-token", "mock-token-0123456789abcdef0123456789abcdef");
       } catch {

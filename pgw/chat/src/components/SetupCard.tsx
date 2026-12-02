@@ -1,5 +1,6 @@
 import type { Info, Status } from "../api/types";
 import { duration } from "../lib/format";
+import { onHere, program } from "../lib/place";
 import { IconWarn } from "./Icons";
 
 const BUSY = new Set(["starting", "enrolling", "provisioning", "connecting", "setup", "preparing", "idle"]);
@@ -24,7 +25,7 @@ export function SetupCard({ info, status, onRetry }: { info: Info; status: Statu
         {status.detail ? <p className="setup-detail">{status.detail}</p> : null}
         {status.phase === "stalled" ? (
           <p className="setup-note">
-            Your conversations are safe on this computer. The app keeps retrying and resumes by itself when the GPU
+            Your conversations are safe {onHere()}. The app keeps retrying and resumes by itself when the GPU
             service answers again.
           </p>
         ) : null}
@@ -62,7 +63,7 @@ export function SetupCard({ info, status, onRetry }: { info: Info; status: Statu
           Once per model and computer: about {m?.download_gb ?? "?"} GB of public model files are downloaded and
           checked against a pinned fingerprint, then the one-time mask setup is built on your CPU (in the background,
           at low priority). It needs about {stream ? m?.stream_disk_gb : m?.disk_gb} GB of disk. You can close this
-          tab: setup continues while pgw chat runs, and resumes where it stopped if interrupted.
+          tab: setup continues while {program()} runs, and resumes where it stopped if interrupted.
         </p>
       ) : null}
     </section>

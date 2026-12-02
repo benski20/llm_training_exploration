@@ -38,3 +38,22 @@ export function liveRate(tokens: number, firstAt: number | null, now: number): n
 export function gb(n: number | null | undefined): string {
   return n === null || n === undefined ? "?" : `${n} GB`;
 }
+
+export function count(n: number): string {
+  return n.toLocaleString("en-US");
+}
+
+export function fileSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+/** "12 pages · about 5,400 tokens" for a document chip. */
+export function documentFigures(d: { pages: number | null; tokens: number; tokens_exact: boolean; bytes: number }): string {
+  const parts: string[] = [];
+  if (d.pages) parts.push(`${count(d.pages)} page${d.pages === 1 ? "" : "s"}`);
+  else parts.push(fileSize(d.bytes));
+  parts.push(`${d.tokens_exact ? "" : "about "}${count(d.tokens)} tokens`);
+  return parts.join(" · ");
+}

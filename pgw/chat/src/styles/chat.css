@@ -655,22 +655,42 @@ code {
   border-radius: 5px;
   padding: 0.05em 0.35em;
 }
-.md-code {
-  position: relative;
+.md-code-wrap {
   background: var(--code-bg);
   border: 1px solid var(--border);
   border-radius: 10px;
-  padding: 14px 16px;
+  margin: 1em 0;
+  overflow: hidden;
+}
+.md-code-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 4px 6px 0 14px;
+  min-height: 26px;
+}
+.md-code {
+  margin: 0;
+  padding: 6px 16px 14px;
   overflow-x: auto;
   font-size: 13.5px;
   line-height: 1.55;
 }
 .md-code-lang {
-  position: absolute;
-  top: 6px;
-  right: 10px;
   font: 500 11px var(--font-ui);
   color: var(--fg-subtle);
+}
+.md-code-copy {
+  border: 0;
+  background: none;
+  border-radius: 6px;
+  padding: 2px 8px;
+  font: 500 11.5px var(--font-ui);
+  color: var(--fg-muted);
+}
+.md-code-copy:hover {
+  background: var(--hover);
+  color: var(--fg);
 }
 .md-code code {
   font-size: inherit;
@@ -1222,5 +1242,371 @@ code {
 @media (max-width: 520px) {
   .linecheck {
     grid-template-columns: 1fr;
+  }
+}
+
+/* ---- sign-in, the unencrypted-connection banner ------------------------------------------- */
+.signin {
+  display: flex;
+  gap: 8px;
+  width: min(420px, 100%);
+  margin-top: 14px;
+}
+.signin .field {
+  flex: 1;
+  min-width: 0;
+}
+.signin-error {
+  color: var(--bad) !important;
+  font-size: 13.5px;
+  margin: 10px 0 0;
+}
+.signin-note {
+  font-size: 12.5px;
+  color: var(--fg-subtle) !important;
+  margin-top: 18px;
+}
+.field {
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--fg);
+  border-radius: 8px;
+  padding: 7px 10px;
+  font: inherit;
+  width: 100%;
+}
+textarea.field {
+  resize: vertical;
+  line-height: 1.5;
+  min-height: 84px;
+}
+.field::placeholder {
+  color: var(--fg-subtle);
+}
+.field-number {
+  width: 120px;
+}
+.field-label {
+  display: block;
+  font-size: 13.5px;
+  font-weight: 500;
+  margin: 14px 0 6px;
+}
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  color: var(--fg);
+}
+.btn svg {
+  width: 16px;
+  height: 16px;
+}
+.btn-primary {
+  background: var(--fg);
+  color: var(--bg);
+  border-color: var(--fg);
+}
+.btn-primary:not(:disabled):hover {
+  background: var(--fg);
+  opacity: 0.88;
+}
+.btn-row {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.insecure-banner {
+  flex: none;
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+  background: var(--bad-soft);
+  color: var(--fg);
+  border-bottom: 1px solid color-mix(in srgb, var(--bad) 30%, transparent);
+  padding: 8px 16px;
+  font-size: 13px;
+  line-height: 1.45;
+  text-align: left;
+}
+.insecure-banner svg {
+  color: var(--bad);
+  flex: none;
+  margin-top: 1px;
+}
+.gate .insecure-banner {
+  position: fixed;
+  inset: 0 0 auto 0;
+}
+
+/* ---- sidebar: search, rename, clear all ---------------------------------------------------- */
+.conv-search {
+  margin: 0 10px 8px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 8px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: var(--hover);
+  color: var(--fg-subtle);
+}
+.conv-search:focus-within {
+  border-color: var(--border-strong);
+  background: var(--surface);
+}
+.conv-search svg {
+  width: 15px;
+  height: 15px;
+  flex: none;
+}
+.conv-search input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--fg);
+  font: inherit;
+  font-size: 13.5px;
+  padding: 6px 0;
+}
+.conv-search input:focus-visible {
+  box-shadow: none;
+}
+.conv-search input::placeholder {
+  color: var(--fg-subtle);
+}
+.conv-title {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.conv-title-text,
+.conv-snippet {
+  display: block;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.conv-snippet {
+  font-size: 12px;
+  color: var(--fg-subtle);
+}
+.conv-act {
+  opacity: 0;
+}
+.conv-item:hover .conv-act,
+.conv-item.is-current .conv-act,
+.conv-act:focus-visible {
+  opacity: 1;
+}
+.conv-rename {
+  flex: 1;
+  min-width: 0;
+  margin: 3px 4px;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--fg);
+  font: inherit;
+  font-size: 13.5px;
+  padding: 3px 6px;
+}
+.sidebar-confirm {
+  border-top: 1px solid var(--border);
+  padding: 10px 14px;
+  font-size: 13px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+}
+.sidebar-confirm p {
+  margin: 0 0 4px;
+  flex: 1 0 100%;
+  color: var(--fg-muted);
+}
+.icon-btn.is-set {
+  color: var(--accent);
+}
+.icon-btn:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+/* ---- attachments ---------------------------------------------------------------------------- */
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+.attach-btn {
+  margin-left: -6px;
+}
+.file-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 0 0 8px -4px;
+}
+.file-chip {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  max-width: min(100%, 340px);
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 7px 6px 7px 10px;
+  font-size: 13px;
+  line-height: 1.35;
+  text-align: left;
+}
+.file-chip > svg,
+.file-chip > .spinner {
+  flex: none;
+  margin-top: 2px;
+  color: var(--fg-subtle);
+}
+.file-chip.is-error {
+  border-color: color-mix(in srgb, var(--bad) 45%, transparent);
+}
+.file-chip.is-error .file-chip-meta {
+  color: var(--bad);
+}
+.file-chip-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  padding-right: 4px;
+}
+.file-chip-name {
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.file-chip-meta {
+  color: var(--fg-subtle);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.file-chip-note {
+  color: var(--warn);
+  font-size: 12px;
+  margin-top: 2px;
+}
+.msg-user {
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 6px;
+}
+.msg-files {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 6px;
+  max-width: 85%;
+}
+.file-chip.is-sent {
+  background: var(--surface);
+  padding-right: 10px;
+}
+.user-actions {
+  display: flex;
+  gap: 2px;
+  min-height: 28px;
+  margin-top: -4px;
+  opacity: 0;
+  transition: opacity 0.12s;
+}
+.msg-user:hover .user-actions,
+.msg-user:focus-within .user-actions,
+.msg-user:last-of-type .user-actions {
+  opacity: 1;
+}
+.composer-edit {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 12.5px;
+  color: var(--fg-muted);
+  margin: -2px 0 8px;
+}
+.composer-box.is-editing {
+  border-color: var(--accent);
+}
+.welcome-hint {
+  color: var(--fg-subtle);
+  font-size: 12.5px;
+  margin: 12px 0 0;
+}
+.main.is-dragging .composer-box {
+  border-color: var(--accent);
+}
+.drop-veil {
+  position: absolute;
+  inset: 8px;
+  z-index: 20;
+  border: 2px dashed var(--accent);
+  border-radius: 16px;
+  background: color-mix(in srgb, var(--bg) 82%, transparent);
+  display: grid;
+  place-items: center;
+  font-size: 16px;
+  font-weight: 500;
+  color: var(--accent);
+  pointer-events: none;
+}
+
+/* ---- chat options --------------------------------------------------------------------------- */
+.settings > .privacy-inner > .settings-section:first-of-type {
+  border-top: 0;
+  margin-top: 6px;
+  padding-top: 6px;
+}
+.advanced > summary {
+  cursor: pointer;
+  font-size: 14px;
+  font-weight: 600;
+  margin-bottom: 12px;
+}
+.range-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 0 0 4px;
+}
+.range-row input {
+  flex: 1;
+  accent-color: var(--accent);
+}
+.range-row output {
+  font-variant-numeric: tabular-nums;
+  min-width: 2.2em;
+  text-align: right;
+}
+@media (max-width: 899px) {
+  .msg-files {
+    max-width: 92%;
+  }
+  .conv-act {
+    opacity: 1;
+  }
+  .user-actions {
+    opacity: 1;
+  }
+}
+@media (max-width: 520px) {
+  .signin {
+    flex-direction: column;
+  }
+  .topbar .indicator-label {
+    display: none;
   }
 }

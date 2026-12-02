@@ -48,8 +48,10 @@ def test_index_references_only_local_existing_assets_and_nothing_inline() -> Non
     p.feed((STATIC / "index.html").read_text(encoding="utf-8"))
     assert p.refs
     for ref in p.refs:
-        assert ref.startswith("/") and not ref.startswith("//"), f"external or relative reference {ref}"
-        assert (STATIC / ref.lstrip("/")).is_file(), f"missing asset {ref}"
+        # relative to the app's own directory: the same build is served at / (pgw chat) and under /chat/ (an
+        # endpoint), so nothing may name the server's root, another directory or another origin
+        assert ref.startswith("./") and ".." not in ref and "//" not in ref, f"external or absolute reference {ref}"
+        assert (STATIC / ref[2:]).is_file(), f"missing asset {ref}"
     assert not p.inline, "inline script/style would violate the CSP"
     assert "script-src 'self'" in CSP and "'unsafe-inline'" not in CSP and "'unsafe-eval'" not in CSP
 

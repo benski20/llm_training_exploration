@@ -49,7 +49,7 @@ async function run(browser, theme, vp) {
   await shot(page, `chat-welcome-${sfx}`);
 
   // a conversation
-  await page.goto(`${BASE}/c/c_000000000000000000000001`);
+  await page.goto(`${BASE}/?c=c_000000000000000000000001`);
   await page.waitForSelector(".msg-assistant .private-tag");
   await shot(page, `chat-conversation-${sfx}`);
 
@@ -69,7 +69,7 @@ async function run(browser, theme, vp) {
   await page.waitForSelector(".msg-meta .meta-item");
 
   // privacy screen
-  await page.goto(`${BASE}/c/c_000000000000000000000001`);
+  await page.goto(`${BASE}/?c=c_000000000000000000000001`);
   await page.waitForSelector(".indicator");
   if (phone && (await page.$(".sidebar.is-open"))) await page.click(".scrim");
   await page.click(".indicator");
@@ -78,7 +78,7 @@ async function run(browser, theme, vp) {
   await page.keyboard.press("Escape");
 
   // settings: the line check (run on click) and the alternatives switch
-  await page.goto(`${BASE}/c/c_000000000000000000000001`);
+  await page.goto(`${BASE}/?c=c_000000000000000000000001`);
   await page.waitForSelector(".topbar");
   if (!(await page.$(".sidebar.is-open"))) await page.click('[aria-label="Open sidebar"]');
   await page.waitForSelector(".sidebar.is-open .sidebar-foot");
@@ -91,7 +91,7 @@ async function run(browser, theme, vp) {
   // alternatives (opt-in): regenerate as 3 versions, show the second
   if (!phone) {
     await page.evaluate(() => localStorage.setItem("pgw-chat-alternatives", "3"));
-    await page.goto(`${BASE}/c/c_000000000000000000000001`);
+    await page.goto(`${BASE}/?c=c_000000000000000000000001`);
     await page.click('[aria-label="Show 3 alternatives"]');
     await page.waitForSelector(".msg-assistant:not(.is-live) .variant-switch", { timeout: 20000 });
     await page.click('[aria-label="Next version"]');
@@ -103,18 +103,18 @@ async function run(browser, theme, vp) {
   await page.goto(`${BASE}/?state=setup`);
   await page.waitForSelector(".setup-card .setup-progress");
   await shot(page, `chat-setup-${sfx}`);
-  await page.goto(`${BASE}/c/c_000000000000000000000002?state=stalled`);
+  await page.goto(`${BASE}/?c=c_000000000000000000000002?state=stalled`);
   await page.waitForSelector(".setup-card.is-warn");
   if (phone && (await page.$(".sidebar.is-open"))) await page.click(".scrim");
   await shot(page, `chat-stalled-${sfx}`);
 
   if (!phone) {
-    await page.goto(`${BASE}/c/c_000000000000000000000001`);
+    await page.goto(`${BASE}/?c=c_000000000000000000000001`);
     await page.click(".picker-btn");
     await page.waitForSelector(".picker-menu");
     await shot(page, `chat-models-${sfx}`);
   } else {
-    await page.goto(`${BASE}/c/c_000000000000000000000001`);
+    await page.goto(`${BASE}/?c=c_000000000000000000000001`);
     await page.waitForSelector(".topbar");
     if (!(await page.$(".sidebar.is-open"))) await page.click('[aria-label="Open sidebar"]');
     await page.waitForSelector(".sidebar.is-open");

@@ -1,9 +1,10 @@
 import { useState } from "react";
 import type { ErrorView, Message } from "../api/types";
-import { duration, tokensPerSecond } from "../lib/format";
+import { documentFigures, duration, tokensPerSecond } from "../lib/format";
 import { Markdown } from "../lib/markdown";
+import { here } from "../lib/place";
 import { slowHint } from "../lib/privacy";
-import { IconCheck, IconCopy, IconLayers, IconLeft, IconRetry, IconRight, IconWarn } from "./Icons";
+import { IconCheck, IconCopy, IconEdit, IconFile, IconLayers, IconLeft, IconRetry, IconRight, IconWarn } from "./Icons";
 
 export interface Live {
   text: string;
@@ -29,6 +30,8 @@ interface Props {
   onAlternatives?(): void;
   onSelect?(m: Message, index: number): void;
   onLiveView?(index: number): void;
+  /** Edit the last user message and send it again. */
+  onEdit?(m: Message): void;
 }
 
 /** "‹ 2 / 3 ›": flip between the variants of an answer. */
@@ -50,10 +53,10 @@ export function VariantSwitch({ index, count, onPick, disabled }: { index: numbe
   );
 }
 
-function Copy({ text }: { text: string }) {
+function Copy({ text, what = "answer" }: { text: string; what?: string }) {
   const [done, setDone] = useState(false);
   return (
-    <button type="button" className="icon-btn subtle" aria-label={done ? "Copied" : "Copy answer"} title="Copy"
+    <button type="button" className="icon-btn subtle" aria-label={done ? "Copied" : `Copy ${what}`} title="Copy"
       onClick={() => {
         void navigator.clipboard?.writeText(text).then(() => {
           setDone(true);
@@ -98,7 +101,7 @@ function Meta({ m, last, onRetry, alternatives, onAlternatives, onSelect }: {
         <VariantSwitch index={m.selected ?? 0} count={alts.length} onPick={(i) => onSelect?.(m, i)} disabled={!onSelect} />
       ) : null}
       {m.verified ? (
-        <span className="private-tag" title="Plaintext never left this computer; every GPU result was checked here before use.">
+        <span className="private-tag" title={`Plaintext never left ${here()}; every GPU result was checked there before use.`}>
           <IconCheck />
           Computed privately
         </span>
@@ -124,15 +127,47 @@ function Meta({ m, last, onRetry, alternatives, onAlternatives, onSelect }: {
   );
 }
 
-export function Thread({ messages, live, now, tripsPerToken, onRetry, failure, alternatives, onAlternatives, onSelect, onLiveView }: Props) {
+/** The documents a message carried: name, size, and what the model was given of each. */
+export function Attachments({ m }: { m: Message }) {
+  if (!m.attachments?.length) return null;
+  return (
+    <div className="msg-files">
+      {m.attachments.map((a) => (
+        <div key={a.id} className="file-chip is-sent" data-testid="sent-file">
+          <IconFile />
+          <span className="file-chip-text">
+            <span className="file-chip-name" title={a.name}>
+              {a.name}
+            </span>
+            <span className="file-chip-meta">{documentFigures(a)}</span>
+            {a.notice ? <span className="file-chip-note">{a.notice.charAt(0).toUpperCase() + a.notice.slice(1)}.</span> : null}
+          </span>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+export function Thread({ messages, live, now, tripsPerToken, onRetry, failure, alternatives, onAlternatives, onSelect, onLiveView, onEdit }: Props) {
   const lastAssistant = [...messages].reverse().find((m) => m.role === "assistant");
+  const lastUser = [...messages].reverse().find((m) => m.role === "user");
   const waitingFor = live ? (now - (live.lastAt ?? live.startedAt)) / 1000 : 0;
   return (
     <div className="thread">
       {messages.map((m) =>
         m.role === "user" ? (
           <div key={m.id} className="msg msg-user">
+            <Attachments m={m} />
             <div className="bubble">{m.content}</div>
+            <div className="user-actions">
+              <Copy text={m.content} what="message" />
+              {!live && onEdit && m === lastUser && !m.id.startsWith("pending") ? (
+                <button type="button" className="icon-btn subtle" aria-label="Edit message" title="Edit and send again"
+                  onClick={() => onEdit(m)}>
+                  <IconEdit />
+                </button>
+              ) : null}
+            </div>
           </div>
         ) : (
           <div key={m.id} className="msg msg-assistant">

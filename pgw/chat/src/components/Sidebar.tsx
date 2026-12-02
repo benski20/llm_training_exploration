@@ -2,7 +2,7 @@ import { useState } from "react";
 import type { ConversationSummary } from "../api/types";
 import { groupOf } from "../lib/format";
 import type { ThemePref } from "../lib/theme";
-import { IconClose, IconGauge, IconLock, IconMonitor, IconMoon, IconPlus, IconSidebar, IconSun, IconTrash, Mark } from "./Icons";
+import { IconClose, IconEdit, IconGauge, IconLock, IconLogout, IconMonitor, IconMoon, IconPlus, IconSearch, IconSidebar, IconSun, IconTrash, Mark } from "./Icons";
 
 interface Props {
   open: boolean;
@@ -10,26 +10,40 @@ interface Props {
   current: string | null;
   persistent: boolean;
   theme: ThemePref;
+  /** The search box's text ("" lists everything). */
+  query: string;
+  onQuery(q: string): void;
   onTheme(t: ThemePref): void;
   onNew(): void;
   onOpen(id: string): void;
+  onRename(id: string, title: string): void;
   onDelete(id: string): void;
   onDeleteAll(): void;
   onClose(): void;
   onPrivacy(): void;
   onSettings(): void;
+  /** Present on an endpoint (signed in with a cookie). */
+  onSignOut?(): void;
 }
 
 export function Sidebar(p: Props) {
   const [confirm, setConfirm] = useState<string | null>(null);
+  const [renaming, setRenaming] = useState<{ id: string; title: string } | null>(null);
   const groups: [string, ConversationSummary[]][] = [];
+  const searching = p.query.trim().length > 0;
   for (const c of p.conversations) {
-    const g = groupOf(c.updated_at);
+    const g = searching ? "Results" : groupOf(c.updated_at);
     const last = groups[groups.length - 1];
     if (last && last[0] === g) last[1].push(c);
     else groups.push([g, [c]]);
   }
   const nextTheme: Record<ThemePref, ThemePref> = { system: "light", light: "dark", dark: "system" };
+  const saveName = () => {
+    if (!renaming) return;
+    const title = renaming.title.trim();
+    if (title) p.onRename(renaming.id, title);
+    setRenaming(null);
+  };
   return (
     <aside className={`sidebar${p.open ? " is-open" : ""}`} aria-label="Conversations">
       <div className="sidebar-head">
@@ -46,15 +60,28 @@ export function Sidebar(p: Props) {
         <IconPlus />
         New chat
       </button>
+      <label className="conv-search">
+        <IconSearch />
+        <input type="search" value={p.query} placeholder="Search chats" aria-label="Search chats" autoComplete="off"
+          spellCheck={false} onChange={(e) => p.onQuery(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Escape" && p.query) {
+              e.stopPropagation();
+              p.onQuery("");
+            }
+          }} />
+      </label>
       <nav className="conv-list">
         {p.conversations.length === 0 ? (
-          <p className="conv-empty">{p.persistent ? "Your conversations will appear here." : "History is off: chats are not saved."}</p>
+          <p className="conv-empty">
+            {searching ? "No chat contains that." : p.persistent ? "Your conversations will appear here." : "History is off: chats are not saved."}
+          </p>
         ) : null}
         {groups.map(([g, items]) => (
           <div key={g} className="conv-group">
             <div className="conv-group-label">{g}</div>
             {items.map((c) => (
-              <div key={c.id} className={`conv-item${c.id === p.current ? " is-current" : ""}`}>
+              <div key={c.id} className={`conv-item${c.id === p.current ? " is-current" : ""}${c.snippet ? " has-snippet" : ""}`}>
                 {confirm === c.id ? (
                   <div className="conv-confirm">
                     <span>Delete this chat?</span>
@@ -65,13 +92,29 @@ export function Sidebar(p: Props) {
                       Keep
                     </button>
                   </div>
+                ) : renaming?.id === c.id ? (
+                  <input className="conv-rename" aria-label="Chat name" value={renaming.title} maxLength={80} autoFocus
+                    onChange={(e) => setRenaming({ id: c.id, title: e.target.value })}
+                    onBlur={saveName}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") saveName();
+                      else if (e.key === "Escape") {
+                        e.stopPropagation();
+                        setRenaming(null);
+                      }
+                    }} />
                 ) : (
                   <>
                     <button type="button" className="conv-title" onClick={() => p.onOpen(c.id)} title={c.title}
                       aria-current={c.id === p.current ? "page" : undefined}>
-                      {c.title || "New chat"}
+                      <span className="conv-title-text">{c.title || "New chat"}</span>
+                      {c.snippet ? <span className="conv-snippet">{c.snippet}</span> : null}
                     </button>
-                    <button type="button" className="icon-btn conv-del" aria-label={`Delete ${c.title || "chat"}`}
+                    <button type="button" className="icon-btn subtle conv-act" aria-label={`Rename ${c.title || "chat"}`} title="Rename"
+                      onClick={() => setRenaming({ id: c.id, title: c.title || "" })}>
+                      <IconEdit />
+                    </button>
+                    <button type="button" className="icon-btn subtle conv-act conv-del" aria-label={`Delete ${c.title || "chat"}`} title="Delete"
                       onClick={() => setConfirm(c.id)}>
                       <IconTrash />
                     </button>
@@ -82,6 +125,17 @@ export function Sidebar(p: Props) {
           </div>
         ))}
       </nav>
+      {confirm === "*" ? (
+        <div className="sidebar-confirm" role="alertdialog" aria-label="Clear all data">
+          <p>Delete every chat and every attached document{p.persistent ? "" : " of this session"}? This cannot be undone.</p>
+          <button type="button" className="link-btn danger" onClick={() => { setConfirm(null); p.onDeleteAll(); }}>
+            Delete all
+          </button>
+          <button type="button" className="link-btn" onClick={() => setConfirm(null)}>
+            Cancel
+          </button>
+        </div>
+      ) : null}
       <div className="sidebar-foot">
         <button type="button" className="foot-btn" onClick={p.onPrivacy}>
           <IconLock />
@@ -95,21 +149,14 @@ export function Sidebar(p: Props) {
           aria-label={`Theme: ${p.theme}`} title={`Theme: ${p.theme}`}>
           {p.theme === "light" ? <IconSun /> : p.theme === "dark" ? <IconMoon /> : <IconMonitor />}
         </button>
-        {p.conversations.length > 0 ? (
-          confirm === "*" ? (
-            <span className="conv-confirm">
-              <button type="button" className="link-btn danger" onClick={() => { setConfirm(null); p.onDeleteAll(); }}>
-                Delete all
-              </button>
-              <button type="button" className="link-btn" onClick={() => setConfirm(null)}>
-                Cancel
-              </button>
-            </span>
-          ) : (
-            <button type="button" className="foot-btn" onClick={() => setConfirm("*")} title="Delete all chats" aria-label="Delete all chats">
-              <IconTrash />
-            </button>
-          )
+        <button type="button" className="foot-btn" onClick={() => setConfirm("*")} title="Clear all data"
+          aria-label="Clear all data: delete all chats and documents">
+          <IconTrash />
+        </button>
+        {p.onSignOut ? (
+          <button type="button" className="foot-btn" onClick={p.onSignOut} title="Sign out" aria-label="Sign out">
+            <IconLogout />
+          </button>
         ) : null}
       </div>
     </aside>

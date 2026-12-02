@@ -1,4 +1,4 @@
-// Shapes of the `pgw chat` localhost API (src/pgw/chat/server.py).
+// Shapes of the PGW Chat API (src/pgw/chat/server.py).
 
 export interface ModelInfo {
   id: string;
@@ -23,10 +23,51 @@ export interface Settings {
   service_url?: string | null;
 }
 
+/** GET api/session: how this server lets a browser in, and whether this one is in. */
+export interface SessionInfo {
+  app: string;
+  /** bearer: the per-launch token of `pgw chat`; cookie: sign-in with the endpoint's access token. */
+  auth: "bearer" | "cookie";
+  deployment: Deployment;
+  signed_in: boolean;
+  /** Cookie sessions: sent back in X-PGW-CSRF on state-changing calls. */
+  csrf?: string;
+}
+
+/** local: `pgw chat` on the user's own computer; endpoint: a server in the customer's own account. */
+export type Deployment = "local" | "endpoint";
+
+/** An uploaded document, as lists and upload replies carry it (never its text). */
+export interface DocumentInfo {
+  id: string;
+  name: string;
+  kind: "text" | "pdf" | "docx";
+  bytes: number;
+  pages: number | null;
+  pages_read: number | null;
+  truncated: boolean;
+  /** What was cut when the file was read ("the first 400 of 912 pages were read"). */
+  note: string | null;
+  tokens: number;
+  /** false: `tokens` is an estimate (the model's tokenizer was not loaded yet). */
+  tokens_exact: boolean;
+  chars: number;
+  passages: number;
+}
+
+/** A document as a sent message carries it: what the model was given of it. */
+export interface Attachment extends DocumentInfo {
+  mode: "whole" | "passages" | "beginning" | "none";
+  used_passages: number;
+  used_tokens: number;
+  notice: string | null;
+}
+
 export interface Info {
   app: string;
   version: string;
-  deployment: "local";
+  deployment: Deployment;
+  auth?: "bearer" | "cookie";
   demo: boolean;
   default_model: string;
   recommended_model: string;
@@ -34,9 +75,22 @@ export interface Info {
   device: { cpus: number; memory_gb: number | null; free_disk_gb: number | null };
   settings: Settings;
   history: { persistent: boolean; location: string | null };
-  limits: { max_message_chars: number; max_tokens: number; max_alternatives?: number };
-  /** What this server offers (absent: an older server, neither). */
-  features?: { line_check: boolean; alternatives: boolean };
+  limits: {
+    max_message_chars: number;
+    max_tokens: number;
+    max_tokens_limit?: number;
+    max_alternatives?: number;
+    max_instructions_chars?: number;
+    max_upload_bytes?: number;
+    max_attachments?: number;
+    /** Tokens of attached documents one message may bring. */
+    document_tokens?: number;
+    context_tokens?: number | null;
+  };
+  /** File name extensions the server reads. */
+  documents?: { extensions: string[]; pdf: boolean };
+  /** What this server offers (absent: an older server, none). */
+  features?: { line_check: boolean; alternatives: boolean; documents?: boolean };
 }
 
 /** The line check (`pgw sdk netcheck`, POST /api/linecheck): measured on this machine, kept on this machine. */
@@ -123,6 +177,8 @@ export interface Message {
   /** Answers generated as alternatives (n > 1): every variant, and the one the conversation continues from. */
   alternatives?: Alternative[];
   selected?: number;
+  /** A user message: the documents sent with it and what was used of each. */
+  attachments?: Attachment[];
 }
 
 export interface ConversationSummary {
@@ -132,6 +188,9 @@ export interface ConversationSummary {
   created_at: number;
   updated_at: number;
   messages: number;
+  /** Search results: where the query matched, and the words around it in a message. */
+  match?: "title" | "message";
+  snippet?: string;
 }
 
 export interface Conversation {
@@ -141,6 +200,8 @@ export interface Conversation {
   created_at: number;
   updated_at: number;
   messages: Message[];
+  /** The system prompt of this conversation. */
+  instructions?: string;
 }
 
 export type ChatEvent =

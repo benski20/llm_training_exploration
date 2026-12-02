@@ -3,7 +3,7 @@
 // ready (default), setup, preparing, provisioning, stalled, blocked, empty (no saved chats), slow (slow streaming).
 // `?linecheck=fail` makes the line check fail.
 
-import type { ChatEvent, Conversation, Info, LineReport, Message, Status } from "../api/types";
+import type { Attachment, ChatEvent, Conversation, DocumentInfo, Info, LineReport, Message, Status } from "../api/types";
 
 const MODELS = [
   { id: "qwen2.5-0.5b-instruct", label: "Qwen2.5 0.5B", params: "0.5B", trips_per_token: 97, download_gb: 1, disk_gb: 10, stream_disk_gb: 9, memory_gb: 8, cpus: 4, note: "Fastest to set up; short, simple answers" },
@@ -100,9 +100,15 @@ export function installMock(win: Window & typeof globalThis = window): void {
     device: { cpus: 8, memory_gb: 16, free_disk_gb: 182 },
     settings: { mask_scheme: "pks-v3", masked_head: "auto", prefix_cache: "auto", speculation: "off", factory_weights: "stream", usage_reports: true, service_url: "https://gpu.example.com" },
     history: { persistent: true, location: "~/.local/state/pgw/chat/conversations" },
-    limits: { max_message_chars: 32000, max_tokens: 1024, max_alternatives: 4 },
-    features: { line_check: true, alternatives: true },
+    limits: { max_message_chars: 32000, max_tokens: 1024, max_tokens_limit: 8192, max_alternatives: 4, max_instructions_chars: 8000, max_upload_bytes: 20 * 1024 * 1024, max_attachments: 8, document_tokens: 4000, context_tokens: 32768 },
+    documents: { extensions: ["csv", "docx", "json", "md", "pdf", "py", "txt"], pdf: true },
+    features: { line_check: true, alternatives: true, documents: true },
   };
+  // `?state=signin`: an endpoint whose sign-in has not happened yet (any token of 8+ characters is accepted)
+  let signedIn = state !== "signin";
+  const endpoint = state === "signin" || params.get("deployment") === "endpoint";
+  if (endpoint) info.deployment = "endpoint";
+  const docs = new Map<string, DocumentInfo>();
 
   const status = (model: string): Status => {
     const base: Status = {
@@ -149,10 +155,43 @@ export function installMock(win: Window & typeof globalThis = window): void {
 
   win.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
     const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url, win.location.href);
-    if (!url.pathname.startsWith("/api/")) return real(input, init);
+    const at = url.pathname.indexOf("/api/");
+    if (at < 0) return real(input, init);
     const method = (init?.method ?? "GET").toUpperCase();
-    const body = init?.body ? JSON.parse(String(init.body)) : {};
-    const p = url.pathname;
+    const body = typeof init?.body === "string" ? JSON.parse(init.body) : {};
+    const p = url.pathname.slice(at);
+    if (p === "/api/session")
+      return json({ app: "PGW Chat", auth: endpoint ? "cookie" : "bearer", deployment: info.deployment, signed_in: endpoint ? signedIn : !!(init?.headers as Record<string, string> | undefined)?.Authorization, ...(endpoint && signedIn ? { csrf: "mock-csrf" } : {}) });
+    if (p === "/api/login" && method === "POST") {
+      await sleep(200);
+      if (String(body.token ?? "").length < 8) return json({ error: { code: "wrong_token", message: "that is not the access token of this endpoint" } }, 401);
+      signedIn = true;
+      return json({ app: "PGW Chat", auth: "cookie", deployment: info.deployment, signed_in: true, csrf: "mock-csrf" });
+    }
+    if (p === "/api/logout") {
+      signedIn = false;
+      return json({ signed_in: false });
+    }
+    if (p === "/api/documents" && method === "POST") {
+      await sleep(state === "slow" ? 2500 : 400);
+      const file = init?.body as File;
+      const name = decodeURIComponent((init?.headers as Record<string, string>)["X-PGW-Filename"] ?? "file.txt");
+      const ext = name.split(".").pop()?.toLowerCase() ?? "";
+      if (!info.documents?.extensions.includes(ext))
+        return json({ error: { code: "unsupported_type", message: "this file type is not supported: attach text, Markdown, CSV, JSON, source code, PDF or Word (.docx)" } }, 415);
+      const bytes = typeof file?.size === "number" ? file.size : 1000;
+      const big = /annual|report|large/i.test(name);
+      const tokens = big ? 61240 : Math.max(12, Math.round(bytes / 4));
+      const d: DocumentInfo = {
+        id: "d_" + Math.random().toString(16).slice(2).padEnd(24, "0").slice(0, 24), name, kind: ext === "pdf" ? "pdf" : ext === "docx" ? "docx" : "text",
+        bytes, pages: ext === "pdf" ? (big ? 184 : 3) : null, pages_read: ext === "pdf" ? (big ? 184 : 3) : null, truncated: false, note: null,
+        tokens, tokens_exact: true, chars: tokens * 4, passages: Math.max(1, Math.round(tokens / 220)),
+      };
+      docs.set(d.id, d);
+      return json({ document: d, budget: 4000, fits: tokens <= 4000 }, 201);
+    }
+    const dm = /^\/api\/documents\/(d_\w+)$/.exec(p);
+    if (dm && method === "DELETE") return json({ deleted: docs.delete(dm[1]) });
     if (p === "/api/info") return json(info);
     if (p === "/api/status") return json(status(url.searchParams.get("model") ?? info.default_model));
     if (p === "/api/warmup") return json({ ok: true }, 202);
@@ -172,13 +211,19 @@ export function installMock(win: Window & typeof globalThis = window): void {
       m.selected = body.index;
       return json({ message: m });
     }
-    if (p === "/api/conversations" && method === "GET")
+    if (p === "/api/conversations" && method === "GET") {
+      const q = (url.searchParams.get("q") ?? "").toLowerCase();
       return json({
         conversations: [...convs.values()]
+          .filter((c) => !q || c.title.toLowerCase().includes(q) || c.messages.some((m) => m.content.toLowerCase().includes(q)))
           .sort((a, b) => b.updated_at - a.updated_at)
-          .map((c) => ({ id: c.id, title: c.title, model: c.model, created_at: c.created_at, updated_at: c.updated_at, messages: c.messages.length })),
+          .map((c) => {
+            const hit = q && !c.title.toLowerCase().includes(q) ? c.messages.find((m) => m.content.toLowerCase().includes(q)) : undefined;
+            return { id: c.id, title: c.title, model: c.model, created_at: c.created_at, updated_at: c.updated_at, messages: c.messages.length, ...(hit ? { match: "message", snippet: hit.content.slice(0, 70) } : {}) };
+          }),
         active: [],
       });
+    }
     if (p === "/api/conversations" && method === "DELETE") {
       const n = convs.size;
       convs.clear();
@@ -191,6 +236,11 @@ export function installMock(win: Window & typeof globalThis = window): void {
       if (method === "DELETE") {
         convs.delete(cm[1]);
         return json({ deleted: true });
+      }
+      if (method === "POST") {
+        if (typeof body.title === "string") c.title = body.title.slice(0, 80);
+        if (typeof body.instructions === "string") c.instructions = body.instructions;
+        return json({ id: c.id, title: c.title, instructions: c.instructions ?? "" });
       }
       return json(c);
     }
@@ -208,8 +258,21 @@ export function installMock(win: Window & typeof globalThis = window): void {
       }
       const c = conv;
       let userMsg: Message | null = null;
+      if (typeof body.instructions === "string") c.instructions = body.instructions;
       if (!body.regenerate) {
-        userMsg = { id: "m_" + Math.random().toString(16).slice(2, 18), role: "user", content: body.message, created_at: now() };
+        if (body.edit) {
+          while (c.messages.length && c.messages[c.messages.length - 1].role !== "user") c.messages.pop();
+          c.messages.pop();
+        }
+        const atts: Attachment[] = ((body.attachments ?? []) as string[]).flatMap((id) => {
+          const d = docs.get(id);
+          if (!d) return [];
+          const whole = d.tokens <= 4000;
+          const used = whole ? d.passages : 17;
+          return [{ ...d, mode: whole ? "whole" : "passages", used_passages: used, used_tokens: whole ? d.tokens : 3890,
+            notice: whole ? null : `${used} of ${d.passages} passages used, the ones closest to your question (pages 4-6, 41, 97-99): the whole document does not fit the model's context` } as Attachment];
+        });
+        userMsg = { id: "m_" + Math.random().toString(16).slice(2, 18), role: "user", content: body.message, created_at: now(), ...(atts.length ? { attachments: atts } : {}) };
         c.messages.push(userMsg);
         if (!c.title) c.title = String(body.message).slice(0, 80);
       } else {

@@ -11,10 +11,10 @@ describe("App (mock server)", () => {
     window.history.replaceState(null, "", "/");
   });
 
-  it("asks for the terminal link when the tab has no token", () => {
+  it("asks for the terminal link when the tab has no token", async () => {
     installMock(globalThis as unknown as Window & typeof globalThis);
     render(<App />);
-    expect(screen.getByText("Open PGW Chat from your terminal")).toBeTruthy();
+    expect(await screen.findByText("Open PGW Chat from your terminal")).toBeTruthy();
   });
 
   it("sends a message, streams a private, verified answer and lists the chat", async () => {
@@ -31,7 +31,8 @@ describe("App (mock server)", () => {
     await waitFor(() => expect(screen.getAllByText(/Masking keeps your words/).length).toBeGreaterThan(0), { timeout: 8000 });
     await waitFor(() => expect(screen.getByText("Computed privately")).toBeTruthy(), { timeout: 15000 });
     expect(screen.getByText(/tok\/s/)).toBeTruthy();
-    expect(window.location.pathname).toMatch(/^\/c\/c_/);
+    expect(window.location.pathname).toBe("/"); // the open chat is named in the query, the path never changes
+    expect(window.location.search).toMatch(/^\?c=c_/);
     const nav = screen.getByRole("navigation");
     await waitFor(() => expect(within(nav).getByText("How private is this?")).toBeTruthy());
   }, 30000);
@@ -123,7 +124,7 @@ describe("App (mock server)", () => {
     localStorage.clear();
     installMock(globalThis as unknown as Window & typeof globalThis);
     sessionStorage.setItem("pgw-chat-token", TOKEN);
-    window.history.replaceState(null, "", "/c/c_000000000000000000000003");
+    window.history.replaceState(null, "", "/?c=c_000000000000000000000003");
     render(<App />);
     await screen.findByText(/Pick a random vector/);
     expect(screen.queryByRole("button", { name: /alternatives/ })).toBeNull(); // default off
