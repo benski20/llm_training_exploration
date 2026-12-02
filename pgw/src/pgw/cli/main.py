@@ -16,6 +16,8 @@
     pgw sdk serve --model M               client library behind an OpenAI-compatible HTTP port (pgw.sdk.serve)
     pgw sdk hold-idle [--install]         root helper: keep the CPUs out of deep idle states (pgw.core.latency)
     pgw sdk net-restore                   put the network settings back as they were (pgw.core.nettune)
+    pgw endpoint env [--stack NAME]       a managed endpoint in your AWS account: its address and token as
+                                          OPENAI_BASE_URL / OPENAI_API_KEY (pgw.sdk.endpoint)
     pgw chat [--model M] [--no-browser]   private chat on this computer (pgw.chat.cli)
     pgw bench ring|factory|service
     pgw config show ROLE | config render TEMPLATE OUT
@@ -49,6 +51,7 @@ _LAZY = {
     "setup": ("pgw.sdk.cli", "setup_cmd", "client"),
     "status": ("pgw.sdk.cli", "status_cmd", "client"),
     "logout": ("pgw.sdk.cli", "logout_cmd", "client"),
+    "endpoint": ("pgw.sdk.endpoint", "endpoint_group", "client"),
     "verify-release": ("pgw.cli.verify_release", "verify_release_cmd", "client"),
     # the compute service is the provider's: its commands live in the provider package (pgw.service.cli)
     "service": ("pgw.service.cli", "service_group", PROVIDER_PACKAGE),

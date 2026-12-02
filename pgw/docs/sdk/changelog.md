@@ -166,6 +166,20 @@ major version is 0, minor versions may change interfaces, and such changes are l
   internal load balancer, replaced when it fails, updated after your approval or on a schedule. **Changed** from
   version 1: `Size`, `ApiKeySecretName`, `ApiKeyStore`, `MaskWorkers` and the mask box are gone; the outputs are
   `EndpointUrl`, `TryIt`, `AccessTokenSecret`, `Logs`, `Servers`, `Model`. Not yet launched for real.
+* **Managed endpoint: reaching it and its access token**
+  ([Reaching your endpoint](managed-endpoint.md#reaching-your-endpoint)).
+  * A public address is only offered encrypted: `InternetFacing=yes` now needs `CertificateArn` and
+    `AllowedCidr`, which takes up to eight address ranges; the listener accepts TLS 1.2 and 1.3 only.
+    **Changed:** a stack that used `InternetFacing=yes` without a certificate is refused unless
+    `AllowUnencryptedTest=yes` is set (for a functional test only). New parameters `DomainName` and
+    `HostedZoneId` (the name on the certificate; an optional Route 53 record) and `AccessTokenSecretArn` (a
+    secret of your own as the access token).
+  * New outputs: `Connect` (one shell line that sets `OPENAI_BASE_URL` and `OPENAI_API_KEY`, reading the token
+    from your Secrets Manager with your own AWS sign-in), `TryItPython`, `AccessTokenConsole` (a link to the
+    token's page in your console), `ClientSecurityGroup` and `Encryption`. No output contains a secret.
+  * New command `pgw endpoint env --stack NAME` and `pgw.sdk.endpoint.from_stack(NAME)`: the endpoint's address
+    and token by stack name, for existing OpenAI code. They use `boto3` when it is installed; it is not a
+    dependency.
 * The provider applies the matching settings itself (`PGW_SERVICE_LATENCY_PROFILE`, default `auto`).
 * New environment variables: `PGW_PROFILE`, `PGW_IDLE_HOLD`, `PGW_PIN`.
 ## Unreleased: more rows per round for less of your CPU

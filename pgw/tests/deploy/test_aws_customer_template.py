@@ -112,7 +112,8 @@ def test_template_parses_and_every_reference_resolves(tpl: dict[str, Any]) -> No
                 assert n["Fn::If"][0] in conditions, n
             if isinstance(n.get("Condition"), str):
                 assert n["Condition"] in conditions, n
-    assert set(tpl["Outputs"]) == {"EndpointUrl", "TryIt", "AccessTokenSecret", "Logs", "Servers", "Model"}
+    assert set(tpl["Outputs"]) == {"EndpointUrl", "Connect", "TryIt", "TryItPython", "AccessTokenSecret",
+                                   "AccessTokenConsole", "ClientSecurityGroup", "Encryption", "Logs", "Servers", "Model"}
     assert "PlacementGroup" not in TEMPLATE.read_text(encoding="utf-8")  # nothing may depend on one
 
 
@@ -134,7 +135,8 @@ def test_one_required_secret_input_everything_else_defaulted(tpl: dict[str, Any]
     assert params["EnableSessionManager"]["Default"] == "no" and params["PublicIp"]["Default"] == "auto"
     assert params["Servers"]["Default"] == 1 and params["MaxServers"]["Default"] == 2
     # values that end up in the server's settings file are single-quoted there: no pattern may admit a quote
-    for name in ("Model", "PackageVersion", "PackageUrl", "PackageSha256", "PackageSigner", "ServiceZoneId"):
+    for name in ("Model", "PackageVersion", "PackageUrl", "PackageSha256", "PackageSigner", "ServiceZoneId",
+                 "AccessTokenSecretArn"):
         p = params[name]
         assert "AllowedValues" in p or not re.fullmatch(p["AllowedPattern"], "a'b"), name
     url = params["PackageUrl"]["AllowedPattern"]
@@ -143,7 +145,9 @@ def test_one_required_secret_input_everything_else_defaulted(tpl: dict[str, Any]
     assert not re.fullmatch(url, "http://example.com/a.whl") and not re.fullmatch(url, "https://example.com/a.whl'; x")
     rules = tpl["Rules"]
     assert set(rules) == {"OwnVpcNeedsOneSubnetChoice", "NewVpcTakesNoSubnet", "PackageUrlNeedsItsHash",
-                          "InternetFacingNeedsOneRange", "PackageSignerNeedsPackageUrl"}
+                          "InternetFacingNeedsAnAllowList", "InternetFacingNeedsACertificate",
+                          "UnencryptedTestIsForInternetFacingOnly", "DomainNameNeedsACertificate",
+                          "HostedZoneNeedsADomainName", "OwnTokenNeedsRequireToken", "PackageSignerNeedsPackageUrl"}
     signer = params["PackageSigner"]["AllowedPattern"]  # a full fingerprint or nothing: never a short key id
     assert re.fullmatch(signer, "") and re.fullmatch(signer, "AB12" * 10) and not re.fullmatch(signer, "AB12CD34")
 
@@ -186,8 +190,13 @@ def test_the_api_key_goes_into_the_secret_and_nowhere_else(tpl: dict[str, Any]) 
     assert "ApiKey" not in _refs(parts) and "EndpointToken" not in {r for p in parts[:4] for r in _refs(p)}
     conf = next(p for p in parts if isinstance(p, dict))["Fn::Sub"]
     assert "PGW_KEY_SOURCE='secretsmanager:${ApiKeySecret}'" in conf[0]  # the secret's ARN, not its value
-    assert conf[1]["TokenSource"]["Fn::If"][1] == {"Fn::Sub": "secretsmanager:${EndpointToken}"}
-    assert "GenerateSecretString" in res["EndpointToken"]["Properties"]
+    # the token: the one the stack makes, or the customer's own secret, named by its ARN either way
+    assert conf[1]["TokenSource"]["Fn::If"] == ["WithToken", {"Fn::If": [
+        "MakeToken", {"Fn::Sub": "secretsmanager:${EndpointToken}"},
+        {"Fn::Sub": "secretsmanager:${AccessTokenSecretArn}"}]}, ""]
+    assert "GenerateSecretString" in res["EndpointToken"]["Properties"] and res["EndpointToken"]["Condition"] == "MakeToken"
+    assert tpl["Conditions"]["MakeToken"] == {"Fn::And": [{"Condition": "WithToken"},
+                                                         {"Fn::Equals": [{"Ref": "AccessTokenSecretArn"}, ""]}]}
     # the outputs name secrets, they never resolve one
     assert "{{resolve:" not in text
     try_it = json.dumps(tpl["Outputs"]["TryIt"])
@@ -219,9 +228,10 @@ def test_nothing_is_admitted_from_the_internet(tpl: dict[str, Any]) -> None:
         if r["Type"] == "AWS::EC2::SecurityGroup":
             ingress += [n for n in _walk(r["Properties"].get("SecurityGroupIngress", [])) if isinstance(n, dict)
                         and "IpProtocol" in n]
-    assert len(ingress) >= 6
+    assert len(ingress) >= 15
     for rule in ingress:
         assert rule.get("CidrIp") != "0.0.0.0/0" and "CidrIpv6" not in rule, rule
+        assert ("CidrIp" in rule) != ("SourceSecurityGroupId" in rule), rule
         assert rule["IpProtocol"] == "tcp" and 22 not in (rule["FromPort"], rule["ToPort"]), rule
     # the servers take connections from the load balancer only, on the endpoint's port
     assert "SecurityGroupIngress" not in res["ServerSecurityGroup"]["Properties"]
@@ -229,8 +239,13 @@ def test_nothing_is_admitted_from_the_internet(tpl: dict[str, Any]) -> None:
                  and r["Properties"]["GroupId"] == {"Ref": "ServerSecurityGroup"}]
     assert len(server_in) == 1 and server_in[0]["SourceSecurityGroupId"] == {"Ref": "LoadBalancerSecurityGroup"}
     lb_in = res["LoadBalancerSecurityGroup"]["Properties"]["SecurityGroupIngress"]["Fn::If"]
-    assert [r["CidrIp"] for r in lb_in[1]] == ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]
-    assert lb_in[2][0]["CidrIp"] == {"Ref": "AllowedCidr"}
+    assert [r["CidrIp"] for r in lb_in[1][:3]] == ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]
+    assert lb_in[2][0]["CidrIp"] == {"Fn::Select": [0, {"Fn::Split": [",", {"Ref": "AllowedCidr"}]}]}
+    for branch in lb_in[1:]:  # besides the ranges: members of the client group, which itself opens nothing
+        assert branch[-1]["SourceSecurityGroupId"] == {"Ref": "ClientSecurityGroup"} and len(branch) in (2, 4)
+    clients = res["ClientSecurityGroup"]["Properties"]
+    assert "SecurityGroupIngress" not in clients and clients["SecurityGroupEgress"] == [
+        {"IpProtocol": "tcp", "FromPort": 1, "ToPort": 1, "CidrIp": "127.0.0.1/32", "Description": "nothing"}]
     assert res["LoadBalancerSecurityGroup"]["Properties"]["SecurityGroupEgress"][0]["DestinationSecurityGroupId"] == {
         "Ref": "ServerSecurityGroup"}
     egress = res["ServerSecurityGroup"]["Properties"]["SecurityGroupEgress"]
@@ -239,12 +254,13 @@ def test_nothing_is_admitted_from_the_internet(tpl: dict[str, Any]) -> None:
     assert egress[1]["FromPort"] == egress[1]["ToPort"] == 443
     lb = res["LoadBalancer"]["Properties"]
     assert lb["Scheme"] == {"Fn::If": ["Public", "internet-facing", "internal"]} and lb["Type"] == "network"
-    # internal unless the test-only switch is on, and that switch needs one address range that is not the internet
+    # internal unless asked for, and then only with an allow-list (no range of which can be the internet)
     assert tpl["Parameters"]["InternetFacing"]["Default"] == "no"
     assert tpl["Conditions"]["Public"] == {"Fn::Equals": [{"Ref": "InternetFacing"}, "yes"]}
-    rule = tpl["Rules"]["InternetFacingNeedsOneRange"]
+    rule = tpl["Rules"]["InternetFacingNeedsAnAllowList"]
     assert rule["RuleCondition"] == {"Fn::Equals": [{"Ref": "InternetFacing"}, "yes"]}
-    assert {"Fn::Not": [{"Fn::Equals": [{"Ref": "AllowedCidr"}, "0.0.0.0/0"]}]} in [a["Assert"] for a in rule["Assertions"]]
+    assert {"Fn::Not": [{"Fn::Equals": [{"Ref": "AllowedCidr"}, ""]}]} in [a["Assert"] for a in rule["Assertions"]]
+    assert not re.fullmatch(tpl["Parameters"]["AllowedCidr"]["AllowedPattern"], "0.0.0.0/0")
     assert lb["SecurityGroups"] == [{"Ref": "LoadBalancerSecurityGroup"}]
     # a public address is for outbound connections only and never the default in the customer's own subnet
     nic = res["ServerTemplate"]["Properties"]["LaunchTemplateData"]["NetworkInterfaces"][0]
@@ -323,8 +339,8 @@ def test_least_privilege_and_no_role_for_the_vendor(tpl: dict[str, Any]) -> None
     assert set(stmts) == {"ReadOwnSecrets", "WriteOwnLogs", "WriteOwnMetrics"}
     secrets = stmts["ReadOwnSecrets"]
     assert secrets["Action"] == "secretsmanager:GetSecretValue"
-    assert secrets["Resource"] == [{"Ref": "ApiKeySecret"},
-                                   {"Fn::If": ["WithToken", {"Ref": "EndpointToken"}, {"Ref": "AWS::NoValue"}]}]
+    assert secrets["Resource"] == [{"Ref": "ApiKeySecret"}, {"Fn::If": ["WithToken", {"Fn::If": [
+        "MakeToken", {"Ref": "EndpointToken"}, {"Fn::Sub": "${AccessTokenSecretArn}"}]}, {"Ref": "AWS::NoValue"}]}]
     assert stmts["WriteOwnLogs"]["Resource"] == {"Fn::GetAtt": "LogGroup.Arn"}
     assert all(a.startswith("logs:") and "Delete" not in a and "CreateLogGroup" not in a
                for a in stmts["WriteOwnLogs"]["Action"])
@@ -571,9 +587,13 @@ def test_launch_policy_is_scoped_to_the_name_prefix() -> None:
         if resources == ["*"]:  # only lookups, checks, or a statement with a condition
             assert "Condition" in s or all(re.search(r":(Describe|List|Validate|Get)", a) for a in actions), sid
         else:
-            assert all("pgw-ep-" in r or "pgw-test-" in r or "ami-amazon-linux" in r for r in resources), sid
+            assert all("pgw-ep-" in r or "pgw-test-" in r or "ami-amazon-linux" in r
+                       or r == "arn:aws:route53:::hostedzone/HOSTED_ZONE_ID" for r in resources), sid
     assert services == {"cloudformation", "s3", "iam", "secretsmanager", "logs", "autoscaling", "elasticloadbalancing",
-                        "scheduler", "ec2", "ssm"}
+                        "scheduler", "ec2", "ssm", "acm", "route53"}
+    # the certificate is only looked up; DNS: one record set in the one hosted zone the customer names
+    assert stmts["CertificateLookup"]["Action"] == ["acm:DescribeCertificate", "acm:ListCertificates"]
+    assert "route53:ChangeResourceRecordSets" in stmts["RecordInTheOneHostedZone"]["Action"]
     assert stmts["PassThoseRolesToServersAndTheScheduler"]["Condition"]["StringEquals"]["iam:PassedToService"] == [
         "ec2.amazonaws.com", "scheduler.amazonaws.com"]
     assert "iam:CreateUser" not in json.dumps(policy) and "iam:CreateAccessKey" not in json.dumps(policy)
@@ -660,3 +680,178 @@ def test_security_group_descriptions_use_only_characters_ec2_accepts() -> None:
     assert len(found) >= 8
     bad = [d for d in found if not allowed.match(d)]
     assert not bad, bad
+
+
+# ---- reaching the endpoint, and its access token ----------------------------------------------------------------
+
+def _value(x: Any, params: dict[str, str]) -> Any:
+    """Evaluate the few intrinsic functions the Rules and the range conditions use, for given parameter values."""
+    if isinstance(x, list):
+        return [_value(v, params) for v in x]
+    if not isinstance(x, dict):
+        return x
+    (fn, arg), = x.items()
+    if fn == "Ref":
+        return params[arg]
+    if fn == "Fn::Sub":
+        return re.sub(r"\$\{(\w+)\}", lambda m: params[m.group(1)], arg)
+    if fn == "Fn::Split":
+        return _value(arg[1], params).split(arg[0])
+    if fn == "Fn::Select":
+        return _value(arg[1], params)[int(arg[0])]
+    if fn == "Fn::Equals":
+        a, b = (_value(v, params) for v in arg)
+        return a == b
+    if fn == "Fn::Not":
+        return not _value(arg[0], params)
+    if fn == "Fn::And":
+        return all(_value(v, params) for v in arg)
+    if fn == "Fn::Or":
+        return any(_value(v, params) for v in arg)
+    raise AssertionError(f"unexpected function {fn}")
+
+
+def _refused(tpl: dict[str, Any], **given: str) -> list[str]:
+    """What the stack form answers to these parameter values: every failed pattern and rule (empty: accepted)."""
+    spec = tpl["Parameters"]
+    params = {k: str(v.get("Default", "x")) for k, v in spec.items()} | {"ServiceZoneId": "use2-az2", **given}
+    out = []
+    for k, v in params.items():
+        if "AllowedPattern" in spec[k] and not re.fullmatch(spec[k]["AllowedPattern"], v):
+            out.append(f"{k}: pattern")
+        if "AllowedValues" in spec[k] and v not in [str(a) for a in spec[k]["AllowedValues"]]:
+            out.append(f"{k}: value")
+    for name, rule in tpl["Rules"].items():
+        if "RuleCondition" not in rule or _value(rule["RuleCondition"], params):
+            out += [f"{name}: {a['AssertDescription']}" for a in rule["Assertions"] if not _value(a["Assert"], params)]
+    return out
+
+
+CERT = "arn:aws:acm:us-east-2:111122223333:certificate/0f1e2d3c-4b5a-6978-8695-a4b3c2d1e0f9"
+
+
+def test_a_public_address_needs_a_certificate_unless_the_named_test_switch_is_on(tpl: dict[str, Any]) -> None:
+    assert _refused(tpl) == []  # the defaults: private, token required
+    for name in ("InternetFacing", "AllowUnencryptedTest"):
+        assert tpl["Parameters"][name]["Default"] == "no" and tpl["Parameters"][name]["AllowedValues"] == ["no", "yes"]
+    # a public address with an allow-list and no certificate: refused, and the reason says what is missing
+    plain = {"InternetFacing": "yes", "AllowedCidr": "198.51.100.7/32"}
+    got = _refused(tpl, **plain)
+    assert len(got) == 1 and got[0].startswith("InternetFacingNeedsACertificate") and "CertificateArn" in got[0]
+    assert _refused(tpl, **plain, CertificateArn=CERT) == []
+    assert _refused(tpl, **plain, CertificateArn=CERT, DomainName="llm.example.com", HostedZoneId="Z0123456789ABC") == []
+    # the one way around it is a switch whose name says what it does; it does nothing else
+    assert _refused(tpl, **plain, AllowUnencryptedTest="yes") == []
+    assert "unencrypted" in tpl["Parameters"]["AllowUnencryptedTest"]["Description"]
+    for wrong in ({"AllowUnencryptedTest": "yes"}, {**plain, "AllowUnencryptedTest": "yes", "CertificateArn": CERT}):
+        assert [r.split(":")[0] for r in _refused(tpl, **wrong)] == ["UnencryptedTestIsForInternetFacingOnly"], wrong
+    # never without an allow-list, never the whole internet, never without the token
+    assert [r.split(":")[0] for r in _refused(tpl, InternetFacing="yes", CertificateArn=CERT)] == [
+        "InternetFacingNeedsAnAllowList"]
+    assert "AllowedCidr: pattern" in _refused(tpl, **{**plain, "AllowedCidr": "0.0.0.0/0"}, CertificateArn=CERT)
+    assert [r.split(":")[0] for r in _refused(tpl, **plain, CertificateArn=CERT, RequireToken="no")] == [
+        "InternetFacingNeedsAnAllowList"]
+    # a name needs its certificate, a record needs its name, an own token needs the token to be required
+    assert [r.split(":")[0] for r in _refused(tpl, DomainName="llm.example.com")] == ["DomainNameNeedsACertificate"]
+    assert [r.split(":")[0] for r in _refused(tpl, HostedZoneId="Z0123456789ABC")] == ["HostedZoneNeedsADomainName"]
+    own = "arn:aws:secretsmanager:us-east-2:111122223333:secret:prod/llm-token-AbCdEf"
+    assert _refused(tpl, AccessTokenSecretArn=own) == []
+    assert [r.split(":")[0] for r in _refused(tpl, AccessTokenSecretArn=own, RequireToken="no")] == [
+        "OwnTokenNeedsRequireToken"]
+    # no customer-facing text of the template tells a test story or names a conversation
+    text = TEMPLATE.read_text(encoding="utf-8").split("# BEGIN bootstrap.sh")[0]
+    assert "FOR A TEST ONLY" not in text and "this conversation" not in text.lower()
+
+
+def test_tls_listener_on_the_network_load_balancer(tpl: dict[str, Any]) -> None:
+    res = tpl["Resources"]
+    listener = res["Listener"]["Properties"]
+    assert listener["Protocol"] == {"Fn::If": ["WithTls", "TLS", "TCP"]}  # an NLB listener: TLS or TCP, never HTTP(S)
+    assert listener["Port"] == {"Fn::If": ["WithTls", 443, {"Ref": "EndpointPort"}]}
+    assert listener["Certificates"]["Fn::If"][1] == [{"CertificateArn": {"Ref": "CertificateArn"}}]
+    # TLS 1.2 and 1.3 only, and no policy at all on a TCP listener (the API refuses one there)
+    assert listener["SslPolicy"] == {"Fn::If": ["WithTls", "ELBSecurityPolicy-TLS13-1-2-2021-06", {"Ref": "AWS::NoValue"}]}
+    assert tpl["Conditions"]["WithTls"] == {"Fn::Not": [{"Fn::Equals": [{"Ref": "CertificateArn"}, ""]}]}
+    # the load balancer ends TLS; the servers get TCP and are health-checked over HTTP on the same port
+    tg = res["TargetGroup"]["Properties"]
+    assert tg["Protocol"] == "TCP" and tg["HealthCheckProtocol"] == "HTTP" and "HealthCheckPort" not in tg
+    assert res["LoadBalancer"]["Properties"]["Type"] == "network"
+    cert = tpl["Parameters"]["CertificateArn"]["AllowedPattern"]
+    assert re.fullmatch(cert, CERT) and re.fullmatch(cert, CERT.replace("arn:aws:", "arn:aws-us-gov:"))
+    assert not re.fullmatch(cert, "arn:aws:iam::111122223333:server-certificate/x")
+    # the optional record: an alias to the load balancer in the customer's own zone, only when a zone is given
+    record = res["DomainRecord"]
+    assert record["Type"] == "AWS::Route53::RecordSet" and record["Condition"] == "WithRecord"
+    assert record["Properties"]["AliasTarget"]["HostedZoneId"] == {"Fn::GetAtt": "LoadBalancer.CanonicalHostedZoneID"}
+    assert record["Properties"]["Name"] == {"Ref": "DomainName"}
+    # with a name, every output uses it (the certificate would not match the load balancer's own name)
+    for name in ("EndpointUrl", "Connect", "TryIt", "TryItPython"):
+        host = tpl["Outputs"][name]["Value"]["Fn::Sub"][1]["Host"]
+        assert host == {"Fn::If": ["WithName", {"Ref": "DomainName"}, {"Fn::GetAtt": "LoadBalancer.DNSName"}]}, name
+        assert tpl["Outputs"][name]["Value"]["Fn::Sub"][1]["Scheme"] == {"Fn::If": ["WithTls", "https", "http"]}
+
+
+def test_allow_list_of_up_to_eight_ranges(tpl: dict[str, Any]) -> None:
+    pattern = tpl["Parameters"]["AllowedCidr"]["AllowedPattern"]
+    eight = ",".join(f"198.51.100.{i}/32" for i in range(8))
+    for ok in ("", "10.20.0.0/16", "198.51.100.7/32,203.0.113.0/24", "10.0.0.0/8", eight):
+        assert re.fullmatch(pattern, ok), ok
+    for bad in ("0.0.0.0/0", "10.0.0.0/7", "198.51.100.7", "198.51.100.7/32, 203.0.113.0/24", "198.51.100.7/32,",
+                eight + ",198.51.100.9/32", "198.51.100.7/33", "198.51.100.7/32;203.0.113.0/24", "a'b"):
+        assert not re.fullmatch(pattern, bad), bad
+    res, cond = tpl["Resources"], tpl["Conditions"]
+    port = {"Fn::If": ["WithTls", 443, {"Ref": "EndpointPort"}]}
+    for given, count in (("", 0), ("10.20.0.0/16", 1), ("198.51.100.7/32,203.0.113.0/24,10.1.0.0/16", 3), (eight, 8)):
+        params = {"AllowedCidr": given}
+        admitted = [given.split(",")[0]] if given else []  # the first range is in the load balancer's own group
+        for i in range(2, 9):
+            rule = res[f"AllowedRange{i}"]
+            assert rule["Type"] == "AWS::EC2::SecurityGroupIngress" and rule["Condition"] == f"Range{i}"
+            props = rule["Properties"]
+            assert props["GroupId"] == {"Ref": "LoadBalancerSecurityGroup"} and props["IpProtocol"] == "tcp"
+            assert props["FromPort"] == props["ToPort"] == port
+            if _value(cond[f"Range{i}"], params):
+                admitted.append(_value(props["CidrIp"], params))
+        assert admitted == [c for c in given.split(",") if c] and len(admitted) == count, given
+
+
+def test_no_output_holds_a_secret_and_the_token_is_one_step_away(tpl: dict[str, Any]) -> None:
+    out, res = tpl["Outputs"], tpl["Resources"]
+    secret_inputs = {k for k, v in tpl["Parameters"].items() if v.get("NoEcho")}
+    assert secret_inputs == {"ApiKey"}
+    text = json.dumps(out)
+    assert "{{resolve:" not in text and "ApiKeySecret" not in text
+    for name, o in out.items():
+        assert not (_refs(o) & secret_inputs), name
+        for n in _walk(o):  # a secret is only ever named (Ref gives its ARN); nothing reads an attribute of one
+            if isinstance(n, dict) and "Fn::GetAtt" in n:
+                att = n["Fn::GetAtt"]
+                assert res[att.split(".")[0] if isinstance(att, str) else att[0]]["Type"] != "AWS::SecretsManager::Secret"
+    which = {"Fn::If": ["MakeToken", {"Ref": "EndpointToken"}, {"Ref": "AccessTokenSecretArn"}]}
+    assert out["AccessTokenSecret"]["Value"] == {"Fn::If": ["WithToken", which, "none"]}
+    # one line that sets what every OpenAI client reads; the token is fetched by the customer's own command line
+    connect = out["Connect"]["Value"]["Fn::Sub"]
+    assert connect[0] == "export OPENAI_BASE_URL=${Scheme}://${Host}${Port}/v1 OPENAI_API_KEY=${Key}"
+    key = connect[1]["Key"]["Fn::If"]
+    assert key[0] == "WithToken" and key[2] == "not-needed" and key[1]["Fn::Sub"][1] == {"Secret": which}
+    assert key[1]["Fn::Sub"][0] == ('"$(aws secretsmanager get-secret-value --region ${AWS::Region} --secret-id ${Secret} '
+                                    '--query SecretString --output text)"')
+    py = out["TryItPython"]["Value"]["Fn::Sub"]
+    assert py[0].startswith("python3 -c 'import boto3, openai; ") and py[0].endswith("'") and py[0].count("'") == 2
+    assert py[1]["Key"]["Fn::If"][1]["Fn::Sub"][0] == (
+        'boto3.client("secretsmanager", region_name="${AWS::Region}").get_secret_value(SecretId="${Secret}")["SecretString"]')
+    # a link to the secret's page in the customer's console: it names the secret the stack made, nothing more
+    link = out["AccessTokenConsole"]["Value"]["Fn::If"]
+    assert link[0] == "MakeToken" and link[1]["Fn::Sub"][0] == (
+        "https://${Console}/secretsmanager/secret?name=${Name}&region=${AWS::Region}")
+    assert link[1]["Fn::Sub"][1]["Name"] == res["EndpointToken"]["Properties"]["Name"]
+    assert link[1]["Fn::Sub"][1]["Console"]["Fn::If"][:2] == ["GovCloud", "console.amazonaws-us-gov.com"]
+    assert out["ClientSecurityGroup"]["Value"] == {"Ref": "ClientSecurityGroup"}
+    enc = out["Encryption"]["Value"]["Fn::If"]
+    assert enc[0] == "WithTls" and enc[2]["Fn::If"][0] == "Public" and enc[2]["Fn::If"][1].startswith("NONE")
+    # RequireToken no: the description states the trade-off in one sentence
+    assert "cannot tell callers apart" in tpl["Parameters"]["RequireToken"]["Description"]
+
+
+def test_platform_copy_of_the_template_is_identical() -> None:
+    assert (PGW / "src" / "pgw" / "platform" / "aws" / "pgw-customer.yaml").read_bytes() == TEMPLATE.read_bytes()

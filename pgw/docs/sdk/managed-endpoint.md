@@ -20,21 +20,78 @@ its data.
    region, with everything filled in except one field.
 2. Paste your **API key** into that field, tick the box that lets the stack create its own roles, and press
    *Create stack*.
-3. When the stack is complete, open its **Outputs** and copy `EndpointUrl`:
+3. When the stack is complete, run one line in a shell that is signed in to your AWS account, on a machine
+   inside your network. It sets the two values every OpenAI client reads, the endpoint's address and its access
+   token, and your existing code then runs unchanged:
+
+   ```bash
+   eval "$(aws cloudformation describe-stacks --stack-name pgw-ep-endpoint \
+     --query "Stacks[0].Outputs[?OutputKey=='Connect'].OutputValue" --output text)"
+   ```
 
    ```python
    from openai import OpenAI
-   client = OpenAI(base_url="<EndpointUrl>", api_key="<the access token>")
+   client = OpenAI()          # reads OPENAI_BASE_URL and OPENAI_API_KEY
    print(client.chat.completions.create(model="qwen2.5-7b-instruct",
          messages=[{"role": "user", "content": "Hello"}]).choices[0].message.content)
    ```
 
-   The access token is a random secret the stack made for you; the output `AccessTokenSecret` names where it
-   is in your AWS Secrets Manager. The output `TryIt` is a `curl` line that fetches it for you.
+   The same line is in the stack's **Outputs** as `Connect`, next to `EndpointUrl` and `TryIt`, a ready `curl`
+   request.
 
-The endpoint is reachable from inside your network only. If you did not name a network (VPC), the stack made
-a small one of its own, which is right for a trial; for applications in your existing network, give the stack
-that network's `VpcId` and a subnet (the reference says how).
+## Reaching your endpoint
+
+By default the endpoint is **private**: it has an address inside your network and nothing on the internet can
+connect to it. Your applications reach it from the same network (VPC), or from another one that has a route
+to it: VPC peering, a transit gateway, your VPN or Direct Connect. If you did not name a network, the stack
+made a small one of its own, which is right for a trial; for applications in your existing network, give the
+stack that network's `VpcId` and a subnet (the reference says how).
+
+Two ways to say who may call, both in the form:
+
+- `AllowedCidr`: up to eight address ranges, separated by commas. Empty means every private address that can
+  route to the endpoint.
+- `ClientSecurityGroup` (an output): a security group without rules. Attach it to an application in the
+  endpoint's network and that application may call, whatever its address.
+
+**From outside your network** the endpoint is only ever offered encrypted. Set `InternetFacing=yes` together
+with a certificate from AWS Certificate Manager (`CertificateArn`), the name on it (`DomainName`, for example
+`llm.example.com`) and the public addresses that may call (`AllowedCidr`). The endpoint then speaks TLS 1.2
+or newer on port 443 and admits those addresses only. Give `HostedZoneId` and the stack also creates the DNS
+record. The form refuses a public address without a certificate or without that list.
+
+With a certificate the private endpoint speaks TLS too; without one, requests inside your network are plain
+HTTP. The output `Encryption` says which applies to your stack.
+
+The form has one switch that you should leave alone: `AllowUnencryptedTest`. It lets a public address start
+without a certificate, for a first functional test with made-up prompts. Requests, answers and the access
+token then cross the internet unencrypted.
+
+## The access token
+
+Every request must carry an access token, so that reaching the endpoint is not enough to use it. The stack
+makes the token (43 random characters) and keeps it in your AWS Secrets Manager. We never see it, and it is
+not in any link, output, tag or log.
+
+You do not have to copy it by hand:
+
+- **One line** (`Connect`, above) reads it with your own AWS sign-in and sets it for your shell.
+- **One click:** the output `AccessTokenConsole` is a link to the token's page in your AWS console; press
+  *Retrieve secret value*.
+- **From the client library:** `pgw endpoint env --stack pgw-ep-endpoint` prints the same line as `Connect`,
+  and in Python `from pgw.sdk.endpoint import from_stack` gives a ready OpenAI client:
+  `client = from_stack("pgw-ep-endpoint")`. Both need `boto3`.
+- **For applications:** the output `AccessTokenSecret` names the secret, so that a service reads it at start
+  the way it reads its other secrets.
+
+Who may read the token is decided by your own AWS permissions on that one secret.
+
+- **Your own token.** If your secrets are issued elsewhere, put the token into a secret of your own and give
+  the form its ARN (`AccessTokenSecretArn`). The stack then makes none.
+- **No token.** `RequireToken=no` turns the token off for a private endpoint. Then the network rules alone
+  decide who may call: you cannot tell callers apart, or shut one out without changing those rules.
+- **Signing requests with AWS credentials** instead of a token is not offered: OpenAI clients cannot do it.
+  Reading the token through AWS permissions gives the same control with no change to your applications.
 
 ## What the click creates
 
@@ -47,7 +104,7 @@ All of it in your account, all of it visible in the stack's *Resources* tab:
 | one server (32 CPUs; the type is chosen from the model, with four fallback types if AWS has none free) | it runs `pgw sdk serve`, the OpenAI-compatible service of the client library |
 | a group that keeps that one server running | a server that stops answering is replaced automatically |
 | an internal load balancer | one address that stays the same when the server is replaced; it is the `EndpointUrl` |
-| firewall rules (security groups) | only your private network can call the endpoint; nothing on the internet can; no SSH |
+| firewall rules (security groups) | only your private network can call the endpoint; nothing on the internet can, unless you name the addresses and give a certificate; no SSH |
 | a role for the server | it may read those two secrets and write its own logs and metrics; nothing else |
 | a log group in your CloudWatch Logs | the server's start-up log and service log |
 | a small network (VPC), only if you named none | so that a trial needs no preparation |
