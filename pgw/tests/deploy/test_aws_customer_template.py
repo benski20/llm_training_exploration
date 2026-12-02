@@ -97,7 +97,7 @@ def _user_data_parts(tpl: dict[str, Any]) -> list[Any]:
 def test_template_parses_and_every_reference_resolves(tpl: dict[str, Any]) -> None:
     assert tpl["AWSTemplateFormatVersion"] == "2010-09-09"
     assert {"Parameters", "Rules", "Resources", "Outputs", "Mappings", "Conditions", "Metadata"} <= set(tpl)
-    assert "NOT YET LAUNCHED" in tpl["Description"] and "no role" in tpl["Description"]
+    assert "NOT BEEN LAUNCHED YET" in tpl["Description"] and "no role" in tpl["Description"]
     types = {k: v["Type"] for k, v in tpl["Resources"].items()}
     assert types["EndpointGroup"] == "AWS::AutoScaling::AutoScalingGroup"
     assert types["LoadBalancer"] == "AWS::ElasticLoadBalancingV2::LoadBalancer"
@@ -112,8 +112,9 @@ def test_template_parses_and_every_reference_resolves(tpl: dict[str, Any]) -> No
                 assert n["Fn::If"][0] in conditions, n
             if isinstance(n.get("Condition"), str):
                 assert n["Condition"] in conditions, n
-    assert set(tpl["Outputs"]) == {"EndpointUrl", "Connect", "TryIt", "TryItPython", "AccessTokenSecret",
-                                   "AccessTokenConsole", "ClientSecurityGroup", "Encryption", "Logs", "Servers", "Model"}
+    assert set(tpl["Outputs"]) == {"EndpointUrl", "ChatUrl", "Connect", "TryIt", "TryItPython", "AccessTokenSecret",
+                                   "AccessTokenConsole", "ClientSecurityGroup", "Encryption", "Access", "AccessLogBucket",
+                                   "Logs", "Servers", "Model"}
     assert "PlacementGroup" not in TEMPLATE.read_text(encoding="utf-8")  # nothing may depend on one
 
 
@@ -147,7 +148,8 @@ def test_one_required_secret_input_everything_else_defaulted(tpl: dict[str, Any]
     assert set(rules) == {"OwnVpcNeedsOneSubnetChoice", "NewVpcTakesNoSubnet", "PackageUrlNeedsItsHash",
                           "InternetFacingNeedsAnAllowList", "InternetFacingNeedsACertificate",
                           "UnencryptedTestIsForInternetFacingOnly", "DomainNameNeedsACertificate",
-                          "HostedZoneNeedsADomainName", "OwnTokenNeedsRequireToken", "PackageSignerNeedsPackageUrl"}
+                          "HostedZoneNeedsADomainName", "OwnTokenNeedsRequireToken", "PackageSignerNeedsPackageUrl",
+                          "PublicAccessIsItsOwnChoice", "FrontDoorOptionsNeedPublicAccess"}
     signer = params["PackageSigner"]["AllowedPattern"]  # a full fingerprint or nothing: never a short key id
     assert re.fullmatch(signer, "") and re.fullmatch(signer, "AB12" * 10) and not re.fullmatch(signer, "AB12CD34")
 
@@ -231,14 +233,16 @@ def test_nothing_is_admitted_from_the_internet(tpl: dict[str, Any]) -> None:
     assert len(ingress) >= 15
     for rule in ingress:
         assert rule.get("CidrIp") != "0.0.0.0/0" and "CidrIpv6" not in rule, rule
-        assert ("CidrIp" in rule) != ("SourceSecurityGroupId" in rule), rule
+        assert sum(k in rule for k in ("CidrIp", "SourceSecurityGroupId", "SourcePrefixListId")) == 1, rule
         assert rule["IpProtocol"] == "tcp" and 22 not in (rule["FromPort"], rule["ToPort"]), rule
     # the servers take connections from the load balancer only, on the endpoint's port
     assert "SecurityGroupIngress" not in res["ServerSecurityGroup"]["Properties"]
     server_in = [r["Properties"] for r in res.values() if r["Type"] == "AWS::EC2::SecurityGroupIngress"
                  and r["Properties"]["GroupId"] == {"Ref": "ServerSecurityGroup"}]
     assert len(server_in) == 1 and server_in[0]["SourceSecurityGroupId"] == {"Ref": "LoadBalancerSecurityGroup"}
-    lb_in = res["LoadBalancerSecurityGroup"]["Properties"]["SecurityGroupIngress"]["Fn::If"]
+    via_cloudfront = res["LoadBalancerSecurityGroup"]["Properties"]["SecurityGroupIngress"]["Fn::If"]
+    assert via_cloudfront[0] == "ViaCloudFront"  # Access public has its own test below
+    lb_in = via_cloudfront[2]["Fn::If"]
     assert [r["CidrIp"] for r in lb_in[1][:3]] == ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]
     assert lb_in[2][0]["CidrIp"] == {"Fn::Select": [0, {"Fn::Split": [",", {"Ref": "AllowedCidr"}]}]}
     for branch in lb_in[1:]:  # besides the ranges: members of the client group, which itself opens nothing
@@ -588,9 +592,19 @@ def test_launch_policy_is_scoped_to_the_name_prefix() -> None:
             assert "Condition" in s or all(re.search(r":(Describe|List|Validate|Get)", a) for a in actions), sid
         else:
             assert all("pgw-ep-" in r or "pgw-test-" in r or "ami-amazon-linux" in r
+                       or r.startswith("arn:aws:cloudfront::ACCOUNT_ID:")  # ids AWS chooses: this account's only
                        or r == "arn:aws:route53:::hostedzone/HOSTED_ZONE_ID" for r in resources), sid
     assert services == {"cloudformation", "s3", "iam", "secretsmanager", "logs", "autoscaling", "elasticloadbalancing",
-                        "scheduler", "ec2", "ssm", "acm", "route53"}
+                        "scheduler", "ec2", "ssm", "acm", "route53", "cloudfront", "wafv2"}
+    # Access public: CloudFront in the same account; its function carries the name prefix, the other CloudFront
+    # resources have ids AWS chooses, so they are limited to this account and to these actions
+    front = stmts["CloudFrontInFrontOfThePublicEndpoint"]
+    assert all(a.startswith("cloudfront:") for a in front["Action"]) and all(
+        r.startswith("arn:aws:cloudfront::ACCOUNT_ID:") for r in front["Resource"])
+    assert "cloudfront:CreateInvalidation" not in front["Action"] and "cloudfront:CreateKeyGroup" not in front["Action"]
+    assert stmts["CloudFrontFunctionNamedPgwEp"]["Resource"] == "arn:aws:cloudfront::ACCOUNT_ID:function/pgw-ep-*"
+    assert "vpcorigin.cloudfront.amazonaws.com" in stmts["ServiceLinkedRolesOnFirstUse"]["Condition"]["StringEquals"][
+        "iam:AWSServiceName"]
     # the certificate is only looked up; DNS: one record set in the one hosted zone the customer names
     assert stmts["CertificateLookup"]["Action"] == ["acm:DescribeCertificate", "acm:ListCertificates"]
     assert "route53:ChangeResourceRecordSets" in stmts["RecordInTheOneHostedZone"]["Action"]
@@ -599,7 +613,7 @@ def test_launch_policy_is_scoped_to_the_name_prefix() -> None:
     assert "iam:CreateUser" not in json.dumps(policy) and "iam:CreateAccessKey" not in json.dumps(policy)
     # the names the template gives match the prefixes the policy allows
     text = TEMPLATE.read_text(encoding="utf-8")
-    assert text.count('!Join ["-", [pgw-ep, ') == 3 and 'LogGroupName: !Sub "/pgw/${AWS::StackName}"' in text
+    assert text.count('!Join ["-", [pgw-ep, ') == 7 and 'LogGroupName: !Sub "/pgw/${AWS::StackName}"' in text
     readme = (DIR / "README.md").read_text(encoding="utf-8")
     assert "launch-policy.json" in readme and "start with `pgw-ep-`" in readme
 
@@ -708,7 +722,12 @@ def _value(x: Any, params: dict[str, str]) -> Any:
         return all(_value(v, params) for v in arg)
     if fn == "Fn::Or":
         return any(_value(v, params) for v in arg)
+    if fn == "Condition":
+        return _value(CONDITIONS[arg], params)
     raise AssertionError(f"unexpected function {fn}")
+
+
+CONDITIONS: dict[str, Any] = yaml.load(TEMPLATE.read_text(encoding="utf-8"), Loader=_Cfn)["Conditions"]  # noqa: S506
 
 
 def _refused(tpl: dict[str, Any], **given: str) -> list[str]:
@@ -787,8 +806,10 @@ def test_tls_listener_on_the_network_load_balancer(tpl: dict[str, Any]) -> None:
     # with a name, every output uses it (the certificate would not match the load balancer's own name)
     for name in ("EndpointUrl", "Connect", "TryIt", "TryItPython"):
         host = tpl["Outputs"][name]["Value"]["Fn::Sub"][1]["Host"]
-        assert host == {"Fn::If": ["WithName", {"Ref": "DomainName"}, {"Fn::GetAtt": "LoadBalancer.DNSName"}]}, name
-        assert tpl["Outputs"][name]["Value"]["Fn::Sub"][1]["Scheme"] == {"Fn::If": ["WithTls", "https", "http"]}
+        assert host["Fn::If"][0] == "ViaCloudFront" and host["Fn::If"][2] == {
+            "Fn::If": ["WithName", {"Ref": "DomainName"}, {"Fn::GetAtt": "LoadBalancer.DNSName"}]}, name
+        assert tpl["Outputs"][name]["Value"]["Fn::Sub"][1]["Scheme"] == {"Fn::If": ["Https", "https", "http"]}
+    assert tpl["Conditions"]["Https"] == {"Fn::Or": [{"Condition": "WithTls"}, {"Condition": "ViaCloudFront"}]}
 
 
 def test_allow_list_of_up_to_eight_ranges(tpl: dict[str, Any]) -> None:
@@ -802,7 +823,7 @@ def test_allow_list_of_up_to_eight_ranges(tpl: dict[str, Any]) -> None:
     res, cond = tpl["Resources"], tpl["Conditions"]
     port = {"Fn::If": ["WithTls", 443, {"Ref": "EndpointPort"}]}
     for given, count in (("", 0), ("10.20.0.0/16", 1), ("198.51.100.7/32,203.0.113.0/24,10.1.0.0/16", 3), (eight, 8)):
-        params = {"AllowedCidr": given}
+        params = {"AllowedCidr": given, "Access": "private"}
         admitted = [given.split(",")[0]] if given else []  # the first range is in the load balancer's own group
         for i in range(2, 9):
             rule = res[f"AllowedRange{i}"]
@@ -847,7 +868,8 @@ def test_no_output_holds_a_secret_and_the_token_is_one_step_away(tpl: dict[str, 
     assert link[1]["Fn::Sub"][1]["Name"] == res["EndpointToken"]["Properties"]["Name"]
     assert link[1]["Fn::Sub"][1]["Console"]["Fn::If"][:2] == ["GovCloud", "console.amazonaws-us-gov.com"]
     assert out["ClientSecurityGroup"]["Value"] == {"Ref": "ClientSecurityGroup"}
-    enc = out["Encryption"]["Value"]["Fn::If"]
+    assert out["Encryption"]["Value"]["Fn::If"][0] == "ViaCloudFront"
+    enc = out["Encryption"]["Value"]["Fn::If"][2]["Fn::If"]
     assert enc[0] == "WithTls" and enc[2]["Fn::If"][0] == "Public" and enc[2]["Fn::If"][1].startswith("NONE")
     # RequireToken no: the description states the trade-off in one sentence
     assert "cannot tell callers apart" in tpl["Parameters"]["RequireToken"]["Description"]
@@ -855,3 +877,147 @@ def test_no_output_holds_a_secret_and_the_token_is_one_step_away(tpl: dict[str, 
 
 def test_platform_copy_of_the_template_is_identical() -> None:
     assert (PGW / "src" / "pgw" / "platform" / "aws" / "pgw-customer.yaml").read_bytes() == TEMPLATE.read_bytes()
+
+
+# ---- Access public: Amazon CloudFront in the customer's account, in front of the internal load balancer -------------
+
+def test_access_is_private_by_default_and_public_is_one_choice(tpl: dict[str, Any]) -> None:
+    access = tpl["Parameters"]["Access"]
+    assert access["Default"] == "private" and access["AllowedValues"] == ["private", "public"]
+    text = " ".join(access["Description"].split())
+    assert "reachable from the internet over HTTPS" in text and "protected by the access token" in text
+    assert "choose private to keep it inside your network" in text
+    group = next(g for g in tpl["Metadata"]["AWS::CloudFormation::Interface"]["ParameterGroups"]
+                 if "Access" in g["Parameters"])
+    assert group["Parameters"][0] == "Access"
+    assert tpl["Conditions"]["ViaCloudFront"] == {"Fn::Equals": [{"Ref": "Access"}, "public"]}
+    assert _refused(tpl) == [] and _refused(tpl, Access="public") == []  # one choice, nothing else to fill in
+    assert _refused(tpl, Access="public", AllowedCidr="198.51.100.7/32,203.0.113.0/24") == []
+    # the token is what protects a public address; the own-certificate way and the test switch are other choices
+    assert len(_refused(tpl, Access="public", RequireToken="no")) == 1
+    assert len(_refused(tpl, Access="public", CertificateArn=CERT)) == 1
+    assert _refused(tpl, Access="public", InternetFacing="yes", AllowedCidr="198.51.100.7/32", CertificateArn=CERT)
+    assert _refused(tpl, Access="public", AllowUnencryptedTest="yes")
+    assert len(_refused(tpl, AccessLogs="yes")) == 1 and _refused(tpl, Access="public", AccessLogs="yes") == []
+    # every resource of the public way exists only with that choice
+    for name, r in tpl["Resources"].items():
+        if r["Type"].startswith(("AWS::CloudFront::", "AWS::S3::")):
+            assert r["Condition"] in ("ViaCloudFront", "WithAccessLogs"), name
+    assert tpl["Conditions"]["WithAccessLogs"]["Fn::And"][0] == {"Condition": "ViaCloudFront"}
+
+
+def test_public_access_keeps_the_origin_private_and_reachable_from_cloudfront_only(tpl: dict[str, Any]) -> None:
+    res = tpl["Resources"]
+    # the load balancer stays internal (internet-facing only with the customer's own certificate, another choice)
+    assert res["LoadBalancer"]["Properties"]["Scheme"] == {"Fn::If": ["Public", "internet-facing", "internal"]}
+    rules = res["LoadBalancerSecurityGroup"]["Properties"]["SecurityGroupIngress"]["Fn::If"][1]
+    assert len(rules) == 2  # 55 (the prefix list's weight) + 1 of the 60 rules a security group may have
+    port = {"Ref": "EndpointPort"}
+    assert rules[0]["FromPort"] == rules[0]["ToPort"] == port and set(rules[0]) == {
+        "IpProtocol", "FromPort", "ToPort", "Description", "SourcePrefixListId"}
+    assert rules[1]["SourceSecurityGroupId"] == {"Ref": "ClientSecurityGroup"}
+    lists = [n for n in _walk(rules[0]["SourcePrefixListId"]) if isinstance(n, str) and n.startswith("pl-")]
+    assert "pl-b6a144df" in lists and lists[-1] == "pl-0000-set-CloudFrontPrefixListId-for-this-region"
+    assert rules[0]["SourcePrefixListId"]["Fn::If"][:2] == ["OwnPrefixList", {"Ref": "CloudFrontPrefixListId"}]
+    # AllowedCidr is then enforced at CloudFront, never as a rule that lets a range past it
+    for i in range(2, 9):
+        assert tpl["Conditions"][f"Range{i}"]["Fn::And"][0] == {"Fn::Not": [{"Condition": "ViaCloudFront"}]}
+    origin = res["VpcOrigin"]["Properties"]["VpcOriginEndpointConfig"]
+    assert origin["Arn"] == {"Ref": "LoadBalancer"} and origin["HTTPPort"] == port
+    assert origin["OriginProtocolPolicy"] == "http-only" and res["VpcOrigin"]["DependsOn"] == "Listener"
+    assert "InternetGatewayAttachment" in _refs(res["VpcOrigin"])  # the VPC's internet gateway is attached first
+    # servers: still in from the load balancer only (asserted above), and the group still replaces and signals
+    assert res["EndpointGroup"]["Properties"]["TargetGroupARNs"] == [{"Ref": "TargetGroup"}]
+    assert not _refs(res["EndpointGroup"]) & {"Distribution", "VpcOrigin", "Gate"}
+
+
+def test_public_access_is_https_only_passes_the_token_on_and_caches_and_logs_nothing(tpl: dict[str, Any]) -> None:
+    res = tpl["Resources"]
+    conf = res["Distribution"]["Properties"]["DistributionConfig"]
+    assert conf["Enabled"] is True and conf["ViewerCertificate"] == {"CloudFrontDefaultCertificate": True}
+    assert "Aliases" not in conf  # the AWS name only: no name of the provider's, none the customer has to own
+    assert "pgw" not in json.dumps(conf["Origins"]).lower().replace("vpcorigin", "")
+    behavior = conf["DefaultCacheBehavior"]
+    assert behavior["ViewerProtocolPolicy"] == "https-only" and "CacheBehaviors" not in conf
+    assert behavior["CachePolicyId"] == "4135ea2d-6df8-44a3-9df3-4b5a84be39ad"  # AWS managed: CachingDisabled
+    assert behavior["Compress"] is False and set(behavior["AllowedMethods"]) >= {"POST", "GET", "DELETE", "OPTIONS"}
+    assert {e["ErrorCachingMinTTL"] for e in conf["CustomErrorResponses"]} == {0}
+    assert {e["ErrorCode"] for e in conf["CustomErrorResponses"]} >= {400, 403, 404, 500, 502, 503, 504}
+    # everything the caller sent goes to the endpoint: Authorization, the Host the browser used, cookies, the query
+    assert behavior["OriginRequestPolicyId"] == {"Ref": "PassEverything"}
+    passed = res["PassEverything"]["Properties"]["OriginRequestPolicyConfig"]
+    assert passed["HeadersConfig"]["HeaderBehavior"] == "allViewerAndWhitelistCloudFront"
+    assert "CloudFront-Viewer-TLS" in passed["HeadersConfig"]["Headers"]
+    assert passed["CookiesConfig"] == {"CookieBehavior": "all"}
+    assert passed["QueryStringsConfig"] == {"QueryStringBehavior": "all"}
+    # no access log unless asked for, and then without cookies (CloudFront's log never has bodies or Authorization)
+    assert conf["Logging"]["Fn::If"][0] == "WithAccessLogs" and conf["Logging"]["Fn::If"][2] == {"Ref": "AWS::NoValue"}
+    assert conf["Logging"]["Fn::If"][1]["IncludeCookies"] is False
+    bucket = res["AccessLogBucket"]
+    assert bucket["DeletionPolicy"] == "Retain" and set(
+        bucket["Properties"]["PublicAccessBlockConfiguration"].values()) == {True}
+    assert bucket["Properties"]["LifecycleConfiguration"]["Rules"][0]["ExpirationInDays"] == {"Ref": "LogRetentionDays"}
+    # streamed answers: the longest wait CloudFront allows between two pieces, and no limit on the whole answer
+    (origin,) = conf["Origins"]
+    assert origin["VpcOriginConfig"] == {"VpcOriginId": {"Fn::GetAtt": "VpcOrigin.Id"}, "OriginReadTimeout": 120,
+                                         "OriginKeepaliveTimeout": 60}
+    assert origin["DomainName"] == {"Fn::GetAtt": "LoadBalancer.DNSName"} and "CustomOriginConfig" not in origin
+    # HSTS on every answer; no CORS header is added
+    headers = res["AnswerHeaders"]["Properties"]["ResponseHeadersPolicyConfig"]
+    assert headers["SecurityHeadersConfig"]["StrictTransportSecurity"]["AccessControlMaxAgeSec"] == 31536000
+    assert "CorsConfig" not in headers and behavior["ResponseHeadersPolicyId"] == {"Ref": "AnswerHeaders"}
+    assert conf["WebACLId"] == {"Fn::If": ["WithWebAcl", {"Ref": "WebAclArn"}, {"Ref": "AWS::NoValue"}]}
+    # the outputs: an https address without a port; the service is told that TLS ends in front of it
+    out = tpl["Outputs"]
+    for name in ("EndpointUrl", "ChatUrl", "Connect", "TryIt", "TryItPython"):
+        sub = out[name]["Value"]["Fn::Sub"][1]
+        assert sub["Host"]["Fn::If"][:2] == ["ViaCloudFront", {"Fn::GetAtt": "Distribution.DomainName"}], name
+        assert sub["Port"]["Fn::If"][:2] == ["Https", ""], name
+    assert out["ChatUrl"]["Value"]["Fn::Sub"][0] == "${Scheme}://${Host}${Port}/chat"
+    assert "plain HTTP" in out["Encryption"]["Value"]["Fn::If"][1]  # the hop inside the VPC is said plainly
+    conf_text, names = next(p for p in _user_data_parts(tpl) if isinstance(p, dict))["Fn::Sub"]
+    assert "PGW_TLS_FRONT_DOOR='${FrontDoor}'" in conf_text and names["FrontDoor"] == {"Fn::If": ["Https", "yes", "no"]}
+    assert 'echo "PGW_SERVE_TRUSTED_PROXY=1" >> /etc/pgw/endpoint.env' in BOOTSTRAP.read_text(encoding="utf-8")
+
+
+def test_the_gate_function_refuses_old_tls_and_addresses_off_the_allow_list(tpl: dict[str, Any], tmp_path: Path) -> None:
+    gate = tpl["Resources"]["Gate"]["Properties"]
+    assert gate["AutoPublish"] is True and gate["FunctionConfig"]["Runtime"] == "cloudfront-js-2.0"
+    behavior = tpl["Resources"]["Distribution"]["Properties"]["DistributionConfig"]["DefaultCacheBehavior"]
+    assert behavior["FunctionAssociations"] == [
+        {"EventType": "viewer-request", "FunctionARN": {"Fn::GetAtt": "Gate.FunctionMetadata.FunctionARN"}}]
+    code = gate["FunctionCode"]["Fn::Sub"]
+    assert code.count("${") == 1 and "${AllowedCidr}" in code and "body" not in code.split("function handler")[1]
+    assert len(code.encode()) < 10240  # CloudFront's limit for a function
+    assert tpl["Resources"]["Distribution"]["Properties"]["DistributionConfig"]["IPV6Enabled"] == {
+        "Fn::If": ["AllowListAtCloudFront", False, True]}
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is not installed")
+    cases = [  # allow-list, caller address, TLS header, expected status (0: passed on)
+        ("", "203.0.113.9", "TLSv1.3:TLS_AES_128_GCM_SHA256:fullHandshake", 0),
+        ("", "2001:db8::1", "TLSv1.2:ECDHE-RSA-AES128-GCM-SHA256:connectionReused", 0),
+        ("", "203.0.113.9", "TLSv1.1:ECDHE-RSA-AES128-SHA:fullHandshake", 403),
+        ("", "203.0.113.9", "TLSv1:ECDHE-RSA-AES256-SHA:fullHandshake", 403),
+        ("", "203.0.113.9", None, 0),
+        ("198.51.100.7/32,203.0.113.0/24", "198.51.100.7", "TLSv1.3:x:y", 0),
+        ("198.51.100.7/32,203.0.113.0/24", "203.0.113.255", "TLSv1.3:x:y", 0),
+        ("198.51.100.7/32,203.0.113.0/24", "198.51.100.8", "TLSv1.3:x:y", 403),
+        ("198.51.100.7/32,203.0.113.0/24", "203.0.114.0", "TLSv1.3:x:y", 403),
+        ("198.51.100.7/32", "2001:db8::1", "TLSv1.3:x:y", 403),
+        ("198.51.100.7/32", "198.51.100.7.1", "TLSv1.3:x:y", 403),
+        ("128.0.0.0/8", "128.255.0.1", "TLSv1.3:x:y", 0),
+        ("128.0.0.0/8", "129.0.0.1", "TLSv1.3:x:y", 403),
+    ]
+    for i, (allowed, ip, tls, want) in enumerate(cases):
+        headers = {"authorization": {"value": "Bearer t"}} | ({"cloudfront-viewer-tls": {"value": tls}} if tls else {})
+        event = {"viewer": {"ip": ip}, "request": {"method": "POST", "uri": "/v1/chat/completions", "headers": headers}}
+        script = tmp_path / f"gate{i}.js"
+        script.write_text(code.replace("${AllowedCidr}", allowed) + f"\nvar r = handler({json.dumps(event)});\n"
+                          "console.log(JSON.stringify(r));\n", encoding="utf-8")
+        r = subprocess.run([node, str(script)], capture_output=True, text=True, check=True)  # noqa: S603
+        got = json.loads(r.stdout)
+        if want:
+            assert got["statusCode"] == want and "Bearer" not in r.stdout, (allowed, ip, tls)
+        else:  # passed on unchanged, the Authorization header with it
+            assert got == event["request"], (allowed, ip, tls)

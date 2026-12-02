@@ -11,6 +11,7 @@
 #   PGW_MODEL           model name, or "default" (the model the key serves)
 #   PGW_PREVIEW_MODELS  comma list for PGW_SDK_PREVIEW_MODELS (models not yet supported, measurements only)
 #   PGW_PORT            the OpenAI-compatible port (8000)
+#   PGW_TLS_FRONT_DOOR  yes: TLS ends in front of the service (CloudFront, or the load balancer's certificate)
 #   PGW_PACKAGE_VERSION / PGW_PACKAGE_URL / PGW_PACKAGE_SHA256   the release: pgw-sdk==VERSION from the package
 #                       index, or the wheel at an https URL; the wheel's sha256 is checked when given and is
 #                       required with a URL. PGW_PREINSTALLED=1: /opt/pgw exists already (the test kit).
@@ -28,7 +29,7 @@ umask 022
 : "${PGW_KEY_SOURCE:?PGW_KEY_SOURCE is required}" "${PGW_MODEL:=default}" "${PGW_PORT:=8000}" "${PGW_HOME:=/var/lib/pgw}"
 : "${PGW_TOKEN_SOURCE:=}" "${PGW_PREVIEW_MODELS:=}" "${PGW_PACKAGE_VERSION:=0.1.0}" "${PGW_PACKAGE_URL:=}"
 : "${PGW_PACKAGE_SHA256:=}" "${PGW_PREINSTALLED:=0}" "${PGW_SERVICE_ZONE_ID:=}" "${PGW_LOG_GROUP:=}"
-: "${PGW_PACKAGE_SIGNER:=}"
+: "${PGW_PACKAGE_SIGNER:=}" "${PGW_TLS_FRONT_DOOR:=no}"
 : "${PGW_METRIC_NAMESPACE:=}" "${PGW_CFN_STACK:=}" "${PGW_CFN_RESOURCE:=}" "${PGW_REGION:=}"
 install -d -m 0755 /etc/pgw /var/log/pgw
 exec > >(tee -a /var/log/pgw/bootstrap.log) 2>&1
@@ -130,6 +131,8 @@ HOME=$PGW_HOME
 PYTHONUNBUFFERED=1
 ${PGW_PREVIEW_MODELS:+PGW_SDK_PREVIEW_MODELS=$PGW_PREVIEW_MODELS}
 ENV
+# FRONT DOOR: the one place that tells the service TLS ends in front of it (Secure cookie, forwarded scheme and host)
+if [ "$PGW_TLS_FRONT_DOOR" = yes ]; then echo "PGW_SERVE_TRUSTED_PROXY=1" >> /etc/pgw/endpoint.env; fi
 cat > /usr/local/sbin/pgw-fetch-key <<'SCRIPT'
 #!/bin/bash
 # usage: pgw-fetch-key SOURCE NAME REGION  ->  /run/pgw-endpoint/NAME (owner pgw, mode 0600)
