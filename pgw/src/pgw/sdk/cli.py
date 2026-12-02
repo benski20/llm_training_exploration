@@ -929,8 +929,8 @@ def join_mask_box_cmd(pairing: str | None, state_dir: Path | None, check: bool, 
 #: the limits of ``pgw sdk serve`` (:class:`pgw.sdk.serve_guard.ServeLimits`): field, flag, help. Each is also
 #: PGW_SERVE_<FIELD> in the environment; the defaults are in docs/sdk/configuration.md
 _SERVE_LIMITS: tuple[tuple[str, str, str], ...] = (
-    ("forwarded_hops", "--forwarded-hops", "Proxies of your own in front of this port whose X-Forwarded-For entry "
-     "gives the caller's address (0: the connection's address; 1 with PGW_SERVE_TRUSTED_PROXY=1)"),
+    ("forwarded_hops", "--forwarded-hops", "With --front-door proxy: how many proxies of your own stand in front "
+     "of this port; the caller's address is that many entries from the right of X-Forwarded-For (default 1)"),
     ("auth_failures", "--auth-failures", "Wrong tokens one address may send before its first lockout (default 10)"),
     ("auth_lockout_max_s", "--auth-lockout-max-s", "Longest lockout of an address in seconds; it doubles from 1 s "
      "(default 900)"),
@@ -947,6 +947,8 @@ _SERVE_LIMITS: tuple[tuple[str, str, str], ...] = (
     ("idle_timeout_s", "--idle-timeout-s", "Seconds an idle connection stays open (default 120)"),
     ("token_grace_min", "--token-grace-min", "Minutes the previous token stays valid after --token-file changed "
      "(default 15; 0: it ends at once)"),
+    ("origin_secret_grace_min", "--origin-secret-grace-min", "Minutes the previous origin secret stays valid after "
+     "--origin-secret-file changed (default 60; 0: it ends at once)"),
 )
 
 
@@ -966,9 +968,12 @@ def _serve_limit_options(fn: Any) -> Any:
     return fn
 
 
-def _serve_guard(token_file: Path | None, limit_flags: dict[str, Any], trusted_proxy: bool = False) -> Any:
-    """The limits (flags, else PGW_SERVE_*, else the defaults), the token file and the access log of one server.
-    ``trusted_proxy`` (--trusted-proxy) without --forwarded-hops means one proxy, as the variable does.
+def _serve_guard(token_file: Path | None, limit_flags: dict[str, Any], trusted_proxy: bool = False,
+                 front_door: str | None = None, origin_secret_file: Path | None = None) -> Any:
+    """The limits (flags, else PGW_SERVE_*, else the defaults), the token file, the front door and the access log
+    of one server. ``front_door`` (--front-door) says what stands in front; without it, ``trusted_proxy``
+    (--trusted-proxy) means one proxy, or with --forwarded-hops 0 a load balancer that ends TLS and adds no header
+    (:meth:`pgw.sdk.serve_guard.FrontDoor.from_settings`).
     SIGHUP makes the server re-read the token file at once (it also notices a change by itself within a second)."""
     import signal
 
@@ -976,7 +981,8 @@ def _serve_guard(token_file: Path | None, limit_flags: dict[str, Any], trusted_p
 
     try:
         env = {**os.environ, **({"PGW_SERVE_TRUSTED_PROXY": "1"} if trusted_proxy else {})}
-        guard = ServeGuard(token_file=token_file, limits=ServeLimits.from_env(env, **limit_flags))
+        guard = ServeGuard(token_file=token_file, limits=ServeLimits.from_env(env, **limit_flags),
+                           front_door=front_door, origin_secret_file=origin_secret_file, tls_in_front=trusted_proxy)
     except ValueError as exc:
         raise click.ClickException(str(exc)) from None
     if hasattr(signal, "SIGHUP"):
@@ -1008,14 +1014,30 @@ def _serve_guard(token_file: Path | None, limit_flags: dict[str, Any], trusted_p
               "half the model's context; larger documents are searched for the passages closest to the question)")
 @click.option("--trusted-proxy", is_flag=True, envvar="PGW_SERVE_TRUSTED_PROXY",
               help="Every request comes through a reverse proxy of your own that ends TLS: believe its "
-              "X-Forwarded-Proto (or CloudFront-Forwarded-Proto), X-Forwarded-Host and X-Forwarded-For (the "
+              "X-Forwarded-Proto, X-Forwarded-Host and X-Forwarded-For (the "
               "chat's cookie, Origin check and "
-              "sign-in limit use them). Never set it when clients can reach the port directly "
+              "sign-in limit use them). Never set it when clients can reach the port directly. The same as "
+              "--front-door proxy; with --forwarded-hops 0 the same as --front-door tls "
               "[PGW_SERVE_TRUSTED_PROXY=1]")
+@click.option("--front-door", type=click.Choice(["direct", "tls", "cloudfront", "proxy"]), default=None,
+              envvar="PGW_SERVE_FRONT_DOOR",
+              help="What stands in front of this port, which decides the forwarded headers that are believed. "
+              "direct (default): nothing, none. tls: a load balancer that ends TLS and adds no header (an AWS "
+              "Network Load Balancer with a certificate): https, none. cloudfront: Amazon CloudFront: its "
+              "X-Forwarded-For entry and CloudFront-Forwarded-Proto, on requests that carry the origin secret. "
+              "proxy: --forwarded-hops proxies of your own: X-Forwarded-For, -Proto and -Host "
+              "[PGW_SERVE_FRONT_DOOR]")
+@click.option("--origin-secret-file", type=click.Path(exists=True, dir_okay=False, path_type=Path), default=None,
+              envvar="PGW_SERVE_ORIGIN_SECRET_FILE",
+              help="File holding the secret the front door adds to every request it passes on, in the header "
+              "X-PGW-Origin-Verify (required with --front-door cloudfront, optional with proxy). A request "
+              "without it is treated as --front-door direct. Re-read when it changes "
+              "[PGW_SERVE_ORIGIN_SECRET_FILE]")
 @_serve_limit_options
 def serve_cmd(model: str | None, host: str, port: int, api_key_file: Path | None, token_file: Path | None,
               cache_dir: Path | None, state_dir: Path | None, pins: tuple[str, ...], chat: bool,
-              chat_document_tokens: int | None, trusted_proxy: bool, **limit_flags: Any) -> None:
+              chat_document_tokens: int | None, trusted_proxy: bool, front_door: str | None,
+              origin_secret_file: Path | None, **limit_flags: Any) -> None:
     """Serve the client library on an OpenAI-compatible HTTP port (POST /v1/chat/completions, GET /v1/models,
     GET /healthz) for applications on this machine or in your network, and PGW Chat under /chat for people. Run
     'pgw setup' first. Prompts and answers are plaintext on this port: keep it inside your own network.
@@ -1052,7 +1074,7 @@ def serve_cmd(model: str | None, host: str, port: int, api_key_file: Path | None
         rec = profile.apply(opts.state_dir, name, parse_key(key_text).service_url)
         if rec.get("name") == profile.SAME_ZONE and os.environ.get(profile.ENV_PIN, "").strip() != "0":
             profile.pin_process()
-        guard = _serve_guard(token_file, limit_flags, trusted_proxy)
+        guard = _serve_guard(token_file, limit_flags, trusted_proxy, front_door, origin_secret_file)
         token = guard.tokens.current
         client = OpenAI(api_key=key_text, options=opts)
     except click.ClickException:
@@ -1086,7 +1108,7 @@ def serve_cmd(model: str | None, host: str, port: int, api_key_file: Path | None
         else:
             try:
                 chat_app = make_chat(client, token=chat_token, model=name, state_dir=state,
-                                     doc_tokens=chat_document_tokens, trusted_proxy=trusted_proxy)
+                                     doc_tokens=chat_document_tokens, front_door=guard.front_door)
             except Exception as exc:  # the API must not fail to start because of the chat
                 click.echo(f"note: the chat under /chat is off ({type(exc).__name__})", err=True)
     srv = make_server(client, host, port, model=name, token=token, chat=chat_app, guard=guard)
@@ -1094,6 +1116,7 @@ def serve_cmd(model: str | None, host: str, port: int, api_key_file: Path | None
         click.echo(f"preparing {name} ...", err=True)
         client.warmup(name)
         click.echo(f"ready: http://{host}:{srv.server_address[1]}/v1 (model {name})", err=True)
+        click.echo(f"front door: {guard.front_door.kind} ({guard.front_door.describe()})", err=True)
         if chat_app is not None:
             click.echo(f"chat:  http://{host}:{srv.server_address[1]}/chat/{chat_note or '; sign in with the token'}",
                        err=True)

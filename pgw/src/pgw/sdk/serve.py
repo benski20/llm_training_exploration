@@ -28,7 +28,7 @@ from http.server import ThreadingHTTPServer
 from typing import Any
 
 from pgw.chat.server import ChatApp, ChatHandler
-from pgw.sdk.serve_guard import GuardedHandler, ServeGuard
+from pgw.sdk.serve_guard import Arrival, FrontDoor, GuardedHandler, ServeGuard
 
 __all__ = ["CHAT_MOUNT", "MAX_BODY", "GatewayServer", "make_server"]
 
@@ -58,6 +58,8 @@ class GatewayServer(ThreadingHTTPServer):
         self.chat = chat
         if chat is not None and chat.mount != CHAT_MOUNT:
             raise ValueError(f"the chat must be mounted at {CHAT_MOUNT}")
+        if chat is not None:  # one reading of a request's forwarded headers for the API's limits and the chat
+            chat.front_door = self.guard.front_door
         self.guard.tokens.on_change = self._token_changed
         self.guard.tokens.on_retire = self._token_retired
         if chat is not None and chat.auth == "cookie" and self.guard.tokens.required:
@@ -104,6 +106,10 @@ class _Handler(GuardedHandler, ChatHandler):
 
     def log_message(self, format: str, *args: Any) -> None:
         return
+
+    def _arrival(self) -> Arrival:
+        """The chat's view of how the request arrived is the guard's: read once per request, in one place."""
+        return self._g_arrival
 
     def _is_chat(self) -> bool:
         path = self.path.split("?", 1)[0]
@@ -228,10 +234,12 @@ class _Handler(GuardedHandler, ChatHandler):
 
 
 def make_chat(client: Any, *, token: str, model: str | None, state_dir: Any, history: bool = True,
-              doc_tokens: int | None = None, max_tokens: int = 1024, trusted_proxy: bool = False) -> ChatApp:
+              doc_tokens: int | None = None, max_tokens: int = 1024,
+              front_door: FrontDoor | None = None) -> ChatApp:
     """PGW Chat over ``client`` for this port: sign-in with ``token`` (the port's bearer token), conversations and
     documents under ``<state_dir>/chat`` (0600 files; ``history=False``: in memory only), the model picker limited
-    to what the key serves."""
+    to what the key serves. ``front_door``: what stands in front (:func:`make_server` replaces it with its
+    guard's)."""
     from pathlib import Path
 
     from pgw.chat.backend import SDKBackend
@@ -248,7 +256,7 @@ def make_chat(client: Any, *, token: str, model: str | None, state_dir: Any, his
                    documents=DiskDocuments(root / "documents") if history else MemoryDocuments(),
                    token=token, auth="cookie", mount=CHAT_MOUNT, deployment="endpoint", default_model=model,
                    max_tokens=max_tokens, history_dir=root / "conversations" if history else None,
-                   doc_tokens=DEFAULT_DOC_TOKENS if doc_tokens is None else doc_tokens, trusted_proxy=trusted_proxy)
+                   doc_tokens=DEFAULT_DOC_TOKENS if doc_tokens is None else doc_tokens, front_door=front_door)
 
 
 def make_server(client: Any, host: str = "127.0.0.1", port: int = 8000, *, model: str | None = None,

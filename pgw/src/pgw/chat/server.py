@@ -20,8 +20,9 @@ through a load balancer, so the server cannot know its public name and a fragmen
 * **Sign-in.** ``POST api/login {token}`` with the endpoint's access token (the bearer token of the API); wrong
   tokens are rate limited per client address and overall. The answer sets a session cookie (``HttpOnly``,
   ``SameSite=Strict``, limited to the mount path, ``Secure`` when the page was loaded over TLS); the page never
-  stores the token (:mod:`pgw.chat.auth`). Behind a reverse proxy of the operator's own, ``trusted_proxy`` makes
-  the app believe its ``X-Forwarded-Proto`` / ``-Host`` / ``-For``; otherwise those headers are ignored.
+  stores the token (:mod:`pgw.chat.auth`). Which forwarded headers are believed (scheme, host, caller's address)
+  is decided in one place, :class:`pgw.sdk.serve_guard.FrontDoor`, from what the operator said stands in front;
+  by default none is.
 * **CSRF.** Every state-changing call needs the session's CSRF token in ``X-PGW-CSRF`` (a page of another origin
   cannot read it) on top of the Origin rules below.
 * **DNS rebinding** gains nothing here: a page that reaches this server under another name has that name's cookies,
@@ -77,6 +78,7 @@ from pgw.chat.backend import Backend, device_profile, recommended_model
 from pgw.chat.extract import TEXT_EXTENSIONS, ExtractError
 from pgw.chat.status import error_view
 from pgw.chat.store import ConversationStore, valid_id
+from pgw.sdk.serve_guard import Arrival, FrontDoor
 
 __all__ = ["CSP", "DEFAULT_DOC_TOKENS", "DEFAULT_STATIC_DIR", "SECURITY_HEADERS", "ChatApp", "ChatHandler",
            "ChatServer"]
@@ -148,19 +150,21 @@ class ChatApp:
         history_dir: Shown on the privacy screen (where conversations are kept).
         demo: The backend gives canned answers (the page shows a banner).
         doc_tokens: Tokens of attached documents one message may bring (see :func:`pgw.chat.documents.document_budget`).
-        trusted_proxy: Every request reaches this app through a reverse proxy of the operator's own that ends TLS
-            and sets ``X-Forwarded-Proto`` (or ``CloudFront-Forwarded-Proto``), ``X-Forwarded-Host`` and
-            ``X-Forwarded-For`` itself (``pgw sdk serve --trusted-proxy``, ``PGW_SERVE_TRUSTED_PROXY=1``). Only
-            then are those headers believed: the scheme decides the cookie's ``Secure``
-            flag, the forwarded host is what ``Origin`` must name, and the forwarded address is what sign-in
-            attempts are counted against. Without it they are ignored, since any client could send them.
+        front_door: What stands in front of the app (:class:`pgw.sdk.serve_guard.FrontDoor`; ``pgw sdk serve``
+            hands over its own, so the API's limits and the chat read a request the same way). It says which
+            forwarded headers are believed: the scheme decides the cookie's ``Secure`` flag and what ``Origin``
+            must use, the host is what ``Origin`` must name, and the address is what sign-in attempts are counted
+            against. Default: nothing in front, no forwarded header is believed (any client could send them).
+        trusted_proxy: Short for ``front_door=FrontDoor("proxy")``: one reverse proxy of the operator's own that
+            ends TLS and sets ``X-Forwarded-Proto``, ``X-Forwarded-Host`` and ``X-Forwarded-For`` itself.
     """
 
     def __init__(self, backend: Backend, store: ConversationStore, *, documents: docs.DocumentStore | None = None,
                  token: str | None = None, auth: str = "bearer", mount: str = "", deployment: str = "local",
                  static_dir: Path | None = None, default_model: str | None = None, heartbeat_s: float = 1.0,
                  max_tokens: int = 1024, history_dir: Path | None = None, demo: bool = False,
-                 doc_tokens: int = DEFAULT_DOC_TOKENS, trusted_proxy: bool = False):
+                 doc_tokens: int = DEFAULT_DOC_TOKENS, trusted_proxy: bool = False,
+                 front_door: FrontDoor | None = None):
         if auth not in ("bearer", "cookie"):
             raise ValueError("auth must be 'bearer' or 'cookie'")
         if auth == "cookie" and not token:
@@ -186,8 +190,8 @@ class ChatApp:
         self.history_dir = history_dir
         self.demo = demo
         self.doc_tokens = max(0, int(doc_tokens))
-        #: a proxy of the operator's own stands in front and its ``X-Forwarded-*`` headers are believed
-        self.trusted_proxy = bool(trusted_proxy)
+        #: what stands in front: which forwarded headers of a request are believed (none by default)
+        self.front_door = front_door if front_door is not None else FrontDoor("proxy" if trusted_proxy else "direct")
         self.sessions = Sessions()
         self.limiter = RateLimiter()
         #: ``Host`` values accepted (``None``: any well-formed one; an endpoint does not know its public name)
@@ -196,6 +200,15 @@ class ChatApp:
         self._gmu = threading.Lock()
         self._linecheck = threading.Lock()
         self._uploads = threading.BoundedSemaphore(MAX_CONCURRENT_UPLOADS)
+
+    @property
+    def trusted_proxy(self) -> bool:
+        """Whether a front door's forwarded headers are believed at all."""
+        return self.front_door.hops > 0
+
+    @trusted_proxy.setter
+    def trusted_proxy(self, on: bool) -> None:
+        self.front_door = FrontDoor("proxy" if on else "direct")
 
     def check_token(self, given: object) -> bool:
         """Whether ``given`` is this app's secret (constant time). The one place the sign-in's token is checked:
@@ -396,25 +409,23 @@ class ChatHandler(BaseHTTPRequestHandler):
                     "this server answers only to 127.0.0.1 and localhost" if self.app.auth == "bearer"
                     else "malformed Host header")
 
-    def _forwarded(self, name: str) -> str:
-        """A header a trusted proxy set (its last value: the one the nearest proxy wrote), else ``""``."""
-        if not self.app.trusted_proxy:
-            return ""
-        return (self.headers.get(name) or "").split(",")[-1].strip().lower()
+    def _arrival(self) -> Arrival:
+        """How this request arrived (the caller's address, the scheme, the host), as the app's front door reads
+        it: the only place of the chat that looks at a forwarded header."""
+        return self.app.front_door.arrival(self.headers, str(self.client_address[0]) if self.client_address else "?")
 
     def _proto(self) -> str:
-        """The scheme the browser used, as a trusted proxy reports it (Amazon CloudFront's own header first, then
-        the usual one); ``""`` without a trusted proxy or when it says nothing."""
-        return self._forwarded("CloudFront-Forwarded-Proto") or self._forwarded("X-Forwarded-Proto")
+        """The scheme the browser used, when the server knows it (stated by the operator, or reported by the front
+        door the request came through); else ``""``."""
+        return self._arrival().scheme
 
     def _public_host(self) -> str:
-        """The host the browser used: ``Host``, or behind a trusted proxy that rewrites it, ``X-Forwarded-Host``."""
-        fwd = self._forwarded("X-Forwarded-Host")
-        return fwd if fwd and _HOST_RE.fullmatch(fwd) else self._host()
+        """The host the browser used: ``Host``, or what a proxy in front that rewrites it reports."""
+        return self._arrival().host or self._host()
 
     def _client(self) -> str:
-        """Whom sign-in attempts are counted against: the peer, or the address a trusted proxy reports."""
-        return self._forwarded("X-Forwarded-For") or (str(self.client_address[0]) if self.client_address else "?")
+        """Whom sign-in attempts are counted against: the connection's address, or the one the front door reports."""
+        return self._arrival().client
 
     def _origin_ok(self, origin: str) -> bool:
         o = origin.strip().lower()
@@ -607,11 +618,11 @@ class ChatHandler(BaseHTTPRequestHandler):
     def _over_tls(self, body: dict[str, Any] | None = None) -> bool:
         """Whether the browser reached this page over TLS, which decides the cookie's ``Secure`` flag.
 
-        Behind a trusted proxy (``trusted_proxy``) its ``X-Forwarded-Proto`` is the answer. Otherwise the server
-        cannot see it (a network load balancer that ends TLS adds no header), so it takes the page's word:
-        ``secure`` in the sign-in request is the protocol the browser itself loaded the page with. A client that
-        lies about it weakens its own cookie and nobody else's; an ``X-Forwarded-Proto`` from an untrusted
-        client is ignored."""
+        When the server knows the scheme (:meth:`_proto`: the operator said TLS ends in front, or the front door
+        the request came through reported it), that is the answer. Otherwise the server cannot see it, so it
+        takes the page's word: ``secure`` in the sign-in request is the protocol the browser itself loaded the
+        page with. A client that lies about it weakens its own cookie and nobody else's; a forwarded header from
+        anything but the front door is never looked at."""
         proto = self._proto()
         if proto:
             return proto == "https"

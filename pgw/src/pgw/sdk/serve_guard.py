@@ -8,8 +8,10 @@
 * :class:`RequestGate`: requests per minute and requests in progress, per token and overall.
 * :class:`TokenFile`: the bearer token, re-read when its file changes; the previous token stays valid for a grace
   period so that callers can switch without an outage. A file that is empty or malformed changes nothing.
-* :func:`client_address`: the caller's address, from ``X-Forwarded-For`` only when the operator said how many
-  proxies of their own stand in front.
+* :class:`FrontDoor`: what stands in front of the port (nothing, a load balancer that ends TLS, Amazon CloudFront,
+  a proxy of the operator's own) and therefore which forwarded headers of a request are believed. The one place
+  that decides it, for the API and for the chat under ``/chat``: :meth:`FrontDoor.arrival` gives a request's
+  caller address, scheme and host (:class:`Arrival`). :func:`client_address` reads ``X-Forwarded-For`` for it.
 * :class:`AccessLog`: one JSON line per request with metadata only, and a distinct line per failed authentication.
 * :class:`GuardedHandler`: the request loop of :class:`http.server.BaseHTTPRequestHandler` with a size limit and
   one deadline for the request's headers and one for its body (a slow sender cannot hold a thread), a cap on open
@@ -29,6 +31,7 @@ import ipaddress
 import json
 import logging
 import os
+import re
 import socket
 import sys
 import threading
@@ -40,8 +43,9 @@ from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TextIO
 
-__all__ = ["AccessLog", "AuthResult", "AuthThrottle", "GuardedHandler", "RequestGate", "ServeGuard", "ServeLimits",
-           "TokenFile", "Tokens", "client_address", "token_id"]
+__all__ = ["FRONT_DOORS", "ORIGIN_SECRET_HEADER", "AccessLog", "Arrival", "AuthResult", "AuthThrottle", "FrontDoor",
+           "GuardedHandler", "RequestGate", "ServeGuard", "ServeLimits", "TokenFile", "Tokens", "client_address",
+           "token_id"]
 
 log = logging.getLogger(__name__)
 
@@ -51,6 +55,13 @@ LOCKOUT_BASE_S = 1.0
 _MAX_LINE = 65536
 _METHODS = frozenset({"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"})
 _TRUE = frozenset({"1", "true", "yes", "on"})
+#: what may stand in front of the port (:class:`FrontDoor`)
+FRONT_DOORS = ("direct", "tls", "cloudfront", "proxy")
+#: the header in which the front door proves itself: a secret that Amazon CloudFront (a custom origin header) or
+#: the operator's proxy adds to every request it passes on, and that nobody else knows
+ORIGIN_SECRET_HEADER = "X-PGW-Origin-Verify"  # noqa: S105 - a header's name
+#: a ``Host`` value: a name or an address with an optional port
+_HOST_RE = re.compile(r"(?:[a-z0-9](?:[a-z0-9.-]{0,253}[a-z0-9])?|\[[0-9a-f:.]{2,45}\])(?::\d{1,5})?")
 
 
 # ---- settings ---------------------------------------------------------------------------------------------------
@@ -87,6 +98,9 @@ class ServeLimits:
     idle_timeout_s: float = 120.0
     #: minutes the previous token stays valid after the token file changed (0: it ends at once)
     token_grace_min: float = 15.0
+    #: minutes the previous origin secret stays valid after its file changed: the time the front door has to take
+    #: up the new one (0: it ends at once)
+    origin_secret_grace_min: float = 60.0
     #: one metadata line per request on standard output
     access_log: bool = True
 
@@ -344,6 +358,13 @@ class Tokens:
         if self.on_retire is not None:
             self.on_retire()
 
+    def valid_ids(self) -> frozenset[str]:
+        """The :func:`token_id` of every token that is accepted now (the current one, the previous one within its
+        grace period)."""
+        self.expire()
+        with self._mu:
+            return frozenset(token_id(t) for t in (self.current, self.previous) if t is not None)
+
     def match(self, given: str) -> str | None:
         """The :func:`token_id` of the accepted token ``given`` equals, else ``None``. Both comparisons are
         constant-time and both are always made."""
@@ -367,11 +388,13 @@ class TokenFile(Tokens):
     error is logged once per state of the file (never the file's content)."""
 
     def __init__(self, path: Path, *, grace_s: float = 900.0, interval_s: float = 1.0,
-                 clock: Callable[[], float] = time.monotonic):
+                 clock: Callable[[], float] = time.monotonic, what: str = "token"):
         self.path, self.interval_s = Path(path), interval_s
+        #: what the file holds, for the log: "token", or "origin secret" (of which not even an id is logged)
+        self.what = what
         text = self.path.read_text(encoding="utf-8").strip()
         if not _valid_token(text):
-            raise ValueError("the token file must hold one token: printable characters, no spaces, not empty")
+            raise ValueError(f"the {what} file must hold one {what}: printable characters, no spaces, not empty")
         super().__init__(text, grace_s=grace_s, clock=clock)
         self._seen = self._identity()
         self._checked = clock()
@@ -402,19 +425,137 @@ class TokenFile(Tokens):
                 text = self.path.read_text(encoding="utf-8").strip()
             except (OSError, UnicodeDecodeError) as exc:
                 if changed:
-                    log.error("token file: cannot be read (%s); the current token stays in force", type(exc).__name__)
+                    log.error("%s file: cannot be read (%s); the current %s stays in force", self.what,
+                              type(exc).__name__, self.what)
                 return False
             if not _valid_token(text):
                 if changed:
-                    log.error("token file: empty or not a token; the current token stays in force")
+                    log.error("%s file: empty or not a %s; the current %s stays in force", self.what, self.what,
+                              self.what)
                 return False
         finally:
             self._io.release()
         rotated = self.rotate(text)
         if rotated:
-            log.warning("token file: new token %s in force; the previous one is accepted for %d more seconds",
-                        token_id(text), int(self.grace_s))
+            log.warning("%s file: new %s %s in force; the previous one is accepted for %d more seconds", self.what,
+                        self.what, token_id(text) if self.what == "token" else "(not logged)", int(self.grace_s))
         return rotated
+
+
+# ---- what stands in front of the port ------------------------------------------------------------------------------
+def _values(headers: Mapping[str, str] | Any, name: str) -> list[str]:
+    """Every value of a header, over all its lines and commas, in the order they were sent."""
+    lines = headers.get_all(name) if hasattr(headers, "get_all") else [headers.get(name)]
+    return [e.strip() for v in (lines or []) if v for e in str(v).split(",") if e.strip()]
+
+
+def _host_of(value: object) -> str:
+    host = str(value or "").strip().lower()
+    return host if _HOST_RE.fullmatch(host) else ""
+
+
+@dataclass(frozen=True)
+class Arrival:
+    """How one request arrived, as far as the server knows it without believing the caller."""
+
+    #: the caller's address: what wrong tokens and sign-in attempts are counted against, and what the log names
+    client: str
+    #: ``"https"`` or ``"http"``: the scheme the caller used; ``""``: the server cannot know it
+    scheme: str = ""
+    #: the host the caller named (lower case); ``""``: none, or not a well-formed one
+    host: str = ""
+    #: the request came through the front door, and the fields above are what the front door reported
+    through_front_door: bool = False
+
+
+class FrontDoor:
+    """What stands in front of the port, and therefore what is believed of a request's headers. The operator (or
+    the stack that starts the server) states the fact, ``kind``; everything else follows from it here, for the
+    API's limits and for the chat's sign-in, cookie and ``Origin`` check alike:
+
+    ==============  ====  ===========================  ==============================  ====================
+    ``kind``        hops  caller's address             scheme                          host
+    ==============  ====  ===========================  ==============================  ====================
+    ``direct``      0     the connection's             not known                       ``Host``
+    ``tls``         0     the connection's             https (stated, not read)        ``Host``
+    ``cloudfront``  1     last of ``X-Forwarded-For``  ``CloudFront-Forwarded-Proto``  ``Host``
+    ``proxy``       N     Nth from the right of        ``X-Forwarded-Proto``           ``X-Forwarded-Host``,
+                          ``X-Forwarded-For``                                          else ``Host``
+    ==============  ====  ===========================  ==============================  ====================
+
+    ``direct``: nothing in front, or a load balancer that passes TCP through (it keeps the caller's address on the
+    connection). ``tls``: a load balancer that ends TLS and adds no header, such as an AWS Network Load Balancer
+    with a certificate. ``cloudfront``: Amazon CloudFront. ``proxy``: ``hops`` reverse proxies of the operator's
+    own, each of which appends to ``X-Forwarded-For`` and the nearest of which sets the other two headers.
+
+    ``secret`` (required for ``cloudfront``, optional for ``proxy``): a value the front door adds to every request
+    it passes on, in :data:`ORIGIN_SECRET_HEADER`. A request without it (or with a wrong one, or with the header
+    twice) did not come through the front door: it is treated as ``direct``, whatever headers it carries. Without
+    a secret, a ``proxy`` is trusted for every request: then nothing else may be able to reach the port.
+
+    A header that the table does not name for the request's row never changes the result."""
+
+    def __init__(self, kind: str = "direct", *, hops: int | None = None, secret: Tokens | None = None):
+        if kind not in FRONT_DOORS:
+            raise ValueError(f"the front door is one of {', '.join(FRONT_DOORS)}, not {kind!r}")
+        if kind == "proxy":
+            hops = 1 if hops is None else hops
+            if hops < 1:
+                raise ValueError("a proxy in front means at least one forwarded hop")
+        else:
+            fixed = 1 if kind == "cloudfront" else 0
+            if hops not in (None, fixed):
+                raise ValueError(f"front door {kind!r} means {fixed} forwarded hop(s), not {hops}")
+            hops = fixed
+        if kind == "cloudfront" and secret is None:
+            raise ValueError("front door 'cloudfront' needs the origin secret (--origin-secret-file): without it "
+                             "anything that reaches the port directly could pose as CloudFront")
+        if kind in ("direct", "tls") and secret is not None:
+            raise ValueError(f"front door {kind!r} adds no header: an origin secret has no meaning there")
+        self.kind, self.hops, self.secret = kind, hops, secret
+
+    @classmethod
+    def from_settings(cls, kind: str | None = None, *, hops: int = 0, tls_in_front: bool = False,
+                      secret: Tokens | None = None) -> FrontDoor:
+        """The front door from what the operator said. ``kind`` (``--front-door``, ``PGW_SERVE_FRONT_DOOR``) decides
+        when given; ``hops`` (``--forwarded-hops``) then counts for ``proxy`` only. Without it, the settings of
+        earlier releases are read as what they described: ``hops`` > 0 is a ``proxy``; ``tls_in_front``
+        (``--trusted-proxy``) with no hop is ``tls``, a load balancer that ends TLS and adds nothing."""
+        kind = (kind or "").strip().lower() or None
+        if kind is None:
+            kind = "proxy" if hops > 0 else "tls" if tls_in_front else "direct"
+        return cls(kind, hops=max(hops, 1) if kind == "proxy" else None, secret=secret)
+
+    def came_through(self, headers: Mapping[str, str] | Any) -> bool:
+        """Whether this request was passed on by the front door (always false when there is none)."""
+        if self.hops == 0:
+            return False
+        if self.secret is None:
+            return True
+        given = _values(headers, ORIGIN_SECRET_HEADER)
+        return len(given) == 1 and self.secret.match(given[0]) is not None
+
+    def arrival(self, headers: Mapping[str, str] | Any, peer: str) -> Arrival:
+        """What is known of the request with ``headers`` that arrived on a connection from ``peer``."""
+        host = _host_of(headers.get("Host"))
+        if self.kind == "tls":
+            return Arrival(peer, "https", host)
+        if not self.came_through(headers):
+            return Arrival(peer, "", host)
+        said = _values(headers, "CloudFront-Forwarded-Proto" if self.kind == "cloudfront" else "X-Forwarded-Proto")
+        scheme = said[-1].lower() if said and said[-1].lower() in ("https", "http") else ""
+        if self.kind == "proxy":
+            named = _values(headers, "X-Forwarded-Host")
+            host = (_host_of(named[-1]) if named else "") or host
+        return Arrival(client_address(headers, peer, self.hops), scheme, host, True)
+
+    def describe(self) -> str:
+        """One line for the start-up message (never the secret)."""
+        return {"direct": "nothing in front: no forwarded header is believed",
+                "tls": "TLS ends in front: https, no forwarded header is believed",
+                "cloudfront": "Amazon CloudFront: its headers are believed on requests that carry the origin secret",
+                "proxy": f"{self.hops} proxy hop(s): X-Forwarded-For / -Proto / -Host are believed"
+                         + (" on requests that carry the origin secret" if self.secret is not None else "")}[self.kind]
 
 
 # ---- the access log -----------------------------------------------------------------------------------------------
@@ -475,9 +616,19 @@ class ServeGuard:
     """The limits, the token and the log of one server (:class:`pgw.sdk.serve.GatewayServer` holds one)."""
 
     def __init__(self, token: str | None = None, *, token_file: Path | None = None, limits: ServeLimits | None = None,
-                 clock: Callable[[], float] = time.monotonic, log_stream: TextIO | None = None):
+                 clock: Callable[[], float] = time.monotonic, log_stream: TextIO | None = None,
+                 front_door: FrontDoor | str | None = None, origin_secret_file: Path | None = None,
+                 tls_in_front: bool = False):
         self.limits = limits or ServeLimits()
         self.clock = clock
+        if isinstance(front_door, FrontDoor):
+            self.front_door = front_door
+        else:
+            secret = (TokenFile(origin_secret_file, grace_s=self.limits.origin_secret_grace_min * 60.0, clock=clock,
+                                what="origin secret") if origin_secret_file is not None else None)
+            #: what stands in front of the port: the one place that says which forwarded headers are believed
+            self.front_door = FrontDoor.from_settings(front_door, hops=self.limits.forwarded_hops,
+                                                      tls_in_front=tls_in_front, secret=secret)
         grace = self.limits.token_grace_min * 60.0
         self.tokens: Tokens = (TokenFile(token_file, grace_s=grace, clock=clock) if token_file is not None
                                else Tokens(token, grace_s=grace, clock=clock))
@@ -494,6 +645,9 @@ class ServeGuard:
         if isinstance(self.tokens, TokenFile):
             self.tokens.refresh(force)
         self.tokens.expire()
+        secret = self.front_door.secret
+        if isinstance(secret, TokenFile):
+            secret.refresh(force)
 
     def open_connection(self) -> bool:
         with self._conn_mu:
@@ -508,13 +662,18 @@ class ServeGuard:
 
     def authenticate(self, authorization: str | None, addr: str) -> AuthResult:
         """Check a request's ``Authorization`` header for the caller at ``addr`` and count the outcome."""
+        value = authorization or ""
+        return self.check(value[7:].strip() if value[:7].lower() == "bearer " else "", addr)
+
+    def check(self, given: str, addr: str) -> AuthResult:
+        """Check a presented token for the caller at ``addr`` and count the outcome: the lockout after wrong
+        tokens, then the current token or the previous one within its grace period. The API's bearer token and
+        the chat's sign-in both come through here, so they share one count per address."""
         if not self.tokens.required:
             return AuthResult()
         wait, why = self.throttle.blocked(addr)
         if wait > 0:
             return AuthResult(429, retry_after=wait, reason=why)
-        value = authorization or ""
-        given = value[7:].strip() if value[:7].lower() == "bearer " else ""
         tid = self.tokens.match(given)
         if tid is not None:
             self.throttle.success(addr)
@@ -651,6 +810,7 @@ class GuardedHandler(_Base):
         rd, started = self._g_reader, 0.0
         rd.count, rd.head_left, self._g_writer.count = 0, lim.max_header_bytes, 0
         self._g_status, self._g_token, self._g_slot, self._g_client = 0, "-", None, ""
+        self._g_arrival = Arrival(self._g_peer())
         self.command, self.path = "", ""
         # a new connection must send its first request head within the header timeout; a kept-alive one may idle
         self._g_deadline.arm(lim.header_timeout_s if self._g_first else lim.idle_timeout_s, lim.header_timeout_s)
@@ -675,8 +835,9 @@ class GuardedHandler(_Base):
                 return
             rd.head_left = None
             self._g_deadline.arm(lim.body_timeout_s)
-            self._g_client = client_address(self.headers, self._g_peer(), lim.forwarded_hops)
             guard.tick()
+            self._g_arrival = guard.front_door.arrival(self.headers, self._g_peer())
+            self._g_client = self._g_arrival.client
             method = getattr(self, "do_" + self.command, None)
             if method is None:
                 self.send_error(501)

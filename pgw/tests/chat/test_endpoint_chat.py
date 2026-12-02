@@ -20,9 +20,11 @@ from pgw.chat.server import CSP, ChatApp
 from pgw.chat.store import MemoryStore
 from pgw.chat.testing import FakeBackend
 from pgw.sdk.serve import CHAT_MOUNT, GatewayServer
+from pgw.sdk.serve_guard import ORIGIN_SECRET_HEADER, FrontDoor, ServeGuard, Tokens
 from tests.chat.conftest import MODEL, parse_sse, text_of
 
 TOKEN = "endpoint-access-token-0123456789abcdef-xyz"  # noqa: S105 - a test value
+ORIGIN_SECRET = "origin-secret-0123456789abcdefghijklmnopqrstu"  # noqa: S105 - a test value
 
 
 class _Models:
@@ -37,7 +39,8 @@ class _Client:
 
 
 class Endpoint:
-    def __init__(self, tmp_path: Path, *, chat: bool = True):
+    def __init__(self, tmp_path: Path, *, chat: bool = True, front_door: FrontDoor | None = None):
+        import io
         import threading
 
         self.backend = FakeBackend(delay=0.001)
@@ -48,7 +51,9 @@ class Endpoint:
         self.app = ChatApp(self.backend, MemoryStore(), documents=MemoryDocuments(), token=TOKEN, auth="cookie",
                            mount=CHAT_MOUNT, deployment="endpoint", default_model=MODEL, static_dir=static,
                            heartbeat_s=0.2) if chat else None
-        self.srv = GatewayServer(("127.0.0.1", 0), _Client(), model=MODEL, token=TOKEN, chat=self.app)
+        self.log = io.StringIO()
+        self.srv = GatewayServer(("127.0.0.1", 0), _Client(), model=MODEL, chat=self.app,
+                                 guard=ServeGuard(TOKEN, front_door=front_door, log_stream=self.log))
         self.port = self.srv.server_address[1]
         self.origin = f"http://127.0.0.1:{self.port}"
         self.http = httpx.Client(base_url=self.origin, timeout=30, trust_env=False)
@@ -137,11 +142,127 @@ def test_cookie_is_secure_when_the_page_was_loaded_over_tls(ep: Endpoint) -> Non
     assert "secure" not in {a.strip().lower() for a in r.headers["set-cookie"].split(";")}
 
 
-def test_behind_a_trusted_proxy_the_forwarded_scheme_host_and_address_count(ep: Endpoint) -> None:
-    """An HTTPS front door that ends TLS (``pgw sdk serve --trusted-proxy``): the cookie is Secure because the
-    proxy says the browser used https, Origin must be the public https origin, and sign-in attempts are counted
-    per forwarded address."""
-    ep.app.trusted_proxy = True
+def _secure(r: httpx.Response) -> bool:
+    return "secure" in {a.strip().lower() for a in r.headers["set-cookie"].split(";")}
+
+
+@pytest.fixture
+def door(tmp_path: Path) -> Iterator[Any]:
+    """An endpoint behind the front door a test names."""
+    made: list[Endpoint] = []
+
+    def _make(kind: str, **kw: Any) -> Endpoint:
+        made.append(Endpoint(tmp_path / str(len(made)), front_door=FrontDoor(kind, **kw)))
+        return made[-1]
+
+    try:
+        yield _make
+    finally:
+        for e in made:
+            e.close()
+
+
+#: what a caller who wants to be taken for someone else, or for a TLS user, might send
+FORGED = {"X-Forwarded-For": "203.0.113.66", "X-Forwarded-Proto": "https", "CloudFront-Forwarded-Proto": "https",
+          "X-Forwarded-Host": "evil.example", "Forwarded": "for=203.0.113.66;proto=https;host=evil.example",
+          "X-Real-IP": "203.0.113.66", "CloudFront-Viewer-Address": "203.0.113.66:4711"}
+
+
+def _locked_out_after_wrong_tokens(e: Endpoint, headers: dict[str, str], origin: str) -> httpx.Response:
+    for _ in range(e.app.limiter.attempts):
+        assert e.http.post("/chat/api/login", json={"token": "nope"},
+                           headers={**headers, "Origin": origin}).status_code == 401
+    return e.http.post("/chat/api/login", json={"token": TOKEN}, headers={**headers, "Origin": origin})
+
+
+@pytest.mark.parametrize("kind", ["direct", "tls"])
+def test_with_no_trusted_hop_no_forwarded_header_changes_anything(door: Any, kind: str) -> None:
+    """Nothing in front, or a load balancer that ends TLS and adds no header (an AWS Network Load Balancer with a
+    certificate): a caller's forwarded headers move neither the sign-in limit, nor the cookie's Secure flag, nor
+    the host and scheme Origin is checked against."""
+    e = door(kind)
+    tls = kind == "tls"
+    scheme = "https" if tls else "http"
+    own = f"{scheme}://127.0.0.1:{e.port}"
+    # the Secure flag: known from the configuration behind the TLS load balancer, else the page's own word; never
+    # a header's
+    assert _secure(e.http.post("/chat/api/login", json={"token": TOKEN}, headers={"Origin": own})) is tls
+    forged_http = {**FORGED, "X-Forwarded-Proto": "http", "CloudFront-Forwarded-Proto": "http"}
+    for headers in (FORGED, forged_http):
+        r = e.http.post("/chat/api/login", json={"token": TOKEN}, headers={**headers, "Origin": own})
+        assert r.status_code == 200 and _secure(r) is tls, headers
+    assert _secure(e.http.post("/chat/api/login", json={"token": TOKEN, "secure": False},
+                               headers={"Origin": own})) is tls
+    # Origin: the host this request names, and behind the TLS load balancer over https only
+    for origin, ok in ((own, True), ("https://evil.example", False), ("http://evil.example", False),
+                       (f"{'http' if tls else 'https'}://127.0.0.1:{e.port}", not tls)):
+        r = e.http.post("/chat/api/login", json={"token": TOKEN}, headers={**FORGED, "Origin": origin})
+        assert (r.status_code == 200) is ok, (origin, r.status_code)
+    # the limiter's key is the connection's address: changing the claimed address does not escape it
+    for i in range(e.app.limiter.attempts):
+        e.http.post("/chat/api/login", json={"token": "nope"},
+                    headers={**FORGED, "X-Forwarded-For": f"203.0.113.{i}", "Origin": own})
+    assert e.http.post("/chat/api/login", json={"token": TOKEN},
+                       headers={**FORGED, "X-Forwarded-For": "198.51.100.1", "Origin": own}).status_code == 429
+    # and the API's lockout names the same address in its log
+    e.http.get("/v1/models", headers={**FORGED, "Authorization": "Bearer wrong-token-0000000000000000000000"})
+    assert '"client":"127.0.0.1"' in e.log.getvalue() and "203.0.113" not in e.log.getvalue()
+
+
+def test_behind_cloudfront_its_headers_count_only_with_the_origin_secret(door: Any) -> None:
+    """Amazon CloudFront in front (one hop): the caller's address is the entry CloudFront appended to
+    X-Forwarded-For, the scheme is CloudFront-Forwarded-Proto, the host is the Host CloudFront passed on - but only
+    on requests that carry the origin secret CloudFront adds. Anything else reached the port another way (an
+    application inside the network calling the load balancer) and is believed nothing."""
+    e = door("cloudfront", secret=Tokens(ORIGIN_SECRET))
+    name = "d111abcdef8.cloudfront.net"
+    via = {"Host": name, "CloudFront-Forwarded-Proto": "https", ORIGIN_SECRET_HEADER: ORIGIN_SECRET,
+           # the caller's own claims come first; CloudFront appends what it saw
+           "X-Forwarded-For": "6.6.6.6, 203.0.113.7", "X-Forwarded-Proto": "http", "X-Forwarded-Host": "evil.example"}
+    r = e.http.post("/chat/api/login", json={"token": TOKEN}, headers={**via, "Origin": f"https://{name}"})
+    assert r.status_code == 200 and _secure(r)
+    # the page's word cannot unset what CloudFront reported, and an http page cannot act on the https deployment
+    assert _secure(e.http.post("/chat/api/login", json={"token": TOKEN, "secure": False},
+                               headers={**via, "Origin": f"https://{name}"}))
+    for origin in (f"http://{name}", "https://evil.example", f"http://127.0.0.1:{e.port}"):
+        assert e.http.post("/chat/api/login", json={"token": TOKEN},
+                           headers={**via, "Origin": origin}).status_code == 403, origin
+    # wrong tokens are counted against the address CloudFront saw ...
+    assert _locked_out_after_wrong_tokens(e, via, f"https://{name}").status_code == 429
+    other = {**via, "X-Forwarded-For": "203.0.113.7, 198.51.100.9"}
+    assert e.http.post("/chat/api/login", json={"token": TOKEN},
+                       headers={**other, "Origin": f"https://{name}"}).status_code == 200
+    # ... and the API's lockout too (one reading of the request for both)
+    e.http.get("/v1/models", headers={**via, "Authorization": "Bearer wrong-token-0000000000000000000000"})
+    assert '"client":"203.0.113.7"' in e.log.getvalue() and "6.6.6.6" not in e.log.getvalue()
+
+    # WITHOUT the secret (or with a wrong one, or sent twice): the same headers from inside the network
+    own = f"http://127.0.0.1:{e.port}"
+    for bad in ({}, {ORIGIN_SECRET_HEADER: "wrong-secret-0123456789abcdefghijklmnopqr"},
+                {ORIGIN_SECRET_HEADER: f"{ORIGIN_SECRET}, {ORIGIN_SECRET}"}):
+        forged = {**{k: v for k, v in via.items() if k not in (ORIGIN_SECRET_HEADER, "Host")}, **bad,
+                  "X-Forwarded-For": "192.0.2.200"}
+        r = e.http.post("/chat/api/login", json={"token": TOKEN}, headers={**forged, "Origin": own})
+        assert r.status_code == 200 and not _secure(r), bad  # "https" was a claim: the page's own word decides
+        # the claimed public name is not what Origin is checked against
+        assert e.http.post("/chat/api/login", json={"token": TOKEN},
+                           headers={**forged, "Origin": f"https://{name}"}).status_code == 403
+    forged = {k: v for k, v in via.items() if k not in (ORIGIN_SECRET_HEADER, "Host")}
+    for i in range(e.app.limiter.attempts):  # a new claimed address each time: all counted against the connection
+        e.http.post("/chat/api/login", json={"token": "nope"},
+                    headers={**forged, "X-Forwarded-For": f"192.0.2.{i}", "Origin": own})
+    assert e.http.post("/chat/api/login", json={"token": TOKEN},
+                       headers={**forged, "X-Forwarded-For": "192.0.2.99", "Origin": own}).status_code == 429
+    e.http.get("/v1/models", headers={**forged, "Authorization": "Bearer wrong-token-0000000000000000000000"})
+    assert '"client":"127.0.0.1"' in e.log.getvalue() and "192.0.2." not in e.log.getvalue()
+    assert ORIGIN_SECRET not in e.log.getvalue()  # the secret is in no log line
+
+
+def test_behind_a_trusted_proxy_the_forwarded_scheme_host_and_address_count(door: Any) -> None:
+    """An HTTPS front door of the operator's own that ends TLS (``pgw sdk serve --front-door proxy``): the cookie is
+    Secure because the proxy says the browser used https, Origin must be the public https origin, and sign-in
+    attempts are counted per forwarded address."""
+    ep = door("proxy")
     raw = httpx.Client(timeout=30, trust_env=False)
     fwd = {"X-Forwarded-Proto": "https", "X-Forwarded-Host": "abc123.execute-api.example", "X-Forwarded-For":
            "203.0.113.7"}
@@ -158,13 +279,16 @@ def test_behind_a_trusted_proxy_the_forwarded_scheme_host_and_address_count(ep: 
         for origin in (ep.origin, "https://other.execute-api.example", "http://abc123.execute-api.example"):
             r = raw.post(f"{ep.origin}/chat/api/warmup", json={"model": MODEL}, headers={**h, "Origin": origin})
             assert r.status_code == 403, origin
-        # Amazon CloudFront's own header (it forwards the viewer's Host unchanged) wins over the generic one
+        # a header this kind of front door does not set is not read: CloudFront's is nothing here
         cf = {"Host": "d111.cloudfront.example", "CloudFront-Forwarded-Proto": "https", "X-Forwarded-Proto": "http"}
         r = raw.post(f"{ep.origin}/chat/api/login", json={"token": TOKEN},
-                     headers={**cf, "Origin": "https://d111.cloudfront.example"})
-        assert r.status_code == 200 and "secure" in {a.strip().lower() for a in r.headers["set-cookie"].split(";")}
-        assert raw.post(f"{ep.origin}/chat/api/login", json={"token": TOKEN},
-                        headers={**cf, "Origin": "http://d111.cloudfront.example"}).status_code == 403
+                     headers={**cf, "Origin": "http://d111.cloudfront.example"})
+        assert r.status_code == 200 and not _secure(r)
+        # the nearest proxy's value is the last one, on whichever line it was sent
+        r = raw.post(f"{ep.origin}/chat/api/login", json={"token": TOKEN}, headers=[
+            ("X-Forwarded-Proto", "https"), ("X-Forwarded-Proto", "http"), ("X-Forwarded-Host", "abc.example"),
+            ("Origin", "http://abc.example"), ("Content-Type", "application/json")])
+        assert r.status_code == 200 and not _secure(r)
         # the proxy says plain http: no Secure flag, whatever the page claims
         r = raw.post(f"{ep.origin}/chat/api/login", json={"token": TOKEN, "secure": True},
                      headers={**fwd, "X-Forwarded-Proto": "http", "Origin": "http://abc123.execute-api.example"})

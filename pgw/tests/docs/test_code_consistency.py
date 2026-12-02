@@ -247,6 +247,10 @@ _NON_FIELD_ENV = {
     "PGW_SERVE_MAX_REQUESTS_TOTAL", "PGW_SERVE_MAX_CONNECTIONS", "PGW_SERVE_MAX_HEADER_BYTES",
     "PGW_SERVE_HEADER_TIMEOUT_S", "PGW_SERVE_BODY_TIMEOUT_S", "PGW_SERVE_IDLE_TIMEOUT_S",
     "PGW_SERVE_TOKEN_GRACE_MIN", "PGW_SERVE_FORWARDED_HOPS", "PGW_SERVE_ACCESS_LOG",
+    "PGW_SERVE_ORIGIN_SECRET_GRACE_MIN",
+    # what stands in front of pgw sdk serve and the secret it adds (click options' envvars, pgw.sdk.cli;
+    # pgw.sdk.serve_guard.FrontDoor)
+    "PGW_SERVE_FRONT_DOOR", "PGW_SERVE_ORIGIN_SECRET_FILE",
 }
 
 

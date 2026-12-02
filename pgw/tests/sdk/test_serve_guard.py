@@ -25,8 +25,12 @@ from click.testing import CliRunner
 
 from pgw.sdk.serve import MAX_BODY, GatewayServer
 from pgw.sdk.serve_guard import (
+    FRONT_DOORS,
+    ORIGIN_SECRET_HEADER,
     AccessLog,
+    Arrival,
     AuthThrottle,
+    FrontDoor,
     RequestGate,
     ServeGuard,
     ServeLimits,
@@ -38,6 +42,8 @@ from pgw.sdk.serve_guard import (
 
 TOKEN = "access-token-current-0123456789abcdefghij"  # noqa: S105 - a test value
 NEW = "access-token-rotated-0123456789abcdefghij"
+SECRET = "origin-secret-current-0123456789abcdefghijk"  # noqa: S105 - a test value
+SECRET2 = "origin-secret-rotated-0123456789abcdefghijk"
 PROMPT_TEXT = "the merger closes on friday"
 
 
@@ -80,11 +86,11 @@ class _Client:
 
 class Server:
     def __init__(self, token: str | None = TOKEN, *, token_file: Path | None = None, clock: Any = None,
-                 **limits: Any):
+                 front_door: Any = None, origin_secret_file: Path | None = None, **limits: Any):
         self.clock = clock or time.monotonic
         self.out = io.StringIO()
         self.guard = ServeGuard(token, token_file=token_file, limits=ServeLimits(**limits), clock=self.clock,
-                                log_stream=self.out)
+                                log_stream=self.out, front_door=front_door, origin_secret_file=origin_secret_file)
         self.client = _Client()
         self.srv = GatewayServer(("127.0.0.1", 0), self.client, model="m", guard=self.guard)
         self.port = self.srv.server_address[1]
@@ -217,6 +223,151 @@ def test_behind_a_trusted_proxy_each_caller_has_its_own_lockout(make: Any) -> No
     fails = [x for x in s.lines() if x["event"] == "auth_failure"]
     assert {x["client"] for x in fails} == {"203.0.113.7"} and [x["reason"] for x in fails] == [
         "wrong", "wrong", "locked_out"]
+
+
+# ---- the front door: which forwarded headers are believed ----------------------------------------------------------
+#: every header a caller might forge to look like someone else, like a TLS user, or like another site
+FORGED = {"Host": "internal:8000", "X-Forwarded-For": "6.6.6.6", "X-Forwarded-Proto": "https",
+          "CloudFront-Forwarded-Proto": "https", "X-Forwarded-Host": "evil.example", "X-Real-IP": "6.6.6.6",
+          "Forwarded": "for=6.6.6.6;proto=https;host=evil.example", "CloudFront-Viewer-Address": "6.6.6.6:1"}
+PEER = "10.0.9.9"
+
+
+def test_with_no_trusted_hop_a_request_is_what_its_connection_says() -> None:
+    assert FRONT_DOORS == ("direct", "tls", "cloudfront", "proxy")
+    assert FrontDoor().kind == "direct" and FrontDoor().hops == 0  # the default believes nothing
+    # nothing in front (or a TCP load balancer): the connection's address, the scheme unknown, the request's Host
+    assert FrontDoor("direct").arrival(FORGED, PEER) == Arrival(PEER, "", "internal:8000", False)
+    # a load balancer that ends TLS and adds no header (an AWS Network Load Balancer with a certificate): https is
+    # a fact of the configuration; the address is still the connection's (the balancer keeps the caller's there)
+    assert FrontDoor("tls").arrival(FORGED, PEER) == Arrival(PEER, "https", "internal:8000", False)
+    assert FrontDoor("tls").arrival({**FORGED, "X-Forwarded-Proto": "http", "CloudFront-Forwarded-Proto": "http"},
+                                    PEER).scheme == "https"
+    for kind in ("direct", "tls"):
+        d = FrontDoor(kind)
+        assert d.hops == 0 and not d.came_through(FORGED)
+        assert d.arrival({"Host": "bad host!"}, PEER).host == "" and d.arrival({}, PEER).host == ""
+        with pytest.raises(ValueError, match="forwarded hop"):
+            FrontDoor(kind, hops=1)
+        with pytest.raises(ValueError, match="origin secret"):
+            FrontDoor(kind, secret=Tokens(SECRET))
+
+
+def test_cloudfront_is_one_hop_with_its_own_headers_and_only_with_the_origin_secret() -> None:
+    with pytest.raises(ValueError, match="origin secret"):
+        FrontDoor("cloudfront")  # without the secret anything inside the network could pose as CloudFront
+    with pytest.raises(ValueError, match="1 forwarded hop"):
+        FrontDoor("cloudfront", hops=2, secret=Tokens(SECRET))
+    d = FrontDoor("cloudfront", secret=Tokens(SECRET))
+    assert d.hops == 1
+    via = {"Host": "d111.cloudfront.net", ORIGIN_SECRET_HEADER: SECRET, "CloudFront-Forwarded-Proto": "https",
+           "X-Forwarded-For": "6.6.6.6, 203.0.113.7",  # the caller's claim, then what CloudFront saw
+           "X-Forwarded-Proto": "http", "X-Forwarded-Host": "evil.example"}  # not CloudFront's: never read
+    assert d.arrival(via, PEER) == Arrival("203.0.113.7", "https", "d111.cloudfront.net", True)
+    assert d.arrival({**via, "CloudFront-Forwarded-Proto": "http"}, PEER).scheme == "http"
+    assert d.arrival({**via, "CloudFront-Forwarded-Proto": "gopher"}, PEER).scheme == ""
+    no_proto = {k: v for k, v in via.items() if k != "CloudFront-Forwarded-Proto"}
+    assert d.arrival(no_proto, PEER).scheme == ""  # X-Forwarded-Proto does not stand in for it
+    # not through CloudFront: no secret, a wrong one, an empty one, the previous deployment's, or the header twice
+    for bad in (None, "wrong-secret-0123456789abcdefghijklmnopqr", "", SECRET[:-1], f"{SECRET},{SECRET}",
+                f"{SECRET}, x"):
+        h = {**via, **({} if bad is None else {ORIGIN_SECRET_HEADER: bad})}
+        if bad is None:
+            del h[ORIGIN_SECRET_HEADER]
+        assert d.arrival(h, PEER) == Arrival(PEER, "", "d111.cloudfront.net", False), bad
+    assert d.arrival({**FORGED, ORIGIN_SECRET_HEADER: "x"}, PEER) == Arrival(PEER, "", "internal:8000", False)
+
+
+def test_a_proxy_of_the_operators_own_is_n_hops_with_the_usual_headers() -> None:
+    d = FrontDoor("proxy")
+    assert d.hops == 1 and d.secret is None
+    h = {"Host": "internal:8000", "X-Forwarded-For": "6.6.6.6, 203.0.113.7", "X-Forwarded-Proto": "http, https",
+         "X-Forwarded-Host": "evil.example, llm.example.com", "CloudFront-Forwarded-Proto": "http"}
+    assert d.arrival(h, PEER) == Arrival("203.0.113.7", "https", "llm.example.com", True)
+    assert FrontDoor("proxy", hops=2).arrival({**h, "X-Forwarded-For": "6.6.6.6, 203.0.113.7, 10.0.1.5"},
+                                              PEER).client == "203.0.113.7"
+    assert d.arrival({"Host": "internal:8000", "X-Forwarded-Host": "not a host"}, PEER) == Arrival(
+        PEER, "", "internal:8000", True)
+    with pytest.raises(ValueError, match="at least one"):
+        FrontDoor("proxy", hops=0)
+    with pytest.raises(ValueError, match="one of direct, tls, cloudfront, proxy"):
+        FrontDoor("alb")
+    # with a secret the proxy's word counts only on requests that carry it
+    s = FrontDoor("proxy", secret=Tokens(SECRET))
+    assert s.arrival(h, PEER) == Arrival(PEER, "", "internal:8000", False)
+    assert s.arrival({**h, ORIGIN_SECRET_HEADER: SECRET}, PEER).client == "203.0.113.7"
+
+
+def test_the_front_door_follows_from_what_the_operator_said() -> None:
+    f = FrontDoor.from_settings
+    assert (f().kind, f().hops) == ("direct", 0)
+    assert (f(hops=2).kind, f(hops=2).hops) == ("proxy", 2)  # --forwarded-hops alone, as before
+    # --trusted-proxy with no hop was "TLS ends in front, nothing is forwarded": exactly a TLS load balancer. The
+    # chat used to believe forwarded headers there; now nothing is believed and https is taken from the setting
+    assert (f(tls_in_front=True).kind, f(tls_in_front=True).hops) == ("tls", 0)
+    assert f(tls_in_front=True, hops=1).kind == "proxy"
+    # a stated kind decides; the hop count is read for a proxy only
+    assert (f("tls", hops=1, tls_in_front=True).kind, f("tls", hops=1).hops) == ("tls", 0)
+    assert (f("direct", hops=3).kind, f("direct", hops=3).hops) == ("direct", 0)
+    assert f(" Proxy ").hops == 1 and f("proxy", hops=3).hops == 3
+    assert f("cloudfront", hops=1, secret=Tokens(SECRET)).hops == 1
+    with pytest.raises(ValueError):
+        f("cloudfront")
+    # the guard builds it the same way from its limits
+    assert ServeGuard(TOKEN).front_door.kind == "direct"
+    assert ServeGuard(TOKEN, limits=ServeLimits(forwarded_hops=2)).front_door.hops == 2
+    assert ServeGuard(TOKEN, front_door="tls", limits=ServeLimits(forwarded_hops=1)).front_door.hops == 0
+    for d in (f(), f("tls"), f("proxy"), f("cloudfront", secret=Tokens(SECRET))):
+        assert d.describe() and SECRET not in d.describe()
+
+
+def test_the_api_lockout_follows_the_front_door(make: Any, tmp_path: Path) -> None:
+    """One reading of the request for the API as for the chat: behind CloudFront the lockout is per caller, and an
+    application inside the network that calls the load balancer directly cannot move it with a forged header."""
+    f = tmp_path / "origin-secret"
+    f.write_text(SECRET + "\n")
+    s = make(clock=Clock(), auth_failures=1, front_door="cloudfront", origin_secret_file=f)
+    wrong = "wrong-token-000000000000000000000000000"
+    via = {ORIGIN_SECRET_HEADER: SECRET, "X-Forwarded-For": "9.9.9.9, 203.0.113.7"}
+    for _ in range(2):
+        assert s.get(wrong, **via).status_code == 401
+    assert s.get(TOKEN, **via).status_code == 429  # that caller is locked out ...
+    assert s.get(TOKEN, **{**via, "X-Forwarded-For": "203.0.113.8"}).status_code == 200  # ... the next one is not
+    # the same claim without the secret: the connection's address is what counts
+    for i in range(2):
+        assert s.get(wrong, **{"X-Forwarded-For": f"198.51.100.{i}"}).status_code == 401
+    assert s.get(TOKEN, **{"X-Forwarded-For": "198.51.100.77"}).status_code == 429
+    fails = [x["client"] for x in s.lines() if x["event"] == "auth_failure"]
+    assert fails == ["203.0.113.7"] * 3 + ["127.0.0.1"] * 3
+    assert SECRET not in s.out.getvalue()
+
+
+def test_the_origin_secret_rotates_with_an_overlap_and_is_never_logged(
+        make: Any, tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    clock = Clock()
+    f = tmp_path / "origin-secret"
+    f.write_text(SECRET)
+    s = make(clock=clock, front_door="cloudfront", origin_secret_file=f, origin_secret_grace_min=10)
+    door = s.guard.front_door
+    assert s.guard.limits.origin_secret_grace_min == 10 and ServeLimits().origin_secret_grace_min == 60
+    old, new = {ORIGIN_SECRET_HEADER: SECRET}, {ORIGIN_SECRET_HEADER: SECRET2}
+    assert door.came_through(old) and not door.came_through(new)
+    with caplog.at_level(logging.WARNING, logger="pgw.sdk.serve_guard"):
+        f.write_text(SECRET2 + "\n")
+        clock.advance(2)
+        s.guard.tick()  # every request does this
+        assert door.came_through(new) and door.came_through(old)  # CloudFront has not been redeployed yet
+        f.write_text("")  # a truncated file changes nothing
+        clock.advance(2)
+        s.guard.tick()
+        assert door.came_through(new) and door.came_through(old)
+        clock.advance(601)
+        assert door.came_through(new) and not door.came_through(old)
+    said = caplog.text
+    assert "origin secret file: new origin secret (not logged) in force" in said
+    assert SECRET not in said and SECRET2 not in said and token_id(SECRET2) not in said
+    with pytest.raises(ValueError, match="origin secret file must hold one origin secret"):
+        ServeGuard(TOKEN, front_door="cloudfront", origin_secret_file=f)
 
 
 def test_a_missing_token_is_refused_but_is_not_a_guess(make: Any) -> None:
@@ -608,6 +759,9 @@ def test_the_command_has_a_flag_for_every_limit() -> None:
     for _, flag, _ in _SERVE_LIMITS:
         assert flag in r.output, flag
     assert "--no-access-log" in r.output and "PGW_SERVE_*" in r.output
+    for text in ("--front-door", "[direct|tls|cloudfront|proxy]", "PGW_SERVE_FRONT_DOOR", "--origin-secret-file",
+                 "PGW_SERVE_ORIGIN_SECRET_FILE", ORIGIN_SECRET_HEADER):
+        assert text in r.output, text
 
 
 def test_the_command_builds_its_guard_from_flags_environment_and_the_token_file(
@@ -624,9 +778,19 @@ def test_the_command_builds_its_guard_from_flags_environment_and_the_token_file(
     assert (guard.limits.rate_per_min, guard.limits.max_requests, guard.limits.access_log) == (42, 5, True)
     assert guard.tokens.current == TOKEN and guard.tokens.grace_s == 180 and isinstance(guard.tokens, TokenFile)
     assert not _serve_guard(None, {}).tokens.required  # no token file: no token, as before
-    assert _serve_guard(None, {}).limits.forwarded_hops == 0
-    assert _serve_guard(None, {}, trusted_proxy=True).limits.forwarded_hops == 1  # --trusted-proxy: one proxy
-    assert _serve_guard(None, {"forwarded_hops": 0}, trusted_proxy=True).limits.forwarded_hops == 0
+    assert _serve_guard(None, {}).limits.forwarded_hops == 0 and _serve_guard(None, {}).front_door.kind == "direct"
+    one = _serve_guard(None, {}, trusted_proxy=True)  # --trusted-proxy: one proxy
+    assert one.limits.forwarded_hops == 1 and (one.front_door.kind, one.front_door.hops) == ("proxy", 1)
+    # --trusted-proxy --forwarded-hops 0 (what the stack set behind a TLS load balancer): TLS in front, no header
+    none = _serve_guard(None, {"forwarded_hops": 0}, trusted_proxy=True)
+    assert none.limits.forwarded_hops == 0 and (none.front_door.kind, none.front_door.hops) == ("tls", 0)
+    assert _serve_guard(None, {}, front_door="tls").front_door.kind == "tls"
+    with pytest.raises(click.ClickException, match="needs the origin secret"):
+        _serve_guard(None, {}, front_door="cloudfront")
+    secret = tmp_path / "origin-secret"
+    secret.write_text(SECRET)
+    cf = _serve_guard(None, {}, front_door="cloudfront", origin_secret_file=secret)
+    assert cf.front_door.came_through({ORIGIN_SECRET_HEADER: SECRET}) and cf.front_door.hops == 1
     f.write_text("\n")  # an empty token file used to mean "no token": now the command refuses to start
     with pytest.raises(click.ClickException, match="token file"):
         _serve_guard(f, {})
