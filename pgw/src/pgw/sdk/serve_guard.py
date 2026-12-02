@@ -606,10 +606,11 @@ class GuardedHandler(_Base):
     (:class:`ServeGuard`). It replaces the request loop (:meth:`handle_one_request`) with one that has deadlines
     and a head size limit and writes the access log; the routes call :meth:`admit_api` where a token is needed.
 
-    Paths for which :meth:`_is_chat` is true keep their own headers and their own sign-in."""
+    Paths for which :meth:`_is_chat` is true keep their own headers and their own sign-in. What this class keeps
+    on the handler is named ``_g_...``, so that it cannot collide with a name of the handler it is mixed into."""
 
     server: Any
-    _gate_token: str | None
+    _g_slot: str | None
 
     def _is_chat(self) -> bool:  # the routes' class says which paths are the chat's
         return False
@@ -619,26 +620,26 @@ class GuardedHandler(_Base):
         guard: ServeGuard = self.server.guard
         self.timeout = guard.limits.idle_timeout_s  # type: ignore[misc]  # read by the stdlib setup()
         super().setup()
-        self._deadline_in = _DeadlineSocket(self.connection, guard.limits.idle_timeout_s, guard.clock)
-        self._reader = _RequestReader(io.BufferedReader(self._deadline_in))
-        self._writer = _CountingWriter(self.wfile)
-        self.rfile = self._reader  # type: ignore[assignment]
-        self.wfile = self._writer  # type: ignore[assignment]
-        self._has_slot = guard.open_connection()
-        self._first = True
-        self._status = 0
+        self._g_deadline = _DeadlineSocket(self.connection, guard.limits.idle_timeout_s, guard.clock)
+        self._g_reader = _RequestReader(io.BufferedReader(self._g_deadline))
+        self._g_writer = _CountingWriter(self.wfile)
+        self.rfile = self._g_reader  # type: ignore[assignment]
+        self.wfile = self._g_writer  # type: ignore[assignment]
+        self._g_open = guard.open_connection()
+        self._g_first = True
+        self._g_status = 0
 
     def handle(self) -> None:
-        if not self._has_slot:  # over the cap on open connections: say so and go, without reading anything
+        if not self._g_open:  # over the cap on open connections: say so and go, without reading anything
             self.command, self.path, self.request_version = "", "", "HTTP/1.1"
             self.close_connection = True
             with contextlib.suppress(OSError):
-                self._refuse(503, "the server is at its limit of open connections", "server_busy", 5.0)
+                self._g_refuse(503, "the server is at its limit of open connections", "server_busy", 5.0)
             return
         super().handle()
 
     def finish(self) -> None:
-        if self._has_slot:
+        if self._g_open:
             self.server.guard.close_connection()
         with contextlib.suppress(OSError):
             super().finish()
@@ -647,13 +648,13 @@ class GuardedHandler(_Base):
     def handle_one_request(self) -> None:
         guard: ServeGuard = self.server.guard
         lim = guard.limits
-        rd, started = self._reader, 0.0
-        rd.count, rd.head_left, self._writer.count = 0, lim.max_header_bytes, 0
-        self._status, self._token, self._gate_token, self._client = 0, "-", None, ""
+        rd, started = self._g_reader, 0.0
+        rd.count, rd.head_left, self._g_writer.count = 0, lim.max_header_bytes, 0
+        self._g_status, self._g_token, self._g_slot, self._g_client = 0, "-", None, ""
         self.command, self.path = "", ""
         # a new connection must send its first request head within the header timeout; a kept-alive one may idle
-        self._deadline_in.arm(lim.header_timeout_s if self._first else lim.idle_timeout_s, lim.header_timeout_s)
-        self._first = False
+        self._g_deadline.arm(lim.header_timeout_s if self._g_first else lim.idle_timeout_s, lim.header_timeout_s)
+        self._g_first = False
         try:
             try:
                 self.raw_requestline = rd.readline(_MAX_LINE + 1)
@@ -673,8 +674,8 @@ class GuardedHandler(_Base):
             if not self.parse_request():  # it has answered (400, 431, 505)
                 return
             rd.head_left = None
-            self._deadline_in.arm(lim.body_timeout_s)
-            self._client = client_address(self.headers, self._peer(), lim.forwarded_hops)
+            self._g_deadline.arm(lim.body_timeout_s)
+            self._g_client = client_address(self.headers, self._g_peer(), lim.forwarded_hops)
             guard.tick()
             method = getattr(self, "do_" + self.command, None)
             if method is None:
@@ -687,33 +688,33 @@ class GuardedHandler(_Base):
             self.wfile.flush()
         except TimeoutError:  # the head or the body did not arrive in time, or a write stalled
             self.close_connection = True
-            self._status = self._status or 408
+            self._g_status = self._g_status or 408
         finally:
-            if self._gate_token is not None:
-                guard.gate.leave(self._gate_token)
+            if self._g_slot is not None:
+                guard.gate.leave(self._g_slot)
             if rd.count:
-                self._log_request(started)
+                self._g_log(started)
 
-    def _peer(self) -> str:
+    def _g_peer(self) -> str:
         addr = getattr(self, "client_address", None)
         return str(addr[0]) if addr else "?"
 
-    def _log_request(self, started: float) -> None:
+    def _g_log(self, started: float) -> None:
         guard: ServeGuard = self.server.guard
-        path, status = self.path.split("?", 1)[0], self._status
-        client = self._client or self._peer()
+        path, status = self.path.split("?", 1)[0], self._g_status
+        client = self._g_client or self._g_peer()
         if path == "/chat/api/login" and status in (401, 429):  # the chat's sign-in takes the same token
             guard.access.auth_failure(path=path, client=client, status=status,
                                       reason="wrong" if status == 401 else "locked_out")
         if path == "/healthz" and status == 200:
             return  # the load balancer's check, every few seconds: not worth a line
-        guard.access.access(method=self.command, path=path, status=status, bytes_in=self._reader.count,
-                            bytes_out=self._writer.count, client=client, token=self._token,
+        guard.access.access(method=self.command, path=path, status=status, bytes_in=self._g_reader.count,
+                            bytes_out=self._g_writer.count, client=client, token=self._g_token,
                             duration_s=max(0.0, guard.clock() - started) if started else 0.0)
 
     def log_request(self, code: Any = "-", size: Any = "-") -> None:  # called by send_response with the status
         with contextlib.suppress(TypeError, ValueError):
-            self._status = int(code)
+            self._g_status = int(code)
 
     def end_headers(self) -> None:
         if not (self.path and self._is_chat()):  # the chat sets its own
@@ -733,9 +734,9 @@ class GuardedHandler(_Base):
                 505: "unsupported HTTP version"}.get(code, "request refused")
         self.close_connection = True
         with contextlib.suppress(OSError):
-            self._refuse(code, text, "invalid_request_error")
+            self._g_refuse(code, text, "invalid_request_error")
 
-    def _refuse(self, status: int, message: str, code: str, retry_after: float = 0.0,
+    def _g_refuse(self, status: int, message: str, code: str, retry_after: float = 0.0,
                 extra: dict[str, str] | None = None) -> None:
         """An error answer in the OpenAI shape; the connection closes after it (the body may not have been read)."""
         raw = json.dumps({"error": {"message": message, "type": code, "code": code}}).encode()
@@ -758,20 +759,20 @@ class GuardedHandler(_Base):
         the lockout after wrong tokens, then the request rate and the requests in progress. Answers the request
         itself (401, 429 or 503, with ``Retry-After``) when it may not."""
         guard: ServeGuard = self.server.guard
-        res = guard.authenticate(self.headers.get("Authorization"), self._client or self._peer())
+        res = guard.authenticate(self.headers.get("Authorization"), self._g_client or self._g_peer())
         if res.status:
-            guard.access.auth_failure(path=self.path, client=self._client or self._peer(), reason=res.reason,
+            guard.access.auth_failure(path=self.path, client=self._g_client or self._g_peer(), reason=res.reason,
                                       status=res.status, retry_after=res.retry_after)
             if res.status == 401:
-                self._refuse(401, "missing or wrong bearer token", "invalid_api_key", res.retry_after,
+                self._g_refuse(401, "missing or wrong bearer token", "invalid_api_key", res.retry_after,
                              {"WWW-Authenticate": "Bearer"})
             else:
-                self._refuse(429, "too many wrong tokens: wait and try again", "too_many_attempts", res.retry_after)
+                self._g_refuse(429, "too many wrong tokens: wait and try again", "too_many_attempts", res.retry_after)
             return False
-        self._token = res.token
+        self._g_token = res.token
         status, wait, why = guard.gate.enter(res.token)
         if status:
-            self._refuse(status, why, "rate_limit_exceeded" if status == 429 else "server_busy", wait)
+            self._g_refuse(status, why, "rate_limit_exceeded" if status == 429 else "server_busy", wait)
             return False
-        self._gate_token = res.token
+        self._g_slot = res.token
         return True

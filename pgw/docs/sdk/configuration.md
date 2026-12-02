@@ -570,7 +570,7 @@ off, except for the timeouts and the header size.
 | `PGW_SERVE_IDLE_TIMEOUT_S` | `--idle-timeout-s` | 120 | seconds an idle connection stays open between two requests, and the longest a caller may stop reading an answer |
 | `PGW_SERVE_TOKEN_GRACE_MIN` | `--token-grace-min` | 15 | minutes the previous token stays valid after the token file changed; `0`: it ends at once |
 | `PGW_SERVE_FORWARDED_HOPS` | `--forwarded-hops` | 0 | proxies of your own in front of the port. `0`: the caller's address is the connection's, and no header is believed. `1`: it is the last entry of `X-Forwarded-For`, the one your proxy added; `2`: the entry before that. Entries further left were sent by the caller and are never used |
-| `PGW_SERVE_TRUSTED_PROXY` | none | unset | `1`: a proxy of yours ends TLS in front of the port. Unless `PGW_SERVE_FORWARDED_HOPS` is set, it also means one proxy |
+| `PGW_SERVE_TRUSTED_PROXY` | `--trusted-proxy` | unset | `1`: a proxy of yours ends TLS in front of the port. Unless `PGW_SERVE_FORWARDED_HOPS` is set, it also means one proxy |
 | `PGW_SERVE_ACCESS_LOG` | `--access-log`, `--no-access-log` | on | the access log below; `0` turns it off |
 
 How these sit with the client's own admission: one client generates up to `max_concurrent` (8) requests at a
@@ -584,8 +584,8 @@ again when it has changed (`kill -HUP` makes the server read it at once). From t
 accepted, and the previous one for `PGW_SERVE_TOKEN_GRACE_MIN` more minutes, so callers switch without an
 outage. Replace the file in one step (write a new file, then rename it over the old one). A file that is
 missing, empty or not one token (printable characters without spaces, at most 4096) changes nothing: the
-last good token stays in force and one error is logged. The chat's sign-in takes the new token at once;
-browsers that are signed in stay so until the previous token ends, then sign in again.
+last good token stays in force and one error is logged. The chat's sign-in takes the same tokens as the
+API; browsers that are signed in stay so until the previous token ends, then sign in again.
 
 **Access log.** One JSON line per request on standard output, and one more for each failed authentication:
 

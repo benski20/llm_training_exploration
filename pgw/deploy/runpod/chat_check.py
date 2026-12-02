@@ -417,7 +417,9 @@ def browser_flow(app: ChatApp, args: argparse.Namespace, out: Path, res: Results
             n_asst = page.locator(".msg-assistant:not(.is-live)").count()
             bubbles = page.locator(".msg-user .bubble").all_inner_texts()
             prose = page.locator(".msg-assistant .prose").all_inner_texts()
-            cid = page.evaluate("location.pathname").rstrip("/").split("/")[-1]
+            # the open conversation: ?c=<id> (releases before 2026-12: the last path segment, /c/<id>)
+            cid = (page.evaluate("new URLSearchParams(location.search).get('c') || ''")
+                   or page.evaluate("location.pathname").rstrip("/").split("/")[-1])
             conv: dict[str, Any] = {}
             with contextlib.suppress(Exception):
                 conv = app.api(f"/api/conversations/{cid}")

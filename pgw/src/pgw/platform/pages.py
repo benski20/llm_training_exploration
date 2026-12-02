@@ -553,6 +553,8 @@ class QuickstartConfig:
     #: More pre-filled, non-secret parameters of the launch template, as ``Name=value&Name=value`` (for example the
     #: VPC and subnet next to a provider that is reached on a private address).
     launch_params: str | None = None
+    #: The platform's Chat section is on (``PGW_PLATFORM_CHAT_PAGE``): the quickstart then mentions it.
+    chat: bool = True
 
     @property
     def package(self) -> str:
@@ -851,6 +853,8 @@ def quickstart_page(ctx: Ctx, *, models: Sequence[ModelInfo], has_keys: bool, mo
         + '<p class="qs-note">The same interface as the OpenAI SDK: change one import. Or keep your code: run '
         f'<code>pgw sdk serve</code> and set <code id="qs-base-url">base_url="{e(SERVE_URL)}"</code> in your OpenAI '
         'client.</p>'
+        + (f'<p class="qs-note" id="qs-chat">Or just talk to it: <code>pgw sdk serve</code> also serves a private '
+           f'chat with document upload. <a href="{e(ctx.url("/chat"))}">Chat</a> opens it.</p>' if config.chat else "")
     )
     have = _step(1, "Run this on your server", have1) + _step(2, "Use it", have2)
 
@@ -913,6 +917,94 @@ def quickstart_page(ctx: Ctx, *, models: Sequence[ModelInfo], has_keys: bool, mo
             + _details(ctx, model=model, default=default, models=models, region=region, aws=aws,
                        opened=chosen and created is None, config=config)
             + "</div>")
+
+
+# =====================================================================================================
+# Chat
+# =====================================================================================================
+#: The one sentence that states who runs the chat.
+CHAT_TRUST = "Your chat runs on your own server; we never see it."
+
+
+def chat_ready(keys: Sequence[SdkKey]) -> tuple[bool, bool]:
+    """``(an API key exists, a server has connected with one)``: when both hold, the quickstart is done and the
+    Chat page opens.
+
+    This is all the platform can truthfully know. A key's ``last_used_at`` is set when a client library enrols
+    with it and whenever it computes with it (the accounts service records that; it never records what was
+    said), so "used" means a server of this organisation has run the SDK with a live key. Whether that server
+    also serves the chat, and where, the platform cannot see: the address stays in the customer's browser.
+    """
+    live = [k for k in keys if k.active]
+    return bool(live), any(k.last_used_at is not None for k in live)
+
+
+def chat_page(ctx: Ctx, *, keys: Sequence[SdkKey]) -> str:
+    """The Chat section: locked until the quickstart is done, then a door to the customer's own chat.
+
+    The chat itself (its pages, conversations, documents and the SDK) is served by the customer's endpoint
+    server (``pgw sdk serve``, under ``/chat``), never by this platform. This page only holds a link to it:
+
+    * The address is typed by the user and kept in this browser's local storage by ``chat-link.js``. The field
+      has no ``name`` and is not inside a form, so no submission can carry it here, and the script makes no
+      request at all.
+    * The chat opens in a new tab with ``noopener noreferrer``: this page gets no handle on that tab and the
+      chat gets no ``Referer``.
+    * Nothing of the chat is embedded here. An ``<iframe>`` of the customer's chat inside a provider page would
+      put the provider's page around the customer's plaintext: it could draw over it or trick clicks into it,
+      and the user could no longer tell from the address bar whose page they type into. The chat refuses to be
+      framed anyway (``frame-ancestors 'none'``), and this platform's own policy allows no foreign frame.
+    """
+    has_key, connected = chat_ready(keys)
+    head = page_head("Chat", CHAT_TRUST)
+    if not (has_key and connected):
+        def item(done: bool, title: str, text: str) -> str:
+            mark = (f'<span class="chat-step-mark is-done">{icon("check", 14)}</span>' if done
+                    else f'<span class="chat-step-mark">{icon("circle", 14)}</span>')
+            state = '<span class="sr-only"> (done)</span>' if done else '<span class="sr-only"> (to do)</span>'
+            return (f'<li class="chat-step{" is-done" if done else ""}">{mark}<div><div class="chat-step-title">'
+                    f'{e(title)}{state}</div><div class="chat-step-text">{text}</div></div></li>')
+
+        steps = (item(has_key, "Create an API key", "The quickstart makes one for you.")
+                 + item(connected, "Run the quickstart on a server",
+                        "Chat opens as soon as a server of yours has connected with the key. We see that it "
+                        "connected, never what is said."))
+        body = (f'<div class="chat-locked" id="chat-locked"><div class="chat-locked-icon">{icon("lock", 20)}</div>'
+                '<h2 class="chat-locked-title">Chat opens when your quickstart is done</h2>'
+                '<p class="chat-locked-text">A private chat with document upload comes with your server. Two '
+                'steps to go:</p>'
+                f'<ol class="chat-steps">{steps}</ol>'
+                f'<a class="btn btn-primary" href="{e(ctx.url("/quickstart"))}">Open the quickstart'
+                f'{icon("arrow-right", 14)}</a></div>')
+        return head + card(body)
+    body = (
+        '<div class="chat-open" id="chat-open">'
+        '<label class="field-label" for="chat-address">Address of your chat</label>'
+        '<div class="chat-open-row">'
+        # no name attribute and no <form>: nothing can submit this value to the platform
+        '<input class="input" id="chat-address" type="url" inputmode="url" autocomplete="off" spellcheck="false" '
+        'placeholder="https://your-endpoint.example/chat/" aria-describedby="chat-address-hint chat-address-note">'
+        '<a class="btn btn-primary" id="chat-go" target="_blank" rel="noopener noreferrer" aria-disabled="true">'
+        f'Open chat{icon("arrow-right", 14)}</a></div>'
+        '<p class="field-hint" id="chat-address-hint">Launched in AWS: paste the <code>ChatUrl</code> output of '
+        'your stack. Your own server: <code>http://SERVER:8000/chat/</code>, served by <code>pgw sdk serve</code>.'
+        '</p>'
+        '<p class="field-hint" id="chat-address-note">The address is remembered in this browser only. It is not '
+        'sent to us.</p>'
+        '<p class="field-error" id="chat-address-error" role="alert" hidden></p>'
+        '<p class="field-hint" id="chat-remembered" hidden>Remembered in this browser. '
+        '<button type="button" class="link-button" id="chat-forget">Forget it</button></p>'
+        '<noscript><p class="field-hint">Without JavaScript this page cannot remember the address: open your '
+        '<code>ChatUrl</code> directly in a new tab.</p></noscript>'
+        '</div>'
+        f'<script src="{e(ctx.prefix)}/assets/chat-link.js" defer></script>')
+    how = ('<ul class="chat-facts">'
+           '<li>It opens in a new tab, on your server. Sign in there with your endpoint\'s access token (in AWS: '
+           'the <code>AccessTokenConsole</code> output shows it).</li>'
+           '<li>Conversations and uploaded documents are kept on your server and can be deleted there.</li>'
+           '<li>Bookmark the chat once it is open: you do not need this page to reach it.</li>'
+           '</ul>')
+    return head + card(body) + card(how, title="How it works")
 
 
 # =====================================================================================================

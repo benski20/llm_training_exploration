@@ -403,13 +403,16 @@ def test_the_chat_sign_in_follows_the_rotation(tmp_path: Path) -> None:
     srv = GatewayServer(("127.0.0.1", 0), _Client(), guard=guard, chat=app)
     try:
         app.sessions.create()
+        assert app.check_token(TOKEN) and not app.check_token(NEW) and not app.check_token(None)
         f.write_text(NEW)
         clock.advance(2)
         guard.tick()
-        assert app.token == NEW and len(app.sessions) == 1  # signed-in browsers stay for the grace period
+        # the sign-in takes what the API takes: both tokens during the overlap; signed-in browsers stay
+        assert app.check_token(NEW) and app.check_token(TOKEN) and len(app.sessions) == 1
         clock.advance(61)
         guard.tick()
-        assert len(app.sessions) == 0  # then sign in again, with the new token
+        assert not app.check_token(TOKEN) and app.check_token(NEW)
+        assert len(app.sessions) == 0  # and browsers sign in again, with the new token
     finally:
         srv.server_close()
 
@@ -621,6 +624,9 @@ def test_the_command_builds_its_guard_from_flags_environment_and_the_token_file(
     assert (guard.limits.rate_per_min, guard.limits.max_requests, guard.limits.access_log) == (42, 5, True)
     assert guard.tokens.current == TOKEN and guard.tokens.grace_s == 180 and isinstance(guard.tokens, TokenFile)
     assert not _serve_guard(None, {}).tokens.required  # no token file: no token, as before
+    assert _serve_guard(None, {}).limits.forwarded_hops == 0
+    assert _serve_guard(None, {}, trusted_proxy=True).limits.forwarded_hops == 1  # --trusted-proxy: one proxy
+    assert _serve_guard(None, {"forwarded_hops": 0}, trusted_proxy=True).limits.forwarded_hops == 0
     f.write_text("\n")  # an empty token file used to mean "no token": now the command refuses to start
     with pytest.raises(click.ClickException, match="token file"):
         _serve_guard(f, {})

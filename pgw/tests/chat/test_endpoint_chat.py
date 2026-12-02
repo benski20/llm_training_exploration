@@ -131,9 +131,73 @@ def test_sign_in_sets_a_strict_http_only_cookie_and_gives_a_csrf_token(ep: Endpo
 def test_cookie_is_secure_when_the_page_was_loaded_over_tls(ep: Endpoint) -> None:
     # behind a load balancer that ends TLS the server sees plain HTTP: the page says how it was loaded
     assert "secure" in {a.strip().lower() for a in ep.login(secure=True).headers["set-cookie"].split(";")}
+    # a forwarding header from just anyone is not believed
     r = ep.http.post("/chat/api/login", json={"token": TOKEN},
                      headers={"Origin": ep.origin, "X-Forwarded-Proto": "https"})
-    assert "secure" in {a.strip().lower() for a in r.headers["set-cookie"].split(";")}
+    assert "secure" not in {a.strip().lower() for a in r.headers["set-cookie"].split(";")}
+
+
+def test_behind_a_trusted_proxy_the_forwarded_scheme_host_and_address_count(ep: Endpoint) -> None:
+    """An HTTPS front door that ends TLS (``pgw sdk serve --trusted-proxy``): the cookie is Secure because the
+    proxy says the browser used https, Origin must be the public https origin, and sign-in attempts are counted
+    per forwarded address."""
+    ep.app.trusted_proxy = True
+    raw = httpx.Client(timeout=30, trust_env=False)
+    fwd = {"X-Forwarded-Proto": "https", "X-Forwarded-Host": "abc123.execute-api.example", "X-Forwarded-For":
+           "203.0.113.7"}
+    try:
+        r = raw.post(f"{ep.origin}/chat/api/login", json={"token": TOKEN},
+                     headers={**fwd, "Origin": "https://abc123.execute-api.example"})
+        assert r.status_code == 200
+        attrs = {a.strip().lower() for a in r.headers["set-cookie"].split(";")}
+        assert {"secure", "httponly", "samesite=strict"} <= attrs
+        cookie = r.headers["set-cookie"].split(";")[0]
+        h = {**fwd, "Origin": "https://abc123.execute-api.example", "Cookie": cookie, "X-PGW-CSRF": r.json()["csrf"]}
+        assert raw.post(f"{ep.origin}/chat/api/warmup", json={"model": MODEL}, headers=h).status_code == 202
+        # the internal name, another public name, or the public name over plain http: all refused
+        for origin in (ep.origin, "https://other.execute-api.example", "http://abc123.execute-api.example"):
+            r = raw.post(f"{ep.origin}/chat/api/warmup", json={"model": MODEL}, headers={**h, "Origin": origin})
+            assert r.status_code == 403, origin
+        # Amazon CloudFront's own header (it forwards the viewer's Host unchanged) wins over the generic one
+        cf = {"Host": "d111.cloudfront.example", "CloudFront-Forwarded-Proto": "https", "X-Forwarded-Proto": "http"}
+        r = raw.post(f"{ep.origin}/chat/api/login", json={"token": TOKEN},
+                     headers={**cf, "Origin": "https://d111.cloudfront.example"})
+        assert r.status_code == 200 and "secure" in {a.strip().lower() for a in r.headers["set-cookie"].split(";")}
+        assert raw.post(f"{ep.origin}/chat/api/login", json={"token": TOKEN},
+                        headers={**cf, "Origin": "http://d111.cloudfront.example"}).status_code == 403
+        # the proxy says plain http: no Secure flag, whatever the page claims
+        r = raw.post(f"{ep.origin}/chat/api/login", json={"token": TOKEN, "secure": True},
+                     headers={**fwd, "X-Forwarded-Proto": "http", "Origin": "http://abc123.execute-api.example"})
+        assert "secure" not in {a.strip().lower() for a in r.headers["set-cookie"].split(";")}
+        # wrong tokens are counted against the forwarded address, not the proxy's
+        for _ in range(ep.app.limiter.attempts):
+            raw.post(f"{ep.origin}/chat/api/login", json={"token": "nope"},
+                     headers={**fwd, "Origin": "https://abc123.execute-api.example"})
+        blocked = raw.post(f"{ep.origin}/chat/api/login", json={"token": TOKEN},
+                           headers={**fwd, "Origin": "https://abc123.execute-api.example"})
+        other = raw.post(f"{ep.origin}/chat/api/login", json={"token": TOKEN},
+                         headers={**fwd, "X-Forwarded-For": "198.51.100.9, 203.0.113.99",
+                                  "Origin": "https://abc123.execute-api.example"})
+        assert blocked.status_code == 429 and other.status_code == 200
+    finally:
+        raw.close()
+
+
+def test_answers_stream_token_by_token_with_no_buffering_headers(ep: Endpoint) -> None:
+    csrf = ep.login().json()["csrf"]
+    ep.backend.delay = 0.05
+    import time
+
+    stamps: list[float] = []
+    with ep.http.stream("POST", "/chat/api/chat", json={"model": MODEL, "message": "hello"},
+                        headers=ep.h(csrf)) as r:
+        assert r.headers["content-type"].startswith("text/event-stream")
+        assert r.headers["cache-control"] == "no-store, no-transform" and r.headers["x-accel-buffering"] == "no"
+        assert "content-length" not in r.headers and "content-encoding" not in r.headers
+        for chunk in r.iter_raw():
+            if b'"delta"' in chunk:
+                stamps.append(time.monotonic())
+    assert len(stamps) >= 8 and stamps[-1] - stamps[0] > 0.3  # deltas arrive spread over time, not in one piece
 
 
 def test_wrong_tokens_are_refused_and_rate_limited(ep: Endpoint) -> None:
@@ -289,3 +353,4 @@ def test_serve_command_has_the_off_switch() -> None:
 
     out = CliRunner().invoke(sdk_group, ["serve", "--help"]).output
     assert "--no-chat" in out and "--chat-document-tokens" in out and "/chat" in out
+    assert "--trusted-proxy" in out and "PGW_SERVE_TRUSTED_PROXY" in out

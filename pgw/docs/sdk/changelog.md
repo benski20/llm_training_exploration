@@ -26,6 +26,19 @@ major version is 0, minor versions may change interfaces, and such changes are l
     request that is refused with `401`, `411`, `413` or `429` closes its connection. API answers carry
     `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`.
 
+* **A private chat with document upload on your endpoint** ([PGW Chat](chat.md#on-your-endpoint)).
+  * `pgw sdk serve` now serves PGW Chat under `/chat/` on the API's port (`--no-chat` turns it off). Its sign-in
+    takes the port's bearer token; without `--token-file` the chat is off except on `127.0.0.1`.
+    The developer platform's new *Chat* page links to your address, which stays in your browser. Behind a
+    reverse proxy of your own: `pgw sdk serve --trusted-proxy`.
+  * Documents: attach text, Markdown, CSV, JSON, code, PDF and Word files; they are read on your machine, the
+    original is not kept, and a message names what of a large document the model was given
+    ([Documents](chat.md#documents)). `pypdf` joins the base dependencies and the hash-locked lists.
+  * New in the app: search, rename, edit and resend, instructions per conversation, temperature and answer
+    length, export, copy on code blocks, Esc to stop.
+  * Changed: the open conversation is named in the address as `?c=<id>` (before: `/c/<id>`; old links
+    redirect). `DELETE /api/conversations` also deletes the documents. The chat's API is otherwise as before.
+
 * **Installing and verifying a release** ([new page](installing.md)).
   * `pip install pgw-sdk` alone is now enough for `pgw setup` and `pgw sdk serve`. Before, `pgw setup` stopped
     with `No module named 'fastapi'` unless the `gateway` extra was installed.

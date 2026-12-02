@@ -60,12 +60,17 @@ class GatewayServer(ThreadingHTTPServer):
             raise ValueError(f"the chat must be mounted at {CHAT_MOUNT}")
         self.guard.tokens.on_change = self._token_changed
         self.guard.tokens.on_retire = self._token_retired
+        if chat is not None and chat.auth == "cookie" and self.guard.tokens.required:
+            chat.check_token = self._chat_token_ok  # type: ignore[method-assign]
+
+    def _chat_token_ok(self, given: object) -> bool:
+        """The chat's sign-in takes what the API takes: the current token, or the previous one within its grace
+        period (and never a token shorter than the chat allows)."""
+        return isinstance(given, str) and len(given) >= 32 and self.guard.tokens.match(given) is not None
 
     def _token_changed(self, current: str) -> None:
-        """The token file changed: the chat's sign-in takes the new token from now on."""
+        """The token file changed."""
         self.token = current
-        if self.chat is not None and self.chat.auth == "cookie":
-            self.chat.token = current
 
     def _token_retired(self) -> None:
         """The previous token is no longer accepted: browsers that signed in to the chat sign in again."""
@@ -223,7 +228,7 @@ class _Handler(GuardedHandler, ChatHandler):
 
 
 def make_chat(client: Any, *, token: str, model: str | None, state_dir: Any, history: bool = True,
-              doc_tokens: int | None = None, max_tokens: int = 1024) -> ChatApp:
+              doc_tokens: int | None = None, max_tokens: int = 1024, trusted_proxy: bool = False) -> ChatApp:
     """PGW Chat over ``client`` for this port: sign-in with ``token`` (the port's bearer token), conversations and
     documents under ``<state_dir>/chat`` (0600 files; ``history=False``: in memory only), the model picker limited
     to what the key serves."""
@@ -243,7 +248,7 @@ def make_chat(client: Any, *, token: str, model: str | None, state_dir: Any, his
                    documents=DiskDocuments(root / "documents") if history else MemoryDocuments(),
                    token=token, auth="cookie", mount=CHAT_MOUNT, deployment="endpoint", default_model=model,
                    max_tokens=max_tokens, history_dir=root / "conversations" if history else None,
-                   doc_tokens=DEFAULT_DOC_TOKENS if doc_tokens is None else doc_tokens)
+                   doc_tokens=DEFAULT_DOC_TOKENS if doc_tokens is None else doc_tokens, trusted_proxy=trusted_proxy)
 
 
 def make_server(client: Any, host: str = "127.0.0.1", port: int = 8000, *, model: str | None = None,

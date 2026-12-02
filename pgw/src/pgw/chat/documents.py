@@ -213,14 +213,22 @@ def _pages(ps: list[dict[str, Any]]) -> str:
     return ("page " if len(nums) == 1 else "pages ") + body
 
 
-def build_context(docs: list[dict[str, Any]], query: str, budget: int) -> tuple[str, list[dict[str, Any]]]:
+def build_context(docs: list[dict[str, Any]], query: str, budget: int,
+                  count: Counter_ | None = None) -> tuple[str, list[dict[str, Any]]]:
     """The text that goes in front of the user's message, and what was used of each document.
+
+    ``budget`` covers everything this function adds to the prompt: the passages and the lines that name each
+    document around them (counted with ``count``, default :func:`estimate_tokens`).
 
     Returns ``(context, attachments)``; each attachment is the document's public record plus ``mode`` (``"whole"``,
     ``"passages"``: the best matches for ``query``, ``"beginning"`` or ``"none"``), ``used_passages``,
     ``used_tokens`` and ``notice`` (one sentence for the user, ``None`` when the whole document was used and
     nothing was cut at upload).
     """
+    count = count or estimate_tokens
+    # the lines around each document and its page marks are part of the prompt too
+    frame = sum(count(f'[Document: {d["name"]}]\n[End of document]\n\n') + 4 for d in docs)
+    budget = max(0, budget - frame)
     total = sum(int(d.get("tokens") or 0) for d in docs)
     picked: dict[str, list[int]] = {}
     mode: dict[str, str] = {}
@@ -266,15 +274,15 @@ def build_context(docs: list[dict[str, Any]], query: str, budget: int) -> tuple[
         where = _pages(ps)
         if m == "whole":
             notice = d.get("note")
-            head = f'[Attached document "{d["name"]}"]'
+            head = f'[Document: {d["name"]}]'
         elif m == "passages":
             notice = (f"{len(ps)} of {n_all} passages used, the ones closest to your question"
                       + (f" ({where})" if where else "") + ": the whole document does not fit the model's context")
-            head = f'[Attached document "{d["name"]}": {len(ps)} of {n_all} passages, the closest to the question]'
+            head = f'[Document: {d["name"]} ({len(ps)} of {n_all} passages, the closest to the question)]'
         elif m == "beginning":
             notice = (f"the first {len(ps)} of {n_all} passages used" + (f" ({where})" if where else "")
                       + ": the whole document does not fit the model's context")
-            head = f'[Attached document "{d["name"]}": the first {len(ps)} of {n_all} passages]'
+            head = f'[Document: {d["name"]} (the first {len(ps)} of {n_all} passages)]'
         else:
             notice = "not used: it did not fit the model's context next to the other documents"
             head = ""
@@ -290,7 +298,7 @@ def build_context(docs: list[dict[str, Any]], query: str, budget: int) -> tuple[
                 elif m != "whole" and body and i - 1 not in idx:
                     body.append("(…)")
                 body.append(p["text"])
-            parts.append(head + "\n" + "\n\n".join(body) + f'\n[End of "{d["name"]}"]')
+            parts.append(head + "\n" + "\n\n".join(body) + "\n[End of document]")
         atts.append({**public(d), "mode": m, "used_passages": len(ps), "used_tokens": sum(p["tokens"] for p in ps),
                      "notice": notice})
     return "\n\n".join(parts), atts

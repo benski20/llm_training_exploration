@@ -966,15 +966,17 @@ def _serve_limit_options(fn: Any) -> Any:
     return fn
 
 
-def _serve_guard(token_file: Path | None, limit_flags: dict[str, Any]) -> Any:
+def _serve_guard(token_file: Path | None, limit_flags: dict[str, Any], trusted_proxy: bool = False) -> Any:
     """The limits (flags, else PGW_SERVE_*, else the defaults), the token file and the access log of one server.
+    ``trusted_proxy`` (--trusted-proxy) without --forwarded-hops means one proxy, as the variable does.
     SIGHUP makes the server re-read the token file at once (it also notices a change by itself within a second)."""
     import signal
 
     from pgw.sdk.serve_guard import ServeGuard, ServeLimits
 
     try:
-        guard = ServeGuard(token_file=token_file, limits=ServeLimits.from_env(**limit_flags))
+        env = {**os.environ, **({"PGW_SERVE_TRUSTED_PROXY": "1"} if trusted_proxy else {})}
+        guard = ServeGuard(token_file=token_file, limits=ServeLimits.from_env(env, **limit_flags))
     except ValueError as exc:
         raise click.ClickException(str(exc)) from None
     if hasattr(signal, "SIGHUP"):
@@ -1004,10 +1006,16 @@ def _serve_guard(token_file: Path | None, limit_flags: dict[str, Any]) -> Any:
 @click.option("--chat-document-tokens", type=click.IntRange(min=0), default=None,
               help="Tokens of attached documents one chat message may bring (default 4000, and never more than "
               "half the model's context; larger documents are searched for the passages closest to the question)")
+@click.option("--trusted-proxy", is_flag=True, envvar="PGW_SERVE_TRUSTED_PROXY",
+              help="Every request comes through a reverse proxy of your own that ends TLS: believe its "
+              "X-Forwarded-Proto (or CloudFront-Forwarded-Proto), X-Forwarded-Host and X-Forwarded-For (the "
+              "chat's cookie, Origin check and "
+              "sign-in limit use them). Never set it when clients can reach the port directly "
+              "[PGW_SERVE_TRUSTED_PROXY=1]")
 @_serve_limit_options
 def serve_cmd(model: str | None, host: str, port: int, api_key_file: Path | None, token_file: Path | None,
               cache_dir: Path | None, state_dir: Path | None, pins: tuple[str, ...], chat: bool,
-              chat_document_tokens: int | None, **limit_flags: Any) -> None:
+              chat_document_tokens: int | None, trusted_proxy: bool, **limit_flags: Any) -> None:
     """Serve the client library on an OpenAI-compatible HTTP port (POST /v1/chat/completions, GET /v1/models,
     GET /healthz) for applications on this machine or in your network, and PGW Chat under /chat for people. Run
     'pgw setup' first. Prompts and answers are plaintext on this port: keep it inside your own network.
@@ -1044,7 +1052,7 @@ def serve_cmd(model: str | None, host: str, port: int, api_key_file: Path | None
         rec = profile.apply(opts.state_dir, name, parse_key(key_text).service_url)
         if rec.get("name") == profile.SAME_ZONE and os.environ.get(profile.ENV_PIN, "").strip() != "0":
             profile.pin_process()
-        guard = _serve_guard(token_file, limit_flags)
+        guard = _serve_guard(token_file, limit_flags, trusted_proxy)
         token = guard.tokens.current
         client = OpenAI(api_key=key_text, options=opts)
     except click.ClickException:
@@ -1078,7 +1086,7 @@ def serve_cmd(model: str | None, host: str, port: int, api_key_file: Path | None
         else:
             try:
                 chat_app = make_chat(client, token=chat_token, model=name, state_dir=state,
-                                     doc_tokens=chat_document_tokens)
+                                     doc_tokens=chat_document_tokens, trusted_proxy=trusted_proxy)
             except Exception as exc:  # the API must not fail to start because of the chat
                 click.echo(f"note: the chat under /chat is off ({type(exc).__name__})", err=True)
     srv = make_server(client, host, port, model=name, token=token, chat=chat_app, guard=guard)
