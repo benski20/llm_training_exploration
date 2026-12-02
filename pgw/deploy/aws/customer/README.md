@@ -182,14 +182,20 @@ How the software gets onto a server, today and here:
   `pip --require-hashes` from a lock file, and builds the native extensions with a Rust toolchain whose
   installer is checked by SHA-256. That is a developer path, not a release.
 - **This template** installs the `pgw-sdk` wheel of `PackageVersion`, from the package index or from
-  `PackageUrl`, and installs it only when its SHA-256 equals `PackageSha256`. Its dependencies come from the
-  package index and are not hash-checked: there is no hash-locked requirements file for the client library yet.
-- **There is no signature.** No client release is signed today, and the server verifies none. (The provider's
-  container image has a build provenance attestation in its workflow; the wheels do not.) The hook is marked in
-  `bootstrap.sh` (`RELEASE SIGNATURE HOOK`), between the hash check and the install. What a signed release
-  needs: a signing identity bound to the release workflow, a signature published next to each wheel, the
-  verification step at the hook with the expected identity as a template parameter, a hash-locked dependency
-  list in the release, and reproducible builds so that you can rebuild the wheel from source and compare.
+  `PackageUrl`, and installs it only when its SHA-256 equals `PackageSha256`. Without `PackageSigner` its
+  dependencies come from the package index and are not hash-checked.
+- **With `PackageSigner`** (the fingerprint of the release's OpenPGP key) the server also fetches `SHA256SUMS`,
+  `SHA256SUMS.asc`, `pgw-release-key.asc` and the hash-locked dependency list
+  (`pgw-sdk-<version>-py312-linux-x86_64.txt`) from the wheel's directory, at the hook marked in `bootstrap.sh`
+  (`RELEASE SIGNATURE HOOK`). It installs only when the checksum list is signed by a key with that fingerprint
+  and names the wheel and the dependency list with the hashes of the files it fetched; `pip --require-hashes`
+  then installs nothing that the list does not name by hash. `PackageUrl` must then be a plain address (a signed
+  link with a query part names one file, not a directory). `scripts/release.py` writes these files
+  (`RELEASING.md`). **Status on 2026-12-02:** tested with every system command but `gpg`, `awk` and
+  `sha256sum` replaced by a stub (a real signature of a throw-away key is accepted, another key and a changed
+  wheel are refused); not run on a server, and no release has been signed with a real release key yet.
+- **Not yet:** a Sigstore signature is not checked on the server (the image has no `cosign`); the wheels are not
+  reproducible builds, so you cannot rebuild one from source and compare.
 
 `UpdatePolicy`:
 
@@ -279,6 +285,7 @@ applications' requests and answers, a few kilobytes per answer.
 | `PackageVersion` | 0.1.0 | the client release; changing it is how you approve an update |
 | `PackageUrl` | empty | https address of the release's wheel; empty: the package index |
 | `PackageSha256` | empty | the wheel's SHA-256; required with `PackageUrl` |
+| `PackageSigner` | empty | fingerprint of the release key (40 hex digits, upper case): the release must be signed by it and the dependencies are installed hash-locked; needs `PackageUrl` |
 | `ProviderServiceName`, `ProviderPrivateDns` | empty, false | design only (PrivateLink) |
 | `VpcId` | empty | your VPC; empty: the stack creates one |
 | `SubnetId` | empty | your subnet in the service's zone |

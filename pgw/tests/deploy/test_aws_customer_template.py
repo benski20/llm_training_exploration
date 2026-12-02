@@ -19,6 +19,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -133,7 +134,7 @@ def test_one_required_secret_input_everything_else_defaulted(tpl: dict[str, Any]
     assert params["EnableSessionManager"]["Default"] == "no" and params["PublicIp"]["Default"] == "auto"
     assert params["Servers"]["Default"] == 1 and params["MaxServers"]["Default"] == 2
     # values that end up in the server's settings file are single-quoted there: no pattern may admit a quote
-    for name in ("Model", "PackageVersion", "PackageUrl", "PackageSha256", "ServiceZoneId"):
+    for name in ("Model", "PackageVersion", "PackageUrl", "PackageSha256", "PackageSigner", "ServiceZoneId"):
         p = params[name]
         assert "AllowedValues" in p or not re.fullmatch(p["AllowedPattern"], "a'b"), name
     url = params["PackageUrl"]["AllowedPattern"]
@@ -142,7 +143,9 @@ def test_one_required_secret_input_everything_else_defaulted(tpl: dict[str, Any]
     assert not re.fullmatch(url, "http://example.com/a.whl") and not re.fullmatch(url, "https://example.com/a.whl'; x")
     rules = tpl["Rules"]
     assert set(rules) == {"OwnVpcNeedsOneSubnetChoice", "NewVpcTakesNoSubnet", "PackageUrlNeedsItsHash",
-                          "InternetFacingNeedsOneRange"}
+                          "InternetFacingNeedsOneRange", "PackageSignerNeedsPackageUrl"}
+    signer = params["PackageSigner"]["AllowedPattern"]  # a full fingerprint or nothing: never a short key id
+    assert re.fullmatch(signer, "") and re.fullmatch(signer, "AB12" * 10) and not re.fullmatch(signer, "AB12CD34")
 
 
 def test_model_table_sets_servers_and_disk(tpl: dict[str, Any]) -> None:
@@ -383,7 +386,8 @@ _STUBS = {
     "pgw": 'echo "pgw $*" >> "$CALLS"; if [ "$1" = setup ]; then echo "Ready. Expect about 18.2 tokens per second."; fi',
     "curl": 'echo "curl $*" >> "$CALLS"; case "$*" in *api/token*) echo tok;; *availability-zone-id*) echo use2-az1;; '
             '*placement/region*) echo us-east-2;; *.whl*) while [ $# -gt 0 ]; do if [ "$1" = -o ]; then echo wheel > "$2"; fi; '
-            'shift; done;; esac',
+            'shift; done;; *example.invalid/r/*) while [ $# -gt 1 ]; do if [ "$1" = -o ]; then out="$2"; fi; shift; done; '
+            'cp "$RELEASE_DIR/${1##*/}" "$out";; esac',
     "cfn-signal": 'echo "cfn-signal $*" >> "$CALLS"',
     "amazon-cloudwatch-agent-ctl": 'echo "cwagent $*" >> "$CALLS"',
 }
@@ -473,6 +477,64 @@ def test_bootstrap_stub_run_refuses_a_release_that_does_not_match(tmp_path: Path
     assert rc == 1 and "PackageUrl needs PackageSha256" in out and not any(c.startswith("pip") for c in calls)
 
 
+@pytest.mark.skipif(shutil.which("bash") is None or not Path("/usr/bin/install").exists()
+                    or shutil.which("gpg") is None, reason="needs bash and gpg")
+def test_bootstrap_stub_run_installs_a_signed_release_hash_locked(tmp_path: Path) -> None:
+    """PackageSigner: gpg, awk and sha256sum are the real programs; the release is signed by a throw-away key."""
+    home = tempfile.mkdtemp(prefix="pgwgpg")  # short path: the agent's socket lives here
+    env = {**os.environ, "GNUPGHOME": home}
+
+    def gpg(*args: str) -> str:
+        return subprocess.run(["gpg", "--batch", "--quiet", "--pinentry-mode", "loopback", "--passphrase", "",  # noqa: S603, S607
+                               *args], check=True, capture_output=True, text=True, env=env).stdout
+
+    rel = tmp_path / "release"
+    rel.mkdir()
+    wheel, lock = "pgw_sdk-0.1.0-cp311-abi3-manylinux_2_34_x86_64.whl", f"pgw-sdk-0.1.0-py312-linux-{os.uname().machine}.txt"
+    try:
+        for name in ("PGW test release", "Somebody else"):
+            gpg("--quick-generate-key", f"{name} <test@example.invalid>", "ed25519", "sign", "never")
+        fprs = [ln.split(":")[9] for ln in gpg("--with-colons", "--list-secret-keys").splitlines() if ln.startswith("fpr:")]
+        (rel / wheel).write_text("wheel\n")  # what the curl stub "downloads" for a .whl address
+        (rel / lock).write_text("click==8.1.7 --hash=sha256:" + "ab" * 32 + "\n")
+        sums = "".join(f"{hashlib.sha256((rel / n).read_bytes()).hexdigest()}  {n}\n" for n in (lock, wheel))
+        (rel / "SHA256SUMS").write_text(sums)
+        gpg("--local-user", fprs[0], "--armor", "--detach-sign", "--output", str(rel / "SHA256SUMS.asc"),
+            str(rel / "SHA256SUMS"))
+        (rel / "pgw-release-key.asc").write_text(gpg("--armor", "--export", fprs[0]))
+    finally:
+        subprocess.run(["gpgconf", "--kill", "gpg-agent"], check=False, capture_output=True, env=env)  # noqa: S607
+        shutil.rmtree(home, ignore_errors=True)
+    base = {"PGW_KEY_SOURCE": "ssm:/pgw/key", "PGW_PACKAGE_URL": f"https://example.invalid/r/{wheel}",
+            "PGW_PACKAGE_SHA256": hashlib.sha256(b"wheel\n").hexdigest(), "RELEASE_DIR": str(rel)}
+
+    rc, out, calls, _ = _stub_run(tmp_path / "ok", {**base, "PGW_PACKAGE_SIGNER": fprs[0]})
+    assert rc == 0, out
+    assert f"release signature: valid, signed by {fprs[0]}; the dependencies are hash-locked" in out
+    fetched = [c.rsplit("/", 1)[-1] for c in calls if c.startswith("curl") and "example.invalid/r/" in c]
+    assert fetched == [wheel, "SHA256SUMS", "SHA256SUMS.asc", "pgw-release-key.asc", lock]
+    installs = [c for c in calls if c.startswith("pip install")]
+    assert len(installs) == 1 and installs[0].startswith("pip install -q --require-hashes --find-links ")
+    assert installs[0].endswith(f"/opt/pgw-release/{lock}") and "extra-index-url" not in installs[0]
+
+    def refused(name: str, **env_or_files: str) -> str:
+        rc, out, calls, _ = _stub_run(tmp_path / name, {**base, "PGW_PACKAGE_SIGNER": fprs[0], **env_or_files})
+        assert rc == 1 and ("nothing was installed" in out or "PackageSigner" in out), out
+        assert not any(c.startswith(("pip install", "pgw ", "aws ", "systemctl")) for c in calls), calls
+        return out
+
+    # a valid signature by another key; a short key id; a signed link; no address at all
+    assert "is not signed by PackageSigner" in refused("other", PGW_PACKAGE_SIGNER=fprs[1])
+    assert "40 hex digits" in refused("short", PGW_PACKAGE_SIGNER=fprs[0][-16:])
+    assert "without a query part" in refused("link", PGW_PACKAGE_URL=base["PGW_PACKAGE_URL"] + "?X-Amz-Signature=ab")
+    # the list was changed after signing; the list is intact but the dependency list on the server is another file
+    (rel / "SHA256SUMS").write_text(sums.replace("ab", "cd", 1) if "ab" in sums else sums + "\n")
+    assert "is not signed by PackageSigner" in refused("list")
+    (rel / "SHA256SUMS").write_text(sums)
+    (rel / lock).write_text("click==8.1.7 --hash=sha256:" + "cd" * 32 + "\n")
+    assert "does not match its signed SHA256SUMS" in refused("lock")
+
+
 @pytest.mark.skipif(shutil.which("bash") is None or not Path("/usr/bin/install").exists(), reason="needs bash")
 def test_bootstrap_stub_run_as_a_plain_launch(tmp_path: Path) -> None:
     """The RunInstances path of the test kit: the package is there already, the key is a file, no CloudFormation."""
@@ -532,7 +594,7 @@ def test_readme_is_short_first_and_labels_what_was_not_launched(tpl: dict[str, A
         assert word not in head  # advanced material stays in the reference
     assert "param_ApiKey" not in text and "Never pre-fill `ApiKey`" in ref
     for word in ("never launched", "not launched", "design only", "Not built or run", "to verify", "PrivateLink",
-                 "RunInstances", "runinstances_test.sh", "RELEASE SIGNATURE HOOK", "There is no signature",
+                 "RunInstances", "runinstances_test.sh", "RELEASE SIGNATURE HOOK", "no release has been signed with a real release key yet",
                  "aws.amazon.com/privatelink/pricing", "No placement", "vendor lifecycle role", "DrainSeconds"):
         assert word in ref, word
     assert not re.search(r"\$0\.\d+ per (GB|gigabyte)", text)  # no per-gigabyte prices of our own

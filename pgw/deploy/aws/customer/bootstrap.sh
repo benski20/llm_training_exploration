@@ -14,6 +14,7 @@
 #   PGW_PACKAGE_VERSION / PGW_PACKAGE_URL / PGW_PACKAGE_SHA256   the release: pgw-sdk==VERSION from the package
 #                       index, or the wheel at an https URL; the wheel's sha256 is checked when given and is
 #                       required with a URL. PGW_PREINSTALLED=1: /opt/pgw exists already (the test kit).
+#   PGW_PACKAGE_SIGNER  fingerprint of the release's OpenPGP key: the release must be signed by it (see below)
 #   PGW_SERVICE_ZONE_ID the zone ID of the PGW service (use2-az2 style); a mismatch is logged, not fatal
 #   PGW_HOME            data directory (/var/lib/pgw)       PGW_REGION  AWS region (from the instance metadata)
 #   PGW_LOG_GROUP / PGW_METRIC_NAMESPACE   CloudWatch log group and metric namespace (empty: local logs only)
@@ -27,6 +28,7 @@ umask 022
 : "${PGW_KEY_SOURCE:?PGW_KEY_SOURCE is required}" "${PGW_MODEL:=default}" "${PGW_PORT:=8000}" "${PGW_HOME:=/var/lib/pgw}"
 : "${PGW_TOKEN_SOURCE:=}" "${PGW_PREVIEW_MODELS:=}" "${PGW_PACKAGE_VERSION:=0.1.0}" "${PGW_PACKAGE_URL:=}"
 : "${PGW_PACKAGE_SHA256:=}" "${PGW_PREINSTALLED:=0}" "${PGW_SERVICE_ZONE_ID:=}" "${PGW_LOG_GROUP:=}"
+: "${PGW_PACKAGE_SIGNER:=}"
 : "${PGW_METRIC_NAMESPACE:=}" "${PGW_CFN_STACK:=}" "${PGW_CFN_RESOURCE:=}" "${PGW_REGION:=}"
 install -d -m 0755 /etc/pgw /var/log/pgw
 exec > >(tee -a /var/log/pgw/bootstrap.log) 2>&1
@@ -92,10 +94,31 @@ if [ "$PGW_PREINSTALLED" != 1 ]; then
   else
     echo "WARNING: no PackageSha256: the release is pinned by version only ($(sha256sum "$WHEEL" | cut -c1-64))"
   fi
-  # RELEASE SIGNATURE HOOK: a signature over the wheel would be verified here, before the install (not built yet).
-  # with the "gateway" extra: the OpenAI-compatible server (`pgw setup`'s check and `pgw sdk serve`) needs fastapi and
-  # uvicorn, which the base install (the library alone) does not pull in
-  /opt/pgw/bin/pip install -q "${WHEEL}[gateway]" --extra-index-url https://download.pytorch.org/whl/cpu
+  # RELEASE SIGNATURE HOOK, with PackageSigner: SHA256SUMS, its signature, the key file and the hash-locked list of
+  # the dependencies are fetched from the wheel's directory. The key counts only if it has that fingerprint; the
+  # wheel and the list must be the files SHA256SUMS names; pip then installs nothing whose hash is not listed.
+  LOCK=""
+  if [ -n "$PGW_PACKAGE_SIGNER" ]; then
+    [[ "$PGW_PACKAGE_SIGNER" =~ ^[0-9A-F]{40}$ ]] || fail "PackageSigner is a key fingerprint: 40 hex digits, upper case"
+    case "$PGW_PACKAGE_URL" in ""|*\?*) fail "PackageSigner needs a PackageUrl without a query part: the signed files are fetched from the wheel's directory" ;; esac
+    V=${WHEEL##*/pgw_sdk-}; LOCK="pgw-sdk-${V%%-*}-py312-linux-$(uname -m).txt"
+    for f in SHA256SUMS SHA256SUMS.asc pgw-release-key.asc "$LOCK"; do
+      curl -fsS --proto '=https' --tlsv1.2 -m 120 -o "$W/$f" "${PGW_PACKAGE_URL%/*}/$f"
+    done
+    G=$(mktemp -d)
+    gpg --homedir "$G" --batch -q --import "$W/pgw-release-key.asc"
+    gpg --homedir "$G" --batch --status-fd 1 --verify "$W/SHA256SUMS.asc" "$W/SHA256SUMS" 2>/dev/null \
+      | awk -v s="$PGW_PACKAGE_SIGNER" '$2 == "VALIDSIG" && ($3 == s || $NF == s) { ok = 1 } END { exit !ok }' \
+      || fail "the PGW release is not signed by PackageSigner: nothing was installed"
+    rm -rf "$G"
+    awk -v a="${WHEEL##*/}" -v b="$LOCK" '$2 == a || $2 == b' "$W/SHA256SUMS" > "$W/sums"
+    { [ "$(wc -l < "$W/sums")" = 2 ] && (cd "$W" && sha256sum -c --quiet sums); } \
+      || fail "the PGW release does not match its signed SHA256SUMS: nothing was installed"
+    echo "release signature: valid, signed by $PGW_PACKAGE_SIGNER; the dependencies are hash-locked"
+  fi
+  # the base install is all that `pgw setup` and `pgw sdk serve` need; PyTorch is the CPU build
+  if [ -n "$LOCK" ]; then /opt/pgw/bin/pip install -q --require-hashes --find-links "$W" -r "$W/$LOCK"
+  else /opt/pgw/bin/pip install -q "$WHEEL" --extra-index-url https://download.pytorch.org/whl/cpu; fi
 fi
 /opt/pgw/bin/pgw --version || true
 
