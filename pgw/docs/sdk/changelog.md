@@ -27,6 +27,19 @@ major version is 0, minor versions may change interfaces, and such changes are l
   * Not yet: no release has been signed with a real release key, and `pgw-sdk` is not on the public package
     index ([what is signed and what is not](installing.md#what-is-signed-and-what-is-not)).
 
+* **The fast lane comes back by itself after a provider restart, and a slow path is visible.** A long-running
+  client (`pgw sdk serve`, an application that keeps its `pgw.OpenAI`) whose provider restarted used to leave the
+  lane off for a fixed 30 seconds after every loss, answer on the slower channel meanwhile without saying so
+  (`status()` kept reporting `lane: open`), and try again only when a request arrived. Now the client asks for a
+  new ticket and connection in the background (0.5 s after the loss, then with back-off up to every 10 s, and at
+  once when a round trip succeeds on the slower channel), logs one WARNING when the lane is lost and one when it is
+  back, and reports `lane: down`, `lane_health` (reason and counters) and `slow_path` in `status()`; `pgw status`
+  prints `Slow path: the fast lane is down, retrying ...`. Answers are bit-identical throughout; what happens to a
+  round trip that was on the wire is unchanged. Also fixed: a striped lane session that failed while the provider
+  was down no longer turns `lane_stripes` off for the life of the process. New variable `PGW_LANE_RECOVER`
+  (`0`: the previous behaviour). On the fused schedule, whose lane has no slower channel behind it, a client
+  used to fail every request after a provider restart until its own process was restarted; it now opens a new
+  lane connection at the next round trip. See [reliability](reliability.md).
 * **Onboarding in two steps.** `pip install pgw-sdk && pgw setup`, then the code it prints. `pgw setup` without
   `PGW_API_KEY` asks for the key at a hidden prompt, checks it with our service and stores it for your user
   (`~/.local/state/pgw/api-key`, 0600 in a 0700 directory), so `OpenAI()`, `pgw sdk serve`, `pgw sdk doctor`,

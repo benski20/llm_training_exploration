@@ -321,6 +321,9 @@ class Fused2NativeDecode:
                     self._checks_of(src, masks, installed, end)
                     installed = end
                 rids = secrets.token_bytes(16 * (end - pos))
+                ensure = getattr(prov, "ensure_channel", None)
+                if ensure is not None:
+                    ensure()  # a channel closed by an earlier failed trip: a new one, or a retryable error
                 lane = (prov.ch, int(prov.ring_index), int(prov.deadline_ms), float(prov.timeout_s))
                 args = (end, arrs[pos:end], bytes(flags), rids, kc, vc, cos, sin, lane, self.dup_hist, skv[0], skv[1])
                 t0 = time.perf_counter()

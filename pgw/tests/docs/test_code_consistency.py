@@ -209,6 +209,7 @@ _NON_FIELD_ENV = {
     "PGW_SERVICE_LANE_ZERO_COPY",  # replies straight from the pinned buffer (pgw.service.lane._zero_copy_wanted)
     "PGW_LANE_STRIPES",  # SDKOptions.lane_stripes: striping of the TCP lane (pgw.wire.service_lane)
     "PGW_LANE_STRIPE_THRESHOLD",  # its threshold in bytes (pgw.wire.service_lane.build_lane_client)
+    "PGW_LANE_RECOVER",  # background re-establishment of a lost lane (pgw.wire.service_lane.build_lane_client)
     "PGW_LANE_STRIPE_THREADS",  # a thread per further connection (rust/pgw-fast/src/lane.rs: stripe_threads_env)
     "PGW_LANE_STRIPE_SPIN_US",  # how long those threads poll before they sleep (lane.rs: stripe_spin_env)
     "PGW_SERVICE_LANE_STRIPE_THREADS",  # the same on the service's listener (rust/pgw-fast/src/lane_service.rs)

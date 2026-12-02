@@ -221,6 +221,119 @@ def test_fallback_resends_identical_bytes(service: _Service, native: bool, how: 
         lc.close()
 
 
+def _wait_for(pred: Any, timeout_s: float = 10.0) -> bool:
+    end = time.monotonic() + timeout_s
+    while time.monotonic() < end:
+        if pred():
+            return True
+        time.sleep(0.02)
+    return bool(pred())
+
+
+def _lane_log(caplog: Any, what: str) -> list[str]:
+    return [r.getMessage() for r in caplog.records
+            if r.name == "pgw.wire.lane" and r.levelname == "WARNING" and what in r.getMessage()]
+
+
+@pytest.mark.parametrize("native", CHANNELS)
+def test_a_lost_lane_is_reestablished_in_the_background(service: _Service, native: bool, caplog: Any) -> None:
+    """``recover``: after the lane's connection is lost the call falls back with the same bytes (as without it),
+    the loss is reported once, and the lane is open again without any call asking for it."""
+    _, lc = _clients(service, native, recover=True, recover_min_s=0.05, recover_max_s=0.2)
+    try:
+        lc.compute_sync(_request("0.o", 1, seed=1))
+        assert lc.lane_health()["state"] == "open" and lc.lane_health()["outages"] == 0
+        service.lane.drop_next = 1
+        req = _request("0.qkv", 2, seed=9)
+        assert lc.compute_sync(req).items[0].y_hat == _expected(service, req)
+        assert service.handler.calls[-1].items[0].x_hat == req.items[0].x_hat  # the same bytes on the stream
+        assert lc.lane_stats.outages == 1 and lc.lane_stats.fallbacks == 1
+        assert _wait_for(lambda: lc.lane_health()["state"] == "open")  # by itself: no call in between
+        h = lc.lane_health()
+        assert h["recoveries"] == 1 and h["recover_attempts"] >= 1 and not h["retrying"] and h["reason"] is None
+        before = len(service.lane.trips)
+        req = _request("0.o", 1, seed=3)
+        assert lc.compute_sync(req).items[0].y_hat == _expected(service, req)
+        assert len(service.lane.trips) == before + 1 and lc.lane_stats.fallbacks == 1
+        assert len(_lane_log(caplog, "is down")) == 1 and len(_lane_log(caplog, "is back")) == 1
+    finally:
+        lc.close()
+
+
+def test_recovery_retries_with_bounded_backoff_and_reports_once(service: _Service, caplog: Any) -> None:
+    """The lane's listener is gone for good (tickets are still issued): the client keeps answering on the regular
+    path, says so once, retries no more often than ``recover_min_s`` and no less often than ``recover_max_s``,
+    and stops when it is closed."""
+    _, lc = _clients(service, False, recover=True, recover_min_s=0.05, recover_max_s=0.2)
+    try:
+        lc.compute_sync(_request("0.o", 1, seed=1))
+        service.lane.close()
+        t0 = time.monotonic()
+        for i in range(5):
+            req = _request("0.o", 1, seed=10 + i)
+            assert lc.compute_sync(req).items[0].y_hat == _expected(service, req)
+        assert _wait_for(lambda: lc.lane_stats.recover_attempts >= 4, 5.0)
+        took = time.monotonic() - t0
+        h = lc.lane_health()
+        assert h["state"] == "down" and h["retrying"] and h["outages"] == 1 and h["recoveries"] == 0
+        assert h["reason"] and h["down_for_s"] is not None and h["slow_trips"] >= 4
+        assert lc.lane_stats.recover_attempts <= took / 0.05 + 1
+        assert len(_lane_log(caplog, "is down")) == 1 and not _lane_log(caplog, "is back")
+    finally:
+        lc.close()
+    n = lc.lane_stats.recover_attempts
+    time.sleep(0.6)
+    assert lc.lane_stats.recover_attempts <= n + 1 and lc.lane_health()["state"] == "closed"
+
+
+def test_without_recover_the_next_call_after_the_cool_down_reopens(service: _Service, caplog: Any) -> None:
+    """``recover`` off (the default of ``LaneConfig``): the loss is still reported once and counted; the lane
+    is asked for again by the first call after ``retry_s``, and a served call ends the outage."""
+    plain = ComputeClient(ClientConfig(base_url=service.url))
+    lc = L.LaneComputeClient(ComputeClient(ClientConfig(base_url=service.url)),
+                             L.LaneConfig(native=False, retry_s=0.3))
+    plain.connect_sync(FP, RING.name)
+    lc.connect_sync(FP, RING.name)
+    try:
+        lc.compute_sync(_request("0.o", 1, seed=1))
+        service.lane.drop_next = 1
+        lc.compute_sync(_request("0.o", 1, seed=2))
+        assert lc.lane_health()["state"] == "down" and not lc.lane_health()["background"]
+        time.sleep(0.4)
+        assert lc.lane_health()["state"] == "down" and lc.lane_stats.recover_attempts == 0  # nothing asked yet
+        before = len(service.lane.trips)
+        lc.compute_sync(_request("0.o", 1, seed=3))
+        assert len(service.lane.trips) == before + 1
+        h = lc.lane_health()
+        assert h["state"] == "open" and h["outages"] == 1 and h["recoveries"] == 1
+        assert len(_lane_log(caplog, "is down")) == 1 and len(_lane_log(caplog, "is back")) == 1
+    finally:
+        lc.close()
+        plain.close()
+
+
+@pytest.mark.parametrize("native", CHANNELS)
+def test_a_lane_that_refuses_every_call_is_reported_as_not_serving(service: _Service, native: bool,
+                                                                    caplog: Any) -> None:
+    """The lane stays open but refuses call after call (a non-closing status): every call is served on the
+    regular path with the same bytes, and after ``SLOW_STREAK`` of them the health says ``not_serving`` (one
+    WARNING) until a call is served on the lane again."""
+    _, lc = _clients(service, native, recover=True)
+    try:
+        lc.compute_sync(_request("0.o", 1, seed=1))
+        service.lane.refuse_next = [L.Status.BUSY] * L.SLOW_STREAK
+        for i in range(L.SLOW_STREAK):
+            req = _request("0.o", 1, seed=100 + i)
+            assert lc.compute_sync(req).items[0].y_hat == _expected(service, req)
+        h = lc.lane_health()
+        assert h["state"] == "not_serving" and h["reason"] == "status:BUSY" and h["outages"] == 0
+        assert len(_lane_log(caplog, "does not serve")) == 1
+        lc.compute_sync(_request("0.o", 1, seed=2))
+        assert lc.lane_health()["state"] == "open" and len(_lane_log(caplog, "serves the round trips again")) == 1
+    finally:
+        lc.close()
+
+
 @pytest.mark.parametrize("native", CHANNELS)
 def test_ineligible_calls_use_the_stream(service: _Service, native: bool) -> None:
     _, lc = _clients(service, native)

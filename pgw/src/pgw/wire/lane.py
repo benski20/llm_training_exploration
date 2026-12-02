@@ -521,12 +521,23 @@ class LaneConfig(BaseModel):
     uds_dir: str | None = Field(None, description="Directory a UDS ticket's socket must be in. None = accept "
                                 "a UDS ticket only from a service on this host (a loopback base URL)")
     retry_s: float = Field(30.0, ge=0, description="After a lane failure, use the regular path this long")
+    recover: bool = Field(False, description="After a lane that was open is lost (connection reset, provider "
+                          "restart, closing status, failed lane_open), re-establish it in the background with "
+                          "bounded back-off (recover_min_s doubling up to recover_max_s) instead of waiting retry_s "
+                          "for the next call to try. Calls take the regular path meanwhile, as without it")
+    recover_min_s: float = Field(0.5, gt=0, le=60.0, description="recover: the first wait, and the least time "
+                                 "between two attempts")
+    recover_max_s: float = Field(10.0, gt=0, le=600.0, description="recover: the longest wait between attempts")
     max_channels: int = Field(4, ge=1, le=64, description="Lane connections per client (one trip at a time each)")
     transports: tuple[str, ...] = Field(("uds", "tcp"), description="Transports this client may use")
     multi: bool = Field(False, description="Service lane format 2, opt-in (PGW_LANE_MULTI): a request of "
                         "several items (the rows of several answers in one batched trip) goes in one multi call "
                         "when the service's ticket offers it, instead of on the regular path. The same items, "
                         "bytes, request id and order as the regular request; one status for the whole call")
+
+
+#: This many calls in a row that the lane should have served and did not: the lane counts as not serving.
+SLOW_STREAK = 64
 
 
 @dataclass
@@ -551,10 +562,26 @@ class LaneStats:
     #: connections the latest such session uses
     striped_channels: int = 0
     stripe_connections: int = 0
+    #: times a lane that was open was lost, times it came back, and background attempts to re-establish it
+    outages: int = 0
+    recoveries: int = 0
+    recover_attempts: int = 0
+    #: calls the lane should have served and did not (lane down, refused, pool busy; not the ``ineligible:*``
+    #: ones, which are regular-path calls by design), in all and since the last call the lane served
+    slow_trips: int = 0
+    slow_streak: int = 0
+    slow_reason: str = ""
+    _on_slow: Callable[[str], None] | None = field(default=None, repr=False, compare=False)
 
     def _fallback(self, reason: str) -> None:
         self.fallbacks += 1
         self.fallback_reasons[reason] = self.fallback_reasons.get(reason, 0) + 1
+        if not reason.startswith("ineligible:"):
+            self.slow_trips += 1
+            self.slow_streak += 1
+            self.slow_reason = reason
+            if self.slow_streak == SLOW_STREAK and self._on_slow is not None:
+                self._on_slow(reason)
 
 
 @dataclass(frozen=True)
@@ -689,6 +716,18 @@ class LaneComputeClient:
         self._open_lock = threading.Lock()
         self._opening = False  # an async lane_open is in flight
         self._closed = False
+        # loss and recovery (see _lost): the model of the last lane that was open, when and why it was lost, the
+        # background re-establishment (LaneConfig.recover) and who to tell about a change (status writers)
+        self._last_model: tuple[str, str] | None = None
+        self._down_since: float | None = None
+        self._down_reason = ""
+        self._not_serving = False
+        self._recovering = False
+        self._kickable = True
+        self._last_try = 0.0
+        self._wake = threading.Event()
+        self.lane_listener: Callable[[], None] | None = None
+        self.lane_stats._on_slow = self._slow
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._client, name)
@@ -762,8 +801,11 @@ class LaneComputeClient:
         if isinstance(ticket, BaseException):
             self.lane_stats.open_failures += 1
             self._off_until = time.monotonic() + self.lane_config.retry_s
-            log.info("trip lane unavailable (%s); regular channel for %.0fs", type(ticket).__name__,
-                     self.lane_config.retry_s)
+            if self._last_model is not None:  # a lane was open before: an outage (reported once, re-established)
+                self._lost(f"lane_open failed: {type(ticket).__name__}")
+            else:
+                log.info("trip lane unavailable (%s); regular channel for %.0fs", type(ticket).__name__,
+                         self.lane_config.retry_s)
             return False
         try:
             lane = self._accept(ticket, fingerprint, ring)
@@ -771,6 +813,8 @@ class LaneComputeClient:
             return self._note_open(exc, fingerprint, ring)
         self._drop_lane(replace_with=lane)
         self.lane_stats.opens += 1
+        self._last_model = (fingerprint, ring)
+        self.lane_eligible_for_driver = True  # decided again on this lane's first channel
         return True
 
     def _have(self, fingerprint: str, ring: str) -> bool:
@@ -814,7 +858,7 @@ class LaneComputeClient:
                 self._opening = False
 
     def _drop_lane(self, *, cool_down: bool = False, only: _Lane | None = None,
-                   replace_with: _Lane | None = None) -> None:
+                   replace_with: _Lane | None = None, why: str = "connection lost") -> None:
         """Drop the current lane (close its idle connections, wipe its ticket), or install
         ``replace_with``. ``only``: do nothing unless ``only`` is still the current lane, so a failure
         seen on an older lane never drops (or cools down) a newer one."""
@@ -833,6 +877,174 @@ class LaneComputeClient:
             lane.secret[:] = bytes(len(lane.secret))
         if cool_down:
             self._off_until = time.monotonic() + self.lane_config.retry_s
+            if lane is not None:
+                self._lost(why)
+
+    # ---------------------------------------------------------------- loss, recovery, health
+    def _notify(self) -> None:
+        cb = self.lane_listener
+        if cb is not None:
+            with contextlib.suppress(Exception):
+                cb()
+
+    def _lost(self, why: str) -> None:
+        """A lane that was open is gone (or could not be opened again). Calls keep taking the regular path with
+        the same request, exactly as before; this only reports it (one WARNING per outage, :meth:`lane_health`,
+        ``outages``) and, with :attr:`LaneConfig.recover`, starts the background re-establishment."""
+        start = False
+        with self._cv:
+            if self._closed:
+                return
+            first = self._down_since is None
+            if first:
+                self._down_since = time.monotonic()
+                self.lane_stats.outages += 1
+            self._down_reason = why
+            if self.lane_config.recover and self._last_model is not None and not self._recovering:
+                self._recovering = start = True
+                self._kickable = True
+        if first:
+            log.warning("the fast lane to the provider is down (%s): answers continue on the slower channel; "
+                        "retrying%s", why, "" if self.lane_config.recover else
+                        f" in {self.lane_config.retry_s:.0f} s")
+            self._notify()
+        if start:
+            self._wake.clear()
+            threading.Thread(target=self._recover_loop, name="pgw-lane-recover", daemon=True).start()
+
+    def _recovered(self, how: str) -> None:
+        with self._cv:
+            since, self._down_since = self._down_since, None
+            if since is None:
+                return
+            self.lane_stats.recoveries += 1
+            self.lane_stats.slow_streak = 0  # the calls that fell back while it was down are not this lane's
+            self._off_until = 0.0
+        log.warning("the fast lane to the provider is back after %.1f s (%s)", time.monotonic() - since, how)
+        self._notify()
+
+    def _slow(self, reason: str) -> None:
+        """:data:`SLOW_STREAK` calls in a row were not served by a lane that is open (refused per call, pool
+        busy): reported once, until a call is served again."""
+        if self._down_since is None and self._lane is not None and not self._not_serving:
+            self._not_serving = True
+            log.warning("the fast lane to the provider is open but does not serve the round trips (%s): answers "
+                        "continue on the slower channel", reason)
+            self._notify()
+
+    def _served(self) -> None:
+        """A call was served on the lane: the lane is up (ends an outage in the status and the log)."""
+        st = self.lane_stats
+        if st.slow_streak:
+            st.slow_streak = 0
+        if self._down_since is not None:
+            self._recovered("a round trip was served on it")
+        if self._not_serving:
+            self._not_serving = False
+            log.warning("the fast lane to the provider serves the round trips again")
+            self._notify()
+
+    def _may_open(self) -> bool:
+        """A call may ask for a new ticket now: no lane, not cooling down, and no background recovery under
+        way (which then owns the reopening, so that no call waits for a connection attempt)."""
+        return (self._lane is None and not self._closed and not self._recovering
+                and time.monotonic() >= self._off_until)
+
+    def _kick(self) -> None:
+        """A call succeeded on the regular path while the lane is being re-established: the provider answers,
+        so try the lane now instead of waiting out the back-off (only when the last attempt failed to reach the
+        provider at all; never more often than ``recover_min_s``)."""
+        if self._recovering and self._kickable:
+            self._kickable = False
+            self._wake.set()
+
+    def _recover_loop(self) -> None:
+        cfg = self.lane_config
+        delay = float(cfg.recover_min_s)
+        try:
+            while not self._closed:
+                self._wake.wait(delay)
+                self._wake.clear()
+                gap = self._last_try + float(cfg.recover_min_s) - time.monotonic()
+                if gap > 0:
+                    time.sleep(gap)
+                if self._closed:
+                    return
+                self._last_try = time.monotonic()
+                self.lane_stats.recover_attempts += 1
+                try:
+                    ok = self._recover_once()
+                except Exception as exc:  # never ends the loop: the next attempt follows the back-off
+                    log.debug("lane recovery attempt failed: %r", exc)
+                    ok = False
+                if ok:
+                    return
+                delay = min(float(cfg.recover_max_s), delay * 2.0)
+        finally:
+            with self._cv:
+                # lost again after this loop's success (or between its last check and now): keep recovering
+                again = self._down_since is not None and not self._closed
+                self._recovering = again
+            if again:
+                threading.Thread(target=self._recover_loop, name="pgw-lane-recover", daemon=True).start()
+
+    def _recover_once(self) -> bool:
+        """One attempt: a ticket for the model of the lane that was lost, and one connection opened with it
+        (the hello checked by the service). ``True``: the lane is installed and its connection is in the pool."""
+        model = self._last_model
+        if model is None:
+            return True
+        fp, ring = model
+        with self._open_lock:
+            if not self._have(fp, ring):
+                try:
+                    t: LaneTicket | BaseException = self._client.lane_open_sync(
+                        fp, ring, transports=tuple(self.lane_config.transports), lane_versions=LANE_VERSIONS)
+                except (PGWError, OSError, RuntimeError) as exc:
+                    t = exc
+                if not self._note_open(t, fp, ring):
+                    self._kickable = True  # the provider did not answer: news when a regular call succeeds
+                    return False
+        lane = self._lane
+        if lane is None:
+            return False
+        try:
+            got = self._acquire(lane, float(self.lane_config.connect_timeout_s))
+        except Exception as exc:  # the ticket was issued but the lane port does not take the connection
+            self._drop_lane(cool_down=True, only=lane, why=f"error:{type(exc).__name__}")
+            return False
+        if got is not None:
+            self._release(*got)
+        elif self._lane is not lane:
+            return False
+        self._recovered("re-established in the background")
+        return True
+
+    def lane_health(self) -> dict[str, Any]:
+        """The lane as it is now (public; for status views): ``state`` is ``open``, ``down`` (a lane that was
+        open is lost: calls take the regular path until it is re-established), ``not_serving`` (open, but the
+        last :data:`SLOW_STREAK` calls it should have served were refused), ``off`` (none was offered or asked
+        for) or ``closed``; with the reason, the time it has been down, and the counters."""
+        st = self.lane_stats
+        down = self._down_since
+        if self._closed:
+            state = "closed"
+        elif down is not None:
+            state = "down"
+        elif self._lane is None:
+            state = "off"
+        elif self._not_serving or st.slow_streak >= SLOW_STREAK:
+            state = "not_serving"
+        else:
+            state = "open"
+        reason = self._down_reason if state == "down" else (st.slow_reason if state == "not_serving" else None)
+        return {"state": state, "reason": reason,
+                "down_for_s": round(time.monotonic() - down, 1) if down is not None and state == "down" else None,
+                "down_since": round(time.time() - (time.monotonic() - down), 1) if down is not None else None,
+                "retrying": state == "down", "background": bool(self.lane_config.recover),
+                "outages": st.outages, "recoveries": st.recoveries, "recover_attempts": st.recover_attempts,
+                "slow_trips": st.slow_trips, "trips": st.trips, "fallbacks": st.fallbacks,
+                "fallback_reasons": dict(st.fallback_reasons)}
 
     def lane_close(self) -> None:
         """Close the lane connections (the wrapped client stays open)."""
@@ -840,11 +1052,13 @@ class LaneComputeClient:
 
     def close(self) -> None:
         self._closed = True
+        self._wake.set()
         self._drop_lane()
         self._client.close()
 
     async def aclose(self) -> None:
         self._closed = True
+        self._wake.set()
         self._drop_lane()
         await self._client.aclose()
 
@@ -946,8 +1160,7 @@ class LaneComputeClient:
         return len(request.items) == 1 or (self.lane_config.multi and len(request.items) > 1)
 
     def _ensure_open_sync(self, request: ComputeRequest) -> None:
-        if (self._lane is None and not self._closed and time.monotonic() >= self._off_until
-                and self._lane_shaped(request)):
+        if self._may_open() and self._lane_shaped(request):
             self.open_sync(request.fingerprint, request.ring, if_needed=True)
 
     def _plan_multi(self, request: ComputeRequest) -> tuple[_Lane | None, str, tuple[Any, ...]]:
@@ -1010,7 +1223,7 @@ class LaneComputeClient:
         try:
             got = self._acquire(lane, timeout)
         except Exception as exc:  # opening a connection failed: the lane is down for a while
-            self._drop_lane(cool_down=True, only=lane)
+            self._drop_lane(cool_down=True, only=lane, why=f"error:{type(exc).__name__}")
             self.lane_stats._fallback(f"error:{type(exc).__name__}")
             return None
         if got is None:
@@ -1034,7 +1247,7 @@ class LaneComputeClient:
             status, compute_us = ch.trip_multi(ring_ix, lins, rows, rid, deadline, bodies, buf, timeout)
         except Exception as exc:  # broken connection, timeout, protocol violation: channel closed
             self._release(ch, gen)
-            self._drop_lane(cool_down=True, only=lane)
+            self._drop_lane(cool_down=True, only=lane, why=f"error:{type(exc).__name__}")
             self.lane_stats._fallback(f"error:{type(exc).__name__}")
             return None
         self.lane_stats.trips += 1
@@ -1044,12 +1257,13 @@ class LaneComputeClient:
         if status != Status.OK:
             name = Status(status).name if status in Status._value2member_map_ else str(status)
             if status in CLOSING_STATUSES:
-                self._drop_lane(cool_down=True, only=lane)
+                self._drop_lane(cool_down=True, only=lane, why=f"status:{name}")
             self.lane_stats._fallback(f"status:{name}")
             return None
         self.lane_stats.multi_trips += 1
         self.lane_stats.multi_items += len(rows)
         self.lane_stats.bytes_received += 40 + out_len
+        self._served()
         view = memoryview(buf)
         results = []
         off = 0
@@ -1085,7 +1299,7 @@ class LaneComputeClient:
         try:
             got = self._acquire(lane, timeout)
         except Exception as exc:  # opening a connection failed: the lane is down for a while
-            self._drop_lane(cool_down=True, only=lane)
+            self._drop_lane(cool_down=True, only=lane, why=f"error:{type(exc).__name__}")
             self.lane_stats._fallback(f"error:{type(exc).__name__}")
             return None
         if got is None:
@@ -1107,7 +1321,7 @@ class LaneComputeClient:
             status, compute_us = ch.trip(ring_ix, lin_ix, rows, rid, deadline, body, buf, timeout)
         except Exception as exc:  # broken connection, timeout, protocol violation: channel closed
             self._release(ch, gen)
-            self._drop_lane(cool_down=True, only=lane)
+            self._drop_lane(cool_down=True, only=lane, why=f"error:{type(exc).__name__}")
             self.lane_stats._fallback(f"error:{type(exc).__name__}")
             return None
         self.lane_stats.trips += 1
@@ -1117,10 +1331,11 @@ class LaneComputeClient:
         if status != Status.OK:
             name = Status(status).name if status in Status._value2member_map_ else str(status)
             if status in CLOSING_STATUSES:
-                self._drop_lane(cool_down=True, only=lane)
+                self._drop_lane(cool_down=True, only=lane, why=f"status:{name}")
             self.lane_stats._fallback(f"status:{name}")
             return None
         self.lane_stats.bytes_received += REPLY.size + out_len
+        self._served()
         it = request.items[0]
         y = bytes(buf) if out is None else buf
         return ComputeResponse(request.request_id, (ComputeResult(it.linear, rows, y),),
@@ -1149,7 +1364,7 @@ class LaneComputeClient:
         try:
             got = self._acquire(lane, timeout)
         except Exception as exc:  # opening a connection failed: the lane is down for a while
-            self._drop_lane(cool_down=True, only=lane)
+            self._drop_lane(cool_down=True, only=lane, why=f"error:{type(exc).__name__}")
             self.lane_stats._fallback(f"error:{type(exc).__name__}")
             return None
         if got is None:
@@ -1181,7 +1396,7 @@ class LaneComputeClient:
         dt = time.monotonic() - t0
         if err is not None:  # broken connection, timeout, protocol violation: channel closed
             self._release(ch, gen)
-            self._drop_lane(cool_down=True, only=lane)
+            self._drop_lane(cool_down=True, only=lane, why=f"error:{err}")
             self.lane_stats._fallback(f"error:{err}")
             return None
         self.lane_stats.trips += 1
@@ -1191,10 +1406,11 @@ class LaneComputeClient:
         if status != Status.OK:
             name = Status(status).name if status in Status._value2member_map_ else str(status)
             if status in CLOSING_STATUSES:
-                self._drop_lane(cool_down=True, only=lane)
+                self._drop_lane(cool_down=True, only=lane, why=f"status:{name}")
             self.lane_stats._fallback(f"status:{name}")
             return None
         self.lane_stats.bytes_received += REPLY.size + out_len
+        self._served()
         return res, dt, out_len
 
     # ---- the native decode driver (PGW_DECODE_NATIVE) --------------------------------------------------
@@ -1204,7 +1420,7 @@ class LaneComputeClient:
         ``(lane, channel, gen, ring index, trip timeout_s)``, or ``None`` (the driver then hands every trip
         back and the caller sends it with :meth:`compute_sync`, which counts the fallback reason). Give the
         channel back with :meth:`driver_release`."""
-        if self._lane is None and not self._closed and time.monotonic() >= self._off_until:
+        if self._may_open():
             with contextlib.suppress(Exception):
                 self.open_sync(fingerprint, ring, if_needed=True)
         lane = self._lane
@@ -1222,7 +1438,7 @@ class LaneComputeClient:
         try:
             got = self._acquire(lane, timeout)
         except Exception as exc:  # opening a connection failed: the lane is down for a while
-            self._drop_lane(cool_down=True, only=lane)
+            self._drop_lane(cool_down=True, only=lane, why=f"error:{type(exc).__name__}")
             self.lane_stats._fallback(f"error:{type(exc).__name__}")
             return None
         if got is None:
@@ -1251,24 +1467,32 @@ class LaneComputeClient:
         if last_rtt_s is not None and (trips or status or error):
             self.lane_stats.last_rtt_s = float(last_rtt_s)
         self._release(ch, gen)
+        if trips and error is None and not status:
+            self._served()
         if error is not None:
-            self._drop_lane(cool_down=True, only=lane)
+            self._drop_lane(cool_down=True, only=lane, why=f"error:{error}")
             self.lane_stats._fallback(f"error:{error}")
         elif status:
             name = Status(status).name if status in Status._value2member_map_ else str(status)
             if status in CLOSING_STATUSES:
-                self._drop_lane(cool_down=True, only=lane)
+                self._drop_lane(cool_down=True, only=lane, why=f"status:{name}")
             self.lane_stats._fallback(f"status:{name}")
 
     def fallback_sync(self, request: ComputeRequest) -> ComputeResponse:
         """The wrapped client's blocking compute (after :meth:`trip_ticket` returned ``None``)."""
-        return cast(ComputeResponse, self._client.compute_sync(request))
+        resp = cast(ComputeResponse, self._client.compute_sync(request))
+        self._kick()
+        return resp
 
     def compute_sync(self, request: ComputeRequest) -> ComputeResponse:
         """Blocking compute: the lane when it takes the call, else the wrapped client (same request)."""
         self._ensure_open_sync(request)
         resp = self._try_lane(request, None)
-        return resp if resp is not None else self._client.compute_sync(request)
+        if resp is not None:
+            return resp
+        resp = cast(ComputeResponse, self._client.compute_sync(request))
+        self._kick()
+        return resp
 
     def compute_into(self, request: ComputeRequest, out: Any) -> ComputeResponse:
         """:meth:`compute_sync` with the reply's ``y_hat`` read into ``out`` (a writable, C-contiguous
@@ -1279,12 +1503,15 @@ class LaneComputeClient:
         """
         self._ensure_open_sync(request)
         resp = self._try_lane(request, out)
-        return resp if resp is not None else self._client.compute_sync(request)
+        if resp is not None:
+            return resp
+        resp = cast(ComputeResponse, self._client.compute_sync(request))
+        self._kick()
+        return resp
 
     async def compute(self, request: ComputeRequest) -> ComputeResponse:
         """Async compute: the lane trip runs in a worker thread; else the wrapped client."""
-        if (self._lane is None and not self._closed and time.monotonic() >= self._off_until
-                and self._lane_shaped(request)):
+        if self._may_open() and self._lane_shaped(request):
             await self.open(request.fingerprint, request.ring, if_needed=True)
         if self._lane is not None:
             resp = await asyncio.to_thread(self._try_lane, request, None)
@@ -1292,7 +1519,9 @@ class LaneComputeClient:
                 return resp
         else:
             self.lane_stats._fallback("off")
-        return cast(ComputeResponse, await self._client.compute(request))
+        resp = cast(ComputeResponse, await self._client.compute(request))
+        self._kick()
+        return resp
 
 
 # ---------------------------------------------------------------------------------------------

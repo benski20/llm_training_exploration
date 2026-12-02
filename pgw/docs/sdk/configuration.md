@@ -202,6 +202,7 @@ together with conversation prefix reuse (the choices share the prompt among them
 | `PGW_MASKSTORE_MIN_FREE_BYTES` | `1073741824` (1 GiB) | free space the mask store keeps when it writes a segment |
 | `PGW_SDK_FACTORY_HANG_S` | `300` | a mask factory process without a heartbeat for this long is killed and restarted |
 | `PGW_LANE_STRIPES` | unset (off) | `lane_stripes`: `on` = 4 connections, or a number from 2 to 8 |
+| `PGW_LANE_RECOVER` | `1` (on) | re-establish a lost fast lane in the background with back-off (0.5 s doubling to 10 s); `0`: the first request 30 s after the loss asks for it instead. See [reliability](reliability.md) |
 | `PGW_LANE_STRIPE_THRESHOLD` | `24576` | with `PGW_LANE_STRIPES`: messages smaller than this many bytes stay on one connection |
 | `PGW_ROW_PROVIDER_KEYS` | unset | `row_provider_keys`: the keys of the further providers of a [row split](row-split.md), comma-separated |
 | `PGW_ROW_SPLIT_THREADS` | unset (off) | with a row split: `1` gives every further provider's connection its own thread in your process. Each keeps one core busy while an answer is being generated; use it only with idle cores ([row split](row-split.md#how-the-client-drives-the-connections)) |

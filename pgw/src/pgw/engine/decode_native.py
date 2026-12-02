@@ -104,6 +104,7 @@ class NativeDecode:
         self.pool_min = int(getattr(backend, "decode_pool_min_elems", 1 << 20))
         self.per_call = max(0, int(os.environ.get("PGW_DECODE_NATIVE_LAYERS", "0") or 0)) or L
         self._lane_ix: tuple[int, Any] | None = None
+        self._lane_miss: Any = None
         #: Draws of trips a call did not reach (after a hand-back): used by the next call of the pass.
         self._left_flags: dict[int, int] = {}
         #: Inline statistics of a sampled trip with the trip held in the driver (``DECODE_HOLD``): the driver
@@ -886,6 +887,11 @@ class NativeDecode:
         for i, (lid, meta) in enumerate(zip(self.lids, self.metas, strict=True)):
             ent = lane.linears.get(lid.key)
             if ent is None or int(ent[1]) != int(meta.out_features) or int(ent[2]) != int(meta.in_features):
+                if self._lane_miss is not lane:  # once per ticket: the passes then send one trip at a time
+                    self._lane_miss = lane
+                    log.warning("native decode driver: the lane ticket's table does not match linear %s (%s); "
+                                "decode passes send their round trips one at a time (slower)", lid.key,
+                                "missing" if ent is None else "other shape")
                 return None
             ix[i] = int(ent[0])
         self._lane_ix = (lane, ix)

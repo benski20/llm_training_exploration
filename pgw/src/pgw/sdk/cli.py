@@ -161,6 +161,11 @@ def supply_lines(name: str, m: dict[str, Any], plan: dict[str, Any] | None = Non
 TYPICAL_ANSWER_SLOTS = 528
 
 
+def _slow_since(m: dict[str, Any]) -> str:
+    since = (m.get("lane_health") or {}).get("down_since") if isinstance(m.get("lane_health"), dict) else None
+    return f", since {_age(since)}" if isinstance(since, int | float) else ""
+
+
 def status_summary(rep: dict[str, Any], *, fresh_s: float = 120.0) -> list[str]:
     """The default view of ``pgw status``: per model three plain lines (the speed, the masks ready as a number of
     answers, and "Everything is healthy." or the one thing to fix). ``rep``: :func:`status_report`."""
@@ -212,6 +217,8 @@ def status_summary(rep: dict[str, Any], *, fresh_s: float = 120.0) -> list[str]:
             out.append(f"Problem: {m['error']}")
         elif m.get("state") not in ("ready", None):
             out.append("Getting ready" + (f": {m['progress']}" if m.get("progress") else "."))
+        elif m.get("slow_path"):  # the lane is lost: the client re-establishes it by itself
+            out.append(f"Slow path: {m['slow_path']}{_slow_since(m)}.")
         elif live and sup.get("warning"):
             out.append("Fix: answers wait for masks. Use a machine with more CPUs, or add mask workers "
                        "('pgw status --verbose' shows the numbers).")
@@ -248,6 +255,8 @@ def _print_status(rep: dict[str, Any]) -> None:
                        f"{m.get('integrity_failures', 0)} failure(s)"
                        + (f", last failure {_age(m.get('last_integrity_failure_at'))}"
                           if m.get("last_integrity_failure_at") else ""))
+            if m.get("slow_path"):  # the lane is lost or not serving: the client is re-establishing it
+                click.echo(f"    slow path: {m['slow_path']}{_slow_since(m)}")
             for line in supply_lines(name, m, plans.get(name)):
                 click.echo(f"    {line}")
             for line in profile_lines(m, plans.get(name)):
