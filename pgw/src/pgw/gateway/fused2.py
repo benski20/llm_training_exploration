@@ -107,7 +107,7 @@ def load_fused2_weights(pack: Any, config: Any) -> Any:
 
 def fused2_item_names(weights: Any) -> list[str]:
     """The lane item table of ``weights`` in pass order (what a ticket must list)."""
-    from pgw.service.fused2_lane import fused2_items
+    from pgw.wire.fused2_items import fused2_items
 
     return [it.name for it in fused2_items(weights)]
 
@@ -169,7 +169,7 @@ async def open_fused2_ticket(client: Any, fingerprint: str, ring: Any, weights: 
     raw: bytes = await call("POST", SERVICE_LANE_OPEN_PATH, body=json.dumps({"fingerprint": fingerprint}).encode(),
                             request_id=rid, deadline=deadline, decode=lambda b: bytes(b),
                             max_response_bytes=_MAX_TICKET_BODY, max_retries=0)
-    from pgw.service.fused2_lane import items_version
+    from pgw.wire.fused2_items import items_version
 
     return _check_ticket(raw, fingerprint, ring, names, transports, items_version(weights))
 

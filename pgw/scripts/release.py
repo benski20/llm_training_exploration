@@ -10,7 +10,9 @@ What it does, in this order, and it stops at the first thing that does not hold:
 
 1. finds the wheels (``pgw_sdk-<version>-*.whl``, one version). A source distribution in the directory is an
    error: the source of this proprietary package is not released;
-2. checks every wheel with ``scripts/check_wheel.py`` (manylinux tag kept by the extensions, licence, contents);
+2. checks every wheel with ``scripts/check_wheel.py`` (manylinux tag kept by the extensions, licence, contents,
+   and that it is the CLIENT distribution: a wheel with a module of the provider inside is refused, as is a
+   ``pgw_provider`` wheel in the directory);
 3. finds the signing identity BEFORE it writes anything. Without one it stops with one line and writes nothing;
 4. copies the hash-locked requirements of each supported Python (``requirements/client/*.txt``) into the release as
    ``pgw-sdk-<version>-<python>-<platform>.txt`` with one more line: this release's wheel and its hash. One
@@ -80,6 +82,10 @@ def find_wheels(directory: Path) -> tuple[str, list[Path]]:
     if sdists:
         raise ReleaseError(f"{sdists[0]}: a source distribution is not part of a release (the source of pgw-sdk is "
                            "proprietary): remove it from the directory")
+    other = sorted(p.name for p in directory.glob("*.whl") if not p.name.startswith("pgw_sdk-"))
+    if other:
+        raise ReleaseError(f"{other[0]}: only the client wheel (pgw_sdk-*) is released; the provider wheel and "
+                           "anything else stays out of the directory")
     wheels = sorted(directory.glob("pgw_sdk-*.whl"))
     if not wheels:
         raise ReleaseError(f"no pgw_sdk-*.whl in {directory}")

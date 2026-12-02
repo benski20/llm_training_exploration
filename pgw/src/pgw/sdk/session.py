@@ -179,7 +179,7 @@ def _ca_file_matches(path: Path, pin: bytes) -> bool:
     """Whether ``path`` holds exactly one certificate, the one ``pin`` names."""
     import hmac
 
-    from pgw.enroll.service import pinned_ca
+    from pgw.enroll.ca import pinned_ca
 
     try:
         fp, _ = pinned_ca(path.read_text(encoding="ascii"))

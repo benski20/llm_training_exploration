@@ -215,9 +215,26 @@ def _check_packages() -> tuple[Status, str, dict[str, Any]]:
                   + note), data
 
 
+def _provider_installed() -> bool:
+    """Whether the compute service's code (the provider package) is installed beside the client library."""
+    import importlib.util
+
+    return importlib.util.find_spec("pgw.service") is not None
+
+
+def provider_hint() -> str:
+    from pgw.cli._common import provider_hint as hint
+
+    return hint()
+
+
 def _check_extras(roles: Iterable[str], required: bool) -> tuple[Status, str, dict[str, Any]]:
     data: dict[str, Any] = {}
     missing: dict[str, list[str]] = {}
+    if not _provider_installed():
+        if required and "service" in roles:
+            return "fail", f"the service role needs {provider_hint()}", {"service": "not installed"}
+        roles = [r for r in roles if r != "service"]  # not an extra of the client package: nothing to install
     for role in roles:
         miss = [m for m in ROLE_EXTRAS[role] if not _importable(m)]
         data[role] = "ok" if not miss else {"missing": miss}
@@ -258,13 +275,8 @@ def _check_selftest(include_gpu: bool) -> tuple[Status, str, dict[str, Any]]:
 
 
 def _check_cpu_int8() -> tuple[Status, str, dict[str, Any]]:
-    try:
-        from pgw.service.kernels import cpu_int8_available
-    except ImportError:
-        try:
-            from pgw.factory.kernels import cpu_int8_available
-        except ImportError:
-            return "skip", "no component with a cpu_int8 kernel is installed", {}
+    from pgw.core.ringmm import cpu_int8_available  # the probe the service and the factory kernels use
+
     if cpu_int8_available():
         return "ok", "exact torch._int_mm on CPU available (fast CPU path)", {"available": True}
     return "warn", "CPU int8 GEMM not exact/available; CPU falls back to float64 limbs (slower)", {"available": False}
@@ -356,6 +368,8 @@ def _check_role_settings(role: str) -> tuple[Status, str, dict[str, Any]]:
     warnings: list[str] = []
     data: dict[str, Any] = {}
     if role == "service":
+        if not _provider_installed():
+            return "fail", f"the service role needs {provider_hint()}", data
         from pgw.service.config import ServiceSettings
 
         s = ServiceSettings()

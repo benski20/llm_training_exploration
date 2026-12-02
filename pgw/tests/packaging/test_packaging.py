@@ -89,3 +89,40 @@ def test_third_party_notices_cover_linked_crates() -> None:
     for crate in ("pyo3", "numpy", "rustls", "ring", "aws-lc-rs", "aws-lc-sys", "chacha20", "zeroize"):
         ver = re.search(rf'name = "{re.escape(crate)}"\nversion = "([^"]+)"', lock)
         assert ver and f"{crate} {ver.group(1)} " in text, crate
+
+
+def test_client_locks_cover_every_supported_python() -> None:
+    """requirements/client: one hash-locked list per supported Python, CPU torch, nothing from the server extras."""
+    base = {re.split(r"[<>=\[;]", d)[0].lower() for d in PY["project"]["dependencies"]}
+    pythons = [c.rsplit(" ", 1)[1] for c in PY["project"]["classifiers"]
+               if re.fullmatch(r"Programming Language :: Python :: 3\.\d+", c)]
+    assert pythons == ["3.11", "3.12", "3.13"]
+    pack = dict(re.findall(r"^([a-z-]+)==(\S+)$", (ROOT / "requirements/pack-pins.in").read_text(), re.M))
+    for py in pythons:
+        text = (ROOT / f"requirements/client/py{py.replace('.', '')}-linux-x86_64.txt").read_text()
+        pins = dict(re.findall(r"^([A-Za-z0-9_.-]+)==(\S+) \\$", text, re.M))
+        assert base <= set(pins), (py, base - set(pins))
+        # every pinned package has at least one hash, and nothing is pinned without one
+        blocks = re.split(r"^(?=[A-Za-z0-9_.-]+==)", text, flags=re.M)[1:]
+        assert len(blocks) == len(pins) and all("--hash=sha256:" in b for b in blocks)
+        assert pins["torch"].endswith("+cpu") and "--extra-index-url https://download.pytorch.org/whl/cpu" in text
+        assert not [n for n in pins if n.startswith("nvidia") or n in ("fastapi", "uvicorn", "hypercorn", "pgw-sdk")]
+        assert all(pins[n] == v for n, v in pack.items() if n in pins)  # the versions every party tokenizes with
+
+
+def test_release_workflow_never_signs_or_publishes_by_itself() -> None:
+    import yaml
+
+    text = (ROOT / ".github/workflows/wheels.yml").read_text()
+    assert "UNTESTED: this workflow has never run" in text
+    jobs = yaml.safe_load(text)["jobs"]
+    assert set(jobs) == {"build", "sdist", "test", "release", "publish"}
+    for name, flag in (("release", "inputs.sign"), ("publish", "inputs.publish")):
+        job = jobs[name]
+        assert "github.event_name == 'workflow_dispatch'" in job["if"] and flag in job["if"]
+        assert job["environment"] in ("release", "pypi")  # approval by a person
+    assert jobs["publish"]["needs"] == ["release"] and "inputs.sign" in jobs["publish"]["if"]
+    # the source is never an artefact, and nothing uploads to an index outside the publish job
+    assert "upload-artifact" not in str(jobs["sdist"])
+    assert [n for n, j in jobs.items() if "pypi-publish" in str(j)] == ["publish"]
+    assert "secrets." not in str(jobs["build"]) + str(jobs["test"]) + str(jobs["publish"])

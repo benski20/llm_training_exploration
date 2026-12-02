@@ -125,7 +125,7 @@ class SegmentAuditor:
             # own process: the 8 GB laptop of the 2026-11-30 live run was killed for memory)
             from pgw.engine.fused2 import migration_multipliers
             from pgw.modelpack import ModelPack
-            from pgw.service.fused2_lane import fused2_fingerprint
+            from pgw.wire.fused2_items import fused2_fingerprint
 
             pack = ModelPack.open(self.pack_path, verify="fingerprint", components=None,
                                   expected_fingerprint=spec.pack_fingerprint)

@@ -34,7 +34,14 @@ import numpy as np
 from pgw.core.errors import ProtocolError
 from pgw.hemask import pks
 from pgw.hemask.pks import NR, PACK, RANK, D, PKSParams
-from pgw.hemask.wire import V3_KSK_BITS, V3_KSK_BYTES, V3_Y_BITS, pack_bits, unpack_bits
+from pgw.hemask.wire import (  # pack_ksk: the customer's packer, defined with the wire format
+    V3_KSK_BITS,
+    V3_KSK_BYTES,
+    V3_Y_BITS,
+    pack_bits,
+    unpack_bits,
+)
+from pgw.hemask.wire import pack_ksk as pack_ksk  # re-exported for existing callers
 
 __all__ = ["HINT_MODES", "PKSProvider", "hint_bytes", "hint_mode", "switch_hint_host", "unpack_ksk"]
 
@@ -58,20 +65,6 @@ def unpack_ksk(data: bytes | bytearray | memoryview, groups: int) -> np.ndarray:
             if int(v.max()) >= pks.QP[i]:
                 raise ProtocolError("maskgen v3: reply key residue out of range")
             out[g, i] = v.reshape(RANK, NR)
-    return out
-
-
-def pack_ksk(beta: np.ndarray) -> bytearray:
-    """Inverse of :func:`unpack_ksk` (customer side; natively when ``pgw_pks`` has ``pack_ksk``, same bytes)."""
-    from pgw.hemask.pks_native import native
-
-    nat = native()
-    if nat is not None and hasattr(nat, "pack_ksk") and beta.ndim == 4 and beta.shape[1] == len(V3_KSK_BITS):
-        return bytearray(nat.pack_ksk(np.ascontiguousarray(beta, dtype=np.uint32), list(V3_KSK_BITS)))
-    out = bytearray()
-    for g in range(beta.shape[0]):
-        for i, bits in enumerate(V3_KSK_BITS):
-            out += pack_bits(np.ascontiguousarray(beta[g, i], dtype=np.uint64).reshape(-1), bits)
     return out
 
 

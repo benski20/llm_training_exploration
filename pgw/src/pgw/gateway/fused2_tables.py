@@ -62,7 +62,7 @@ def build_gateway_tables(pack: Any, config: Any, ring: Any, out: str | os.PathLi
     Returns ``{"sha256", "bytes", "lane_fingerprint", **header}``: the digest is what a gateway pins."""
     from pgw.engine.fused2_masks import gateway_tables
     from pgw.gateway.fused2 import load_fused2_weights
-    from pgw.service.fused2_lane import fused2_fingerprint
+    from pgw.wire.fused2_items import fused2_fingerprint
 
     w = load_fused2_weights(pack, config)
     lane_fp = fused2_fingerprint(w, ring)

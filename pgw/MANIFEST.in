@@ -1,5 +1,5 @@
 # sdist contents beyond the Python package: the Rust workspace the extensions are built from.
-include LICENSE THIRD_PARTY_NOTICES.txt setup.py
+include LICENSE THIRD_PARTY_NOTICES.txt setup.py provider-modules.txt
 include rust/Cargo.toml rust/Cargo.lock rust/rustfmt.toml
 recursive-include rust/pgw-core-rs Cargo.toml *.rs
 recursive-include rust/pgw-fast Cargo.toml *.rs

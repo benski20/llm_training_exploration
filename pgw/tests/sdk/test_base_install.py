@@ -14,6 +14,8 @@ import sys
 import tomllib
 from pathlib import Path
 
+import pytest
+
 from tests.sdk.conftest import ROOT, Provider
 
 #: Import names of what the "gateway" and "service" extras add to the base install.
@@ -43,7 +45,9 @@ print(sorted(c.name for c in run_doctor().checks if c.status == "fail"))
 
 _SERVE = _HIDE + """
 import json, threading, urllib.request
-sys.path[:0] = [sys.argv[4], sys.argv[5]]
+sys.path[:0] = [p for p in sys.argv[4:6] if p]   # the source tree; nothing for an installed wheel
+import importlib.util, pathlib
+import pgw
 from pgw import OpenAI
 from pgw.sdk import LocalPackProvisioner
 from pgw.sdk.serve import make_server
@@ -61,7 +65,10 @@ req = urllib.request.Request(base + "/v1/chat/completions", headers={"Content-Ty
 reply = json.load(urllib.request.urlopen(req, timeout=600))
 srv.shutdown(); srv.server_close(); c.close()
 hidden = sorted(m for m in sys.modules if m.split(".")[0] in SERVER_ONLY)
-print(json.dumps({"health": health, "tokens": reply["usage"]["completion_tokens"], "server_modules": hidden}))
+provider = sorted(m for m in sys.modules if m.startswith(("pgw.service", "pgw.platform", "pgw.placement")))
+print(json.dumps({"health": health, "tokens": reply["usage"]["completion_tokens"], "server_modules": hidden,
+                  "provider_modules": provider, "pgw": str(pathlib.Path(pgw.__file__).parent),
+                  "has_service": importlib.util.find_spec("pgw.service") is not None}))
 """.replace("SERVER_ONLY", repr(SERVER_ONLY))
 
 
@@ -92,4 +99,26 @@ def test_serve_answers_without_the_server_extras(provider: Provider, tmp_path: P
     out = subprocess.run(args, capture_output=True, text=True, env=_env(), timeout=900, check=False)  # noqa: S603
     assert out.returncode == 0, out.stderr[-3000:]
     got = json.loads(out.stdout.strip().splitlines()[-1])
-    assert got == {"health": 200, "tokens": 4, "server_modules": []}
+    assert (got["health"], got["tokens"], got["server_modules"]) == (200, 4, [])
+    assert got["provider_modules"] == []  # the client never loads the provider's code, even when it is installed
+
+
+@pytest.mark.skipif(not os.environ.get("PGW_TEST_WHEEL"), reason="set PGW_TEST_WHEEL to a built pgw-sdk (client) wheel")
+def test_the_client_wheel_alone_serves(provider: Provider, tmp_path: Path) -> None:
+    """The same end-to-end run with the CLIENT WHEEL installed in a new virtual environment and no source tree on
+    the path: the wheel has no ``pgw.service`` at all (the provider under test runs from the full tree, in its own
+    process). The environment sees this interpreter's installed dependencies; the server extras are hidden."""
+    venv = tmp_path / "venv"
+    subprocess.run([sys.executable, "-m", "venv", "--system-site-packages", str(venv)], check=True)  # noqa: S603
+    env = {k: v for k, v in _env().items() if k != "PYTHONPATH"}
+    subprocess.run([str(venv / "bin/python"), "-m", "pip", "install", "-q", "--no-deps", "--force-reinstall",  # noqa: S603
+                    "--disable-pip-version-check", os.environ["PGW_TEST_WHEEL"]], check=True, env=env, cwd=tmp_path)
+    key = provider.new_key("client-wheel")
+    work = tmp_path / "work"
+    work.mkdir()
+    args = [str(venv / "bin/python"), "-c", _SERVE, key, str(work), str(provider.pack_dir), "", ""]
+    out = subprocess.run(args, capture_output=True, text=True, env=env, cwd=work, timeout=900, check=False)  # noqa: S603
+    assert out.returncode == 0, out.stderr[-3000:]
+    got = json.loads(out.stdout.strip().splitlines()[-1])
+    assert (got["health"], got["tokens"], got["server_modules"], got["provider_modules"]) == (200, 4, [], [])
+    assert got["pgw"].startswith(str(venv)) and got["has_service"] is False

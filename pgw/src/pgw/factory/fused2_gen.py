@@ -233,7 +233,7 @@ class Fused2MaskGenerator:
         if chunk_rows < 1:
             raise ConfigError("chunk_rows must be >= 1")
         if lane_fingerprint is None:
-            from pgw.service.fused2_lane import fused2_fingerprint
+            from pgw.wire.fused2_items import fused2_fingerprint
 
             lane_fingerprint = fused2_fingerprint(weights, self.ring)
         self.fingerprint = str(lane_fingerprint)

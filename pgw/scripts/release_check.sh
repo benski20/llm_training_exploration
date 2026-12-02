@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Release check: build the sdist and a wheel (from the sdist, native extensions required), repair it to a
+# Release check: build the sdist and the CLIENT wheel (from the sdist, native extensions required), repair it to a
 # manylinux tag (Linux), install it into a FRESH venv with the CPU build of torch, and run the smoke test.
 #
 #   scripts/release_check.sh                 build + install + smoke test (python3)
@@ -58,18 +58,18 @@ rm -rf "$WORK/dist" "$WORK/wheelhouse" "$WORK/src"
 "$B/python" -m build --sdist --outdir "$WORK/dist" "$ROOT" >"$WORK/sdist.log" 2>&1 || { tail -40 "$WORK/sdist.log"; exit 1; }
 SDIST="$(ls "$WORK"/dist/*.tar.gz)"
 
-say "wheel from the sdist (native extensions required)"
+say "client wheel from the sdist (PGW_DIST=client: no provider code; native extensions required)"
 mkdir -p "$WORK/src" && tar -xzf "$SDIST" -C "$WORK/src"
 SRC="$(ls -d "$WORK"/src/*/)"
 if [ "$USE_ZIG" = 1 ]; then
     ARCH="$(uname -m)"
     GLIBC="${MANYLINUX#manylinux_}"; GLIBC="${GLIBC/_/.}"
-    (cd "$SRC" && PATH="$B:$PATH" PGW_REQUIRE_NATIVE=1 CARGO=cargo-zigbuild \
+    (cd "$SRC" && PATH="$B:$PATH" PGW_DIST=client PGW_REQUIRE_NATIVE=1 CARGO=cargo-zigbuild \
         CARGO_BUILD_TARGET="$ARCH-unknown-linux-gnu.$GLIBC" \
         "$B/python" -m build --wheel --no-isolation --outdir "$WORK/dist" . >"$WORK/build.log" 2>&1) \
         || { tail -40 "$WORK/build.log"; exit 1; }
 else
-    (cd "$SRC" && PGW_REQUIRE_NATIVE=1 "$B/python" -m build --wheel --no-isolation --outdir "$WORK/dist" . \
+    (cd "$SRC" && PGW_DIST=client PGW_REQUIRE_NATIVE=1 "$B/python" -m build --wheel --no-isolation --outdir "$WORK/dist" . \
         >"$WORK/build.log" 2>&1) || { tail -40 "$WORK/build.log"; exit 1; }
 fi
 mkdir -p "$WORK/wheelhouse"   # wheels only: the sdist stays in $WORK/dist, it is a build check and never released
@@ -82,8 +82,12 @@ else
 fi
 WHEEL="$(ls "$WORK"/wheelhouse/*.whl)"
 "$B/twine" check --strict "$WORK"/wheelhouse/* "$SDIST"
-# the tag must be one the extensions keep (macOS: tags and contents only)
+# the tag must be one the extensions keep (macOS: tags and contents only), and no provider module may be inside
 "$B/python" "$ROOT/scripts/check_wheel.py" "$WHEEL"
+"$B/python" "$ROOT/scripts/client_boundary.py" >/dev/null || { "$B/python" "$ROOT/scripts/client_boundary.py"; exit 1; }
+# the provider's part, for our own machines: beside the release directory, never in it
+"$B/python" "$ROOT/scripts/build_provider_wheel.py" "$WORK/provider" >&2
+PROVIDER_WHEEL="$(ls "$WORK"/provider/*.whl)"
 
 say "wheel contents"
 "$B/python" - "$WHEEL" <<'EOF'
@@ -117,7 +121,7 @@ fi
 
 say "smoke test (installed package, outside the source tree)"
 mkdir -p "$WORK/cwd"
-(cd "$WORK/cwd" && "$V/python" "$ROOT/scripts/smoke_installed.py")
+(cd "$WORK/cwd" && "$V/python" "$ROOT/scripts/smoke_installed.py" --client-only)
 (cd "$WORK/cwd" && PGW_NATIVE=0 "$V/python" "$ROOT/scripts/smoke_installed.py" --allow-pure)
 
 say "sizes (client install)"
@@ -128,7 +132,8 @@ echo "installed site-packages: $(du -sh "$SITE" | cut -f1) (torch: $(du -sh "$SI
 if [ "$RUN_TESTS" = 1 ]; then
     say "native bit-identity tests against the installed wheel"
     # Some of these tests start the compute service's lane in-process: they need the service extra.
-    "$V/pip" install -q --disable-pip-version-check ${IDX[@]+"${IDX[@]}"} "$WHEEL[service]" \
+    # ... and the service itself: the provider wheel on top of the client wheel (= the full tree)
+    "$V/pip" install -q --disable-pip-version-check ${IDX[@]+"${IDX[@]}"} "$WHEEL[service]" "$PROVIDER_WHEEL" \
         pytest pytest-asyncio pytest-timeout
     # -p no:cacheprovider: never write into the source tree; rootdir conftest only adds fixtures.
     # test_fused2_driver_with_split_and_prefetch drives the service's CPU emulation of its GPU kernels,

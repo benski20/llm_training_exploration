@@ -194,7 +194,7 @@ def build_fused2_generators(settings: FactorySettings, packs: list[Any], *, work
     (:mod:`pgw.factory.fused2_he`). ``mask_service``: the bit-exact start-up check before the first segment."""
     from pgw.engine.fused2 import Fused2Weights, migration_multipliers
     from pgw.factory.fused2_gen import Fused2MaskGenerator
-    from pgw.service.fused2_lane import fused2_fingerprint
+    from pgw.wire.fused2_items import fused2_fingerprint
 
     gens: dict[tuple[str, str], Any] = {}
     vpath = getattr(settings, "fused2_variant_path", None)

@@ -7,7 +7,7 @@ cd /opt/pgw-src/current
 export CARGO_HOME=/opt/cargo RUSTUP_HOME=/opt/rustup PATH="/opt/pgw/bin:/opt/cargo/bin:$PATH" PIP_DISABLE_PIP_VERSION_CHECK=1
 out="$PGW_JOB_RESULT_DIR/wheel"; mkdir -p "$out"
 t0=$(date +%s)
-PGW_REQUIRE_NATIVE=1 /opt/pgw/bin/pip wheel . --no-deps -w "$out" 2>&1 | tail -5
+PGW_DIST=client PGW_REQUIRE_NATIVE=1 /opt/pgw/bin/pip wheel . --no-deps -w "$out" 2>&1 | tail -5  # client only
 echo "pip wheel: rc ${PIPESTATUS[0]} after $(( $(date +%s) - t0 )) s"
 ls -la "$out"
 for w in "$out"/*.whl; do

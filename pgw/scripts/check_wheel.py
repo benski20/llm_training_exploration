@@ -16,7 +16,10 @@ Checks, each one a ``FAIL`` line and exit code 1 when it does not hold:
   links a shared library outside the manylinux allowance (``libc``, ``libm``, ``libgcc_s``, ...);
 * licence: ``License-Expression: LicenseRef-Proprietary`` and the files ``LICENSE`` and
   ``THIRD_PARTY_NOTICES.txt`` under ``dist-info/licenses``; ``Requires-Python`` is set;
-* nothing but the package is inside: no tests, research notes, benchmarks, Rust sources or byte-code caches.
+* nothing but the package is inside: no tests, research notes, benchmarks, Rust sources or byte-code caches;
+* it is the CLIENT distribution: none of the provider's modules (``provider-modules.txt``: the compute service,
+  the developer platform, placement and their helpers) is inside. A wheel of the full tree (``PGW_DIST=full``,
+  the provider's own deployments) is refused here, so it can never be signed or published as ``pgw-sdk``.
 """
 
 from __future__ import annotations
@@ -28,6 +31,7 @@ import sys
 import zipfile
 from dataclasses import dataclass, field
 from email.parser import Parser
+from fnmatch import fnmatch
 from pathlib import Path
 
 DIST = "pgw_sdk"
@@ -40,6 +44,27 @@ ALLOWED_LIBS = ("libc.so.6", "libm.so.6", "libdl.so.2", "libpthread.so.0", "libr
 MACHINES = {"x86_64": 62, "aarch64": 183}
 STRAY = re.compile(r"(^|/)(tests?|research|benchmarks|rust|deploy|docs|scripts|__pycache__)/|\.py[co]$|\.rs$")
 _SHT_DYNAMIC, _SHT_VERNEED, _DT_NEEDED = 6, 0x6FFFFFFE, 1
+PROVIDER_LIST = Path(__file__).resolve().parent.parent / "provider-modules.txt"
+
+
+def provider_patterns(path: Path = PROVIDER_LIST) -> tuple[str, ...]:
+    """The module patterns that must not be in a client wheel (the one list setup.py builds by)."""
+    lines = path.read_text(encoding="utf-8").splitlines()
+    return tuple(ln.strip() for ln in lines if ln.strip() and not ln.lstrip().startswith("#"))
+
+
+def provider_files(names: list[str], patterns: tuple[str, ...]) -> list[str]:
+    """The wheel members that belong to a provider module: its source file, or any file under a provider package."""
+    out = []
+    for name in names:
+        if not name.startswith("pgw/"):
+            continue
+        parts = name.split("/")
+        module = ".".join(parts[:-1] + ([] if parts[-1] == "__init__.py" else [parts[-1].removesuffix(".py")]))
+        folder = ".".join(parts[:-1])
+        if any(fnmatch(m, p) or fnmatch(m, p + ".*") for p in patterns for m in (module, folder)):
+            out.append(name)
+    return out
 
 
 @dataclass
@@ -141,6 +166,14 @@ def check_wheel(path: Path, allow_linux_tag: bool = False, max_glibc: str | None
         stray = sorted(n for n in names if STRAY.search(n))
         if extra or stray:
             fails.append(f"files that are not the package: {(extra + stray)[:6]}")
+        try:
+            provider = provider_files(names, provider_patterns())
+        except OSError:
+            fails.append(f"{PROVIDER_LIST.name} is not beside the script: the client boundary cannot be checked")
+            provider = []
+        if provider:
+            fails.append(f"{len(provider)} file(s) of the provider's code are inside ({', '.join(provider[:3])}, ...): "
+                         "this is a build of the full tree; the customer's wheel is built with PGW_DIST=client")
 
         linux = [p for p in plats if p.startswith(("manylinux", "linux_"))]
         floor: tuple[int, ...] | None = None

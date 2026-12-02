@@ -138,8 +138,31 @@ class LazyGroup(click.Group):
         return cmd
 
 
+#: Marker in a lazy command's "extra" field: the command is part of the provider distribution, not of an extra.
+PROVIDER_PACKAGE = "pgw-provider"
+
+
+def provider_hint() -> str:
+    """What to say when provider code is asked for on a client install."""
+    return ("the provider package (pgw-provider: the compute service, operated by the PGW provider), which is not "
+            "part of the client package pgw-sdk")
+
+
 def _unavailable_command(name: str, extra: str, exc: ImportError) -> click.Command:
     missing = getattr(exc, "name", None) or str(exc)
+    if extra == PROVIDER_PACKAGE and str(missing).startswith("pgw"):  # the module itself is absent: a client install
+
+        @click.command(name, context_settings={"ignore_unknown_options": True, "allow_extra_args": True,
+                                               "help_option_names": []},
+                       help="(provider package only: not part of pgw-sdk)", add_help_option=False)
+        @click.pass_context
+        def _provider_cmd(ctx: click.Context) -> None:
+            click.echo(f"error [config]: 'pgw {name}' needs {provider_hint()}", err=True)
+            ctx.exit(EXIT_ERROR)
+
+        return _provider_cmd
+    if extra == PROVIDER_PACKAGE:
+        extra = "service"  # the provider package is there, one of its dependencies is not
 
     @click.command(name, context_settings={"ignore_unknown_options": True, "allow_extra_args": True,
                                            "help_option_names": []},
