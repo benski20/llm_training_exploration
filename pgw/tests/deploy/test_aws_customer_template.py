@@ -644,6 +644,54 @@ def test_bootstrap_stub_run_as_a_plain_launch(tmp_path: Path) -> None:
     assert any(c.startswith("aws ssm get-parameter") and "--with-decryption" in c for c in calls)
 
 
+@pytest.mark.skipif(shutil.which("bash") is None or not Path("/usr/bin/install").exists(), reason="needs bash")
+def test_the_servers_logs_are_rotated_by_size_so_that_a_busy_endpoint_cannot_fill_the_disk(tmp_path: Path) -> None:
+    """endpoint.log gets a line per request (refused ones too) and used to grow without limit. Stage 2 installs a
+    size-based rotation of its own, run every five minutes: 50 MB, five compressed generations, the file emptied in
+    place because the service holds it open in append mode."""
+    rc, out, calls, root = _stub_run(tmp_path, {"PGW_KEY_SOURCE": "secretsmanager:k", "PGW_PREINSTALLED": "1",
+                                                "PGW_REGION": "us-east-2"}, preinstalled=True)
+    assert rc == 0, out
+    conf = (root / "etc/pgw/logrotate.conf").read_text()
+    lines = [ln.strip() for ln in conf.splitlines()]
+    assert lines[0] == f"{root}/var/log/pgw/*.log {{" and lines[-1] == "}"
+    assert set(lines[1:-1]) == {"size 50M", "rotate 5", "compress", "copytruncate", "missingok", "notifempty"}
+    units = root / "etc/systemd/system"
+    service = (units / "pgw-logrotate.service").read_text()
+    assert "Type=oneshot" in service and f"--state {root}/var/log/pgw/logrotate.state {root}/etc/pgw/logrotate.conf" in service
+    assert "logrotate.state" not in conf and not "logrotate.state".endswith(".log")  # the state file is not rotated
+    timer = (units / "pgw-logrotate.timer").read_text()
+    assert "OnUnitActiveSec=300\n" in timer and "OnBootSec=300\n" in timer and "WantedBy=timers.target" in timer
+    assert "systemctl enable --now pgw-logrotate.timer" in calls
+    assert any(c.startswith("dnf install") and " logrotate" in c for c in calls)
+    # the service appends (so emptying the file in place works) and its log is not world-readable
+    unit = (units / "pgw-endpoint.service").read_text()
+    assert f"StandardOutput=append:{root}/var/log/pgw/endpoint.log" in unit
+    assert stat.S_IMODE((root / "var/log/pgw/endpoint.log").stat().st_mode) == 0o640
+    # the CloudWatch agent ships the same file, so what rotation drops locally is still in the log group
+    stage2 = STAGE2.read_text(encoding="utf-8")
+    assert '"file_path": "/var/log/pgw/endpoint.log"' in stage2 and "RETENTION ON THE SERVER" in stage2
+    logrotate = shutil.which("logrotate")
+    if logrotate is None:
+        return
+    # the real program on this configuration: a log over the size is rotated and emptied in place, a small one is not
+    small = tmp_path / "rot"
+    small.mkdir()
+    (small / "big.log").write_bytes(b"x" * 4096)
+    (small / "tiny.log").write_bytes(b"y" * 10)
+    test_conf = small / "conf"
+    test_conf.write_text(conf.replace(f"{root}/var/log/pgw/*.log", f"{small}/*.log").replace("size 50M", "size 1k"))
+    with open(small / "big.log", "ab") as held:  # the service's handle, in append mode
+        r = subprocess.run([logrotate, "--state", str(small / "state"), str(test_conf)], capture_output=True,  # noqa: S603
+                           text=True, check=False)
+        assert r.returncode == 0, r.stderr
+        assert (small / "big.log").stat().st_size == 0 and (small / "big.log.1.gz").exists()
+        held.write(b"next line\n")
+        held.flush()
+        assert (small / "big.log").read_bytes() == b"next line\n"
+    assert (small / "tiny.log").stat().st_size == 10 and not (small / "tiny.log.1.gz").exists()
+
+
 # ---- what goes with the template -------------------------------------------------------------------------------
 
 def test_launch_policy_is_scoped_to_the_name_prefix() -> None:

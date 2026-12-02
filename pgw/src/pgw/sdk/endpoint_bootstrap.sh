@@ -55,11 +55,11 @@ esac
 
 # ---- packages (Python came with stage 1)
 if command -v dnf >/dev/null; then
-  dnf install -y -q ethtool ${PGW_LOG_GROUP:+amazon-cloudwatch-agent} ${PGW_CFN_STACK:+aws-cfn-bootstrap}
+  dnf install -y -q ethtool logrotate ${PGW_LOG_GROUP:+amazon-cloudwatch-agent} ${PGW_CFN_STACK:+aws-cfn-bootstrap}
 else
   export DEBIAN_FRONTEND=noninteractive
   apt-get -o DPkg::Lock::Timeout=600 update -qq
-  apt-get -o DPkg::Lock::Timeout=600 install -y -qq --no-install-recommends ethtool curl >/dev/null
+  apt-get -o DPkg::Lock::Timeout=600 install -y -qq --no-install-recommends ethtool logrotate curl >/dev/null
 fi
 
 # ---- logs and metrics to the customer's own CloudWatch, started first so that a failed start can be read there
@@ -140,7 +140,27 @@ if [ -n "$TOKEN_PRE$ORIGIN_PRE" ]; then
   printf '[Service]\nType=oneshot\n%s\n%s\n' "${TOKEN_PRE/Pre=+/=}" "${ORIGIN_PRE/Pre=+/=}" > $U.service
   printf '[Timer]\nOnBootSec=60\nOnUnitActiveSec=60\n[Install]\nWantedBy=timers.target\n' > $U.timer
 fi
-touch /var/log/pgw/endpoint.log; chown pgw:pgw /var/log/pgw/endpoint.log
+touch /var/log/pgw/endpoint.log; chown pgw:pgw /var/log/pgw/endpoint.log; chmod 0640 /var/log/pgw/endpoint.log
+# ---- LOG ROTATION: the service appends one line per request to endpoint.log, refused ones included, so a busy or
+# a flooded endpoint must not be able to fill the disk. Every 5 minutes a log of /var/log/pgw that has passed
+# 50 MB is copied aside, compressed, and emptied in place (the service and the CloudWatch agent keep the file
+# they have open). RETENTION ON THE SERVER: the current file plus the 5 newest compressed ones per log, at most
+# about 300 MB of text; older lines exist only in CloudWatch (PGW_LOG_GROUP, kept for LogRetentionDays).
+cat > /etc/pgw/logrotate.conf <<'ROTATE'
+/var/log/pgw/*.log {
+  size 50M
+  rotate 5
+  compress
+  copytruncate
+  missingok
+  notifempty
+}
+ROTATE
+chmod 0644 /etc/pgw/logrotate.conf
+U=/etc/systemd/system/pgw-logrotate
+printf '[Unit]\nDescription=PGW endpoint log rotation\n[Service]\nType=oneshot\nExecStart=%s --state /var/log/pgw/logrotate.state /etc/pgw/logrotate.conf\n' \
+  "$(command -v logrotate || echo /usr/sbin/logrotate)" > $U.service
+printf '[Timer]\nOnBootSec=300\nOnUnitActiveSec=300\n[Install]\nWantedBy=timers.target\n' > $U.timer
 cat > /etc/systemd/system/pgw-endpoint.service <<UNIT
 [Unit]
 Description=PGW endpoint (OpenAI-compatible port)
@@ -173,6 +193,7 @@ systemctl daemon-reload
 systemctl enable pgw-endpoint.service
 systemctl restart pgw-endpoint.service
 [ -z "$TOKEN_PRE$ORIGIN_PRE" ] || systemctl enable --now pgw-token-refresh.timer
+systemctl enable --now pgw-logrotate.timer
 
 for _ in $(seq 1 360); do
   if curl -fsS -m 5 -o /dev/null "http://127.0.0.1:$PGW_PORT/healthz"; then
