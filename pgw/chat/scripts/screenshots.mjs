@@ -57,7 +57,7 @@ async function run(browser, theme, vp) {
   await page.goto(`${BASE}/?state=slow`);
   await page.waitForSelector(".welcome-title");
   if (phone && (await page.$(".sidebar.is-open"))) await page.click(".scrim");
-  await page.fill("textarea", "How does masking keep my words private?");
+  await page.fill("textarea", "How does the encryption keep my words private?");
   await page.keyboard.press("Enter");
   await page.waitForSelector(".thinking");
   await page.waitForSelector(".slow-hint", { timeout: 10000 });

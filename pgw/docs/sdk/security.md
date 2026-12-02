@@ -4,29 +4,39 @@ This page summarises the security of the PGW client library for security reviewe
 in the [security whitepaper](../security/whitepaper.md) and the [threat model](../security/threat-model.md).
 It also states plainly what has not been reviewed yet.
 
+PGW is encrypted inference in its cryptographic mode. Your process encrypts every value it sends to our GPUs with a
+fresh one-time mask (`x + r` in a ring of integers, `r` uniform and used once: one-time-pad encryption), our GPUs
+compute on that encrypted data without ever holding the masks, which are the keys, and your process runs a
+cryptographic integrity check on every result before it removes the mask. On this page "masked" is the precise term
+for "encrypted with a one-time mask". TLS is the standard transport encryption of the connection; it is used as
+well and is not the encryption this page is about. The API key and access tokens are credentials, not keys of the
+encryption.
+
 ## Parties and trust
 
 | party | trusted with | assumption |
 |---|---|---|
 | Your process and machine | everything (plaintext prompts, answers, masks, keys) | you control it; if it is compromised, PGW cannot protect the data |
-| Our compute service and GPUs | masked activations, encrypted mask material, usage metadata | **untrusted**: may be curious or actively malicious |
-| The network | TLS-encrypted traffic | untrusted |
+| Our compute service and GPUs | encrypted (masked) activations, encrypted mask material, usage metadata | **untrusted**: may be curious or actively malicious |
+| The network | TLS-encrypted traffic (transport encryption; the activations inside it are already encrypted with one-time masks) | untrusted |
 
 The model weights are public. Their secrecy is not a goal.
 
 ## What is protected
 
-* **Confidentiality of content.** Every activation sent to our GPU is masked with a fresh uniformly random
-  value used exactly once. For each such use the masked value is statistically independent of your data
-  (one-time pad; whitepaper section 4). Masks are never reused: the library refuses reuse and treats an
+* **Confidentiality of content.** Every activation sent to our GPU is encrypted with a one-time mask: a fresh
+  uniformly random value used exactly once is added to it. For each such use the masked value is statistically
+  independent of your data (one-time pad: information-theoretic for masks that are uniform and used once;
+  whitepaper section 4). As deployed, masks are expanded from secret seeds with HKDF-SHA-256 and ChaCha20, so the
+  property is computational at the level of that generator. Masks are never reused: the library refuses reuse and treats an
   attempt as a security incident (`mask_reuse`).
 * **Confidentiality of the masks.** With the encrypted schemes (`pks-v3`, `mlwe`), our service helps
   generate masks while seeing them only encrypted under lattice-based encryption keyed in your process.
   Here confidentiality is computational: it rests on the hardness of ring or module learning-with-errors
   (post-quantum lattice assumptions), not on the one-time pad alone. With `mask_scheme="plain"` no help from
   us is used and no such assumption is needed.
-* **Integrity.** Each result from our GPU is checked in your process with Freivalds' algorithm and a range
-  check before use; with the default settings a wrong result passes one check with probability at most
+* **Integrity.** Each result from our GPU passes a cryptographic integrity check in your process (Freivalds'
+  algorithm and a range check) before use; with the default settings a wrong result passes one check with probability at most
   2^-20 (floor; usually better), and a detected failure fails the request (`integrity_check_failed`).
   Mask material we help produce is self-checked with at least 40 bits of soundness against errors of our
   choosing before use.

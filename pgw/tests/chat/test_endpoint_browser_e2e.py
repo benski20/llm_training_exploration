@@ -141,7 +141,7 @@ def test_quickstart_done_to_a_stopped_answer(stack: dict[str, Any], tmp_path: Pa
         page.wait_for_url(platform + "/platform/")
         page.click("a.nav-link[title=Chat]")
         page.wait_for_selector("#chat-open")
-        assert "Your chat runs on your own server; we never see it." in page.inner_text("main")
+        assert "What it sends to our GPUs is encrypted there; we never see your words." in page.inner_text("main")
         page.fill("#chat-address", endpoint + "/v1")  # the EndpointUrl, as pasted from the stack's outputs
         _shot(page, "e2e-1-platform-chat")
         with ctx.expect_page() as opened:
@@ -166,7 +166,7 @@ def test_quickstart_done_to_a_stopped_answer(stack: dict[str, Any], tmp_path: Pa
         assert sess["httpOnly"] is True and sess["sameSite"] == "Strict" and sess["path"] == "/chat"
         assert chat.evaluate("document.cookie") == ""  # scripts cannot read the session
         assert chat.evaluate("JSON.stringify(Object.assign({}, localStorage, sessionStorage))").count(TOKEN) == 0
-        chat.wait_for_selector(".indicator .indicator-label:text('Private')")
+        chat.wait_for_selector(".indicator .indicator-label:text('Encrypted')")
 
         # ---- upload a PDF and a DOCX, ask about them, streamed answer -------------------------------------------
         chat.set_input_files("[data-testid=file-input]", [str(pdf), str(docx)])

@@ -1535,6 +1535,45 @@ strong {
   line-height: 1.55;
   color: var(--fg-muted);
 }
+/* The product in one line and three, with the review status (sign-up) */
+.login-pitch {
+  margin-top: var(--space-5);
+  padding-top: var(--space-5);
+  border-top: 1px solid var(--border);
+  font-size: var(--text-sm);
+  line-height: 1.55;
+  color: var(--fg-muted);
+}
+.login-pitch-lead {
+  color: var(--fg);
+  font-weight: 560;
+}
+.login-pitch ul {
+  margin: var(--space-3) 0 0;
+  padding-left: 1.2em;
+  list-style: disc;
+}
+.login-pitch li + li {
+  margin-top: var(--space-1);
+}
+.login-pitch-status {
+  margin-top: var(--space-3);
+  margin-bottom: var(--space-5);
+}
+/* The review status at the foot of the overview */
+.review-status {
+  display: flex;
+  gap: 8px;
+  margin-top: var(--space-4);
+  font-size: var(--text-sm);
+  line-height: 1.55;
+  color: var(--fg-muted);
+}
+.review-status svg {
+  flex: none;
+  margin-top: 3px;
+  color: var(--fg-subtle);
+}
 .login-callout:empty {
   display: none;
 }
@@ -2476,7 +2515,7 @@ strong {
 }
 @page paper-security {
   @bottom-left {
-    content: "PGW · Security and privacy · version 1.0 · 2026-12-02";
+    content: "PGW · Encryption and security · version 1.0 · 2026-12-02";
     font-family: "IBM Plex Sans", Arial, sans-serif;
     font-size: 8.5pt;
     color: #514d46;

@@ -75,7 +75,7 @@ def chat_schedule(schedule: str | None, prefix_cache: str, factory_weights: str 
 def chat_command(model: str | None, port: int, no_browser: bool, no_history: bool, factory_weights: str | None,
                  prefix_cache: str, speculation: str | None, schedule: str | None, usage_reports: bool,
                  max_tokens: int, demo: bool, cache_dir: Path | None, state_dir: Path | None) -> None:
-    """Private chat on this computer: plaintext stays here, the GPU sees only masked data.
+    """Chat on this computer by encrypted inference: plaintext stays here, the GPU computes on encrypted data.
 
     Starts a server on 127.0.0.1 that only this browser session can use (a random token per launch) and opens the
     chat in your browser. Needs your SDK key in PGW_API_KEY (or asks for it).

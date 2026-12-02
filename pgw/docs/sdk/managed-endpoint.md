@@ -4,9 +4,10 @@ You do not need to own a server, or to know how to set one up. One click creates
 and network, an endpoint that speaks the OpenAI API. Your applications point their existing OpenAI client at
 it. The server behind it is chosen, placed, kept healthy and updated for you.
 
-The server is the one machine that sees your prompts and answers in plain text. That is why it runs in your
-account, under your control, and not in ours: we never host it, and we have no login, no role and no access to
-its data.
+The server is the one machine that sees your prompts and answers in plain text. It encrypts what it sends on to
+our GPUs with one-time masks and keeps the keys ([Concepts](concepts.md#the-words-on-these-pages)). That is why it
+runs in your account, under your control, and not in ours: we never host it, and we have no login, no role and no
+access to its data.
 
 > **Status.** The private endpoint was launched in a real account twice on 2026-12-01 and answered. The
 > **public option** (below) was added on 2026-12-02 and is **not launched yet**: it passes its offline checks,
@@ -60,11 +61,12 @@ at home the same way it works inside your network. The chat page is at `ChatUrl`
 - **The server stays private.** It still has no public address. The load balancer in front of it stays internal
   and admits CloudFront (and the client group) only, so there is no way in from the internet that goes around
   CloudFront.
-- **Where encryption ends.** Your request is encrypted (HTTPS only, TLS 1.2 or newer) from your application to
+- **Where transport encryption ends.** Your request is encrypted (HTTPS only, TLS 1.2 or newer) from your application to
   CloudFront, an AWS service running in your account. From there it travels to your server inside your VPC as
   plain HTTP, over AWS's network and never over the internet. That last hop is not encrypted: CloudFront can
-  only encrypt it towards a certificate for a name, which is the thing this option spares you. Our GPUs still
-  receive only masked data; nothing about what we can see changes.
+  only encrypt it towards a certificate for a name, which is the thing this option spares you. The data sent on to
+  our GPUs is encrypted by the product either way: our GPUs still receive only data encrypted with one-time masks,
+  and nothing about what we can see changes. The access token is a credential, not a key of that encryption.
 - **Banks and similar:** prefer private. If you need access from outside, use your own name and certificate
   (next section) when your rules require that you hold the certificate, that TLS reaches your own load
   balancer, that only named addresses may connect at the network level, or that no content-delivery service
@@ -102,7 +104,7 @@ What that means, line by line, and where it is not met yet. "The service" is `pg
 | address | the vendor's name and certificate | AWS's name and certificate, on a resource in your account |
 | encryption in transit | HTTPS to the vendor | HTTPS to CloudFront in your account, then plain HTTP inside your VPC |
 | authentication | an API key the vendor issues and stores | a token that only you hold, in your Secrets Manager |
-| who can read your prompts | the vendor: its servers process them in plain text | **only your own server.** The GPU provider (us) receives masked data that is random to it |
+| who can read your prompts | the vendor: its servers process them in plain text | **only your own server.** The GPU provider (us) receives encrypted data that is random to it, and does not hold the keys |
 | rate limits and abuse controls | the vendor's, built in | AWS's flood protection, and the service's own limits on wrong tokens, request rate and requests in progress; the numbers are yours to change |
 | logs | the vendor's, under its retention policy | yours, in your account: one line of metadata per request, never content |
 | who operates it | the vendor | you own it; the stack keeps it running, and you approve updates, rotate the token and pay AWS |
@@ -241,11 +243,11 @@ check and the paths we still have to measure. During an update two servers run f
 
 | | |
 |---|---|
-| your prompts and answers | **We cannot see them.** They exist in plain text only on the server in your account. Our GPUs receive masked data that is random to them, and the server checks every result |
+| your prompts and answers | **We cannot see them.** They exist in plain text only on the server in your account. Our GPUs receive encrypted (masked) data that is random to them, and the server checks every result with a cryptographic integrity check |
 | your API key | It is in your Secrets Manager. We know the key, because we issued it; we do not see where or how you store it |
 | the server | **We have no access.** The stack creates no role, user or key for us. Nobody can log in over SSH. A shell through AWS Session Manager exists only if you turn it on, and then only for your own administrators |
 | logs and metrics | They go to your CloudWatch, not to us. The service does not log the content of requests |
-| what we do see | the masked traffic your server sends to our service, when and how much, from which address, and which model your key uses |
+| what we do see | the encrypted traffic your server sends to our service, when and how much, from which address, and which model your key uses |
 
 **The software is the remaining trust.** Whoever can change the software on the server could, in principle,
 read what it handles. This is how that is contained, and what is still open:

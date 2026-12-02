@@ -83,38 +83,46 @@ _NO_REVIEW = ("<strong>No independent security review yet.</strong> The protocol
               "design property with the assumptions stated next to it.")
 
 # =====================================================================================================
-# (i) Security and privacy
+# (i) Encryption and security
 # =====================================================================================================
 SECURITY = Paper(
     slug="security",
-    title="Security and privacy",
-    subtitle="What PGW protects, what it does not, and what has not been reviewed",
-    teaser="The threat model, what we learn and what we do not, and the review status.",
+    title="Encryption and security",
+    subtitle="How PGW encrypts your data, what that protects, what it does not, and what has not been reviewed",
+    teaser="The encryption, the threat model, what we learn and what we do not, and the review status.",
     date="2026-12-02",
     version="1.0",
-    summary=("PGW runs open-weight language models on our GPUs without giving us your prompts or answers in "
-             "readable form. A client library in your process masks every value before it leaves and checks every "
-             "result that comes back. This paper states who is trusted with what, what we still learn (how long "
-             "your requests are and when they happen), how masking and checking work in outline, where keys and "
-             "tokens are kept, and the limits of the design and of its review."),
+    summary=("PGW is encrypted inference for open-weight language models: our GPUs compute on encrypted data. A "
+             "client library in your process encrypts every value with a fresh one-time mask before it leaves, "
+             "keeps the masks, which are the keys, and runs a cryptographic integrity check on every result before "
+             "it decrypts it. This paper states who is trusted with what, what we still learn (how long your "
+             "requests are and when they happen), how the encryption and the integrity check work in outline and "
+             "on which assumptions each part rests, where keys and tokens are kept, and the limits of the design "
+             "and of its review."),
     notice=_NO_REVIEW,
     sections=(
         Section("parties", "Parties and trust",
                 "<p>There are three parties. The design trusts only the first.</p>"
                 + _table(("Party", "Holds", "Assumption"), (
-                    ("Your process and machine", "Everything: prompts, answers, masks and keys in plain text",
+                    ("Your process and machine", "Everything: prompts and answers in plain text, the one-time masks (the encryption keys) and your credentials",
                      "You control it. If it is compromised, PGW cannot protect the data."),
-                    ("Our compute service and GPUs", "Masked values, encrypted mask material where a mask scheme uses it, usage metadata",
+                    ("Our compute service and GPUs", "Encrypted (masked) values, encrypted mask material where a mask scheme uses it, usage metadata",
                      "Untrusted. It may be curious or actively malicious."),
                     ("The network", "TLS-encrypted traffic", "Untrusted."),
                 ))
-                + "<p>The model weights are public open weights. Keeping them secret is not a goal.</p>"),
+                + "<p>The model weights are public open weights. Keeping them secret is not a goal.</p>"
+                "<p>Two kinds of encryption appear in this paper, and they are not the same thing. <strong>The "
+                "product's encryption</strong> is applied by the client library to the data our GPUs compute on "
+                "(section 4). <strong>Transport encryption</strong> is TLS, the standard protection of a network "
+                "connection. TLS ends at our service. The product's encryption does not: what our service receives "
+                "inside the TLS connection is still encrypted, and we do not hold the keys.</p>"),
         Section("where", "What runs where",
                 _figure(diagrams.request_flow())
                 + "<p>In your process, on CPU and in plain text: the tokenizer and chat template, the embedding lookup, "
-                "attention, normalisation and sampling; the masking and unmasking of every value sent to us; the "
-                "check of every result; and background threads that prepare one-time masks ahead of use.</p>"
-                "<p>On our side: the large matrix products, on masked data. With some mask schemes we also help to "
+                "attention, normalisation and sampling; the encryption of every value sent to us with a one-time mask, "
+                "and the decryption of every result; the cryptographic integrity check of every result; and "
+                "background threads that prepare one-time masks ahead of use.</p>"
+                "<p>On our side: the large matrix products, on encrypted data. With some mask schemes we also help to "
                 "generate masks, on encrypted data. We store no prompts or answers because we never receive them.</p>"
                 "<p>Your process needs no GPU. With the managed endpoint (section 8) that process is a server in "
                 "your own cloud account, and your applications call it.</p>"),
@@ -123,8 +131,8 @@ SECURITY = Paper(
                 + _table(("Data", "Readable by you", "Readable by us"), (
                     ("Prompts, system prompts, conversation history", "yes", "no"),
                     ("Generated text, token ids, logits, log-probabilities", "yes", "no"),
-                    ("Intermediate values of the model", "yes", "no (masked)"),
-                    ("Your one-time masks and their secret keys", "yes", "no"),
+                    ("Intermediate values of the model", "yes", "no (encrypted with one-time masks)"),
+                    ("Your one-time masks (the encryption keys) and the secrets they are derived from", "yes", "no"),
                     ("Which model you use, how many tokens, when", "yes", "<strong>yes</strong>"),
                     ("Request timing and sizes on the network", "yes", "<strong>yes</strong>"),
                 ))
@@ -135,25 +143,34 @@ SECURITY = Paper(
                 "that reuses a cached prompt prefix sends only its new tokens' rows, so we can tell that it "
                 "continued an earlier request and roughly how long its context is. With region routing and usage "
                 "reports on, the library sends one content-free demand record per model and hour.</p>"),
-        Section("masking", "How masking works, in outline",
+        Section("masking", "How the encryption works, in outline",
                 "<p>The costly part of inference is multiplying the model's intermediate values by large weight "
-                "matrices. That part runs on our GPU. Before a value leaves your process, the library adds a fresh "
-                "random mask to it. The GPU multiplies the masked value by the public weights. Your process "
-                "subtracts the mask's share from the result.</p>"
+                "matrices. That part runs on our GPU, on encrypted data. Before a value <em>x</em> leaves your "
+                "process, the library encrypts it with a one-time mask: it adds a fresh random value <em>r</em> to "
+                "it, in a ring of integers, and sends <em>x</em> + <em>r</em>. This is one-time-pad encryption over "
+                "a ring. The mask <em>r</em> is the key. The GPU multiplies the encrypted value by the public "
+                "weights. Your process decrypts the result by subtracting the mask's share from it. In the rest of "
+                "this paper, <em>mask</em> is the precise term for that one-time key, and <em>masked</em> means "
+                "encrypted with it.</p>"
                 "<p>The property rests on three conditions:</p>"
                 "<ul><li>Each mask is uniformly random and secret.</li>"
                 "<li>Each mask is used exactly once. The library refuses reuse and treats an attempt as a security "
                 "incident (<code>mask_reuse</code>). A request that stops for any reason discards the masks it "
                 "reserved and did not use.</li>"
-                "<li>Masks never reach our service. No message of the protocol carries them.</li></ul>"
+                "<li>Masks never reach our service in readable form. With the default scheme (<code>plain</code>) the "
+                "keys never leave your server: no message of the protocol carries them. With the provider-assisted "
+                "schemes in the table below, mask material passes through our service only under lattice-based "
+                "encryption keyed in your process.</li></ul>"
                 "<p>Under those conditions a masked value is statistically independent of your data: this is the "
-                "one-time pad argument. As deployed, masks are derived from seeds with HKDF-SHA-256 and ChaCha20, so "
-                "the property is computational at the level of that generator.</p>"
+                "one-time pad argument, and for truly uniform masks it is information-theoretic. As deployed, masks "
+                "are derived from seeds with HKDF-SHA-256 and ChaCha20, so the property is computational at the "
+                "level of that generator. With a provider-assisted scheme it rests in addition on that scheme's "
+                "lattice assumption.</p>"
                 "<p>How masks are made is a setting (<code>mask_scheme</code>):</p>"
                 + _table(("Scheme", "How masks are made", "Assumption and status"), (
                     ("<code>plain</code> (the default on the standard schedule)",
                      "On your machine, from the public weights, without our help",
-                     "No encryption assumption"),
+                     "No lattice assumption. The keys never leave your server"),
                     ("<code>pks-v3</code> (the default on the fused schedule; opt-in elsewhere)",
                      "Encrypted with a compact ring-LWE scheme; our GPU computes on ciphertexts; your process decrypts and self-checks",
                      "Computational: hardness of ring learning-with-errors. <strong>Pending external review</strong>"),
@@ -162,10 +179,10 @@ SECURITY = Paper(
                 ))
                 + "<p>An outbound monitor in the library checks that what is about to be sent looks uniformly random "
                 "and stops the request if it does not.</p>"),
-        Section("checking", "How results are checked",
-                "<p>A malicious service could return a wrong product. Every product our GPU returns is therefore "
-                "checked in your process before it is used, with Freivalds' algorithm against secret random vectors "
-                "held in your process, and with a range check.</p>"
+        Section("checking", "The cryptographic integrity check",
+                "<p>A malicious service could return a wrong product. Every product our GPU returns therefore "
+                "passes a cryptographic integrity check in your process before it is decrypted and used: Freivalds' "
+                "algorithm against secret random vectors held in your process, and a range check.</p>"
                 "<ul><li>With the default settings a wrong result passes one check with probability at most "
                 "2<sup>-20</sup>.</li>"
                 "<li>A failed check is final. The request fails with <code>integrity_check_failed</code>, the model "
@@ -175,7 +192,7 @@ SECURITY = Paper(
                 "soundness against errors of our choosing, before any mask is used.</li>"
                 "<li>Every downloaded model file is checked against a fingerprint that the library pins itself. A "
                 "service that serves another build is refused.</li></ul>"
-                "<p>Masking does not change the result. Tokens and log-probabilities equal those of the same "
+                "<p>The encryption does not change the result. Tokens and log-probabilities equal those of the same "
                 "quantized model run in plain text. We can refuse or delay service. The check is there so that we "
                 "cannot make you accept a wrong answer.</p>"),
         Section("not-defended", "What is not defended",
@@ -215,7 +232,7 @@ SECURITY = Paper(
                 "<p>The managed endpoint is one server in your own AWS account that speaks the OpenAI API. It is the "
                 "one machine that sees your prompts and answers in plain text, which is why it runs in your account "
                 "and not in ours. The stack creates no role, user or key for us, and nobody can log in over SSH.</p>"
-                + _table(("Access", "Who can reach it", "Encryption"), (
+                + _table(("Access", "Who can reach it", "Transport encryption (TLS)"), (
                     ("<strong>Private</strong> (the default)",
                      "Only your network: the same VPC, or one with a route to it",
                      "TLS when you give a certificate. Without one, requests inside your network are plain HTTP"),
@@ -227,8 +244,10 @@ SECURITY = Paper(
                      "TLS 1.2 or newer on port 443, with your certificate"),
                 ))
                 + "<p>Every request must carry the access token, unless you turn the token off for a private endpoint. "
-                "Our GPUs receive only masked data in every case: the access option changes who can reach your "
-                "server, not what we can see.</p>"
+                "The table is about transport encryption on the way to your server. The product's encryption is the "
+                "same in every case: the data your server sends on to our GPUs is encrypted with one-time masks, so "
+                "the access option changes who can reach your server, not what we can see. The access token is a "
+                "credential that admits a caller. It is not a key of the encryption.</p>"
                 "<p>The service limits wrong tokens and the rate of requests itself, keeps the previous token valid "
                 "for a short overlap after a rotation, and writes one line of metadata for each request, never its "
                 "contents. An alarm for repeated wrong tokens is documented but not created by the stack. The "
@@ -263,19 +282,23 @@ SECURITY = Paper(
                 "do not retry automatically, and report them to us with the time and the request id.</p>"),
     ),
     glossary=(
-        ("Mask", "A fresh random value added to a value before it leaves your process, and removed from the result. Used once."),
+        ("Encryption", "In PGW: hiding a value by adding a secret one-time mask to it before it leaves your process, so that our GPUs compute on data they cannot read. Not the same as TLS, the standard transport encryption of a connection."),
+        ("One-time mask", "A fresh, uniformly random value added to a value before it leaves your process, and removed from the result. Used once. It is the key of the encryption."),
+        ("Key", "In this paper: a one-time mask, or the secret seed it is derived from. Keys are made and kept in your process. The API key and the access token are credentials, not encryption keys."),
+        ("Cryptographic integrity check", "The check your process runs on every result before it decrypts and uses it: Freivalds' algorithm with secret random vectors, and a range check. Section 5 states its bound."),
         ("One-time pad", "The argument that a value hidden by a uniformly random mask that is used once reveals nothing about the value."),
         ("Freivalds' algorithm", "A fast randomised check that a matrix product is correct, without recomputing it."),
         ("Metadata", "Facts about a request other than its content: the model, token counts, sizes and timing."),
         ("Mask scheme", "How masks are produced: on your machine (plain) or with our help on encrypted data (pks-v3, mlwe)."),
         ("Managed endpoint", "A server in your own AWS account, created from our launch template, that runs the client library and speaks the OpenAI API."),
-        ("Access token", "A random secret that every request to a managed endpoint must carry. It is kept in your AWS Secrets Manager."),
+        ("Access token", "A random secret that every request to a managed endpoint must carry. It is kept in your AWS Secrets Manager. It is a credential, not an encryption key."),
     ),
     not_claimed=(
         "That the protocol or its implementation has been independently reviewed or audited. It has not.",
         "Any certification or compliance attestation. None is held or implied.",
         "Protection of a machine on your side that is compromised.",
         "That request lengths, token counts or timing are hidden. They are visible to us.",
+        "Information-theoretic secrecy as deployed. Masks are derived from seeds by a standard generator, and the provider-assisted mask schemes rest on lattice assumptions.",
         "That releases are signed or reproducibly built. They are not yet.",
         "Availability. We can refuse or delay service.",
     ),
@@ -293,7 +316,7 @@ PERFORMANCE = Paper(
     teaser="Measured token rates with their conditions, and what to size.",
     date="2026-12-02",
     version="1.0",
-    summary=("This paper reports the token rates we measured on 2026-12-01 for three model sizes, with the exact "
+    summary=("This paper reports the token rates of encrypted inference that we measured on 2026-12-01 for three model sizes, with the exact "
              "conditions, and explains what decides speed: the number of network round trips each token needs, and "
              "therefore the distance between your server and our GPUs. It also says what varies, what a customer "
              "should size, and which target was not reached."),
@@ -302,7 +325,7 @@ PERFORMANCE = Paper(
             "on the network path between it and our service."),
     sections=(
         Section("results", "Measured rates",
-                "<p>All figures: the shipped masking protocol, standard schedule, speculation off, a chat prompt, "
+                "<p>All figures: the shipped protocol in its cryptographic mode (encrypted inference with one-time masks), standard schedule, speculation off, a chat prompt, "
                 + fig("64", STATUS) + "-token answers, one stream, answers bit-identical to the plain-text reference. "
                 "Measured live on " + fig("2026-12-01", STATUS) + " in AWS us-east-2.</p>"
                 + _table(("Model", "Tokens per second", "Per token: GPU + network + client, ms", "Note"), (
@@ -333,7 +356,7 @@ PERFORMANCE = Paper(
                 "for the 7B model and " + fig("257", B32) + " for the 32B model. Each round trip costs at least the "
                 "network round-trip time, so that time multiplies.</p>"
                 "<p>The time per token therefore has three parts, as in the table above: the GPU's work, the network "
-                "and its handling on both ends, and your server's own work between round trips (masking, checking, "
+                "and its handling on both ends, and your server's own work between round trips (encryption, integrity checks, "
                 "attention, sampling). At 7B the GPU is the smallest of the three.</p>"
                 "<h3>The same-data-centre rule</h3>"
                 "<p>Run the process that uses the client library in the same data centre as our GPUs. Your users can be "
@@ -389,11 +412,11 @@ PERFORMANCE = Paper(
     ),
     glossary=(
         ("Token", "A piece of text, roughly a short word or part of a word. Models read and write tokens."),
-        ("Round trip", "One exchange between your server and our GPU: masked data out, a masked result back."),
+        ("Round trip", "One exchange between your server and our GPU: encrypted data out, an encrypted result back."),
         ("Round-trip time", "The time the network needs for one such exchange."),
         ("Same zone", "Two machines in the same availability zone of a cloud region: in practice, the same data centre."),
         ("Speculation", "An optional technique that drafts several tokens ahead. Off by default."),
-        ("Mask stock", "One-time masks that your server prepares ahead of use."),
+        ("Mask stock", "One-time masks, the keys of the encryption, that your server prepares ahead of use."),
         ("vCPU", "One hardware thread of a cloud server's processor."),
     ),
     not_claimed=(
@@ -415,7 +438,7 @@ DEPLOYMENT = Paper(
     teaser="The two ways to start, the endpoint in your account, cost, updates.",
     date="2026-12-02",
     version="1.0",
-    summary=("PGW needs one machine on your side: a server that runs the client library, close to our GPUs. You "
+    summary=("PGW is encrypted inference, and it needs one machine on your side: a server that runs the client library, encrypts what it sends to our GPUs and keeps the keys, close to our GPUs. You "
              "can use a server you already have, or let a launch template create one in your own AWS account. This "
              "paper describes both ways, what the template creates, who can reach the endpoint, what we can and "
              "cannot access, what you pay AWS for, and how the endpoint is updated and removed."),
@@ -427,7 +450,7 @@ DEPLOYMENT = Paper(
                 _figure(diagrams.two_ways())
                 + "<p><strong>You have a server.</strong> Run one line on it. It installs the client package and runs "
                 "<code>pgw setup</code>, which asks for your API key, checks the machine, measures the connection to "
-                "our service, downloads and verifies the model and starts making masks. Then call the model from "
+                "our service, downloads and verifies the model and starts making one-time masks, the keys of the encryption. Then call the model from "
                 "your code with the OpenAI interface.</p>"
                 "<p><strong>You need a server.</strong> In the quickstart, choose <em>I need a server</em>. Where we "
                 "have turned it on for your region, <em>Launch in AWS</em> opens AWS CloudFormation in your account "
@@ -478,9 +501,9 @@ DEPLOYMENT = Paper(
                 "assigns. You need no domain and no certificate.</p>"
                 "<ul><li>The server keeps no public address. The load balancer stays internal and admits CloudFront "
                 "and the client group only.</li>"
-                "<li>Your request is encrypted (HTTPS only, TLS 1.2 or newer) from your application to CloudFront. "
+                "<li>Your request is encrypted in transit (HTTPS only, TLS 1.2 or newer) from your application to CloudFront. "
                 "From there it travels to your server inside your VPC as plain HTTP. That last hop is not "
-                "encrypted.</li>"
+                "encrypted. The data your server sends on to our GPUs is encrypted by the product either way.</li>"
                 "<li>A request ends if the server sends nothing for 120 seconds, so ask for streaming for long "
                 "answers. A request may be up to 8 MiB.</li>"
                 "<li><code>AllowedCidr</code> limits the public addresses that may call.</li></ul>"
@@ -503,11 +526,11 @@ DEPLOYMENT = Paper(
                 "unchanged.</p>"),
         Section("see", "What we can and cannot access",
                 _table(("", ""), (
-                    ("Your prompts and answers", "We cannot see them. They are in plain text only on the server in your account"),
+                    ("Your prompts and answers", "We cannot see them. They are in plain text only on the server in your account, which encrypts what it sends to our GPUs and keeps the keys"),
                     ("Your API key", "It is in your Secrets Manager. We know the key, because we issued it"),
                     ("The server", "We have no access. The stack creates no role, user or key for us. Nobody can log in over SSH"),
                     ("Logs and metrics", "They go to your CloudWatch, not to us. The service does not log the content of requests"),
-                    ("What we do see", "The masked traffic your server sends to our service, when and how much, from which address, and which model your key uses"),
+                    ("What we do see", "The encrypted traffic your server sends to our service, when and how much, from which address, and which model your key uses"),
                 ), "Source: docs/sdk/managed-endpoint.md.")
                 + "<p><strong>The software is the remaining trust.</strong> Whoever can change the software on the server "
                 "could, in principle, read what it handles. The server installs one named release and, when the link "
@@ -537,7 +560,7 @@ DEPLOYMENT = Paper(
                 "<p>By default you approve each update. We tell you when a release is out, with its version and hash. "
                 "You change the version in the stack. CloudFormation starts a new server, waits until it answers, "
                 "then retires the old one. The first answers from the new server are slower while it builds its "
-                "stock of masks.</p>"
+                "stock of one-time masks.</p>"
                 "<p>With the automatic policy the server is also replaced once a week by a fresh one with the newest "
                 "operating system image and the same pinned release. It does not move you to a new PGW release on "
                 "its own.</p>"
@@ -554,7 +577,8 @@ DEPLOYMENT = Paper(
         ("Stack", "The resources one launch created. Deleting the stack removes them."),
         ("VPC", "A private network in your AWS account."),
         ("CloudFront", "An AWS service that gives a resource in your account an HTTPS address reachable from the internet."),
-        ("Access token", "A random secret that every request to the endpoint must carry."),
+        ("Access token", "A random secret that every request to the endpoint must carry. A credential, not an encryption key."),
+        ("Encrypted inference", "Our GPUs compute on data that your server encrypted with one-time masks. The keys stay on your server."),
         ("API key", "The key that lets the client library use our service. You create it on this platform."),
     ),
     not_claimed=(

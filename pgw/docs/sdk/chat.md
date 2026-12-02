@@ -1,8 +1,9 @@
-# PGW Chat: private chat on your own computer
+# PGW Chat: chat by encrypted inference, on your own computer
 
 `pgw chat` is a chat app built on the client library. It runs on your computer and talks directly to our GPU
-service: your prompts and answers exist in plaintext only on your computer; our GPUs compute on masked numbers and
-every result they return is checked on your computer before it is used. No server of ours receives your words.
+service: your prompts and answers exist in plaintext only on your computer; our GPUs compute on encrypted data
+(encrypted on your computer with one-time masks, the keys of which never reach us) and
+every result they return passes an integrity check on your computer before it is used. No server of ours receives your words.
 
 Design and the reasoning behind it: [research/reviews/encrypted-chat-app.md](../../research/reviews/encrypted-chat-app.md).
 
@@ -59,7 +60,7 @@ Planning figures from [Supported models](models.md); the disk includes the mask 
 
 Every token needs one masked round trip to our GPU per layer (97 to 145 trips, above). On a home connection the
 round-trip time dominates: at 20 ms, a 7B or 1.5B token takes at least 2.3 s (about 1.3 s with
-`--speculation draft_head`); at 5 ms, 0.6 s (0.3 s). So today PGW Chat is a private, careful chat rather than an
+`--speculation draft_head`); at 5 ms, 0.6 s (0.3 s). So today PGW Chat is an encrypted, careful chat rather than an
 instant one; each answer shows its speed in tokens per second. We are working on both levers: fewer round trips per
 token, and GPUs placed close to you. While an answer is slow to start, the page says it is waiting for the GPU; you
 can stop an answer at any time, and finished answers are saved.
@@ -77,12 +78,13 @@ how many versions you asked for. Not available with `--speculation`.
 
 ## What is private
 
-The **Private** indicator at the top opens "What is true right now":
+The **Encrypted** indicator at the top opens "What is true right now":
 
 * **Your words stay on this computer.** Prompts, answers, the model's working memory and its sampling exist only in
   the `pgw chat` process and the browser tab that `pgw chat` opened.
-* **The GPU sees only masked numbers.** Every layer's input gets a fresh one-time mask before it leaves.
-* **Every GPU result is checked** here before use. "Computed privately" under an answer means the whole answer was
+* **The GPU computes on encrypted data.** Every layer's input is encrypted with a fresh one-time mask before it
+  leaves. The masks are the keys, and the GPU service never holds them.
+* **Every GPU result is integrity-checked** here before use. "Computed on encrypted data" under an answer means the whole answer was
   produced with every check passing; a failed check discards the answer and pauses the model (treat it as a security
   event and tell us).
 * **History** is saved as files readable only by your user account in `~/.local/state/pgw/chat/conversations/`
@@ -94,7 +96,7 @@ The **Private** indicator at the top opens "What is true right now":
 Which model you use, how many tokens each request has, when you send requests and how much traffic they make, your
 key (that is, your account) and your IP address. With `--prefix-cache on` it can also tell that a request continued
 an earlier one and roughly how long the conversation is. It never sees text. We do not describe this as
-"end-to-end encrypted" or "anonymous": our GPUs compute on your (masked) data, and your key identifies your account.
+"end-to-end encrypted" or "anonymous": our GPUs compute on your (encrypted) data, and your key identifies your account.
 
 ## Security of the local app
 

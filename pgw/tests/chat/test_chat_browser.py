@@ -75,7 +75,7 @@ def test_chat_flow_in_a_real_browser(browser: Any, server: ChatServer) -> None:
     page.wait_for_selector(".welcome-title")
     assert "token" not in page.url  # moved to sessionStorage, out of the address bar and history
     assert page.evaluate("sessionStorage.getItem('pgw-chat-token')") == server.token
-    page.wait_for_selector(".indicator .indicator-label:text('Private')")
+    page.wait_for_selector(".indicator .indicator-label:text('Encrypted')")
 
     page.fill("textarea", "What is masking?")
     page.keyboard.press("Enter")

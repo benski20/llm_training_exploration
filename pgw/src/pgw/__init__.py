@@ -1,4 +1,4 @@
-"""PGW (Private Gateway): private LLM inference over public open weights with one-time masks.
+"""PGW (Private Gateway): encrypted LLM inference over public open weights, with one-time masks as the encryption.
 
 Subpackages:
     core          ring arithmetic, exact ring matmul, mask math, Freivalds, CSPRNG, shared types/errors

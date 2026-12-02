@@ -23,13 +23,13 @@ describe("App (mock server)", () => {
     render(<App />);
     expect(window.location.hash).toBe(""); // the token left the address bar
     await screen.findByText("What’s on your mind?");
-    await screen.findByText("Private");
+    await screen.findByText("Encrypted");
     const box = screen.getByLabelText("Message") as HTMLTextAreaElement;
     fireEvent.change(box, { target: { value: "How private is this?" } });
     fireEvent.keyDown(box, { key: "Enter" });
     await screen.findByText("How private is this?");
-    await waitFor(() => expect(screen.getAllByText(/Masking keeps your words/).length).toBeGreaterThan(0), { timeout: 8000 });
-    await waitFor(() => expect(screen.getByText("Computed privately")).toBeTruthy(), { timeout: 15000 });
+    await waitFor(() => expect(screen.getAllByText(/The encryption keeps your words/).length).toBeGreaterThan(0), { timeout: 8000 });
+    await waitFor(() => expect(screen.getByText("Computed on encrypted data")).toBeTruthy(), { timeout: 15000 });
     expect(screen.getByText(/tok\/s/)).toBeTruthy();
     expect(window.location.pathname).toBe("/"); // the open chat is named in the query, the path never changes
     expect(window.location.search).toMatch(/^\?c=c_/);
@@ -42,7 +42,7 @@ describe("App (mock server)", () => {
     installMock(globalThis as unknown as Window & typeof globalThis);
     sessionStorage.setItem("pgw-chat-token", TOKEN);
     render(<App />);
-    await screen.findByText("Setting up private chat");
+    await screen.findByText("Setting up encrypted inference");
     expect(screen.getByText("42%")).toBeTruthy();
     expect(screen.getByText("about 6 min left")).toBeTruthy();
     const box = screen.getByLabelText("Message") as HTMLTextAreaElement;
@@ -75,7 +75,7 @@ describe("App (mock server)", () => {
     fireEvent.click(await screen.findByRole("button", { name: /Show privacy details/ }));
     await screen.findByText("What is true right now");
     expect(screen.getByText("Your words stay on this computer")).toBeTruthy();
-    expect(screen.getByText("The GPU sees only masked numbers")).toBeTruthy();
+    expect(screen.getByText("The GPU computes on encrypted data")).toBeTruthy();
     expect(screen.getByText("What the GPU service can see")).toBeTruthy();
   });
 
@@ -135,7 +135,7 @@ describe("App (mock server)", () => {
     fireEvent.click(screen.getByRole("radio", { name: "2 versions" }));
     fireEvent.click(screen.getByRole("button", { name: "Close" }));
     fireEvent.click(await screen.findByRole("button", { name: "Show 2 alternatives" }));
-    await waitFor(() => expect(screen.getByText("Computed privately")).toBeTruthy(), { timeout: 15000 });
+    await waitFor(() => expect(screen.getByText("Computed on encrypted data")).toBeTruthy(), { timeout: 15000 });
     expect(screen.getByText(/One way to put it/)).toBeTruthy();
     expect(screen.getByText("1 / 2")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Next version" }));

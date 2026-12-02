@@ -1,7 +1,8 @@
 // What the privacy indicator and screen say. Every line must be true right now for this app: plaintext exists only
-// on this computer (the client library runs in the `pgw chat` process here); the GPU service computes on masked data
-// only; every GPU result is checked here. We never claim more (no "end-to-end encrypted": the provider computes on
-// the data, it does not merely relay it) and we name what the provider does see (metadata).
+// on this computer (the client library runs in the `pgw chat` process here); the GPU service computes on data that
+// was encrypted here with one-time masks, and never holds the masks (the keys); every GPU result passes an integrity
+// check here. We never claim more (the provider computes on the encrypted data, it does not merely relay it, so this
+// is not the encryption of a messenger) and we name what the provider does see (metadata).
 
 import type { Info, Status } from "../api/types";
 import { here, isEndpoint, onHere, program } from "./place";
@@ -23,8 +24,8 @@ export function indicator(info: Info | null, st: Status | null): { tone: Tone; l
   const n = st?.verified_requests ?? 0;
   return {
     tone: "ok",
-    label: "Private",
-    detail: n > 0 ? `${n} answer${n === 1 ? "" : "s"} verified this session` : `Plaintext stays ${onHere()}`,
+    label: "Encrypted",
+    detail: n > 0 ? `${n} answer${n === 1 ? "" : "s"} verified this session` : `Encrypted ${onHere()}; plaintext stays here`,
   };
 }
 
@@ -52,23 +53,24 @@ export function facts(info: Info, st: Status | null): Fact[] {
   out.push({
     id: "masked",
     tone: "ok",
-    title: "The GPU sees only masked numbers",
+    title: "The GPU computes on encrypted data",
     detail:
-      `Every layer's input is hidden with a fresh one-time mask before it leaves ${here()}` +
+      `Every layer's input is encrypted with a fresh one-time mask before it leaves ${here()}` +
       (s.mask_scheme ? ` (mask scheme ${s.mask_scheme})` : "") +
-      ". The GPU service computes on those masked values and cannot recover your text from them.",
+      ". The masks are the keys, and the GPU service never holds them. It computes on the encrypted values and " +
+      "cannot recover your text from them.",
   });
   const n = st?.verified_requests ?? 0;
   const bad = st?.integrity_failures ?? 0;
   out.push({
     id: "verified",
     tone: bad > 0 ? "bad" : "ok",
-    title: bad > 0 ? `${bad} result${bad === 1 ? "" : "s"} failed a check` : "Every GPU result is checked",
+    title: bad > 0 ? `${bad} result${bad === 1 ? "" : "s"} failed a check` : "Every GPU result is integrity-checked",
     detail:
       (bad > 0
         ? "A result that fails its check is discarded and the model pauses; nothing unverified is shown. "
         : "") +
-      `Each result is verified ${onHere()} (Freivalds' test and range checks) before it is used. ` +
+      `Each result passes a cryptographic integrity check ${onHere()} (Freivalds' test and range checks) before it is decrypted and used. ` +
       `${n} answer${n === 1 ? "" : "s"} verified since ${program()} started.`,
   });
   out.push({
@@ -89,7 +91,7 @@ export function facts(info: Info, st: Status | null): Fact[] {
     detail: pc
       ? `Earlier turns are kept in memory ${onHere()} and not sent again, so answers start sooner. The GPU service ` +
         "can then tell that a request continued an earlier one and roughly how long the conversation is. It sees no more text."
-      : "Each turn sends the whole conversation again (masked). Turning reuse on (pgw chat --prefix-cache on) is faster " +
+      : "Each turn sends the whole conversation again (encrypted). Turning reuse on (pgw chat --prefix-cache on) is faster " +
         "for long chats, but lets the GPU service tell that two requests belong to one conversation.",
   });
   if (s.speculation && s.speculation !== "off")
@@ -118,5 +120,5 @@ export function facts(info: Info, st: Status | null): Fact[] {
 /** The plain-language line under an answer while tokens are slow to arrive. */
 export function slowHint(tripsPerToken: number | undefined): string {
   const t = tripsPerToken ?? 113;
-  return `Each token takes about ${t} masked round trips to the GPU, so answers arrive slowly over long distances.`;
+  return `Each token takes about ${t} encrypted round trips to the GPU, so answers arrive slowly over long distances.`;
 }

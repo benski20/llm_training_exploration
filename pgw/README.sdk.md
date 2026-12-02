@@ -1,9 +1,22 @@
 # pgw-sdk: the PGW client library
 
-PGW lets your application use an open-weight LLM on the PGW service's GPUs without those GPUs seeing your
-prompts or the answers. The library runs in your process, on your machine: it keeps prompts, activations and
-answers in plaintext there, sends the GPU only values hidden under one-time masks, and checks every result
-before it uses it. Your code keeps the OpenAI client interface.
+**PGW is encrypted LLM inference: your prompts and answers are encrypted on your own server before they reach
+our GPUs, which compute on encrypted data and never hold the keys.**
+
+* Your own server encrypts every value it sends to our GPUs with a fresh one-time key (a mask). We never hold
+  the keys.
+* Our GPUs compute on encrypted data. We learn only metadata: which model, how many tokens, and when.
+* Your server checks every result with a cryptographic integrity check, then decrypts it.
+
+The protocol and its implementation have not had an independent security review yet. The security model in the
+documentation states the assumptions, what is not protected and the review status of each part.
+
+The library runs in your process, on your machine, and the model is an open-weight LLM on the PGW service's GPUs.
+Prompts, activations and answers exist in plaintext only in your process. "Encrypted" here means encrypted with
+one-time masks: the library adds a fresh, uniformly random value to each value before it leaves (`x + r`, in a
+ring of integers; one-time-pad encryption), keeps that mask as the key, and removes it from the result. This is
+the cryptographic mode of PGW. It is separate from TLS, the standard transport encryption of the connection, which
+is used as well. Your code keeps the OpenAI client interface.
 
 You need an API key from the PGW service (it starts with `pgw_`). Without a key and a written agreement the
 package does nothing useful and may not be used; see *Licence* below.
@@ -83,6 +96,6 @@ reverse engineer it. The open-source components inside the compiled extensions k
 
 ## Help
 
-`pgw doctor` checks the installation; `pgw sdk doctor` checks the key, the link and the mask supply. The
+`pgw doctor` checks the installation; `pgw sdk doctor` checks the key, the link and the supply of one-time masks. The
 documentation (quickstart, configuration, security model, troubleshooting, changelog) comes with your onboarding
 and is on the Docs pages of the developer platform your key belongs to.

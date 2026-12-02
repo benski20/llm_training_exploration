@@ -5348,6 +5348,8 @@ What changed (all merged on `claude/charming-carson-qxlk5v`):
   2023 and Ubuntu 24.04 servers after two defects were fixed (missing `gateway` extra, umask). A release wheel is
   built on Amazon Linux 2023 by `deploy/aws/customer/build_wheel.sh` (glibc 2.34 at most). **The stack itself has
   not been launched** (the test credentials cannot create stacks).
+  *Update, 2026-12-02:* it has since been launched in a real account and reached `CREATE_COMPLETE`; see the
+  2026-12-02 section below.
 
 Not reached or open:
 
@@ -5370,3 +5372,57 @@ Not reached or open:
   provider restart until the client restarted, reconnects. `deploy/aws/jobs/serve_restart.sh` now prints the path
   flags, the lane's share of the round trips and the fallback reasons before and after, and PASS / FAIL.
 * GPU capacity in us-east-2 was unavailable for long stretches (no `g6e` or `g7e` for 85 minutes in the afternoon).
+
+## 2026-12-02 — one-click customer launch proven live; client-only package; endpoint hardening; chat on the endpoint; platform redesign, three papers, encryption wording
+
+Each item is marked **verified-live** (run against real cloud resources), **verified-locally** (tests or real
+processes on a development machine, no cloud) or **not-run**, as its commit message and documentation state. No new
+token rate was measured on this date: the rates of the 2026-12-01 sections stand.
+
+* **One-click customer launch (CloudFormation template version 2, private endpoint): verified-live.** The stack was
+  launched in a real AWS account. The first attempt failed on a security-group rule description that EC2 rejects
+  (an apostrophe); fixed in `614fcc8`, with a test for the allowed characters. The second and third launches reached
+  `CREATE_COMPLETE` in 6 minutes. A private-endpoint launch that installs the client-only package also completed.
+  This supersedes "the stack itself has not been launched" in the section above. Not rehearsed on a launched stack:
+  token rotation, replacement of a failed server, a rolling update. (`docs/sdk/managed-endpoint.md` dates the two
+  answered private launches 2026-12-01; `deploy/aws/customer/README.md` still opens with "has not been launched for
+  real yet" and needs the same correction.)
+* **Client-only package and release tooling: verified-locally; installed on a launched endpoint: verified-live.**
+  `pgw-sdk` carries no provider code (`pgw-provider` goes on top; the build refuses a client wheel that contains a
+  provider module); release metadata, `manylinux` check, `SHA256SUMS`, signed-release script, `pgw verify-release`,
+  hash-locked requirements, gated release workflow. Run: the full release check and locked installs under Python
+  3.11 and 3.12 (`RELEASING.md`). **Not done:** no release has been signed with a real key or workflow identity
+  (the tooling was exercised with a test key), the package is not on the public index, builds are not reproducible.
+* **Web listener without a client-certificate request: verified-locally.** Browsers reach the platform on a second
+  TLS port (`PGW_SERVICE_WEB_PORT`, default 8442) that never asks for a client certificate; the platform's browser
+  test runs against it. No live run is recorded in its commits.
+* **Restart recovery of the lane: verified-locally; not-run on AWS.** After a provider restart the client
+  re-establishes the fast lane in the background (first attempt after 0.5 s, back-off to 10 s; 1.1 to 1.5 s after
+  the provider is ready in the local test, tiny model, real processes), and a slow path is visible in `status()` and
+  `pgw status`. `deploy/aws/jobs/serve_restart.sh` is prepared and has not been re-run.
+* **Public access through Amazon CloudFront (`Access=public`): built, verified-locally (offline checks), not-run.**
+  Not launched: what only AWS can confirm is listed in `deploy/aws/customer/README.md`. Treat its first launch as
+  a test.
+* **Endpoint hardening (`pgw sdk serve`): verified-locally; not-run under real load.** Limits on wrong tokens
+  (lockout per address from 1 s, doubling up to 15 minutes) and on request rate and requests in progress; the
+  access token is re-read when it changes and the previous token stays valid for an overlap; one line of metadata
+  per request and one per failed authentication, never content. Tested without a network, not under a real flood;
+  rotation not rehearsed on a launched stack. The alarm on repeated wrong tokens is documented, not created.
+* **PGW Chat with document upload, served by the endpoint under `/chat`: verified-locally.** Sign-in with the access
+  token, PDF / DOCX / text documents parsed in a limited child process, search, rename, instructions. The browser
+  test (`tests/chat/test_endpoint_browser_e2e.py`) runs platform -> chat -> sign-in -> documents -> streamed answer
+  on the small test model. No run on a launched endpoint is recorded in its commits.
+* **Platform redesign and three papers: verified-locally.** New page design (light by default), three diagrams,
+  Resources with the papers *Encryption and security*, *Performance*, *Deployment and operations*; tests for
+  contrast, figures traced to their source files, forbidden wording, no external origin, and a browser walk of
+  every page in light and dark at three sizes.
+* **Vocabulary: encryption and cryptography: verified-locally.** The platform, the papers, the chat, the SDK
+  documentation and the package page now lead with "encrypted inference", "encrypted with one-time masks",
+  "cryptographic integrity check" and "the keys", with "mask" kept as the technical term and defined once
+  (`docs/sdk/concepts.md`, the security paper's section 4). `tests/docs/test_wording.py` refuses the claims the
+  protocol does not support and keeps the review status next to every headline. The quickstart's requirements now
+  name only the platforms `docs/sdk/installing.md` lists as supported, and the platform's demo data shows the
+  measured 26 tokens per second for the 7B and no figure for the other models.
+
+Unchanged and stated plainly: **no independent security review of the protocol or the implementation has taken
+place**; `pks-v3` is pending external review.

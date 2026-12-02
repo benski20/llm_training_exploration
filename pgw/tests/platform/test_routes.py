@@ -124,7 +124,9 @@ def test_every_page_renders_with_security_headers(client: TestClient) -> None:
 def test_overview_content(client: TestClient) -> None:
     html = client.get("/platform/").text
     for s in ("Requests", "Tokens", "Checked results", "Active keys", "Recent requests", "Top keys",
-              "No content stored", "Private<span class=\"pill-sep\" aria-hidden=\"true\">·</span>checked client-side"):
+              "No content stored", "Encrypted on your server", "never hold the keys",
+              "A cryptographic integrity check on every result",
+              "Encrypted<span class=\"pill-sep\" aria-hidden=\"true\">·</span>checked client-side"):
         assert s in html
 
 
@@ -165,7 +167,7 @@ def test_quickstart_is_two_steps_and_everything_else_is_under_details(client: Te
                  # where the key is kept, and the secret-manager way
                  "~/.local/state/pgw/api-key", "pgw logout", "secret manager", "there is no <code>base_url</code>",
                  "the <code>pgw</code> project on PyPI is unrelated", "stream=True", "AsyncOpenAI",
-                 "Masked before it leaves", "Every result verified", "Nothing stored", "--token-file"):
+                 "Encrypted before it leaves", "Every result checked", "Nothing stored", "--token-file"):
         assert line in details, line
     assert "20 to 30 minutes" not in html  # the old pks-v3 setup time of the standard schedule
     assert "model=&quot;qwen2.5-7b-instruct-fast&quot;" not in html  # never in the default page's code

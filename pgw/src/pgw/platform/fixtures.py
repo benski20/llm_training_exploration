@@ -36,18 +36,20 @@ __all__ = ["DEMO_ORG_ID", "FixtureAccounts"]
 DEMO_ORG_ID = "org_northwind"
 _DAY = 86_400.0
 
+#: Throughput is shown only where it was measured: the 7B's 26 tokens per second (STATUS.md, 2026-12-01, one
+#: stream, client in the GPU's zone). The other models carry no figure rather than an invented one.
 _MODELS = [
     ModelInfo("qwen2.5-7b-instruct", "Qwen2.5 7B Instruct", "available", "7.6B", 32_768,
-              "General-purpose assistant; the strongest model of this release.", 310.0, 41.0),
+              "General-purpose assistant; the strongest model of this release.", 310.0, 26.0),
     ModelInfo("qwen2.5-7b-instruct-fast", "Qwen2.5 7B Instruct (fast)", "available", "7.6B", 32_768,
               "Opt-in variant of the 7B: fewer round trips per token, slightly different answers, a long first-use "
-              "setup.", 280.0, 48.0),
+              "setup.", None, None),
     ModelInfo("qwen2.5-3b-instruct", "Qwen2.5 3B Instruct", "available", "3.1B", 32_768,
-              "Balanced quality and latency for chat and extraction.", 190.0, 68.0),
+              "Balanced quality and latency for chat and extraction.", None, None),
     ModelInfo("qwen2.5-1.5b-instruct", "Qwen2.5 1.5B Instruct", "available", "1.5B", 32_768,
-              "Fast classification, routing and short answers.", 120.0, 104.0),
+              "Fast classification, routing and short answers.", None, None),
     ModelInfo("qwen2.5-0.5b-instruct", "Qwen2.5 0.5B Instruct", "available", "0.5B", 32_768,
-              "Smallest and fastest; tests and lightweight tasks.", 80.0, 162.0),
+              "Smallest and fastest; tests and lightweight tasks.", None, None),
 ]
 
 

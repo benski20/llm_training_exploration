@@ -574,7 +574,7 @@ export function App() {
           {empty ? (
             <div className="welcome">
               <h1 className="welcome-title">What&rsquo;s on your mind?</h1>
-              <p className="welcome-sub">Your words stay {onHere()}. Our GPUs only see masked numbers.</p>
+              <p className="welcome-sub">Your words stay {onHere()}. Our GPUs compute on encrypted data and never hold the keys.</p>
               <SetupCard info={info} status={status} onRetry={() => void api.warmup(model)} />
               <div className="welcome-composer">{composer}</div>
               {docsOn ? <p className="welcome-hint">Attach a PDF, a Word document or a text file to ask about it. Files are read {onHere()}.</p> : null}
