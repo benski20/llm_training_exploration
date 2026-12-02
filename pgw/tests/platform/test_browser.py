@@ -28,7 +28,7 @@ PAGES = [("overview", "/"), ("quickstart", "/quickstart"), ("quickstart-need", "
          ("key-revoke", "/keys/key_prod01/revoke"), ("models", "/models"), ("usage", "/usage"),
          ("usage-by-key", "/usage?by=key&range=90d"), ("requests", "/requests"),
          ("requests-empty", "/requests?status=error&model=qwen2.5-0.5b-instruct&key=key_ci03"),
-         ("settings", "/settings"), ("resources", "/resources"),
+         ("settings", "/settings"), ("chat", "/chat"), ("resources", "/resources"),
          *((f"paper-{p.slug}", f"/resources/{p.slug}") for p in papers.PAPERS)]
 VIEWPORTS = [(1440, 900), (1366, 768), (390, 844)]
 THEMES = ["light", "dark"]

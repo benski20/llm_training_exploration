@@ -18,7 +18,7 @@ PGW_ROOT = Path(__file__).resolve().parents[2]
 CSS = (PGW_ROOT / "src/pgw/platform/static/platform.css").read_text()
 PAGES = ["/platform/", "/platform/quickstart", "/platform/quickstart?path=need", "/platform/keys",
          "/platform/keys/new", "/platform/models", "/platform/usage", "/platform/requests", "/platform/settings",
-         "/platform/resources", *(f"/platform/resources/{p.slug}" for p in papers.PAPERS)]
+         "/platform/chat", "/platform/resources", *(f"/platform/resources/{p.slug}" for p in papers.PAPERS)]
 #: Origins a page may link to (never load from): the AWS console, for the launch button.
 ALLOWED_LINK_ORIGINS = ("https://console.aws.amazon.com/",)
 
