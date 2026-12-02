@@ -9,7 +9,10 @@ answers with a session cookie and the page never keeps the token.
   it), limited to the chat's path and marked ``Secure`` whenever the page was loaded over TLS.
 * A session is 256 random bits, kept in this process's memory only (a restart signs everyone out), with an idle and
   an absolute lifetime. Each session has its own CSRF token, which state-changing calls must send in a header.
-* Wrong tokens are rate limited per client address and overall (:class:`RateLimiter`).
+* Wrong tokens are rate limited per client address and overall (:class:`RateLimiter`; on ``pgw sdk serve`` the
+  port's own lockout counts them instead, the same one that counts wrong bearer tokens of the API).
+* A session remembers which token it was opened with (:func:`pgw.sdk.serve_guard.token_id`, never the token), so
+  that it can end when that token does.
 
 Nothing here is specific to HTTP: :mod:`pgw.chat.server` does the header work.
 """
@@ -86,6 +89,8 @@ class Session:
     csrf: str
     created: float
     seen: float
+    #: a name of the access token this session was opened with (a hash prefix; ``"-"``: the app has one fixed token)
+    token: str = "-"  # noqa: S105 - "-" is "no rotation", not a secret
 
 
 class Sessions:
@@ -101,9 +106,9 @@ class Sessions:
     def _alive(self, s: Session, now: float) -> bool:
         return now - s.seen <= self.idle_s and now - s.created <= self.max_age_s
 
-    def create(self) -> Session:
+    def create(self, token: str = "-") -> Session:  # noqa: S107 - "-" is "no rotation", not a secret
         now = self.clock()
-        s = Session(secrets.token_urlsafe(32), secrets.token_urlsafe(32), now, now)
+        s = Session(secrets.token_urlsafe(32), secrets.token_urlsafe(32), now, now, token)
         with self._mu:
             for k in [k for k, v in self._s.items() if not self._alive(v, now)]:
                 del self._s[k]
@@ -135,6 +140,14 @@ class Sessions:
     def drop_all(self) -> None:
         with self._mu:
             self._s.clear()
+
+    def keep_tokens(self, valid: frozenset[str]) -> int:
+        """End every session that was opened with a token whose name is not in ``valid``; how many ended."""
+        with self._mu:
+            gone = [k for k, v in self._s.items() if v.token not in valid]
+            for k in gone:
+                del self._s[k]
+        return len(gone)
 
     def __len__(self) -> int:
         with self._mu:

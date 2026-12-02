@@ -151,8 +151,12 @@ embedded in, a page of ours.
 applications send as `api_key`). The server answers with a session cookie: `HttpOnly`, `SameSite=Strict`, limited
 to `/chat`, and `Secure` when the page was loaded over TLS. The token is not stored in the browser. Sessions live
 in the server's memory: 12 hours without use or 7 days end one, and a restart of the service signs everyone out.
-Eight wrong tokens from one address within five minutes (200 from all addresses) block further attempts for that
-window. Everyone who signs in sees the same conversations: the chat has one access token, not user accounts.
+Wrong tokens at the sign-in are counted by the same lockout as wrong tokens on the API, per caller address: ten
+are free, each further one locks that address out, for 1 second at first and twice as long each time, up to 15
+minutes ([the limits](configuration.md)). The sign-in takes the current token and, for 15 minutes after a
+rotation, the previous one; a session ends when the token it was opened with stops being accepted. Answers and
+file uploads count against the port's limits on requests per minute and requests in progress, per session and
+overall. Everyone who signs in sees the same conversations: the chat has one access token, not user accounts.
 
 Without `--token-file` the chat is off on any address but `127.0.0.1`; on `127.0.0.1` it makes a token of its own
 and prints the path of the 0600 file that holds it.

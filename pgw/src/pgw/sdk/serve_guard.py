@@ -665,16 +665,17 @@ class ServeGuard:
         value = authorization or ""
         return self.check(value[7:].strip() if value[:7].lower() == "bearer " else "", addr)
 
-    def check(self, given: str, addr: str) -> AuthResult:
+    def check(self, given: str, addr: str, *, min_len: int = 0) -> AuthResult:
         """Check a presented token for the caller at ``addr`` and count the outcome: the lockout after wrong
         tokens, then the current token or the previous one within its grace period. The API's bearer token and
-        the chat's sign-in both come through here, so they share one count per address."""
+        the chat's sign-in both come through here, so they share one count per address. ``min_len``: a shorter
+        token is a wrong one whatever the port's token is (the chat's sign-in takes none under 32 characters)."""
         if not self.tokens.required:
             return AuthResult()
         wait, why = self.throttle.blocked(addr)
         if wait > 0:
             return AuthResult(429, retry_after=wait, reason=why)
-        tid = self.tokens.match(given)
+        tid = self.tokens.match(given) if len(given) >= min_len else None
         if tid is not None:
             self.throttle.success(addr)
             return AuthResult(token=tid)

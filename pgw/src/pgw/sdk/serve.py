@@ -63,21 +63,40 @@ class GatewayServer(ThreadingHTTPServer):
         self.guard.tokens.on_change = self._token_changed
         self.guard.tokens.on_retire = self._token_retired
         if chat is not None and chat.auth == "cookie" and self.guard.tokens.required:
+            # the chat's sign-in is the API's authentication (one lockout per address for both, the current and
+            # the previous token), its sessions live as long as their token, and its answers and uploads count
+            # against the port's limits
             chat.check_token = self._chat_token_ok  # type: ignore[method-assign]
+            chat.sign_in = self._chat_sign_in  # type: ignore[method-assign]
+            chat.session_valid = self._chat_session_valid  # type: ignore[method-assign]
+        if chat is not None:
+            chat.work_enter = self.guard.gate.enter  # type: ignore[method-assign]
+            chat.work_leave = self.guard.gate.leave  # type: ignore[method-assign]
 
     def _chat_token_ok(self, given: object) -> bool:
         """The chat's sign-in takes what the API takes: the current token, or the previous one within its grace
         period (and never a token shorter than the chat allows)."""
         return isinstance(given, str) and len(given) >= 32 and self.guard.tokens.match(given) is not None
 
+    def _chat_sign_in(self, given: object, who: str) -> tuple[int, float, str]:
+        """The chat's sign-in, counted and checked as a bearer token of the API is (:meth:`ServeGuard.check`):
+        the lockout of ``who`` first, then the current token or the previous one within its grace period."""
+        res = self.guard.check(given if isinstance(given, str) else "", who, min_len=32)
+        return res.status, res.retry_after, res.token if not res.status else ""
+
+    def _chat_session_valid(self, sess: Any) -> bool:
+        """A chat session lives as long as the token it was opened with is accepted."""
+        return sess.token in self.guard.tokens.valid_ids()
+
     def _token_changed(self, current: str) -> None:
         """The token file changed."""
         self.token = current
 
     def _token_retired(self) -> None:
-        """The previous token is no longer accepted: browsers that signed in to the chat sign in again."""
+        """The previous token is no longer accepted: browsers that signed in to the chat with it sign in again
+        (those that signed in with the current one stay)."""
         if self.chat is not None and self.chat.auth == "cookie":
-            self.chat.sessions.drop_all()
+            self.chat.sessions.keep_tokens(self.guard.tokens.valid_ids())
 
     def server_close(self) -> None:
         if self.chat is not None:

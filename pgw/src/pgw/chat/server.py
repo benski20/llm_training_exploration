@@ -18,7 +18,10 @@ API, on the same port; :mod:`pgw.sdk.serve`): people on other machines of the cu
 through a load balancer, so the server cannot know its public name and a fragment token cannot be handed over.
 
 * **Sign-in.** ``POST api/login {token}`` with the endpoint's access token (the bearer token of the API); wrong
-  tokens are rate limited per client address and overall. The answer sets a session cookie (``HttpOnly``,
+  tokens are rate limited per client address and overall (on ``pgw sdk serve`` by the port's own lockout, shared
+  with the API, and with the same current / previous token check; a session ends when the token it was opened
+  with stops being accepted). Answers and uploads count against the port's limits on request rate and requests
+  in progress, per session and overall. The answer sets a session cookie (``HttpOnly``,
   ``SameSite=Strict``, limited to the mount path, ``Secure`` when the page was loaded over TLS); the page never
   stores the token (:mod:`pgw.chat.auth`). Which forwarded headers are believed (scheme, host, caller's address)
   is decided in one place, :class:`pgw.sdk.serve_guard.FrontDoor`, from what the operator said stands in front;
@@ -60,6 +63,7 @@ variant), ``POST api/chat/<gen>/stop``,
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import logging
 import queue
@@ -214,6 +218,31 @@ class ChatApp:
         """Whether ``given`` is this app's secret (constant time). The one place the sign-in's token is checked:
         a host that rotates tokens (``pgw sdk serve``) replaces this method with its own check."""
         return token_matches(given, self.token)
+
+    # ---- what a host with limits of its own replaces (pgw sdk serve: pgw.sdk.serve_guard) --------------
+    def sign_in(self, given: object, who: str) -> tuple[int, float, str]:
+        """A sign-in attempt by the caller at ``who``: ``(0, 0, name of the token)`` when it is accepted, else
+        ``(401 or 429, seconds to wait, "")``. Here: :attr:`limiter` and :meth:`check_token`."""
+        wait = self.limiter.blocked(who)
+        if wait > 0:
+            return 429, wait, ""
+        if not self.check_token(given):
+            self.limiter.fail(who)
+            return 401, 0.0, ""
+        return 0, 0.0, "-"
+
+    def session_valid(self, sess: Session) -> bool:
+        """Whether the token ``sess`` was opened with is still accepted (here: always, there is one token)."""
+        return True
+
+    def work_enter(self, tid: str) -> tuple[int, float, str]:
+        """Before an answer is generated or a file is read for the session named ``tid``: ``(0, 0, "")`` to go
+        ahead (then :meth:`work_leave` is called when it is over), else ``(429 or 503, seconds to wait, why)``.
+        Here: no limit beyond one answer per conversation and :data:`MAX_CONCURRENT_UPLOADS`."""
+        return 0, 0.0, ""
+
+    def work_leave(self, tid: str) -> None:
+        return None
 
     # ---- generation registry ------------------------------------------------------------------------
     def stop_all(self) -> None:
@@ -440,10 +469,15 @@ class ChatHandler(BaseHTTPRequestHandler):
         return not proto or parts.scheme == proto
 
     def _session(self) -> Session | None:
+        """The live session this request's cookie names; one whose token is no longer accepted has ended."""
         for part in (self.headers.get("Cookie") or "").split(";"):
             name, _, value = part.strip().partition("=")
             if name == COOKIE:
-                return self.app.sessions.get(value.strip())
+                sess = self.app.sessions.get(value.strip())
+                if sess is not None and not self.app.session_valid(sess):
+                    self.app.sessions.drop(sess.id)
+                    return None
+                return sess
         return None
 
     def _api_guard(self, unsafe: bool, parts: list[str]) -> bool:
@@ -476,7 +510,27 @@ class ChatHandler(BaseHTTPRequestHandler):
         if unsafe and not token_matches(self.headers.get("X-PGW-CSRF"), sess.csrf):
             self._error(403, "bad_csrf", "the page's session token did not match: reload the page")
             return False
+        self._g_token = sess.token  # for the host's access log: which access token this session came from
+        self._work_key = "chat-" + hashlib.sha256(sess.id.encode()).hexdigest()[:12]
         return True
+
+    def _discard_body(self, limit: int = 65536) -> None:
+        """After a refusal: take a small body off the connection (closing with unread data resets the connection
+        and the caller may never see the answer), within two seconds; a large one is left and the connection
+        closes."""
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            return
+        if not 0 < n <= limit or self.headers.get("Transfer-Encoding"):
+            return
+        arm = getattr(getattr(self, "_g_deadline", None), "arm", None)
+        with contextlib.suppress(OSError):
+            if arm is not None:
+                arm(2.0)
+            else:
+                self.connection.settimeout(2.0)
+            self.rfile.read(n)
 
     def _read_body(self, limit: int = MAX_BODY) -> bool:
         """Read the whole request body now (an unread body would be parsed as the next request on this
@@ -532,17 +586,43 @@ class ChatHandler(BaseHTTPRequestHandler):
                 return
             path = path[len(app.mount):]
         upload = path == "/api/documents" and self.command == "POST"
-        if not self._read_body(docs.MAX_UPLOAD_BYTES if upload else MAX_BODY):
-            return
         if path.startswith("/api/") or path == "/api":
             parts = [p for p in path.split("/")[2:] if p]
+            # who is asking comes first: a body (an upload may have 20 MB) is read only for a caller who is
+            # signed in, and an answer or an upload only within the host's limits on work
+            self._work_key = ""
             if not self._api_guard(self.command in ("POST", "DELETE", "PUT", "PATCH"), parts):
                 self.close_connection = True
+                self._discard_body()
                 return
+            work = self._work_key if self.command == "POST" and parts in (["chat"], ["documents"]) else ""
+            if work:
+                status, wait, why = app.work_enter(work)
+                if status:
+                    self._error(status, "rate_limited" if status == 429 else "busy", why,
+                                {"Retry-After": str(int(wait) + 1)})
+                    self._discard_body()
+                    return
+            reading = False
             try:
+                if upload:  # at most MAX_CONCURRENT_UPLOADS files are in memory or being read at once
+                    reading = app._uploads.acquire(timeout=20)
+                    if not reading:
+                        self._error(429, "busy", "other files are being read: try again in a moment",
+                                    {"Retry-After": "5"})
+                        return
+                if not self._read_body(docs.MAX_UPLOAD_BYTES if upload else MAX_BODY):
+                    return
                 self._api(parts)
             except (_ClientGoneError, BrokenPipeError, ConnectionResetError):
                 self.close_connection = True
+            finally:
+                if reading:
+                    app._uploads.release()
+                if work:
+                    app.work_leave(work)
+            return
+        if not self._read_body(MAX_BODY):
             return
         if self.command not in ("GET", "HEAD"):
             self._error(405, "method_not_allowed", "method not allowed")
@@ -645,17 +725,16 @@ class ChatHandler(BaseHTTPRequestHandler):
         body = self._body()
         if body is None:
             return
-        who = self._client()
-        wait = app.limiter.blocked(who)
-        if wait > 0:
-            self._error(429, "too_many_attempts", "too many wrong tokens: wait a few minutes and try again",
+        status, wait, token_name = app.sign_in(body.get("token"), self._client())
+        if status == 429:
+            self._error(429, "too_many_attempts", "too many wrong tokens: wait and try again",
                         {"Retry-After": str(int(wait) + 1)})
             return
-        if not app.check_token(body.get("token")):
-            app.limiter.fail(who)
-            self._error(401, "wrong_token", "that is not the access token of this endpoint")
+        if status:
+            self._error(401, "wrong_token", "that is not the access token of this endpoint",
+                        {"Retry-After": str(int(wait) + 1)} if wait > 0 else None)
             return
-        sess = app.sessions.create()
+        sess = app.sessions.create(token_name)
         self._json(200, self._session_view(sess), {
             "Set-Cookie": self._cookie(sess.id, int(app.sessions.max_age_s), self._over_tls(body))})
 
@@ -823,18 +902,13 @@ class ChatHandler(BaseHTTPRequestHandler):
         model = (parse_qs(urlsplit(self.path).query).get("model") or [app.default_model])[0]
         if not self._model_ok(model):
             return
-        if not app._uploads.acquire(timeout=20):
-            self._error(429, "busy", "other files are being read: try again in a moment")
-            return
-        try:
+        try:  # _dispatch holds one of the MAX_CONCURRENT_UPLOADS places for this request
             counter, exact = app.token_counter(model)
             doc = app.documents.add(docs.ingest(name, self._raw, counter, exact=exact))
         except ExtractError as exc:
             status = {"too_large": 413, "unsupported_type": 415, "too_many": 507}.get(exc.code, 422)
             self._error(status, exc.code, exc.message)
             return
-        finally:
-            app._uploads.release()
         budget = app.doc_budget(model)
         # "fits" is a forecast for the chip: the lines that name a document in the prompt take a little too
         frame = counter(f'[Document: {doc["name"]}]\n[End of document]\n\n') + 4

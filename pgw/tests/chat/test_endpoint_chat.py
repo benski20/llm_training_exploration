@@ -20,7 +20,7 @@ from pgw.chat.server import CSP, ChatApp
 from pgw.chat.store import MemoryStore
 from pgw.chat.testing import FakeBackend
 from pgw.sdk.serve import CHAT_MOUNT, GatewayServer
-from pgw.sdk.serve_guard import ORIGIN_SECRET_HEADER, FrontDoor, ServeGuard, Tokens
+from pgw.sdk.serve_guard import ORIGIN_SECRET_HEADER, FrontDoor, ServeGuard, ServeLimits, Tokens, token_id
 from tests.chat.conftest import MODEL, parse_sse, text_of
 
 TOKEN = "endpoint-access-token-0123456789abcdef-xyz"  # noqa: S105 - a test value
@@ -38,8 +38,22 @@ class _Client:
     models = _Models()
 
 
+class Clock:
+    """The guard's clock in these tests: a lockout or a grace period ends when the test says so."""
+
+    def __init__(self) -> None:
+        self.t = 1000.0
+
+    def __call__(self) -> float:
+        return self.t
+
+    def advance(self, s: float) -> None:
+        self.t += s
+
+
 class Endpoint:
-    def __init__(self, tmp_path: Path, *, chat: bool = True, front_door: FrontDoor | None = None):
+    def __init__(self, tmp_path: Path, *, chat: bool = True, front_door: FrontDoor | None = None,
+                 token_file: Path | None = None, **limits: Any):
         import io
         import threading
 
@@ -52,8 +66,11 @@ class Endpoint:
                            mount=CHAT_MOUNT, deployment="endpoint", default_model=MODEL, static_dir=static,
                            heartbeat_s=0.2) if chat else None
         self.log = io.StringIO()
-        self.srv = GatewayServer(("127.0.0.1", 0), _Client(), model=MODEL, chat=self.app,
-                                 guard=ServeGuard(TOKEN, front_door=front_door, log_stream=self.log))
+        self.clock = Clock()
+        self.guard = ServeGuard(None if token_file else TOKEN, token_file=token_file, front_door=front_door,
+                                log_stream=self.log, clock=self.clock,
+                                limits=ServeLimits(**{"auth_failures": 3, **limits}))
+        self.srv = GatewayServer(("127.0.0.1", 0), _Client(), model=MODEL, chat=self.app, guard=self.guard)
         self.port = self.srv.server_address[1]
         self.origin = f"http://127.0.0.1:{self.port}"
         self.http = httpx.Client(base_url=self.origin, timeout=30, trust_env=False)
@@ -168,9 +185,13 @@ FORGED = {"X-Forwarded-For": "203.0.113.66", "X-Forwarded-Proto": "https", "Clou
           "X-Real-IP": "203.0.113.66", "CloudFront-Viewer-Address": "203.0.113.66:4711"}
 
 
+WRONG = "wrong-token-000000000000000000000000000000"
+
+
 def _locked_out_after_wrong_tokens(e: Endpoint, headers: dict[str, str], origin: str) -> httpx.Response:
-    for _ in range(e.app.limiter.attempts):
-        assert e.http.post("/chat/api/login", json={"token": "nope"},
+    """Wrong tokens until the port's lockout starts (the free ones, then one more), then the right token."""
+    for _ in range(e.guard.limits.auth_failures + 1):
+        assert e.http.post("/chat/api/login", json={"token": WRONG},
                            headers={**headers, "Origin": origin}).status_code == 401
     return e.http.post("/chat/api/login", json={"token": TOKEN}, headers={**headers, "Origin": origin})
 
@@ -199,8 +220,8 @@ def test_with_no_trusted_hop_no_forwarded_header_changes_anything(door: Any, kin
         r = e.http.post("/chat/api/login", json={"token": TOKEN}, headers={**FORGED, "Origin": origin})
         assert (r.status_code == 200) is ok, (origin, r.status_code)
     # the limiter's key is the connection's address: changing the claimed address does not escape it
-    for i in range(e.app.limiter.attempts):
-        e.http.post("/chat/api/login", json={"token": "nope"},
+    for i in range(e.guard.limits.auth_failures + 1):
+        e.http.post("/chat/api/login", json={"token": WRONG},
                     headers={**FORGED, "X-Forwarded-For": f"203.0.113.{i}", "Origin": own})
     assert e.http.post("/chat/api/login", json={"token": TOKEN},
                        headers={**FORGED, "X-Forwarded-For": "198.51.100.1", "Origin": own}).status_code == 429
@@ -248,8 +269,8 @@ def test_behind_cloudfront_its_headers_count_only_with_the_origin_secret(door: A
         assert e.http.post("/chat/api/login", json={"token": TOKEN},
                            headers={**forged, "Origin": f"https://{name}"}).status_code == 403
     forged = {k: v for k, v in via.items() if k not in (ORIGIN_SECRET_HEADER, "Host")}
-    for i in range(e.app.limiter.attempts):  # a new claimed address each time: all counted against the connection
-        e.http.post("/chat/api/login", json={"token": "nope"},
+    for i in range(e.guard.limits.auth_failures + 1):  # a new claimed address each time: all counted against the connection
+        e.http.post("/chat/api/login", json={"token": WRONG},
                     headers={**forged, "X-Forwarded-For": f"192.0.2.{i}", "Origin": own})
     assert e.http.post("/chat/api/login", json={"token": TOKEN},
                        headers={**forged, "X-Forwarded-For": "192.0.2.99", "Origin": own}).status_code == 429
@@ -294,8 +315,8 @@ def test_behind_a_trusted_proxy_the_forwarded_scheme_host_and_address_count(door
                      headers={**fwd, "X-Forwarded-Proto": "http", "Origin": "http://abc123.execute-api.example"})
         assert "secure" not in {a.strip().lower() for a in r.headers["set-cookie"].split(";")}
         # wrong tokens are counted against the forwarded address, not the proxy's
-        for _ in range(ep.app.limiter.attempts):
-            raw.post(f"{ep.origin}/chat/api/login", json={"token": "nope"},
+        for _ in range(ep.guard.limits.auth_failures + 1):
+            raw.post(f"{ep.origin}/chat/api/login", json={"token": WRONG},
                      headers={**fwd, "Origin": "https://abc123.execute-api.example"})
         blocked = raw.post(f"{ep.origin}/chat/api/login", json={"token": TOKEN},
                            headers={**fwd, "Origin": "https://abc123.execute-api.example"})
@@ -325,16 +346,177 @@ def test_answers_stream_token_by_token_with_no_buffering_headers(ep: Endpoint) -
 
 
 def test_wrong_tokens_are_refused_and_rate_limited(ep: Endpoint) -> None:
-    for bad in ("", "x", TOKEN[:-1], TOKEN + "x", None, 5):
+    """The chat's sign-in is counted by the port's own lockout (``pgw.sdk.serve_guard``), the one that counts wrong
+    bearer tokens of the API: the same free failures, the same doubling lockout, one count per address for both."""
+    for bad in ("", None, 5):  # no token at all is refused but is not a guess (as on the API)
         r = ep.http.post("/chat/api/login", json={"token": bad}, headers={"Origin": ep.origin})
         assert r.status_code == 401 and "set-cookie" not in r.headers, bad
-    for _ in range(ep.app.limiter.attempts - 6):
-        ep.http.post("/chat/api/login", json={"token": "nope"}, headers={"Origin": ep.origin})
-    r = ep.http.post("/chat/api/login", json={"token": "nope"}, headers={"Origin": ep.origin})
-    assert r.status_code == 429 and int(r.headers["retry-after"]) > 0
-    # while it is blocked the right token is not even looked at (no oracle, no way around the limit)
+    for bad in ("x", TOKEN[:-1], TOKEN + "x"):  # three guesses: the free ones (auth_failures=3 here)
+        r = ep.http.post("/chat/api/login", json={"token": bad}, headers={"Origin": ep.origin})
+        assert r.status_code == 401 and "set-cookie" not in r.headers and "retry-after" not in r.headers, bad
+    r = ep.http.post("/chat/api/login", json={"token": WRONG}, headers={"Origin": ep.origin})
+    assert r.status_code == 401 and r.headers["retry-after"] == "2"  # the fourth starts a lockout of 1 s
+    # while it is locked out the right token is not even looked at (no oracle, no way around the limit) ...
     r = ep.login()
-    assert r.status_code == 429 and "set-cookie" not in r.headers
+    assert r.status_code == 429 and "set-cookie" not in r.headers and int(r.headers["retry-after"]) >= 1
+    # ... and neither is the API's bearer token from that address: one lockout for both doors
+    r = ep.http.get("/v1/models", headers={"Authorization": f"Bearer {TOKEN}"})
+    assert r.status_code == 429 and r.json()["error"]["code"] == "too_many_attempts"
+    ep.clock.advance(1.5)
+    r = ep.http.post("/chat/api/login", json={"token": WRONG}, headers={"Origin": ep.origin})
+    assert r.status_code == 401 and r.headers["retry-after"] == "3"  # the next one doubles it
+    ep.clock.advance(2.5)
+    assert ep.login().status_code == 200
+    # and the other way round: wrong bearer tokens on the API lock the chat's sign-in out
+    for _ in range(4):
+        ep.http.get("/v1/models", headers={"Authorization": f"Bearer {WRONG}"})
+    assert ep.login().status_code == 429
+    import json as _json
+
+    lines = [_json.loads(x) for x in ep.log.getvalue().splitlines()]
+    fails = [x for x in lines if x["event"] == "auth_failure" and x["path"] == "/chat/api/login"]
+    assert {x["reason"] for x in fails} == {"wrong", "locked_out"} and TOKEN not in ep.log.getvalue()
+
+
+def test_sign_in_takes_the_current_and_the_previous_token_and_a_session_ends_with_its_token(tmp_path: Path) -> None:
+    """Rotation behaves for the chat as for the API: during the grace period both tokens sign in; when it is over
+    the previous token is refused and the browsers that signed in with it are signed out, wherever they are in a
+    conversation; a browser that signed in with the new token stays signed in."""
+    new = "endpoint-access-token-rotated-0123456789abc"
+    f = tmp_path / "token"
+    f.write_text(TOKEN)
+    e = Endpoint(tmp_path / "e", token_file=f, token_grace_min=1)
+    old_browser, new_browser = (httpx.Client(base_url=e.origin, timeout=30, trust_env=False) for _ in range(2))
+
+    def sign_in(c: httpx.Client, token: str) -> httpx.Response:
+        return c.post("/chat/api/login", json={"token": token}, headers={"Origin": e.origin})
+
+    try:
+        csrf_old = sign_in(old_browser, TOKEN).json()["csrf"]
+        assert sign_in(new_browser, new).status_code == 401  # not yet the token
+        f.write_text(new + "\n")
+        e.clock.advance(2)
+        # the overlap: the API and the sign-in take both tokens, the old session works
+        assert sign_in(new_browser, new).status_code == 200 and sign_in(httpx.Client(
+            base_url=e.origin, trust_env=False), TOKEN).status_code == 200
+        for token in (TOKEN, new):
+            assert e.http.get("/v1/models", headers={"Authorization": f"Bearer {token}"}).status_code == 200
+        assert old_browser.get("/chat/api/info").status_code == 200
+        assert {s.token for s in e.app.sessions._s.values()} == {token_id(TOKEN), token_id(new)}
+        # the grace period ends: no housekeeping call in between, the next request of the old browser is refused
+        e.clock.advance(61)
+        assert old_browser.get("/chat/api/info").status_code == 401
+        assert old_browser.get("/chat/api/session").json()["signed_in"] is False
+        r = old_browser.post("/chat/api/chat", json={"model": MODEL, "message": "hi"},
+                             headers={"Origin": e.origin, "X-PGW-CSRF": csrf_old})
+        assert r.status_code == 401 and e.backend.requests == []
+        assert sign_in(old_browser, TOKEN).status_code == 401  # the old token no longer signs in ...
+        assert e.http.get("/v1/models", headers={"Authorization": f"Bearer {TOKEN}"}).status_code == 401  # ... anywhere
+        # the browser that signed in with the new token is untouched
+        assert new_browser.get("/chat/api/info").status_code == 200
+        assert {s.token for s in e.app.sessions._s.values()} == {token_id(new)}
+        # the access log names the token a chat request came from by its id, never the token or the session
+        log = e.log.getvalue()
+        assert '"path":"/chat/api/info","status":200' in log and f'"token":"{token_id(new)}"' in log
+        assert TOKEN not in log and new not in log
+        assert not [v for c in (old_browser, new_browser) for v in c.cookies.values() if v in log]
+    finally:
+        old_browser.close()
+        new_browser.close()
+        e.close()
+
+
+def test_a_token_rotated_without_a_grace_period_signs_everyone_out_at_once(tmp_path: Path) -> None:
+    f = tmp_path / "token"
+    f.write_text(TOKEN)
+    e = Endpoint(tmp_path / "e", token_file=f, token_grace_min=0)
+    try:
+        assert e.login().status_code == 200 and e.http.get("/chat/api/info").status_code == 200
+        f.write_text("endpoint-access-token-rotated-0123456789abc")
+        e.clock.advance(2)
+        assert e.http.get("/chat/api/info").status_code == 401 and len(e.app.sessions) == 0
+    finally:
+        e.close()
+
+
+def test_answers_and_uploads_count_against_the_ports_limits(tmp_path: Path) -> None:
+    """The chat's generation and upload routes are behind the same gate as the API (requests in progress and
+    requests per minute, per session and overall); reading pages, listing conversations and signing in are not."""
+    import threading
+
+    e = Endpoint(tmp_path, max_requests=1, max_requests_total=2, rate_per_min=4, rate_total_per_min=100)
+    others = [httpx.Client(base_url=e.origin, timeout=30, trust_env=False) for _ in range(2)]
+    try:
+        csrf = e.login().json()["csrf"]
+        e.backend.delay = 0.2  # an answer takes a while
+        started = threading.Event()
+        first: dict[str, Any] = {}
+
+        def stream(client: httpx.Client, token: str, out: dict[str, Any]) -> None:
+            with client.stream("POST", "/chat/api/chat", json={"model": MODEL, "message": "hello"},
+                               headers={"Origin": e.origin, "X-PGW-CSRF": token,
+                                        "Content-Type": "application/json"}) as r:
+                out["status"] = r.status_code
+                started.set()
+                out["body"] = r.read()
+
+        t = threading.Thread(target=stream, args=(e.http, csrf, first))
+        t.start()
+        assert started.wait(10)
+        # one answer in progress for this session: a second one (another conversation), and an upload, wait
+        r = e.http.post("/chat/api/chat", json={"model": MODEL, "message": "again"}, headers=e.h(csrf))
+        assert r.status_code == 429 and r.json()["error"]["code"] == "rate_limited"
+        assert int(r.headers["retry-after"]) >= 1 and "in progress" in r.json()["error"]["message"]
+        up = {"Origin": e.origin, "X-PGW-CSRF": csrf, "Content-Type": "application/octet-stream",
+              "X-PGW-Filename": "a.txt"}
+        assert e.http.post("/chat/api/documents", content=b"some text", headers=up).status_code == 429
+        # what costs nothing stays open
+        assert e.http.get("/chat/api/conversations").status_code == 200
+        assert e.http.post("/chat/api/warmup", json={"model": MODEL}, headers=e.h(csrf)).status_code == 202
+        # another session has its own allowance, up to the port's overall limit (2 in progress: the API counts too)
+        tokens = [c.post("/chat/api/login", json={"token": TOKEN}, headers={"Origin": e.origin}).json()["csrf"]
+                  for c in others]
+        second: dict[str, Any] = {}
+        started.clear()
+        t2 = threading.Thread(target=stream, args=(others[0], tokens[0], second))
+        t2.start()
+        assert started.wait(10)
+        r = others[1].post("/chat/api/chat", json={"model": MODEL, "message": "third"},
+                           headers={"Origin": e.origin, "X-PGW-CSRF": tokens[1]})
+        assert r.status_code == 503 and r.json()["error"]["code"] == "busy"
+        assert e.http.get("/v1/models", headers={"Authorization": f"Bearer {TOKEN}"}).status_code == 503
+        t.join(20)
+        t2.join(20)
+        assert first["status"] == second["status"] == 200 and b'"type": "done"' in first["body"]
+        assert e.guard.gate.in_progress() == 0  # every place was given back
+        # the rate: 4 answers or uploads a minute for one session here; the refused ones above did not count
+        e.backend.delay = 0.001
+        codes = [e.http.post("/chat/api/documents", content=b"some text", headers=up).status_code for _ in range(4)]
+        assert codes == [201, 201, 201, 429], codes
+        e.clock.advance(61)
+        assert e.http.post("/chat/api/documents", content=b"some text", headers=up).status_code == 201
+        assert len(e.backend.requests) == 2  # the two answers that were admitted, nothing else reached the model
+    finally:
+        for c in others:
+            c.close()
+        e.close()
+
+
+def test_a_body_is_read_only_for_a_caller_who_is_signed_in(ep: Endpoint) -> None:
+    """An upload may have 20 MB. Before sign-in (or from another origin, or without the CSRF token) the server
+    answers from the headers alone and closes: it does not take the body in."""
+    import socket
+
+    big = 8 << 20
+    head = (f"POST /chat/api/documents HTTP/1.1\r\nHost: 127.0.0.1:{ep.port}\r\nOrigin: {ep.origin}\r\n"
+            f"Content-Type: application/octet-stream\r\nX-PGW-Filename: a.txt\r\nContent-Length: {big}\r\n\r\n")
+    with socket.create_connection(("127.0.0.1", ep.port), timeout=10) as sock:
+        sock.sendall(head.encode())  # the head only: the server must answer without waiting for 8 MB
+        answer = sock.recv(65536)
+        assert answer.startswith(b"HTTP/1.1 401 ") and b"Connection: close" in answer
+    # a small body of a refused request is taken off the connection, so the caller reads the answer
+    r = ep.http.post("/chat/api/chat", json={"model": MODEL, "message": "x" * 2000}, headers={"Origin": ep.origin})
+    assert r.status_code == 401 and r.json()["error"]["code"] == "unauthenticated"
 
 
 def test_rate_limiter_windows_and_total() -> None:
