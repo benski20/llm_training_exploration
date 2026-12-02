@@ -629,6 +629,14 @@ def aws_launch_url(config: QuickstartConfig, region: str | None, model: str, def
     return f"https://console.aws.amazon.com/cloudformation/home?region={region}#/stacks/quickcreate?{query}"
 
 
+def endpoint_connect(region: str, stack: str = AWS_STACK) -> str:
+    """Step 2 for a launched server: one line that takes the finished stack's ``Connect`` output (an ``export`` of
+    the endpoint's address and of the access token, which the customer's own AWS command line reads from their
+    Secrets Manager when the line runs) into the current shell. No secret is in the line or in the output."""
+    return (f'eval "$(aws cloudformation describe-stacks --region {region} --stack-name {stack} '
+            "--query \"Stacks[0].Outputs[?OutputKey=='Connect'].OutputValue\" --output text)\"")
+
+
 def _command(code: str, block_id: str, label: str) -> str:
     """One large copyable command line."""
     return (f'<div class="qs-cmd"><pre class="qs-cmd-pre" tabindex="0" aria-label="{e(label)}"><code id="{e(block_id)}">'
@@ -781,10 +789,17 @@ def _details(ctx: Ctx, *, model: str, default: str, models: Sequence[ModelInfo],
             "region), its disk, the load balancer, the two secrets, the logs and the network traffic between the "
             "server and our service, which can be a real item at volume. Updates wait for your approval by "
             "default. Deleting the stack removes all of it.</p>"
-            "<p>When the stack is complete, its Outputs tab shows <code>EndpointUrl</code> (your OpenAI client's "
-            "<code>base_url</code>), <code>AccessTokenSecret</code> (the secret that holds the endpoint's access "
-            "token, your client's <code>api_key</code>) and <code>TryIt</code>, a ready <code>curl</code> line."
-            "</p>"))
+            "<p>The endpoint has a private address: your applications reach it from the same VPC, or over peering, "
+            "a transit gateway or your VPN. To reach it from outside, the form takes a certificate "
+            "(<code>CertificateArn</code>) and the list of addresses that may call (<code>AllowedCidr</code>); it "
+            "is never plain HTTP on a public address.</p>"
+            "<p>Every request carries an access token that the stack made and keeps in your Secrets Manager; we "
+            "never see it. When the stack is complete, its Outputs tab shows <code>Connect</code> (one line that "
+            "sets <code>OPENAI_BASE_URL</code> and <code>OPENAI_API_KEY</code>, reading the token with your own "
+            "AWS sign-in), <code>EndpointUrl</code> (your OpenAI client's <code>base_url</code>), "
+            "<code>AccessTokenConsole</code> (a link to the token's page in your AWS console), "
+            "<code>AccessTokenSecret</code> (the secret, for applications that read it themselves) and "
+            "<code>TryIt</code>, a ready <code>curl</code> line.</p>"))
     sections += [
         ("How it works", how),
         ("If something is off",
@@ -846,17 +861,21 @@ def quickstart_page(ctx: Ctx, *, models: Sequence[ModelInfo], has_keys: bool, mo
                        ask="The AWS form has one empty field: your API key.",
                        paste="Paste it into the one empty field of the AWS form."))
         need2 = (
-            code_block("from openai import OpenAI\n\n"
-                       'client = OpenAI(base_url="ENDPOINT_URL", api_key="ACCESS_TOKEN")\n'
-                       "reply = client.chat.completions.create(\n"
-                       f'    model="{model}",\n'
-                       '    messages=[{"role": "user", "content": "Say hello."}],\n'
-                       ")\n"
-                       "print(reply.choices[0].message.content)\n",
-                       lang="python", block_id="qs-aws-call", title="Python")
-            + '<p class="qs-note">Your existing OpenAI code with two values from the finished stack\'s Outputs tab: '
-            '<code>EndpointUrl</code>, and the access token in the secret that <code>AccessTokenSecret</code> names.'
-            '</p>')
+            _command(endpoint_connect(region_name), "qs-aws-connect", "Command")
+            + code_block("from openai import OpenAI\n\n"
+                         "client = OpenAI()\n"
+                         "reply = client.chat.completions.create(\n"
+                         f'    model="{model}",\n'
+                         '    messages=[{"role": "user", "content": "Say hello."}],\n'
+                         ")\n"
+                         "print(reply.choices[0].message.content)\n",
+                         lang="python", block_id="qs-aws-call", title="Python")
+            + '<p class="qs-note" id="qs-aws-note">Run the line once the stack is complete, in a shell signed in to '
+            'your AWS account, on a machine inside your network (the endpoint has a private address). It sets '
+            '<code>OPENAI_BASE_URL</code> and <code>OPENAI_API_KEY</code>: the address, and the access token, read '
+            'from your own Secrets Manager. Your existing OpenAI code then runs unchanged. Both are also in the '
+            "stack's Outputs tab: <code>EndpointUrl</code>, and <code>AccessTokenConsole</code>, a link to the "
+            'token in your AWS console.</p>')
         need = _step(1, "Launch one in your AWS account", need1) + _step(2, "Use it", need2)
     else:
         need = _step(1, "Start a server next to this service",

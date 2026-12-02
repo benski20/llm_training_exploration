@@ -14,8 +14,8 @@ that server; our GPUs only ever see masked data, and we get no role, login or da
 
 2. **Paste your API key** into the one empty field, tick the box that allows the stack to create its own roles,
    and create the stack.
-3. **Use it.** When the stack is complete, its *Outputs* tab shows `EndpointUrl`: paste it as your OpenAI
-   client's `base_url`. `TryIt` is a ready `curl` line.
+3. **Use it.** When the stack is complete, run the line in its *Outputs* tab called `Connect` in a shell inside
+   your network. Your existing OpenAI code then uses the endpoint unchanged. `TryIt` is a ready `curl` line.
 
 That is all. Everything below is reference.
 
@@ -30,6 +30,8 @@ That is all. Everything below is reference.
 | the script path it copies (`pgw sdk hold-idle --install`, `pgw setup`, `pgw sdk serve` as a systemd service) | run live by the test kit (`../jobs/demo.sh`, `../TEST-IN-THE-MORNING.md`), as root, from a source bundle |
 | the `pgw-sdk` package on the public Python package index | **not there** when checked on 2026-12-01 (`pip index versions pgw-sdk`: no matching distribution). Until it is published, a launch needs `PackageUrl` and `PackageSha256` |
 | load balancer, Auto Scaling group, replacement, rolling update, scheduled refresh, CloudWatch agent | not launched |
+| TLS listener, `DomainName` and the Route 53 record, the list in `AllowedCidr`, `ClientSecurityGroup`, `AccessTokenSecretArn`, the outputs `Connect`, `TryItPython`, `AccessTokenConsole` | not launched; rules and outputs checked offline (the tests evaluate the form's rules) |
+| `pgw endpoint env`, `pgw.sdk.endpoint.from_stack` | tested with `boto3` replaced by a stub; not run against AWS |
 | PrivateLink (`ProviderServiceName`) | design only: our side does not exist |
 | `endpoint.Dockerfile` | not built, not run, not linted (no Docker daemon on the build machine) |
 | Terraform module | not written: Terraform is not installed here, so it could not be validated. `deploy/customer-cloud/aws` is an older Terraform template for a different topology |
@@ -67,14 +69,17 @@ aws cloudformation create-stack --stack-name pgw-ep-endpoint --template-url TEMP
   It is not in the start-up script, a tag, a log or an output. Anyone in your account who may read that secret
   can read the key; that is your account's own access control.
 - **An access token** (`RequireToken=yes`, the default): a random secret the stack makes. Every request must
-  carry it; an OpenAI client sends it as its `api_key`. Your applications read it from Secrets Manager.
+  carry it; an OpenAI client sends it as its `api_key`. Your applications read it from Secrets Manager
+  ("The access token" below). With `AccessTokenSecretArn` the stack makes none and uses a secret of yours.
 - **An Auto Scaling group** of `Servers` servers (default 1, at most `MaxServers`, default 2) in the service's
   zone, with a list of five instance types in order of preference, so that one type being out of capacity in
   the zone does not stop the launch.
 - **An internal Network Load Balancer** with one stable private DNS name. It checks `GET /healthz` on each
   server; a server that stops answering is replaced.
-- **Security groups**: the load balancer takes the endpoint's port from private addresses only (or
-  `AllowedCidr`); the servers take connections from the load balancer only. No SSH. No rule admits the internet.
+- **Security groups**: the load balancer takes the endpoint's port from private addresses only (or the ranges
+  in `AllowedCidr`) and from members of the client group (`ClientSecurityGroup`, a group without rules that you
+  attach to an application); the servers take connections from the load balancer only. No SSH. No rule admits
+  the whole internet ("Reaching the endpoint" below).
 - **A role for the servers** that may read those two secrets, write to the stack's own log group and put
   metrics into the stack's own namespace. Nothing else, unless you set `EnableSessionManager=yes`.
 - **A log group** `/pgw/STACK` in your CloudWatch Logs.
@@ -83,6 +88,70 @@ aws cloudformation create-stack --stack-name pgw-ep-endpoint --template-url TEMP
 - With `UpdatePolicy=automatic`: a schedule (EventBridge Scheduler) and a role that may do one thing, start a
   refresh of this one group.
 - Nothing for PGW: no role, no user, no key, no network path into your account.
+
+### Reaching the endpoint
+
+Two ways, each one choice in the form. None of this has been launched yet; the first launch has to confirm it.
+
+| | set | who can connect | encryption |
+|---|---|---|---|
+| **private** (default) | nothing | private addresses (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16) that have a route to the load balancer: the same VPC, a peered VPC, a transit gateway, your VPN or Direct Connect. Narrow it with `AllowedCidr` (up to eight ranges), or attach `ClientSecurityGroup` to the applications that may call | plain HTTP inside your network; TLS with `CertificateArn` |
+| **from outside your network** | `InternetFacing=yes`, `AllowedCidr`, `CertificateArn` (and `DomainName`) | only the public address ranges in `AllowedCidr` (up to eight, none wider than /8) | always TLS 1.2 or newer, port 443 |
+
+- The form refuses `InternetFacing=yes` without `AllowedCidr`, without `CertificateArn`, or with
+  `RequireToken=no`. A public address needs a public subnet (one whose route table has an internet gateway).
+- **The certificate** is one from AWS Certificate Manager in the stack's region, for a name of yours
+  (`DomainName`, for example `llm.example.com`). The stack only refers to it. The listener is a Network Load
+  Balancer TLS listener with the policy `ELBSecurityPolicy-TLS13-1-2-2021-06` (TLS 1.2 and 1.3); the load
+  balancer ends TLS and passes TCP to the servers, which it checks with `GET /healthz` over HTTP on the same
+  port. Between the load balancer and the servers the traffic is plain, inside the stack's two security groups.
+- **The name.** With `DomainName` every output uses that name. Point it at the load balancer yourself (a CNAME
+  record to the load balancer's DNS name, shown in the EC2 console under *Load Balancers*), or give `HostedZoneId` and the
+  stack creates an alias record in that Route 53 zone (public, or private for the private path).
+- **`AllowUnencryptedTest=yes`** is the one exception to "never plain HTTP on a public address": it lets
+  `InternetFacing=yes` start without a certificate, still limited to `AllowedCidr`. It exists for a functional
+  test of a new stack with made-up prompts: requests, answers and the access token cross the internet
+  unencrypted, and a caller whose public address changes is no longer admitted (the request then hangs until it
+  times out). The output `Encryption` says which of the three cases a stack is in. Do not use it otherwise.
+- Changing `InternetFacing` replaces the load balancer: `EndpointUrl` changes unless you use `DomainName`.
+
+### The access token
+
+The token is a 43-character random string that the stack makes in your Secrets Manager. We never see it: it is
+not in a parameter, an output, a tag, a log or the servers' start-up script, and the stack gives us no access to
+your account. Four ways to hand it to an application, shortest first:
+
+1. **`Connect`** (an output): one shell line, `export OPENAI_BASE_URL=... OPENAI_API_KEY="$(aws secretsmanager
+   get-secret-value ...)"`. Run it once; OpenAI clients started from that shell need no change. The line holds
+   no secret: your own AWS command line reads the token when the line runs. Without opening the console:
+
+   ```bash
+   eval "$(aws cloudformation describe-stacks --stack-name pgw-ep-endpoint \
+     --query "Stacks[0].Outputs[?OutputKey=='Connect'].OutputValue" --output text)"
+   ```
+
+2. **`pgw endpoint env --stack pgw-ep-endpoint`** (the client library, with `boto3` installed) prints the same
+   `export` line from the stack's name; in Python, `from pgw.sdk.endpoint import from_stack` and
+   `client = from_stack("pgw-ep-endpoint")` give an `openai.OpenAI` client. `boto3` and `openai` are not
+   dependencies of the library; the command says so when one is missing.
+3. **`AccessTokenConsole`** (an output): a link to the secret's page in your AWS console; press *Retrieve secret
+   value*. The link names the secret and holds no secret.
+4. **`AccessTokenSecret`** (an output): the secret's ARN, for applications that read it themselves at start (an
+   ECS task definition's `secrets`, the Secrets Store CSI driver on EKS, a Lambda extension).
+
+Whoever reads the token needs `secretsmanager:GetSecretValue` on that one secret; that is your account's own
+access control. `TryIt` and `TryItPython` are complete first requests that fetch it the same way.
+
+- **Your own secret** (`AccessTokenSecretArn`): the ARN of a secret in this account and region whose value is
+  the token as plain text (not JSON). The stack then makes none; the servers' role may read yours. A secret
+  encrypted with your own KMS key also needs `kms:Decrypt` for the servers' role, which this template does not
+  add. To rotate either kind: change the secret's value, then replace the servers (output `Servers`).
+- **No token** (`RequireToken=no`, private path only): anyone the network admits may call, and you cannot tell
+  callers apart or shut one out without changing network rules. Clients still send some `api_key`; the outputs
+  use `not-needed`.
+- **Not offered: IAM-signed requests.** The endpoint would have to verify AWS signatures, or sit behind an API
+  Gateway, and every caller would have to sign requests, which OpenAI clients cannot do. The token read through
+  IAM (the four ways above) gives the same control over who may call with no change to the callers.
 
 ### The server and its disk
 
@@ -292,24 +361,32 @@ applications' requests and answers, a few kilobytes per answer.
 | `SubnetId` | empty | your subnet in the service's zone |
 | `NewSubnetCidr` | empty | a free range of your VPC for a subnet the stack creates in that zone |
 | `NewVpcCidr` | 10.77.0.0/24 | the range of the VPC the stack creates |
-| `AllowedCidr` | empty | who may call the endpoint; empty: private addresses only |
-| `InternetFacing` | no | **test only**: `yes` gives the load balancer a public address that admits exactly `AllowedCidr` (one address as `a.b.c.d/32`; required then), to call the endpoint from outside the VPC. Without `CertificateArn` the requests, answers and the access token then cross the internet unencrypted |
+| `AllowedCidr` | empty | who may call the endpoint: up to eight address ranges, separated by commas, none wider than /8; empty: private addresses only |
+| `CertificateArn` | empty | an ACM certificate: TLS 1.2 or newer on port 443 at the load balancer; required with `InternetFacing=yes` |
+| `DomainName` | empty | the name on the certificate that your applications use; the outputs then use it |
+| `HostedZoneId` | empty | a Route 53 zone that contains `DomainName`: the stack creates the record |
+| `InternetFacing` | no | `yes`: a public address that admits exactly `AllowedCidr`, with TLS; needs `AllowedCidr`, `CertificateArn` and `RequireToken=yes` |
+| `AllowUnencryptedTest` | no | `yes`: lets `InternetFacing=yes` start without a certificate, for a functional test with made-up prompts only |
 | `PublicIp` | auto | `auto`, `no`, `yes`: a public address for outbound connections |
-| `CertificateArn` | empty | an ACM certificate: TLS on port 443 at the load balancer |
 | `Servers` | 1 | servers running |
 | `MaxServers` | 2 | most servers at once; above `Servers` for updates without an interruption |
 | `UpdatePolicy` | approve | `approve` or `automatic` |
 | `UpdateSchedule` | Sundays 03:00 UTC | when `automatic` replaces the servers |
 | `DrainSeconds` | 300 | time a server being replaced has to finish its answers |
-| `RequireToken` | yes | every request must carry the access token |
+| `RequireToken` | yes | every request must carry the access token; `no`: network rules alone decide who may call |
+| `AccessTokenSecretArn` | empty | a secret of your own that holds the token; empty: the stack makes one |
 | `EnableSessionManager` | no | `yes`: your administrators can open a shell |
 | `EndpointPort` | 8000 | the servers' port (and the load balancer's, without a certificate) |
 | `LogRetentionDays` | 30 | how long logs are kept |
 | `ImageId` | newest Amazon Linux 2023 at each server start | the machine image |
 
-Outputs: `EndpointUrl` (paste as `base_url`), `TryIt` (a `curl` line; it reads the token from Secrets Manager
-when it runs and contains no secret), `AccessTokenSecret`, `Logs` (the log group: stream `<instance>/bootstrap`
-is the start-up, `<instance>/endpoint` the service), `Servers` (the Auto Scaling group), `Model`.
+Outputs: `EndpointUrl` (the `base_url`), `Connect` (one shell line that sets `OPENAI_BASE_URL` and
+`OPENAI_API_KEY`), `TryIt` and `TryItPython` (a first request with `curl` and in Python), `AccessTokenSecret`
+(the secret's ARN, or `none`), `AccessTokenConsole` (a link to the secret's page in your console),
+`ClientSecurityGroup` (attach it to an application that may call), `Encryption` (TLS, or none and where),
+`Logs` (the log group: stream `<instance>/bootstrap` is the start-up, `<instance>/endpoint` the service),
+`Servers` (the Auto Scaling group), `Model`. No output contains a secret: the lines that need the token read
+it from Secrets Manager when they run.
 
 Without a certificate the endpoint is plain HTTP inside your network; the access token then travels in clear
 inside your VPC. Set `CertificateArn` to have TLS.
@@ -385,7 +462,8 @@ That is an excerpt; **the complete policy is `launch-policy.json`** (also: the S
 attachment limited to that one AWS policy, the two service-linked roles, the log group `/pgw/pgw-ep-*`, Auto
 Scaling groups named `pgw-ep-*`, load balancers, target groups and listeners named `pgw-ep-*`, schedules named
 `pgw-ep-*`, launch templates and the small network limited to one region, reading the template from
-`pgw-test-*` buckets, and the name of the newest machine image). EC2 has no name prefix to scope launch
+`pgw-test-*` buckets, the name of the newest machine image, looking up a certificate, and, for `HostedZoneId`,
+changing records in that one hosted zone: replace `HOSTED_ZONE_ID`, or drop the statement). EC2 has no name prefix to scope launch
 templates, VPCs and subnets by, so that statement is limited by region only. The policy has not been
 exercised: expect to add an action or two from the first "not authorized" message.
 
@@ -396,7 +474,18 @@ presigned HTTPS link to it:
    `ApiKey`, `ServiceZoneId` (the provider's zone ID), `PackageUrl`, `PackageSha256`, and `ProviderCidr`.
 2. Watch `/pgw/pgw-ep-test1` in CloudWatch Logs (`<instance>/bootstrap`). The stack is complete when the server
    signals that the endpoint answers; note the minutes (the health-check grace period must be longer).
-3. From an instance in the VPC: the `TryIt` output; a request without the token must get 401.
+3. From an instance in the VPC: the `TryIt` output; a request without the token must get 401. Then the
+   `Connect` output followed by an unchanged OpenAI script, `TryItPython`, `pgw endpoint env --stack
+   pgw-ep-test1`, and the `AccessTokenConsole` link (it must open the secret's page: the address format is
+   written from the console's documentation and has not been opened). Attach `ClientSecurityGroup` to an
+   instance outside `AllowedCidr`: it must get through.
+   - *From outside the VPC without a certificate* (a functional test, made-up prompts only): create the stack
+     with `InternetFacing=yes`, `AllowedCidr=<your public address>/32` and `AllowUnencryptedTest=yes`. Without
+     the third the form must refuse. `Encryption` must say `NONE`. A request from another address must hang.
+   - *From outside with a certificate*: `InternetFacing=yes`, `AllowedCidr` with two ranges, `CertificateArn`,
+     `DomainName`, `HostedZoneId`. `EndpointUrl` must be `https://<DomainName>/v1`; `openssl s_client -tls1_1`
+     must be refused and `-tls1_2` accepted; both ranges must get through and a third address must not. This
+     also confirms that CloudFormation accepts the conditions that split `AllowedCidr` (cfn-lint does).
 4. Check the secret hygiene: `aws ec2 describe-launch-template-versions` (decode the user data), the stack's
    parameters, outputs and events, the instance's tags and the log group must not contain the key or the token.
 5. Self-healing: terminate the server; the group must start another, and the endpoint must answer again at the

@@ -244,8 +244,11 @@ def test_quickstart_need_a_server_launches_the_aws_template() -> None:
               "and your API key as a secret in your Secrets Manager. We get no access.",
               "about $1.50 an hour for the server (on-demand c8i.8xlarge in us-east-2 on 2026-12-01; check your "
               "region)", "data transfer", "one empty field", "from openai import OpenAI",
-              'base_url="ENDPOINT_URL"', "EndpointUrl", "AccessTokenSecret"):
-        assert s in need.replace("&quot;", '"'), s
+              "client = OpenAI()", "EndpointUrl", "AccessTokenConsole", "OPENAI_BASE_URL", "OPENAI_API_KEY",
+              'eval "$(aws cloudformation describe-stacks --region us-east-2 --stack-name pgw-ep-endpoint --query '
+              "\"Stacks[0].Outputs[?OutputKey=='Connect'].OutputValue\" --output text)\""):
+        assert s in need.replace("&quot;", '"').replace("&#x27;", "'"), s
+    assert "ACCESS_TOKEN" not in need and "this conversation" not in html  # nothing to paste by hand; no test narrative
     assert "not launched" not in html.lower() and "never been launched" not in html.lower()
     # every parameter the link fills in exists in the template, none of them is secret, and the name is allowed
     import yaml

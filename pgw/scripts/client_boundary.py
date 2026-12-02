@@ -53,6 +53,7 @@ ENTRY_POINTS: tuple[str, ...] = (
     "pgw.cli.doctor", "pgw.cli.verify_release",
     "pgw.sdk._factory_child",              # the mask factory worker process
     "pgw.chat.cli", "pgw.maskbox.cli",     # pgw chat, pgw maskbox (machines the customer owns)
+    "pgw.sdk.endpoint",                    # pgw endpoint env (a managed endpoint by its stack name)
     "pgw.factory.cli", "pgw.factory.__main__", "pgw.gateway.cli", "pgw.gateway.__main__",   # self-hosted roles
     "pgw.sdk.spec_policy", "pgw.modelpack.variant", "pgw.engine.fused2_masks", "pgw.factory.fused2_gen",
     "pgw.maskstore.ringshm",               # documented `python -m ...` tools and helper processes

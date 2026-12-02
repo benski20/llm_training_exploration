@@ -19,10 +19,12 @@ Metadata:
         Parameters: [ServiceZoneId, Model, ProviderCidr, ProviderPortFrom, ProviderPortTo, PackageVersion,
                      PackageUrl, PackageSha256, PackageSigner, ProviderServiceName, ProviderPrivateDns]
       - Label: {default: "Your network (leave empty and the stack creates a small one)"}
-        Parameters: [VpcId, SubnetId, NewSubnetCidr, NewVpcCidr, AllowedCidr, InternetFacing, PublicIp, CertificateArn]
+        Parameters: [VpcId, SubnetId, NewSubnetCidr, NewVpcCidr, PublicIp]
+      - Label: {default: "Who can reach the endpoint (default: your private network only)"}
+        Parameters: [AllowedCidr, CertificateArn, DomainName, HostedZoneId, InternetFacing, AllowUnencryptedTest]
       - Label: {default: "Servers and updates (the defaults are right for most installations)"}
         Parameters: [Servers, MaxServers, UpdatePolicy, UpdateSchedule, DrainSeconds, RequireToken,
-                     EnableSessionManager, EndpointPort, LogRetentionDays, ImageId]
+                     AccessTokenSecretArn, EnableSessionManager, EndpointPort, LogRetentionDays, ImageId]
     ParameterLabels:
       ApiKey: {default: "Your PGW API key"}
       ServiceZoneId: {default: "Availability zone ID of the PGW service"}
@@ -143,20 +145,29 @@ Parameters:
   AllowedCidr:
     Type: String
     Default: ""
-    AllowedPattern: "(|(\\d{1,3}\\.){3}\\d{1,3}/\\d{1,2})"
+    AllowedPattern: "(|(\\d{1,3}\\.){3}\\d{1,3}/([89]|[12]\\d|3[0-2])(,(\\d{1,3}\\.){3}\\d{1,3}/([89]|[12]\\d|3[0-2])){0,7})"
+    ConstraintDescription: up to eight address ranges such as 10.20.0.0/16,198.51.100.7/32 (commas, no spaces, none wider than /8)
     Description: >-
-      Who may call the endpoint. Empty (default): private addresses only (10.0.0.0/8, 172.16.0.0/12,
-      192.168.0.0/16). Set your VPC's range to admit nothing but your VPC.
+      Who may call the endpoint: up to eight address ranges, separated by commas without spaces. Empty
+      (default): private addresses only (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16). Set your VPC's range to
+      admit nothing but your VPC. Required with InternetFacing yes (the public addresses of your offices and
+      applications).
   InternetFacing:
     Type: String
     Default: "no"
     AllowedValues: ["no", "yes"]
     Description: >-
-      FOR A TEST ONLY. no (default): the load balancer is internal; the endpoint has a private address and
-      nothing is admitted from the internet. yes: the load balancer gets a public address and admits exactly
-      AllowedCidr (required then; give one address as a.b.c.d/32), so that you can call the endpoint from
-      outside the VPC. Without CertificateArn the requests, the answers and the access token then cross the
-      internet unencrypted: use it for a first look, not for real prompts. The subnet must be a public one.
+      no (default): the endpoint has a private address; your applications reach it from the same VPC or over
+      peering, a transit gateway or your VPN, and nothing is admitted from the internet. yes: the endpoint gets
+      a public address that admits exactly the ranges in AllowedCidr, encrypted with your certificate: needs
+      AllowedCidr and CertificateArn, and a public subnet.
+  AllowUnencryptedTest:
+    Type: String
+    Default: "no"
+    AllowedValues: ["no", "yes"]
+    Description: >-
+      Leave at no. yes lets InternetFacing yes start without a certificate, for a functional test with made-up
+      prompts only: requests, answers and the access token then cross the internet unencrypted.
   PublicIp:
     Type: String
     Default: auto
@@ -170,8 +181,24 @@ Parameters:
     Default: ""
     AllowedPattern: "(|arn:[a-z-]+:acm:[a-z0-9-]+:[0-9]{12}:certificate/[0-9a-f-]+)"
     Description: >-
-      Optional AWS Certificate Manager certificate. With it the endpoint speaks TLS on port 443 at the load
-      balancer; without it, plain HTTP inside your network.
+      An AWS Certificate Manager certificate of this region. With it the endpoint speaks TLS (1.2 or newer) on
+      port 443 at the load balancer; without it, plain HTTP inside your network. Required with InternetFacing
+      yes. Give DomainName with it.
+  DomainName:
+    Type: String
+    Default: ""
+    AllowedPattern: "(|[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+)"
+    ConstraintDescription: a DNS name in lower case, such as llm.example.com
+    Description: >-
+      With a certificate: the name on it that your applications use, such as llm.example.com. The outputs then
+      use this name. Point it at the load balancer yourself (a CNAME record), or give HostedZoneId.
+  HostedZoneId:
+    Type: String
+    Default: ""
+    AllowedPattern: "(|Z[A-Z0-9]{4,31})"
+    Description: >-
+      Optional Route 53 hosted zone (public or private) that contains DomainName. With it the stack creates the
+      record that points DomainName at the load balancer.
   Servers:
     Type: Number
     Default: 1
@@ -211,7 +238,15 @@ Parameters:
     AllowedValues: ["yes", "no"]
     Description: >-
       yes: the stack makes a random access token (in Secrets Manager) that every request must carry as its
-      OpenAI api_key. no: anyone the network admits may call the endpoint.
+      OpenAI api_key. no: anyone the network admits may call the endpoint, and you cannot tell callers apart or
+      shut one out without changing the network rules. Not allowed with InternetFacing yes.
+  AccessTokenSecretArn:
+    Type: String
+    Default: ""
+    AllowedPattern: "(|arn:[a-z-]+:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[A-Za-z0-9/_+=.@-]+)"
+    Description: >-
+      Optional: the ARN of a secret of your own, in this account and region, whose value (plain text) is the
+      access token. The stack then makes no token and the servers read yours. Empty: the stack makes one.
   EnableSessionManager:
     Type: String
     Default: "no"
@@ -249,13 +284,38 @@ Rules:
     Assertions:
       - Assert: !Equals [!Ref SubnetId, ""]
         AssertDescription: SubnetId needs VpcId.
-  InternetFacingNeedsOneRange:
+  InternetFacingNeedsAnAllowList:
     RuleCondition: !Equals [!Ref InternetFacing, "yes"]
     Assertions:
       - Assert: !Not [!Equals [!Ref AllowedCidr, ""]]
-        AssertDescription: InternetFacing yes needs AllowedCidr (the one address that may call the endpoint, as a.b.c.d/32).
-      - Assert: !Not [!Equals [!Ref AllowedCidr, 0.0.0.0/0]]
-        AssertDescription: InternetFacing yes never admits the whole internet; give your own address as a.b.c.d/32.
+        AssertDescription: InternetFacing yes needs AllowedCidr (the public address ranges that may call the endpoint, such as 198.51.100.7/32).
+      - Assert: !Equals [!Ref RequireToken, "yes"]
+        AssertDescription: InternetFacing yes needs RequireToken yes.
+  InternetFacingNeedsACertificate:
+    RuleCondition: !And [!Equals [!Ref InternetFacing, "yes"], !Equals [!Ref AllowUnencryptedTest, "no"]]
+    Assertions:
+      - Assert: !Not [!Equals [!Ref CertificateArn, ""]]
+        AssertDescription: InternetFacing yes needs CertificateArn - the endpoint is never plain HTTP on a public address.
+  UnencryptedTestIsForInternetFacingOnly:
+    RuleCondition: !Equals [!Ref AllowUnencryptedTest, "yes"]
+    Assertions:
+      - Assert: !And [!Equals [!Ref InternetFacing, "yes"], !Equals [!Ref CertificateArn, ""]]
+        AssertDescription: AllowUnencryptedTest yes is only for InternetFacing yes without a certificate. Leave it at no.
+  DomainNameNeedsACertificate:
+    RuleCondition: !Not [!Equals [!Ref DomainName, ""]]
+    Assertions:
+      - Assert: !Not [!Equals [!Ref CertificateArn, ""]]
+        AssertDescription: DomainName needs CertificateArn (a certificate for that name).
+  HostedZoneNeedsADomainName:
+    RuleCondition: !Not [!Equals [!Ref HostedZoneId, ""]]
+    Assertions:
+      - Assert: !Not [!Equals [!Ref DomainName, ""]]
+        AssertDescription: HostedZoneId needs DomainName (the record to create in that zone).
+  OwnTokenNeedsRequireToken:
+    RuleCondition: !Not [!Equals [!Ref AccessTokenSecretArn, ""]]
+    Assertions:
+      - Assert: !Equals [!Ref RequireToken, "yes"]
+        AssertDescription: AccessTokenSecretArn needs RequireToken yes.
   PackageUrlNeedsItsHash:
     RuleCondition: !Not [!Equals [!Ref PackageUrl, ""]]
     Assertions:
@@ -289,6 +349,17 @@ Conditions:
   PrivateRangesOnly: !Equals [!Ref AllowedCidr, ""]
   Public: !Equals [!Ref InternetFacing, "yes"]
   WithToken: !Equals [!Ref RequireToken, "yes"]
+  MakeToken: !And [!Condition WithToken, !Equals [!Ref AccessTokenSecretArn, ""]]
+  WithName: !Not [!Equals [!Ref DomainName, ""]]
+  WithRecord: !Not [!Equals [!Ref HostedZoneId, ""]]
+  GovCloud: !Equals [!Ref "AWS::Partition", aws-us-gov]
+  Range2: !Not [!Equals [!Select [1, !Split [",", !Sub "${AllowedCidr},,,,,,,"]], ""]]
+  Range3: !Not [!Equals [!Select [2, !Split [",", !Sub "${AllowedCidr},,,,,,,"]], ""]]
+  Range4: !Not [!Equals [!Select [3, !Split [",", !Sub "${AllowedCidr},,,,,,,"]], ""]]
+  Range5: !Not [!Equals [!Select [4, !Split [",", !Sub "${AllowedCidr},,,,,,,"]], ""]]
+  Range6: !Not [!Equals [!Select [5, !Split [",", !Sub "${AllowedCidr},,,,,,,"]], ""]]
+  Range7: !Not [!Equals [!Select [6, !Split [",", !Sub "${AllowedCidr},,,,,,,"]], ""]]
+  Range8: !Not [!Equals [!Select [7, !Split [",", !Sub "${AllowedCidr},,,,,,,"]], ""]]
   WithSessionManager: !Equals [!Ref EnableSessionManager, "yes"]
   AutomaticUpdates: !Equals [!Ref UpdatePolicy, automatic]
   SingleMax: !Equals [!Ref MaxServers, 1]
@@ -307,7 +378,7 @@ Resources:
 
   EndpointToken:
     Type: AWS::SecretsManager::Secret
-    Condition: WithToken
+    Condition: MakeToken
     Properties:
       Name: !Join ["-", [!Ref "AWS::StackName", access-token, !Select [0, !Split ["-", !Select [2, !Split ["/", !Ref "AWS::StackId"]]]]]]
       Description: Access token of the PGW endpoint - give it to your applications as their OpenAI api_key
@@ -405,13 +476,107 @@ Resources:
              CidrIp: 172.16.0.0/12, Description: the endpoint from private addresses}
           - {IpProtocol: tcp, FromPort: !If [WithTls, 443, !Ref EndpointPort], ToPort: !If [WithTls, 443, !Ref EndpointPort],
              CidrIp: 192.168.0.0/16, Description: the endpoint from private addresses}
+          - {IpProtocol: tcp, FromPort: !If [WithTls, 443, !Ref EndpointPort], ToPort: !If [WithTls, 443, !Ref EndpointPort],
+             SourceSecurityGroupId: !Ref ClientSecurityGroup, Description: the endpoint from members of the client group}
         - - {IpProtocol: tcp, FromPort: !If [WithTls, 443, !Ref EndpointPort], ToPort: !If [WithTls, 443, !Ref EndpointPort],
-             CidrIp: !Ref AllowedCidr, Description: the endpoint from your network}
+             CidrIp: !Select [0, !Split [",", !Ref AllowedCidr]], Description: the endpoint from the ranges you allow}
+          - {IpProtocol: tcp, FromPort: !If [WithTls, 443, !Ref EndpointPort], ToPort: !If [WithTls, 443, !Ref EndpointPort],
+             SourceSecurityGroupId: !Ref ClientSecurityGroup, Description: the endpoint from members of the client group}
       SecurityGroupEgress:
         - {IpProtocol: tcp, FromPort: !Ref EndpointPort, ToPort: !Ref EndpointPort,
            DestinationSecurityGroupId: !Ref ServerSecurityGroup, Description: the servers}
       Tags:
         - {Key: Name, Value: !Sub "${AWS::StackName}-load-balancer"}
+
+  # A group with no rules of its own: attach it to an application in this VPC and the load balancer admits it,
+  # whatever its address (it grants the application nothing: its one outbound rule matches no real traffic).
+  ClientSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: PGW endpoint clients - attach to the applications that may call the endpoint
+      VpcId: !If [CreateVpc, !Ref Vpc, !Ref VpcId]
+      SecurityGroupEgress:
+        - {IpProtocol: tcp, FromPort: 1, ToPort: 1, CidrIp: 127.0.0.1/32, Description: nothing}
+      Tags:
+        - {Key: Name, Value: !Sub "${AWS::StackName}-clients"}
+
+  # the second to eighth range of AllowedCidr (the first is in the load balancer's group above)
+  AllowedRange2:
+    Type: AWS::EC2::SecurityGroupIngress
+    Condition: Range2
+    Properties:
+      GroupId: !Ref LoadBalancerSecurityGroup
+      IpProtocol: tcp
+      FromPort: !If [WithTls, 443, !Ref EndpointPort]
+      ToPort: !If [WithTls, 443, !Ref EndpointPort]
+      CidrIp: !Select [1, !Split [",", !Ref AllowedCidr]]
+      Description: the endpoint from the ranges you allow
+
+  AllowedRange3:
+    Type: AWS::EC2::SecurityGroupIngress
+    Condition: Range3
+    Properties:
+      GroupId: !Ref LoadBalancerSecurityGroup
+      IpProtocol: tcp
+      FromPort: !If [WithTls, 443, !Ref EndpointPort]
+      ToPort: !If [WithTls, 443, !Ref EndpointPort]
+      CidrIp: !Select [2, !Split [",", !Ref AllowedCidr]]
+      Description: the endpoint from the ranges you allow
+
+  AllowedRange4:
+    Type: AWS::EC2::SecurityGroupIngress
+    Condition: Range4
+    Properties:
+      GroupId: !Ref LoadBalancerSecurityGroup
+      IpProtocol: tcp
+      FromPort: !If [WithTls, 443, !Ref EndpointPort]
+      ToPort: !If [WithTls, 443, !Ref EndpointPort]
+      CidrIp: !Select [3, !Split [",", !Ref AllowedCidr]]
+      Description: the endpoint from the ranges you allow
+
+  AllowedRange5:
+    Type: AWS::EC2::SecurityGroupIngress
+    Condition: Range5
+    Properties:
+      GroupId: !Ref LoadBalancerSecurityGroup
+      IpProtocol: tcp
+      FromPort: !If [WithTls, 443, !Ref EndpointPort]
+      ToPort: !If [WithTls, 443, !Ref EndpointPort]
+      CidrIp: !Select [4, !Split [",", !Ref AllowedCidr]]
+      Description: the endpoint from the ranges you allow
+
+  AllowedRange6:
+    Type: AWS::EC2::SecurityGroupIngress
+    Condition: Range6
+    Properties:
+      GroupId: !Ref LoadBalancerSecurityGroup
+      IpProtocol: tcp
+      FromPort: !If [WithTls, 443, !Ref EndpointPort]
+      ToPort: !If [WithTls, 443, !Ref EndpointPort]
+      CidrIp: !Select [5, !Split [",", !Ref AllowedCidr]]
+      Description: the endpoint from the ranges you allow
+
+  AllowedRange7:
+    Type: AWS::EC2::SecurityGroupIngress
+    Condition: Range7
+    Properties:
+      GroupId: !Ref LoadBalancerSecurityGroup
+      IpProtocol: tcp
+      FromPort: !If [WithTls, 443, !Ref EndpointPort]
+      ToPort: !If [WithTls, 443, !Ref EndpointPort]
+      CidrIp: !Select [6, !Split [",", !Ref AllowedCidr]]
+      Description: the endpoint from the ranges you allow
+
+  AllowedRange8:
+    Type: AWS::EC2::SecurityGroupIngress
+    Condition: Range8
+    Properties:
+      GroupId: !Ref LoadBalancerSecurityGroup
+      IpProtocol: tcp
+      FromPort: !If [WithTls, 443, !Ref EndpointPort]
+      ToPort: !If [WithTls, 443, !Ref EndpointPort]
+      CidrIp: !Select [7, !Split [",", !Ref AllowedCidr]]
+      Description: the endpoint from the ranges you allow
 
   # ---- DESIGN ONLY (PrivateLink to the PGW service; created only when ProviderServiceName is given) -----------
   ProviderEndpointSecurityGroup:
@@ -459,6 +624,8 @@ Resources:
 
   ServerRole:
     Type: AWS::IAM::Role
+    Metadata:
+      cfn-lint: {config: {ignore_checks: [W1031]}}  # the empty default of AccessTokenSecretArn is never used here (the condition)
     Properties:
       AssumeRolePolicyDocument:
         Version: "2012-10-17"
@@ -480,7 +647,7 @@ Resources:
                 Action: secretsmanager:GetSecretValue
                 Resource:
                   - !Ref ApiKeySecret
-                  - !If [WithToken, !Ref EndpointToken, !Ref "AWS::NoValue"]
+                  - !If [WithToken, !If [MakeToken, !Ref EndpointToken, !Sub "${AccessTokenSecretArn}"], !Ref "AWS::NoValue"]
               - Sid: WriteOwnLogs
                 Effect: Allow
                 Action: [logs:CreateLogStream, logs:PutLogEvents, logs:DescribeLogStreams]
@@ -544,7 +711,10 @@ Resources:
                     PGW_CFN_STACK='${AWS::StackName}'
                     PGW_CFN_RESOURCE='EndpointGroup'
                     CONF
-                  - TokenSource: !If [WithToken, !Sub "secretsmanager:${EndpointToken}", ""]
+                  - TokenSource: !If
+                      - WithToken
+                      - !If [MakeToken, !Sub "secretsmanager:${EndpointToken}", !Sub "secretsmanager:${AccessTokenSecretArn}"]
+                      - ""
                     Preview: !FindInMap [Models, !Ref Model, Preview]
                 # BEGIN bootstrap.sh (a verbatim copy; refresh it with embed_bootstrap.py)
                 - |
@@ -791,8 +961,21 @@ Resources:
       Port: !If [WithTls, 443, !Ref EndpointPort]
       Protocol: !If [WithTls, TLS, TCP]
       Certificates: !If [WithTls, [{CertificateArn: !Ref CertificateArn}], !Ref "AWS::NoValue"]
+      SslPolicy: !If [WithTls, ELBSecurityPolicy-TLS13-1-2-2021-06, !Ref "AWS::NoValue"]  # TLS 1.2 and 1.3 only
       DefaultActions:
         - {Type: forward, TargetGroupArn: !Ref TargetGroup}
+
+  DomainRecord:
+    Type: AWS::Route53::RecordSet
+    Condition: WithRecord
+    Properties:
+      HostedZoneId: !Ref HostedZoneId
+      Name: !Ref DomainName
+      Type: A
+      AliasTarget:
+        DNSName: !GetAtt LoadBalancer.DNSName
+        HostedZoneId: !GetAtt LoadBalancer.CanonicalHostedZoneID
+        EvaluateTargetHealth: false
 
   EndpointGroup:
     Type: AWS::AutoScaling::AutoScalingGroup
@@ -874,28 +1057,89 @@ Resources:
 Outputs:
   EndpointUrl:
     Description: >-
-      Paste this as your OpenAI client's base_url (from inside your network). With a certificate, use the name on
-      the certificate instead of this address (point it here with a CNAME record).
-    Value: !If
-      - WithTls
-      - !Sub "https://${LoadBalancer.DNSName}/v1"
-      - !Sub "http://${LoadBalancer.DNSName}:${EndpointPort}/v1"
+      Your OpenAI client's base_url. Reachable from the networks this stack admits - by default your private
+      network (this VPC, or over peering, a transit gateway or your VPN).
+    Value: !Sub
+      - "${Scheme}://${Host}${Port}/v1"
+      - Scheme: !If [WithTls, https, http]
+        Host: !If [WithName, !Ref DomainName, !GetAtt LoadBalancer.DNSName]
+        Port: !If [WithTls, "", !Sub ":${EndpointPort}"]
+  Connect:
+    Description: >-
+      Run this once in a shell; OpenAI clients started from that shell then use the endpoint with no change to
+      their code. The token is read from your Secrets Manager with your own AWS sign-in when the line runs - no
+      secret is in this line.
+    Value: !Sub
+      - export OPENAI_BASE_URL=${Scheme}://${Host}${Port}/v1 OPENAI_API_KEY=${Key}
+      - Scheme: !If [WithTls, https, http]
+        Host: !If [WithName, !Ref DomainName, !GetAtt LoadBalancer.DNSName]
+        Port: !If [WithTls, "", !Sub ":${EndpointPort}"]
+        Key: !If
+          - WithToken
+          - !Sub
+            - '"$(aws secretsmanager get-secret-value --region ${AWS::Region} --secret-id ${Secret} --query SecretString --output text)"'
+            - Secret: !If [MakeToken, !Ref EndpointToken, !Ref AccessTokenSecretArn]
+          - not-needed
   TryIt:
-    Description: A first request from a machine in your network (the token is read from your Secrets Manager; no secret is in this line).
+    Description: A first request from a machine that can reach the endpoint (the token is read from your Secrets Manager; no secret is in this line).
     Value: !Sub
       - >-
-        curl -sS ${Scheme}://${LoadBalancer.DNSName}${Port}/v1/chat/completions -H 'Content-Type: application/json'
+        curl -sS ${Scheme}://${Host}${Port}/v1/chat/completions -H 'Content-Type: application/json'
         ${Auth} -d '{${ModelField}"messages": [{"role": "user", "content": "Hello"}]}'
       - Scheme: !If [WithTls, https, http]
+        Host: !If [WithName, !Ref DomainName, !GetAtt LoadBalancer.DNSName]
         Port: !If [WithTls, "", !Sub ":${EndpointPort}"]
         Auth: !If
           - WithToken
-          - !Sub "-H \"Authorization: Bearer $(aws secretsmanager get-secret-value --region ${AWS::Region} --secret-id ${EndpointToken} --query SecretString --output text)\""
+          - !Sub
+            - "-H \"Authorization: Bearer $(aws secretsmanager get-secret-value --region ${AWS::Region} --secret-id ${Secret} --query SecretString --output text)\""
+            - Secret: !If [MakeToken, !Ref EndpointToken, !Ref AccessTokenSecretArn]
           - ""
         ModelField: !If [ModelDefault, "", !Sub "\"model\": \"${Model}\", "]
+  TryItPython:
+    Description: The same first request in Python (pip install openai boto3); no secret is in this line.
+    Value: !Sub
+      - >-
+        python3 -c 'import boto3, openai; c = openai.OpenAI(base_url="${Scheme}://${Host}${Port}/v1",
+        api_key=${Key}); print(c.chat.completions.create(model=c.models.list().data[0].id,
+        messages=[{"role": "user", "content": "Hello"}]).choices[0].message.content)'
+      - Scheme: !If [WithTls, https, http]
+        Host: !If [WithName, !Ref DomainName, !GetAtt LoadBalancer.DNSName]
+        Port: !If [WithTls, "", !Sub ":${EndpointPort}"]
+        Key: !If
+          - WithToken
+          - !Sub
+            - 'boto3.client("secretsmanager", region_name="${AWS::Region}").get_secret_value(SecretId="${Secret}")["SecretString"]'
+            - Secret: !If [MakeToken, !Ref EndpointToken, !Ref AccessTokenSecretArn]
+          - '"not-needed"'
   AccessTokenSecret:
     Description: The Secrets Manager secret that holds the endpoint's access token (your applications' api_key); "none" without one.
-    Value: !If [WithToken, !Ref EndpointToken, none]
+    Value: !If [WithToken, !If [MakeToken, !Ref EndpointToken, !Ref AccessTokenSecretArn], none]
+  AccessTokenConsole:
+    Description: >-
+      Open this link (signed in to this account) and press "Retrieve secret value" to see the access token. The
+      link names the secret; it does not contain the token.
+    Value: !If
+      - MakeToken
+      - !Sub
+        - "https://${Console}/secretsmanager/secret?name=${Name}&region=${AWS::Region}"
+        - Console: !If [GovCloud, console.amazonaws-us-gov.com, !Sub "${AWS::Region}.console.aws.amazon.com"]
+          Name: !Join ["-", [!Ref "AWS::StackName", access-token, !Select [0, !Split ["-", !Select [2, !Split ["/", !Ref "AWS::StackId"]]]]]]
+      - !If [WithToken, your own secret - see AccessTokenSecret, none]
+  ClientSecurityGroup:
+    Description: >-
+      Attach this security group to an application in the endpoint's VPC and it may call the endpoint, whatever
+      its address (the group itself opens nothing on the application).
+    Value: !Ref ClientSecurityGroup
+  Encryption:
+    Description: How requests travel between your applications and the endpoint.
+    Value: !If
+      - WithTls
+      - TLS 1.2 or newer with your certificate
+      - !If
+        - Public
+        - NONE - plain HTTP on a public address (AllowUnencryptedTest). For a functional test only.
+        - none inside your private network (plain HTTP). Set CertificateArn for TLS.
   Logs:
     Description: The CloudWatch Logs group with each server's start-up log (<instance>/bootstrap) and service log (<instance>/endpoint).
     Value: !Ref LogGroup

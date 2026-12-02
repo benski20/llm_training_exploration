@@ -16,7 +16,7 @@ from pgw.cli._common import EXIT_ERROR, EXIT_INTERRUPTED, EXIT_NOT_IMPLEMENTED, 
 from pgw.core.errors import ConfigError
 
 TOP_LEVEL = {"version", "doctor", "pack", "inspect", "factory", "maskstore", "service", "gateway", "bench", "config", "sdk",
-             "logout", "verify-release",
+             "logout", "verify-release", "endpoint",
              "chat", "maskbox", "setup", "status"}
 
 
