@@ -792,6 +792,7 @@ Resources:
                     PGW_PREVIEW_MODELS='${Preview}'
                     PGW_PORT='${EndpointPort}'
                     PGW_TLS_FRONT_DOOR='${FrontDoor}'
+                    PGW_PROXY_HOPS='${ProxyHops}'
                     PGW_PACKAGE_VERSION='${PackageVersion}'
                     PGW_PACKAGE_URL='${PackageUrl}'
                     PGW_PACKAGE_SHA256='${PackageSha256}'
@@ -809,6 +810,9 @@ Resources:
                       - ""
                     Preview: !FindInMap [Models, !Ref Model, Preview]
                     FrontDoor: !If [Https, "yes", "no"]
+                    # behind CloudFront the caller's address is the entry CloudFront adds to X-Forwarded-For; the
+                    # network load balancer adds none and passes the caller's own address through
+                    ProxyHops: !If [ViaCloudFront, "1", "0"]
                 # BEGIN bootstrap.sh (a verbatim copy; refresh it with embed_bootstrap.py)
                 - |
                   #!/bin/bash
@@ -825,6 +829,7 @@ Resources:
                   #   PGW_PREVIEW_MODELS  comma list for PGW_SDK_PREVIEW_MODELS (models not yet supported, measurements only)
                   #   PGW_PORT            the OpenAI-compatible port (8000)
                   #   PGW_TLS_FRONT_DOOR  yes: TLS ends in front of the service (CloudFront, or the load balancer's certificate)
+                  #   PGW_PROXY_HOPS      1 behind CloudFront (it adds the caller to X-Forwarded-For), else 0
                   #   PGW_PACKAGE_VERSION / PGW_PACKAGE_URL / PGW_PACKAGE_SHA256   the release: pgw-sdk==VERSION from the package
                   #                       index, or the wheel at an https URL; the wheel's sha256 is checked when given and is
                   #                       required with a URL. PGW_PREINSTALLED=1: /opt/pgw exists already (the test kit).
@@ -860,7 +865,7 @@ Resources:
                   fail() { echo "FAILED: $1"; signal 1 "$1"; exit 1; }
                   trap 'fail "PGW bootstrap failed at line $LINENO; see /var/log/pgw/bootstrap.log (CloudWatch stream <instance>/bootstrap)"' ERR
 
-                  # ---- packages -----------------------------------------------------------------------------------------------
+                  # ---- packages
                   if command -v dnf >/dev/null; then
                     dnf install -y -q python3.12 python3.12-pip ethtool ${PGW_LOG_GROUP:+amazon-cloudwatch-agent} ${PGW_CFN_STACK:+aws-cfn-bootstrap}
                   else
@@ -888,7 +893,7 @@ Resources:
                     echo "WARNING: this server is in zone $ZONE, the PGW service is in $PGW_SERVICE_ZONE_ID: expect a much lower speed"
                   fi
 
-                  # ---- the release: pinned by version, the wheel checked by sha256 when one is given ----------------------------
+                  # ---- the release: pinned by version, the wheel checked by sha256 when one is given
                   id pgw >/dev/null 2>&1 || useradd --system --home-dir "$PGW_HOME" --shell /sbin/nologin pgw
                   install -d -m 0750 -o pgw -g pgw "$PGW_HOME" "$PGW_HOME/cache" "$PGW_HOME/state"
                   if [ "$PGW_PREINSTALLED" != 1 ]; then
@@ -936,12 +941,13 @@ Resources:
                   fi
                   /opt/pgw/bin/pgw --version || true
 
-                  # ---- the key: read at each service start into memory (/run), never written to disk, a log or this script -----
+                  # ---- the key: read at each service start into memory (/run), never written to disk, a log or this script
                   cat > /etc/pgw/endpoint.env <<ENV
                   PGW_CACHE_DIR=$PGW_HOME/cache
                   PGW_STATE_DIR=$PGW_HOME/state
                   HOME=$PGW_HOME
                   PYTHONUNBUFFERED=1
+                  PGW_SERVE_FORWARDED_HOPS=${PGW_PROXY_HOPS:-0}
                   ${PGW_PREVIEW_MODELS:+PGW_SDK_PREVIEW_MODELS=$PGW_PREVIEW_MODELS}
                   ENV
                   # FRONT DOOR: the one place that tells the service TLS ends in front of it (Secure cookie, forwarded scheme and host)
@@ -966,17 +972,21 @@ Resources:
                   chmod 0755 /usr/local/sbin/pgw-fetch-key
                   /usr/local/sbin/pgw-fetch-key "$PGW_KEY_SOURCE" api-key "$PGW_REGION" || fail "could not read the API key from its store (the instance role, the secret's name)"
 
-                  # ---- the machine: the root helper first (CPUs kept awake, interrupt coalescing off, busy polling), then setup --
+                  # ---- the machine: the root helper first (CPUs kept awake, interrupt coalescing off, busy polling), then setup
                   /opt/pgw/bin/pgw sdk hold-idle --install || echo "WARNING: pgw sdk hold-idle --install failed; the service sets what it can itself"
                   MODEL_ARG=""; [ "$PGW_MODEL" = default ] || MODEL_ARG="--model $PGW_MODEL"
                   runuser -u pgw -- env $(grep -v '^$' /etc/pgw/endpoint.env | xargs) \
                     /opt/pgw/bin/pgw setup $MODEL_ARG --api-key-file /run/pgw-endpoint/api-key | tee /var/log/pgw/setup.log
 
-                  # ---- the service --------------------------------------------------------------------------------------------
+                  # ---- the service
                   TOKEN_PRE=""; TOKEN_ARG=""
                   if [ -n "$PGW_TOKEN_SOURCE" ]; then
                     TOKEN_PRE="ExecStartPre=+/usr/local/sbin/pgw-fetch-key $PGW_TOKEN_SOURCE token $PGW_REGION"
                     TOKEN_ARG="--token-file /run/pgw-endpoint/token"
+                    # ROTATION: fetched again every minute; the service takes up a changed file
+                    U=/etc/systemd/system/pgw-token-refresh
+                    printf '[Service]\nType=oneshot\n%s\n' "${TOKEN_PRE/Pre=+/=}" > $U.service
+                    printf '[Timer]\nOnBootSec=60\nOnUnitActiveSec=60\n[Install]\nWantedBy=timers.target\n' > $U.timer
                   fi
                   touch /var/log/pgw/endpoint.log; chown pgw:pgw /var/log/pgw/endpoint.log
                   cat > /etc/systemd/system/pgw-endpoint.service <<UNIT
@@ -1009,6 +1019,7 @@ Resources:
                   systemctl daemon-reload
                   systemctl enable pgw-endpoint.service
                   systemctl restart pgw-endpoint.service
+                  [ -z "$TOKEN_PRE" ] || systemctl enable --now pgw-token-refresh.timer
 
                   for _ in $(seq 1 360); do
                     if curl -fsS -m 5 -o /dev/null "http://127.0.0.1:$PGW_PORT/healthz"; then

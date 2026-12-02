@@ -1021,3 +1021,43 @@ def test_the_gate_function_refuses_old_tls_and_addresses_off_the_allow_list(tpl:
             assert got["statusCode"] == want and "Bearer" not in r.stdout, (allowed, ip, tls)
         else:  # passed on unchanged, the Authorization header with it
             assert got == event["request"], (allowed, ip, tls)
+
+
+@pytest.mark.skipif(shutil.which("bash") is None or not Path("/usr/bin/install").exists(), reason="needs bash")
+def test_the_access_token_is_read_again_every_minute_and_the_caller_address_is_believed_only_behind_cloudfront(
+        tpl: dict[str, Any], tmp_path: Path) -> None:
+    """Rotation without a restart: a timer runs the same fetch as the service's start; the service itself notices
+    the changed file (tests/sdk/test_serve_guard.py). The forwarded address: one proxy behind CloudFront, none
+    otherwise (the network load balancer passes the caller's own address through and adds no header)."""
+    conf_text, names = next(p for p in _user_data_parts(tpl) if isinstance(p, dict))["Fn::Sub"]
+    assert "PGW_PROXY_HOPS='${ProxyHops}'" in conf_text and names["ProxyHops"] == {"Fn::If": ["ViaCloudFront", "1", "0"]}
+    assert tpl["Resources"]["LoadBalancer"]["Properties"]["Type"] == "network"
+    source = "secretsmanager:arn:aws:secretsmanager:us-east-2:111122223333:secret:s-access-token-ab12"
+    env = {"PGW_KEY_SOURCE": "secretsmanager:k", "PGW_TOKEN_SOURCE": source, "PGW_PREINSTALLED": "1",
+           "PGW_REGION": "us-east-2"}
+    rc, out, calls, root = _stub_run(tmp_path / "a", {**env, "PGW_PROXY_HOPS": "1", "PGW_TLS_FRONT_DOOR": "yes"},
+                                     preinstalled=True)
+    assert rc == 0, out
+    units = root / "etc/systemd/system"
+    service = (units / "pgw-token-refresh.service").read_text()
+    assert service == f"[Service]\nType=oneshot\nExecStart={root}/usr/local/sbin/pgw-fetch-key {source} token us-east-2\n"
+    assert f"ExecStartPre=+{root}/usr/local/sbin/pgw-fetch-key {source} token us-east-2" in (
+        units / "pgw-endpoint.service").read_text()  # the same command as at the service's start
+    timer = (units / "pgw-token-refresh.timer").read_text()
+    assert "OnUnitActiveSec=60\n" in timer and "OnBootSec=60\n" in timer and "WantedBy=timers.target" in timer
+    assert calls.index("systemctl restart pgw-endpoint.service") < calls.index(
+        "systemctl enable --now pgw-token-refresh.timer")
+    settings = (root / "etc/pgw/endpoint.env").read_text().splitlines()
+    assert "PGW_SERVE_FORWARDED_HOPS=1" in settings and "PGW_SERVE_TRUSTED_PROXY=1" in settings
+    # without a token there is nothing to refresh; without CloudFront no forwarded header is believed, even when
+    # TLS ends at the load balancer
+    rc, out, calls, root = _stub_run(tmp_path / "b", {"PGW_KEY_SOURCE": "secretsmanager:k", "PGW_PREINSTALLED": "1",
+                                                      "PGW_REGION": "us-east-2", "PGW_TLS_FRONT_DOOR": "yes"},
+                                     preinstalled=True)
+    assert rc == 0, out
+    assert not (root / "etc/systemd/system/pgw-token-refresh.timer").exists()
+    assert not any("pgw-token-refresh" in c for c in calls)
+    assert "PGW_SERVE_FORWARDED_HOPS=0" in (root / "etc/pgw/endpoint.env").read_text().splitlines()
+    # the script that fetches a secret never replaces the file with an empty answer
+    fetch = (root / "usr/local/sbin/pgw-fetch-key").read_text()
+    assert fetch.index('test -s "$out.new"') < fetch.index('mv -f "$out.new" "$out"') and "set -euo pipefail" in fetch

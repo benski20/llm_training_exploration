@@ -239,6 +239,13 @@ _NON_FIELD_ENV = {
     "PGW_SERVICE_PKS_COALESCE_MS",  # pks-v3 coalesced device items (pgw.service.pks_provider._Coalescer)
     "PGW_SERVICE_PKS_COALESCE_GROUPS",
     "PGW_PKS_CRS_A",  # the opt-in common upload seed (pgw.hemask.pks.upload_seed)
+    # the limits of pgw sdk serve (pgw.sdk.serve_guard.ServeLimits.from_env; tests/sdk/test_serve_guard.py keeps
+    # the flags, the fields and the defaults in step)
+    "PGW_SERVE_AUTH_FAILURES", "PGW_SERVE_AUTH_LOCKOUT_MAX_S", "PGW_SERVE_AUTH_FAILURES_PER_MIN",
+    "PGW_SERVE_RATE_PER_MIN", "PGW_SERVE_RATE_TOTAL_PER_MIN", "PGW_SERVE_MAX_REQUESTS",
+    "PGW_SERVE_MAX_REQUESTS_TOTAL", "PGW_SERVE_MAX_CONNECTIONS", "PGW_SERVE_MAX_HEADER_BYTES",
+    "PGW_SERVE_HEADER_TIMEOUT_S", "PGW_SERVE_BODY_TIMEOUT_S", "PGW_SERVE_IDLE_TIMEOUT_S",
+    "PGW_SERVE_TOKEN_GRACE_MIN", "PGW_SERVE_FORWARDED_HOPS", "PGW_SERVE_TRUSTED_PROXY", "PGW_SERVE_ACCESS_LOG",
 }
 
 

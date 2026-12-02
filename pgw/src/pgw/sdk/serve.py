@@ -10,8 +10,11 @@ in-process gateway. The standard library's threaded HTTP server; no TLS (a load 
 
 **Who may call it.** Prompts and answers are plaintext on this port. It listens on 127.0.0.1 unless ``--host``
 says otherwise; on another address restrict it with the network (a security group that admits only your own
-network) and, with ``--token-file``, a bearer token every request must carry. Nothing is logged about the content
-of a request.
+network) and, with ``--token-file``, a bearer token every request must carry. Without a token only ``/healthz``
+answers (liveness, nothing else), plus what a browser needs to reach the chat's sign-in. Wrong tokens, the request
+rate, requests in progress, the size and the arrival time of a request are limited, the token file is re-read when
+it changes, and each request leaves one line of metadata on standard output (:mod:`pgw.sdk.serve_guard`). Nothing
+is logged about the content of a request.
 
 At start the process applies the machine profile ``pgw setup`` chose (:mod:`pgw.sdk.profile`); under the same-zone
 profile it also keeps itself on the decode CPUs, away from the mask factory's.
@@ -19,13 +22,13 @@ profile it also keeps itself on the decode CPUs, away from the mask factory's.
 
 from __future__ import annotations
 
-import hmac
 import json
 import logging
 from http.server import ThreadingHTTPServer
 from typing import Any
 
 from pgw.chat.server import ChatApp, ChatHandler
+from pgw.sdk.serve_guard import GuardedHandler, ServeGuard
 
 __all__ = ["CHAT_MOUNT", "MAX_BODY", "GatewayServer", "make_server"]
 
@@ -44,15 +47,30 @@ class GatewayServer(ThreadingHTTPServer):
     allow_reuse_address = True
 
     def __init__(self, addr: tuple[str, int], client: Any, *, model: str | None = None, token: str | None = None,
-                 chat: ChatApp | None = None):
+                 chat: ChatApp | None = None, guard: ServeGuard | None = None):
+        #: limits, the token (and its rotation) and the access log; the default: ``token``, the default limits
+        self.guard = guard if guard is not None else ServeGuard(token)
         super().__init__(addr, _Handler)
         self.client = client
         self.model = model
-        self.token = token or None
+        self.token = self.guard.tokens.current
         #: PGW Chat under :data:`CHAT_MOUNT` (``None``: off, the path answers 404)
         self.chat = chat
         if chat is not None and chat.mount != CHAT_MOUNT:
             raise ValueError(f"the chat must be mounted at {CHAT_MOUNT}")
+        self.guard.tokens.on_change = self._token_changed
+        self.guard.tokens.on_retire = self._token_retired
+
+    def _token_changed(self, current: str) -> None:
+        """The token file changed: the chat's sign-in takes the new token from now on."""
+        self.token = current
+        if self.chat is not None and self.chat.auth == "cookie":
+            self.chat.token = current
+
+    def _token_retired(self) -> None:
+        """The previous token is no longer accepted: browsers that signed in to the chat sign in again."""
+        if self.chat is not None and self.chat.auth == "cookie":
+            self.chat.sessions.drop_all()
 
     def server_close(self) -> None:
         if self.chat is not None:
@@ -63,9 +81,11 @@ class GatewayServer(ThreadingHTTPServer):
         log.info("request from %s ended early", client_address[0] if client_address else "?")
 
 
-class _Handler(ChatHandler):
+class _Handler(GuardedHandler, ChatHandler):
     """The API's handler. It is also PGW Chat's (:class:`pgw.chat.server.ChatHandler`, unchanged): a request under
-    ``/chat`` is handed to the chat's own dispatch, with its own sign-in, Origin and CSRF checks and headers."""
+    ``/chat`` is handed to the chat's own dispatch, with its own sign-in, Origin and CSRF checks and headers.
+    :class:`pgw.sdk.serve_guard.GuardedHandler` is the request loop around both (deadlines, size limits, the
+    access log)."""
 
     protocol_version = "HTTP/1.1"
     server_version = "pgw"
@@ -114,21 +134,15 @@ class _Handler(ChatHandler):
         self._send(status, {"error": {"message": message, "type": code, "code": code}})
 
     def _authorised(self) -> bool:
-        want = self.server.token
-        if not want:
-            return True
-        got = self.headers.get("Authorization", "")
-        if hmac.compare_digest(got.encode(), f"Bearer {want}".encode()):
-            return True
-        self._oai_error(401, "missing or wrong bearer token", "invalid_api_key")
-        return False
+        """Token, lockout after wrong tokens, request rate and requests in progress; answers when one refuses."""
+        return self.admit_api()
 
     def do_GET(self) -> None:  # noqa: N802
         path = self.path.split("?", 1)[0]
         if self._is_chat():
             self._chat_or_404()
         elif path == "/healthz":
-            self._send(200, {"status": "ok", "model": self.server.model})
+            self._send(200, {"status": "ok"})  # no token needed: liveness and nothing else
         elif path == "/v1/models":
             if self._authorised():
                 try:
@@ -150,9 +164,11 @@ class _Handler(ChatHandler):
         try:
             n = int(self.headers.get("Content-Length", ""))
         except ValueError:
+            self.close_connection = True  # a body that was not read must not be taken for the next request
             self._oai_error(411, "Content-Length is required")
             return
         if not 0 < n <= MAX_BODY:
+            self.close_connection = True
             self._oai_error(413, f"the request body must be 1 to {MAX_BODY} bytes")
             return
         try:
@@ -185,7 +201,7 @@ class _Handler(ChatHandler):
         stream = self.server.client.chat.completions.create(**body)  # errors before the first byte: a JSON error
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
-        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Cache-Control", "no-store")
         self.send_header("Connection", "close")
         self.end_headers()
         self.close_connection = True
@@ -231,7 +247,9 @@ def make_chat(client: Any, *, token: str, model: str | None, state_dir: Any, his
 
 
 def make_server(client: Any, host: str = "127.0.0.1", port: int = 8000, *, model: str | None = None,
-                token: str | None = None, chat: ChatApp | None = None) -> GatewayServer:
+                token: str | None = None, chat: ChatApp | None = None,
+                guard: ServeGuard | None = None) -> GatewayServer:
     """The HTTP server over ``client`` (a :class:`pgw.OpenAI`); call ``serve_forever()``. ``chat``: PGW Chat under
-    ``/chat`` (:func:`make_chat`)."""
-    return GatewayServer((host, port), client, model=model, token=token, chat=chat)
+    ``/chat`` (:func:`make_chat`). ``guard``: the limits, the token file and the access log
+    (:class:`pgw.sdk.serve_guard.ServeGuard`; default: ``token`` and the default limits)."""
+    return GatewayServer((host, port), client, model=model, token=token, chat=chat, guard=guard)

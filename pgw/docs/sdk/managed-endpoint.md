@@ -72,7 +72,8 @@ at home the same way it works inside your network. The chat page is at `ChatUrl`
 - **Limits.** A request ends if the server sends nothing for 120 seconds. A streamed answer sends every token
   as it is made, so only the wait for the first token counts, and an answer may last as long as it needs. An
   answer that is not streamed sends nothing until it is complete: from outside, ask for streaming for anything
-  that could take longer than two minutes. A request may be up to 8 MiB.
+  that could take longer than two minutes. A request may be up to 8 MiB. The service's own limits on request
+  rate and wrong tokens are in the table below.
 - **Cost.** Nothing while idle: CloudFront has no fixed fee, and each month the first terabyte and the first
   ten million requests are free. After that you pay AWS's CloudFront prices.
 - **Fewer callers.** Give `AllowedCidr` the public addresses of your offices and applications and CloudFront
@@ -86,11 +87,11 @@ What that means, line by line, and where it is not met yet. "The service" is `pg
 |---|---|---|
 | HTTPS only, modern TLS | plain HTTP is refused, not redirected. TLS 1.2 or 1.3 only: AWS's own certificate setting would still accept 1.0 and 1.1, so a rule at CloudFront refuses them. Answers carry a one-year HSTS header | built; the TLS rule is to be confirmed at the first launch |
 | no way around the front door | the server has no public address; the load balancer is internal and admits CloudFront and the client group only. Applications inside your VPC that you put in the client group can still call the load balancer directly, with the token | built |
-| authentication | every request needs the access token, the chat's own calls included (it signs in with the same token). 43 random characters (256 bits), made in your Secrets Manager. It is never in an address, a log, a tag or an output, and it is compared in constant time | met |
-| abuse protection | AWS Shield Standard, which CloudFront includes at no charge, absorbs network floods. Request bodies are limited to 8 MiB; a silent connection ends after 120 seconds. **The service does not yet limit the rate of requests or of wrong tokens.** A wrong token costs an attacker one guess in 2^256, but a flood of requests can still occupy your server. Until the service has its own limit, attach an AWS WAF rate rule (`WebAclArn`; AWS charges about 6 USD a month plus 0.60 USD per million requests) | partly met |
-| key management | the token exists only in your Secrets Manager. To revoke it, change the secret and replace the server (output `Servers`); the new server starts with the new token. **There is no overlap during which the old and the new token both work**, so a rotation interrupts callers that still hold the old one | partly met |
-| logging | never bodies, never the token. With `AccessLogs=yes`, CloudFront writes one line per request (time, caller address, path, status, bytes) to an S3 bucket in your account (`AccessLogBucket`), kept for `LogRetentionDays`. **Off by default, and there is no ready alarm for repeated wrong tokens yet**; the service itself writes no access log | partly met |
-| browser safety | no CORS header is sent, so a web page from another site cannot read answers. CloudFront adds HSTS and a no-sniffing header; the chat page checks the origin of every change and sets its own headers | met at the front door |
+| authentication | every request needs the access token, the chat's own calls included (it signs in with the same token). 43 random characters (256 bits), made in your Secrets Manager. It is never in an address, a log, a tag or an output, and it is compared in constant time. Without a token only the health check answers, with `{"status": "ok"}` and nothing else, and the chat's sign-in page loads | met |
+| abuse protection | AWS Shield Standard, which CloudFront includes at no charge, absorbs network floods. The service limits the rest itself. Wrong tokens: after 10 from one address that address is locked out, for 1 second at first and twice as long after each further one, up to 15 minutes; above 120 wrong tokens a minute from all addresses, only addresses that have used the right token in the last day are still listened to. Requests: 600 a minute and 32 in progress per token, 1200 a minute and 64 in progress overall, 256 open connections. Size and time: headers up to 32 KiB within 10 seconds, a body up to 8 MiB within 120 seconds, a silent connection ends after 120 seconds. A refused request gets `429` or `503` with `Retry-After`. The caller's address is the one CloudFront reports. An application you put in the client group and that calls the load balancer directly can state another address, so admit only your own applications to that group. An AWS WAF rule (`WebAclArn`) remains an option if you want to stop a flood before it reaches your server | met; the limits are tested without a network, not yet under a real flood |
+| key management | the token exists only in your Secrets Manager. Change the secret and the server accepts the new token within about two minutes, without a restart; the old token keeps working for 15 more minutes so that callers can switch, then it is refused ([how](#rotating-the-access-token)). A secret that is emptied by mistake changes nothing: the last good token stays in force | met; not yet rehearsed on a launched stack |
+| logging | never bodies, never the token. The service writes one line per request (time, method, path, status, bytes, duration, caller address, an 8-digit fingerprint of the token) and a separate line for every failed authentication, to the log group in your CloudWatch, kept for `LogRetentionDays` ([the lines and an alarm on wrong tokens](#the-access-log-and-an-alarm-on-wrong-tokens)). With `AccessLogs=yes`, CloudFront also writes its own line per request to an S3 bucket in your account. **The alarm on repeated wrong tokens is not created by the stack**: the two commands are below | met, except the ready-made alarm |
+| browser safety | no CORS header is sent, so a web page from another site cannot read answers. The service marks its API answers as not to be stored and not to be sniffed; CloudFront adds HSTS; the chat page checks the origin of every change and sets its own headers | met |
 | least privilege, no access for us | unchanged: the stack creates no role, user or key for us, and CloudFront is yours | met |
 | an allow-list of addresses | `AllowedCidr`, enforced at CloudFront | built |
 
@@ -102,8 +103,8 @@ What that means, line by line, and where it is not met yet. "The service" is `pg
 | encryption in transit | HTTPS to the vendor | HTTPS to CloudFront in your account, then plain HTTP inside your VPC |
 | authentication | an API key the vendor issues and stores | a token that only you hold, in your Secrets Manager |
 | who can read your prompts | the vendor: its servers process them in plain text | **only your own server.** The GPU provider (us) receives masked data that is random to it |
-| rate limits and abuse controls | the vendor's, built in | AWS's flood protection built in; rate limits are yours to add (AWS WAF) until the service has its own |
-| logs | the vendor's, under its retention policy | yours, in your account, off unless you turn them on |
+| rate limits and abuse controls | the vendor's, built in | AWS's flood protection, and the service's own limits on wrong tokens, request rate and requests in progress; the numbers are yours to change |
+| logs | the vendor's, under its retention policy | yours, in your account: one line of metadata per request, never content |
 | who operates it | the vendor | you own it; the stack keeps it running, and you approve updates, rotate the token and pay AWS |
 
 ### Private
@@ -162,6 +163,39 @@ Who may read the token is decided by your own AWS permissions on that one secret
   decide who may call: you cannot tell callers apart, or shut one out without changing those rules.
 - **Signing requests with AWS credentials** instead of a token is not offered: OpenAI clients cannot do it.
   Reading the token through AWS permissions gives the same control with no change to your applications.
+
+### Rotating the access token
+
+1. Open the secret (output `AccessTokenConsole`), choose *Retrieve secret value*, then *Edit*, and save a new
+   token as plain text: at least 32 characters, no spaces
+   (`python3 -c "import secrets; print(secrets.token_urlsafe(32))"` makes one).
+2. Wait two minutes. Each server reads the secret again once a minute and accepts the new token from then on.
+3. Move your applications to the new token within 15 minutes. After that the old token is refused.
+
+The longest delay between saving the secret and the server accepting the new token is about two minutes; no
+server is replaced and no request is interrupted. People signed in to the chat sign in again once, when the
+old token ends. To shut a leaked token out at once instead of after 15 minutes, replace the server after
+step 1 (output `Servers`): a new server starts with the new token only. If the secret is saved empty or with
+spaces in it, the servers keep the last good token and write an error to their log.
+
+### The access log and an alarm on wrong tokens
+
+The service's log is in the stack's log group (output `Logs`), in the stream `<instance>/endpoint`. Each
+request is one JSON line with `"event":"access"`; each failed authentication is a line with
+`"event":"auth_failure"`, the caller's address and a `reason` (`missing`, `wrong`, `locked_out`,
+`too_many_failures`). [Configuration](configuration.md#the-openai-compatible-port-pgw-sdk-serve) shows both
+lines and every limit. To be told about repeated wrong tokens, count those lines and alarm on the count
+(the log group is `/pgw/<stack name>`; the SNS topic is yours):
+
+```bash
+aws logs put-metric-filter --log-group-name /pgw/pgw-ep-endpoint --filter-name pgw-auth-failures \
+  --filter-pattern '{ $.event = "auth_failure" && $.reason != "missing" }' \
+  --metric-transformations metricName=AuthFailures,metricNamespace=PGW/pgw-ep-endpoint,metricValue=1,defaultValue=0
+aws cloudwatch put-metric-alarm --alarm-name pgw-ep-endpoint-wrong-tokens --namespace PGW/pgw-ep-endpoint \
+  --metric-name AuthFailures --statistic Sum --period 300 --evaluation-periods 1 --threshold 20 \
+  --comparison-operator GreaterThanOrEqualToThreshold --treat-missing-data notBreaching \
+  --alarm-actions arn:aws:sns:us-east-2:111122223333:your-topic
+```
 
 ## What the click creates
 
