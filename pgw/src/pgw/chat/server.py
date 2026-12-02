@@ -20,7 +20,8 @@ through a load balancer, so the server cannot know its public name and a fragmen
 * **Sign-in.** ``POST api/login {token}`` with the endpoint's access token (the bearer token of the API); wrong
   tokens are rate limited per client address and overall. The answer sets a session cookie (``HttpOnly``,
   ``SameSite=Strict``, limited to the mount path, ``Secure`` when the page was loaded over TLS); the page never
-  stores the token (:mod:`pgw.chat.auth`).
+  stores the token (:mod:`pgw.chat.auth`). Behind a reverse proxy of the operator's own, ``trusted_proxy`` makes
+  the app believe its ``X-Forwarded-Proto`` / ``-Host`` / ``-For``; otherwise those headers are ignored.
 * **CSRF.** Every state-changing call needs the session's CSRF token in ``X-PGW-CSRF`` (a page of another origin
   cannot read it) on top of the Origin rules below.
 * **DNS rebinding** gains nothing here: a page that reaches this server under another name has that name's cookies,
@@ -147,13 +148,19 @@ class ChatApp:
         history_dir: Shown on the privacy screen (where conversations are kept).
         demo: The backend gives canned answers (the page shows a banner).
         doc_tokens: Tokens of attached documents one message may bring (see :func:`pgw.chat.documents.document_budget`).
+        trusted_proxy: Every request reaches this app through a reverse proxy of the operator's own that ends TLS
+            and sets ``X-Forwarded-Proto`` (or ``CloudFront-Forwarded-Proto``), ``X-Forwarded-Host`` and
+            ``X-Forwarded-For`` itself (``pgw sdk serve --trusted-proxy``, ``PGW_SERVE_TRUSTED_PROXY=1``). Only
+            then are those headers believed: the scheme decides the cookie's ``Secure``
+            flag, the forwarded host is what ``Origin`` must name, and the forwarded address is what sign-in
+            attempts are counted against. Without it they are ignored, since any client could send them.
     """
 
     def __init__(self, backend: Backend, store: ConversationStore, *, documents: docs.DocumentStore | None = None,
                  token: str | None = None, auth: str = "bearer", mount: str = "", deployment: str = "local",
                  static_dir: Path | None = None, default_model: str | None = None, heartbeat_s: float = 1.0,
                  max_tokens: int = 1024, history_dir: Path | None = None, demo: bool = False,
-                 doc_tokens: int = DEFAULT_DOC_TOKENS):
+                 doc_tokens: int = DEFAULT_DOC_TOKENS, trusted_proxy: bool = False):
         if auth not in ("bearer", "cookie"):
             raise ValueError("auth must be 'bearer' or 'cookie'")
         if auth == "cookie" and not token:
@@ -179,6 +186,8 @@ class ChatApp:
         self.history_dir = history_dir
         self.demo = demo
         self.doc_tokens = max(0, int(doc_tokens))
+        #: a proxy of the operator's own stands in front and its ``X-Forwarded-*`` headers are believed
+        self.trusted_proxy = bool(trusted_proxy)
         self.sessions = Sessions()
         self.limiter = RateLimiter()
         #: ``Host`` values accepted (``None``: any well-formed one; an endpoint does not know its public name)
@@ -187,6 +196,11 @@ class ChatApp:
         self._gmu = threading.Lock()
         self._linecheck = threading.Lock()
         self._uploads = threading.BoundedSemaphore(MAX_CONCURRENT_UPLOADS)
+
+    def check_token(self, given: object) -> bool:
+        """Whether ``given`` is this app's secret (constant time). The one place the sign-in's token is checked:
+        a host that rotates tokens (``pgw sdk serve``) replaces this method with its own check."""
+        return token_matches(given, self.token)
 
     # ---- generation registry ------------------------------------------------------------------------
     def stop_all(self) -> None:
@@ -382,13 +396,37 @@ class ChatHandler(BaseHTTPRequestHandler):
                     "this server answers only to 127.0.0.1 and localhost" if self.app.auth == "bearer"
                     else "malformed Host header")
 
+    def _forwarded(self, name: str) -> str:
+        """A header a trusted proxy set (its last value: the one the nearest proxy wrote), else ``""``."""
+        if not self.app.trusted_proxy:
+            return ""
+        return (self.headers.get(name) or "").split(",")[-1].strip().lower()
+
+    def _proto(self) -> str:
+        """The scheme the browser used, as a trusted proxy reports it (Amazon CloudFront's own header first, then
+        the usual one); ``""`` without a trusted proxy or when it says nothing."""
+        return self._forwarded("CloudFront-Forwarded-Proto") or self._forwarded("X-Forwarded-Proto")
+
+    def _public_host(self) -> str:
+        """The host the browser used: ``Host``, or behind a trusted proxy that rewrites it, ``X-Forwarded-Host``."""
+        fwd = self._forwarded("X-Forwarded-Host")
+        return fwd if fwd and _HOST_RE.fullmatch(fwd) else self._host()
+
+    def _client(self) -> str:
+        """Whom sign-in attempts are counted against: the peer, or the address a trusted proxy reports."""
+        return self._forwarded("X-Forwarded-For") or (str(self.client_address[0]) if self.client_address else "?")
+
     def _origin_ok(self, origin: str) -> bool:
         o = origin.strip().lower()
         if self.app.auth == "bearer":
             return o in {f"http://{h}" for h in (self.app.allowed_hosts or ())}
         parts = urlsplit(o)
         # an endpoint does not know its public name: the page's origin must be the host this request names
-        return parts.scheme in ("http", "https") and bool(parts.netloc) and parts.netloc == self._host()
+        if parts.scheme not in ("http", "https") or not parts.netloc or parts.netloc != self._public_host():
+            return False
+        # behind a trusted proxy the scheme is known too: an http page must not act on an https deployment
+        proto = self._proto()
+        return not proto or parts.scheme == proto
 
     def _session(self) -> Session | None:
         for part in (self.headers.get("Cookie") or "").split(";"):
@@ -567,12 +605,17 @@ class ChatHandler(BaseHTTPRequestHandler):
                 + ("; Secure" if secure else ""))
 
     def _over_tls(self, body: dict[str, Any] | None = None) -> bool:
-        """Whether the browser reached this page over TLS. The server cannot see that behind a load balancer that
-        ends TLS, so it takes the page's word (``secure`` in the sign-in request: the page's own protocol) or a
-        proxy's ``X-Forwarded-Proto``. It only decides the cookie's ``Secure`` flag; a client that lies about it
-        weakens its own cookie and nobody else's."""
-        return ((body or {}).get("secure") is True
-                or (self.headers.get("X-Forwarded-Proto") or "").strip().lower() == "https")
+        """Whether the browser reached this page over TLS, which decides the cookie's ``Secure`` flag.
+
+        Behind a trusted proxy (``trusted_proxy``) its ``X-Forwarded-Proto`` is the answer. Otherwise the server
+        cannot see it (a network load balancer that ends TLS adds no header), so it takes the page's word:
+        ``secure`` in the sign-in request is the protocol the browser itself loaded the page with. A client that
+        lies about it weakens its own cookie and nobody else's; an ``X-Forwarded-Proto`` from an untrusted
+        client is ignored."""
+        proto = self._proto()
+        if proto:
+            return proto == "https"
+        return (body or {}).get("secure") is True
 
     def _session_view(self, sess: Session | None) -> dict[str, Any]:
         app = self.app
@@ -591,13 +634,13 @@ class ChatHandler(BaseHTTPRequestHandler):
         body = self._body()
         if body is None:
             return
-        who = str(self.client_address[0]) if self.client_address else "?"
+        who = self._client()
         wait = app.limiter.blocked(who)
         if wait > 0:
             self._error(429, "too_many_attempts", "too many wrong tokens: wait a few minutes and try again",
                         {"Retry-After": str(int(wait) + 1)})
             return
-        if not token_matches(body.get("token"), app.token):
+        if not app.check_token(body.get("token")):
             app.limiter.fail(who)
             self._error(401, "wrong_token", "that is not the access token of this endpoint")
             return
@@ -782,7 +825,9 @@ class ChatHandler(BaseHTTPRequestHandler):
         finally:
             app._uploads.release()
         budget = app.doc_budget(model)
-        self._json(201, {"document": docs.public(doc), "budget": budget, "fits": doc["tokens"] <= budget})
+        # "fits" is a forecast for the chip: the lines that name a document in the prompt take a little too
+        frame = counter(f'[Document: {doc["name"]}]\n[End of document]\n\n') + 4
+        self._json(201, {"document": docs.public(doc), "budget": budget, "fits": doc["tokens"] + frame <= budget})
 
     def _select(self, cid: str) -> None:
         body = self._body()
@@ -927,7 +972,8 @@ class ChatHandler(BaseHTTPRequestHandler):
         else:
             record: dict[str, Any] = {"role": "user", "content": text}
             if attached:
-                context, atts = docs.build_context(attached, text, app.doc_budget(model))
+                context, atts = docs.build_context(attached, text, app.doc_budget(model),
+                                                   app.token_counter(model)[0])
                 record.update(attachments=atts, context=context)
                 for d in attached:
                     app.documents.attach(d["id"], cid)
@@ -938,7 +984,9 @@ class ChatHandler(BaseHTTPRequestHandler):
             return
         self.close_connection = True
         self._headers(200, "text/event-stream; charset=utf-8", None,
-                      {"Cache-Control": "no-store", "Connection": "close", "X-Accel-Buffering": "no"})
+                      # for proxies in between: do not buffer, compress or rewrite the stream (each token is
+                      # written and flushed as it is released)
+                      {"Cache-Control": "no-store, no-transform", "Connection": "close", "X-Accel-Buffering": "no"})
 
         def send(obj: dict[str, Any]) -> None:
             try:

@@ -947,9 +947,15 @@ def join_mask_box_cmd(pairing: str | None, state_dir: Path | None, check: bool, 
 @click.option("--chat-document-tokens", type=click.IntRange(min=0), default=None,
               help="Tokens of attached documents one chat message may bring (default 4000, and never more than "
               "half the model's context; larger documents are searched for the passages closest to the question)")
+@click.option("--trusted-proxy", is_flag=True, envvar="PGW_SERVE_TRUSTED_PROXY",
+              help="Every request comes through a reverse proxy of your own that ends TLS: believe its "
+              "X-Forwarded-Proto (or CloudFront-Forwarded-Proto), X-Forwarded-Host and X-Forwarded-For (the "
+              "chat's cookie, Origin check and "
+              "sign-in limit use them). Never set it when clients can reach the port directly "
+              "[PGW_SERVE_TRUSTED_PROXY=1]")
 def serve_cmd(model: str | None, host: str, port: int, api_key_file: Path | None, token_file: Path | None,
               cache_dir: Path | None, state_dir: Path | None, pins: tuple[str, ...], chat: bool,
-              chat_document_tokens: int | None) -> None:
+              chat_document_tokens: int | None, trusted_proxy: bool) -> None:
     """Serve the client library on an OpenAI-compatible HTTP port (POST /v1/chat/completions, GET /v1/models,
     GET /healthz) for applications on this machine or in your network, and PGW Chat under /chat for people. Run
     'pgw setup' first. Prompts and answers are plaintext on this port: keep it inside your own network."""
@@ -1016,7 +1022,7 @@ def serve_cmd(model: str | None, host: str, port: int, api_key_file: Path | None
         else:
             try:
                 chat_app = make_chat(client, token=chat_token, model=name, state_dir=state,
-                                     doc_tokens=chat_document_tokens)
+                                     doc_tokens=chat_document_tokens, trusted_proxy=trusted_proxy)
             except Exception as exc:  # the API must not fail to start because of the chat
                 click.echo(f"note: the chat under /chat is off ({type(exc).__name__})", err=True)
     srv = make_server(client, host, port, model=name, token=token, chat=chat_app)

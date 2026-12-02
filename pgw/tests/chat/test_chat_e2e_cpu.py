@@ -154,7 +154,8 @@ def test_typed_into_the_web_app(chat_env: dict[str, Any]) -> None:
         page.fill("textarea", "Tell me a story")
         page.keyboard.press("Enter")
         page.wait_for_selector(".msg-assistant .private-tag:not(.is-live)", timeout=300_000)
-        cid = page.evaluate("location.pathname").split("/")[-1]
+        # the open conversation is named in ?c= (before: in the path, /c/<id>)
+        cid = page.evaluate("new URLSearchParams(location.search).get('c') || ''")
         conv = http.get(f"/api/conversations/{cid}", headers=_h(server)).json()
         answer = conv["messages"][-1]["content"]
         assert conv["messages"][-1]["verified"] is True

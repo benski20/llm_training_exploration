@@ -212,8 +212,8 @@ def test_whole_documents_when_they_fit() -> None:
     b = docs.ingest("b.txt", b"Beta notes.")
     ctx, atts = docs.build_context([a, b], "anything", budget=1000)
     assert [x["mode"] for x in atts] == ["whole", "whole"] and all(x["notice"] is None for x in atts)
-    assert ctx.index('[Attached document "a.pdf"]') < ctx.index("(page 1)") < ctx.index("Alpha content on page one.")
-    assert "(page 2)" in ctx and '[End of "a.pdf"]' in ctx and "Beta notes." in ctx
+    assert ctx.index("[Document: a.pdf]") < ctx.index("(page 1)") < ctx.index("Alpha content on page one.")
+    assert "(page 2)" in ctx and ctx.count("[End of document]") == 2 and "Beta notes." in ctx
     assert atts[0]["used_tokens"] == a["tokens"] and "passages" in atts[0] and "text" not in str(atts[0].keys())
 
 
@@ -231,7 +231,10 @@ def test_passages_closest_to_the_question_when_a_document_is_too_large() -> None
     assert att["notice"].startswith(f"{att['used_passages']} of {att['passages']} passages used, the ones closest "
                                     "to your question")
     assert "page" in att["notice"] and "42" in att["notice"] and "does not fit" in att["notice"]
-    assert docs.estimate_tokens(ctx) < 2 * budget
+    assert docs.estimate_tokens(ctx) <= budget + 20  # the lines that name the document are inside the budget
+    # a budget that the names alone use up leaves nothing, and says so
+    _, (none,) = docs.build_context([d], "zeppelin", 5)
+    assert none["mode"] == "none" and none["used_tokens"] == 0 and "not used" in none["notice"]
 
 
 def test_the_beginning_when_the_question_shares_no_word_with_the_document() -> None:
@@ -374,7 +377,10 @@ def test_upload_limits_and_refusals(running: Running, tmp_path: Path) -> None:
                       f"Origin: {running.origin}\r\nAuthorization: Bearer {running.server.token}\r\n"
                       "Content-Type: application/octet-stream\r\nX-PGW-Filename: big.txt\r\n"
                       f"Content-Length: {docs.MAX_UPLOAD_BYTES + 1}\r\n\r\n").encode())
-        answer = sock.recv(65536).decode()
+        answer = b""
+        while chunk := sock.recv(65536):  # the server closes after refusing
+            answer += chunk
+        answer = answer.decode()
     assert answer.startswith("HTTP/1.1 413") and "20 MB" in answer
     # the guards of every other call apply: token, Origin, content type, a name
     ok = make_pdf(["x"])

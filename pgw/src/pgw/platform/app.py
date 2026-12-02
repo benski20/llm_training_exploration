@@ -27,6 +27,7 @@ Security model
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import hmac
 import re
 import time
@@ -71,6 +72,7 @@ _ASSETS: dict[str, tuple[Path, str]] = {
     "platform.css": (STATIC_DIR / "platform.css", "text/css; charset=utf-8"),
     "platform.js": (STATIC_DIR / "platform.js", "text/javascript; charset=utf-8"),
     "theme.js": (STATIC_DIR / "theme.js", "text/javascript; charset=utf-8"),
+    "chat-link.js": (STATIC_DIR / "chat-link.js", "text/javascript; charset=utf-8"),
     "favicon.svg": (STATIC_DIR / "favicon.svg", "image/svg+xml"),
     **{f"fonts/{f}": (DESIGN_DIR / "fonts" / f, "font/woff2") for f in (
         "ibm-plex-sans-latin-wght-normal.woff2", "ibm-plex-sans-latin-ext-wght-normal.woff2",
@@ -97,6 +99,9 @@ class PlatformSettings(PGWSettings):
     path_prefix: str = "/platform"
     #: Allow sign-in with an organisation access token (disable to require SSO).
     token_login: bool = True
+    #: Show the Chat section (a door to the customer's own chat, served by their endpoint). With it off there is
+    #: no navigation entry, no ``/chat`` page and no mention on the quickstart.
+    chat_page: bool = True
     session_idle_s: float = Field(default=8 * 3600.0, gt=0)
     session_max_age_s: float = Field(default=24 * 3600.0, gt=0)
     #: Accounts API of a separate provider process (``HttpAccountsClient``); unset when the service passes
@@ -252,7 +257,7 @@ def create_platform_app(accounts: AccountsClient | None, settings: PlatformSetti
 
 
     s = settings or PlatformSettings()
-    qs = s.quickstart_config()
+    qs = dataclasses.replace(s.quickstart_config(), chat=s.chat_page)
     if oidc is None:
         oidc = s.build_oidc()
     sessions = ConsoleSessions(None, idle_s=s.session_idle_s, max_age_s=s.session_max_age_s, clock=clock)
@@ -313,7 +318,8 @@ def create_platform_app(accounts: AccountsClient | None, settings: PlatformSetti
                status: int = 200) -> HTMLResponse:
         p = ctx.principal
         body = shell(prefix=ctx.prefix, active=active, title=title, content=content, org_name=ctx.org.name,
-                     plan=ctx.org.plan, user=p.email or p.name or "", role=p.role, csrf=sess.csrf)
+                     plan=ctx.org.plan, user=p.email or p.name or "", role=p.role, csrf=sess.csrf,
+                     hidden=() if s.chat_page else ("chat",))
         return html(request, body, title=title, status=status)
 
     def unavailable(request: Request, exc: AccountsError) -> HTMLResponse:
@@ -633,6 +639,13 @@ def create_platform_app(accounts: AccountsClient | None, settings: PlatformSetti
                                      model=(f.get("model") or [""])[0] or None, config=qs,
                                      path=(f.get("path") or [""])[0] or None, created=created)
 
+    @page("chat", "Chat")
+    async def chat(request: Request, ctx: pages.Ctx, sess: ConsoleSession) -> Any:
+        """A door to the customer's own chat (served by their endpoint, never by this platform): locked until a
+        server of theirs has connected with a key."""
+        assert accounts is not None
+        return pages.chat_page(ctx, keys=await call(accounts.list_keys, ctx.principal.org_id))
+
     @page("keys", "API keys")
     async def keys(request: Request, ctx: pages.Ctx, sess: ConsoleSession) -> Any:
         assert accounts is not None
@@ -776,6 +789,8 @@ def create_platform_app(accounts: AccountsClient | None, settings: PlatformSetti
     app.add_api_route("/", overview, methods=["GET"], include_in_schema=False)
     app.add_api_route("/quickstart", quickstart, methods=["GET"], include_in_schema=False)
     app.add_api_route("/quickstart/key", quickstart_key, methods=["POST"], include_in_schema=False)
+    if s.chat_page:
+        app.add_api_route("/chat", chat, methods=["GET"], include_in_schema=False)
     app.add_api_route("/keys", keys, methods=["GET"], include_in_schema=False)
     app.add_api_route("/keys", key_create, methods=["POST"], include_in_schema=False)
     app.add_api_route("/keys/new", key_new, methods=["GET"], include_in_schema=False)

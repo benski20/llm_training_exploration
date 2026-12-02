@@ -207,7 +207,7 @@ class _Handler(ChatHandler):
 
 
 def make_chat(client: Any, *, token: str, model: str | None, state_dir: Any, history: bool = True,
-              doc_tokens: int | None = None, max_tokens: int = 1024) -> ChatApp:
+              doc_tokens: int | None = None, max_tokens: int = 1024, trusted_proxy: bool = False) -> ChatApp:
     """PGW Chat over ``client`` for this port: sign-in with ``token`` (the port's bearer token), conversations and
     documents under ``<state_dir>/chat`` (0600 files; ``history=False``: in memory only), the model picker limited
     to what the key serves."""
@@ -227,7 +227,7 @@ def make_chat(client: Any, *, token: str, model: str | None, state_dir: Any, his
                    documents=DiskDocuments(root / "documents") if history else MemoryDocuments(),
                    token=token, auth="cookie", mount=CHAT_MOUNT, deployment="endpoint", default_model=model,
                    max_tokens=max_tokens, history_dir=root / "conversations" if history else None,
-                   doc_tokens=DEFAULT_DOC_TOKENS if doc_tokens is None else doc_tokens)
+                   doc_tokens=DEFAULT_DOC_TOKENS if doc_tokens is None else doc_tokens, trusted_proxy=trusted_proxy)
 
 
 def make_server(client: Any, host: str = "127.0.0.1", port: int = 8000, *, model: str | None = None,

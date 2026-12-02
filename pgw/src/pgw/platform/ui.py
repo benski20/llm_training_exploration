@@ -118,6 +118,9 @@ ICONS: dict[str, str] = {
     "x": '<path d="m4 4 8 8M12 4l-8 8"/>',
     "book": '<path d="M2.5 3.2c2-.8 3.8-.7 5.5.6v9.4c-1.7-1.3-3.5-1.4-5.5-.6zM13.5 3.2c-2-.8-3.8-.7-5.5.6v9.4'
             'c1.7-1.3 3.5-1.4 5.5-.6z"/>',
+    "chat": '<path d="M2.5 4a1.5 1.5 0 0 1 1.5-1.5h8A1.5 1.5 0 0 1 13.5 4v5.5A1.5 1.5 0 0 1 12 11H7.2l-3 2.6V11H4'
+            'a1.5 1.5 0 0 1-1.5-1.5z"/>',
+    "circle": '<circle cx="8" cy="8" r="5.2"/>',
     "bolt": '<path d="M9 1.8 3.5 9h4l-.5 5.2L12.5 7h-4z"/>',
     "file": '<path d="M4 1.8h5.2L12.5 5v9.2H4z"/><path d="M9 1.8V5.2h3.5M6.2 8.2h4M6.2 10.8h4"/>',
     "print": '<path d="M4.5 6V2.2h7V6M4.5 11.5h-2V6h11v5.5h-2"/><rect x="4.5" y="9.5" width="7" height="4.3"/>',
@@ -323,7 +326,8 @@ class Nav:
 
 NAV_GROUPS: list[tuple[str, list[Nav]]] = [
     ("Build", [Nav("overview", "Overview", "/", "overview"), Nav("quickstart", "Quickstart", "/quickstart", "terminal"),
-               Nav("keys", "API keys", "/keys", "key"), Nav("models", "Models", "/models", "cube")]),
+               Nav("keys", "API keys", "/keys", "key"), Nav("models", "Models", "/models", "cube"),
+               Nav("chat", "Chat", "/chat", "chat")]),
     ("Observe", [Nav("usage", "Usage", "/usage", "chart"), Nav("requests", "Requests", "/requests", "list")]),
     ("Learn", [Nav("resources", "Resources", "/resources", "book")]),
     ("Organisation", [Nav("settings", "Settings", "/settings", "settings")]),
@@ -347,11 +351,14 @@ def document(*, title: str, body: str, prefix: str, body_class: str = "") -> str
 
 
 def shell(*, prefix: str, active: str, title: str, content: str, org_name: str, plan: str | None,
-          user: str, role: str, csrf: str) -> str:
+          user: str, role: str, csrf: str, hidden: Sequence[str] = ()) -> str:
+    """The page frame. ``hidden``: navigation keys left out (sections that are switched off)."""
     groups = []
     for group, items in NAV_GROUPS:
         lis = []
         for it in items:
+            if it.key in hidden:
+                continue
             href = prefix + it.path if it.path != "/" else prefix + "/"
             cur = it.key == active
             lis.append(f'<li><a class="nav-link{" is-active" if cur else ""}" href="{e(href)}"'
