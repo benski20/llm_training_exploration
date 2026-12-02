@@ -108,6 +108,9 @@ How to check a release is on [Installing and verifying a release](installing.md)
   SHA-256, and each wheel on its own. `pgw verify-release` (or `gpg` / `cosign` with `sha256sum`) accepts a file
   only when the signature is by the signer you named and the file's hash is in the signed list. The managed
   endpoint's servers do the same check before they install (`PackageSigner`).
+* **What the package contains:** the client only. The code of our compute service, developer platform and
+  placement is not in the wheel you install (the build refuses a wheel that contains it), so nothing of the
+  provider's side runs, or can be started, from your installation.
 * **Locked, not signed by us:** the dependencies. `pip install --require-hashes` with the release's locked file
   installs only files whose SHA-256 the signed list fixes; it cannot tell you more about a dependency than that
   it is the file we resolved.

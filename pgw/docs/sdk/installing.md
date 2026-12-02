@@ -17,8 +17,15 @@ While `pgw-sdk` is not on the public package index, the Quickstart page of your 
 line with the address of the release's wheel file in place of the name: copy it from there. That is the case
 on 2026-12-02.
 
-What the command installs: the `pgw-sdk` wheel (23 MB, most of it the draft heads used for speculation) and
+What the command installs: the `pgw-sdk` wheel (22 MB, most of it the draft heads used for speculation) and
 the 50 packages it depends on, the largest of which is PyTorch. PGW uses PyTorch on the CPU only.
+
+What is in the wheel: the client. That is the library (`from pgw import OpenAI`), its engine, mask factory and
+mask store, the client side of the protocol, the commands that run on your machines (`pgw setup`, `pgw status`,
+`pgw sdk serve`, `pgw doctor`, `pgw verify-release`, `pgw chat`, `pgw maskbox`, and `pgw gateway` / `pgw factory`
+for a self-hosted gateway) and three native extensions. The code of our compute service, developer platform and
+placement is not in it: `pgw service serve` on your machine says in one line that it needs the provider package,
+which we do not distribute. The build refuses a wheel that contains a module of the provider.
 
 * On Linux x86_64 the default PyTorch package brings several gigabytes of CUDA libraries that PGW never uses.
   The install works all the same; `pgw setup` and `pgw doctor` say so in one line.

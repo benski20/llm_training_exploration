@@ -181,8 +181,9 @@ How the software gets onto a server, today and here:
   SHA-256 is printed when it is uploaded but not checked on the server), installs every dependency with
   `pip --require-hashes` from a lock file, and builds the native extensions with a Rust toolchain whose
   installer is checked by SHA-256. That is a developer path, not a release.
-- **This template** installs the `pgw-sdk` wheel of `PackageVersion`, from the package index or from
-  `PackageUrl`, and installs it only when its SHA-256 equals `PackageSha256`. Without `PackageSigner` its
+- **This template** installs the `pgw-sdk` wheel of `PackageVersion` (the client distribution: it contains no
+  code of the PGW service or platform; `build_wheel.sh` builds it with `PGW_DIST=client` and refuses a wheel
+  that does), from the package index or from `PackageUrl`, and installs it only when its SHA-256 equals `PackageSha256`. Without `PackageSigner` its
   dependencies come from the package index and are not hash-checked.
 - **With `PackageSigner`** (the fingerprint of the release's OpenPGP key) the server also fetches `SHA256SUMS`,
   `SHA256SUMS.asc`, `pgw-release-key.asc` and the hash-locked dependency list

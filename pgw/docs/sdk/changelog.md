@@ -20,6 +20,10 @@ major version is 0, minor versions may change interfaces, and such changes are l
     a GPU, and its `extras` warning says that it concerns server roles only.
   * The managed endpoint's servers check the release's signature before they install when the template
     parameter `PackageSigner` is set, and then install the dependencies hash-locked.
+  * The wheel is the client only: the code of our compute service, developer platform and placement is no
+    longer in it (it was, as unused modules). `pgw service serve` on a client install says that it needs the
+    provider package. Nothing the client does has changed; `pgw doctor` no longer lists the service among the
+    optional server roles.
   * Not yet: no release has been signed with a real release key, and `pgw-sdk` is not on the public package
     index ([what is signed and what is not](installing.md#what-is-signed-and-what-is-not)).
 

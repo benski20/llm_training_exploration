@@ -36,6 +36,14 @@ def test_the_three_tools_read_one_list() -> None:
     setup = (ROOT / "setup.py").read_text()
     assert "provider-modules.txt" in setup and 'os.environ.get("PGW_DIST", "full")' in setup
     assert "provider-modules.txt" in (ROOT / "MANIFEST.in").read_text()
+    # a build without setup.py (the provider images copy pyproject.toml and src only) is still the full tree
+    import tomllib
+
+    tool = tomllib.loads((ROOT / "pyproject.toml").read_text())["tool"]
+    assert tool["setuptools"]["packages"]["find"]["where"] == ["src"]
+    assert tool["cibuildwheel"]["environment"]["PGW_DIST"] == "client"
+    for recipe in ("deploy/aws/customer/build_wheel.sh", "scripts/release_check.sh", "Makefile"):
+        assert "PGW_DIST=client" in (ROOT / recipe).read_text(), recipe
     mods = cb.all_modules()
     for pat in pats:  # no pattern is a leftover of a module that was renamed or removed
         assert any(cb.is_provider(m, (pat,)) for m in mods), pat

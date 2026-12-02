@@ -38,7 +38,7 @@ import os
 from fnmatch import fnmatch
 from pathlib import Path
 
-from setuptools import find_packages, setup
+from setuptools import setup
 from setuptools.command.build_py import build_py as _build_py
 
 HERE = Path(__file__).resolve().parent
@@ -46,8 +46,13 @@ HERE = Path(__file__).resolve().parent
 DIST = os.environ.get("PGW_DIST", "full").strip().lower()
 if DIST not in ("client", "full"):
     raise SystemExit(f"PGW_DIST={DIST!r}: expected client or full")
-PROVIDER = tuple(ln.strip() for ln in (HERE / "provider-modules.txt").read_text(encoding="utf-8").splitlines()
-                 if ln.strip() and not ln.lstrip().startswith("#"))
+# Read for a client build only: the provider's images copy a subset of the tree (setup.py, pyproject.toml, src,
+# rust) and build the full package, which needs no list.
+PROVIDER = () if DIST != "client" else tuple(
+    ln.strip() for ln in (HERE / "provider-modules.txt").read_text(encoding="utf-8").splitlines()
+    if ln.strip() and not ln.lstrip().startswith("#"))
+if DIST == "client" and not PROVIDER:
+    raise SystemExit("PGW_DIST=client: provider-modules.txt is empty")
 
 
 def is_provider(module: str) -> bool:
@@ -56,6 +61,11 @@ def is_provider(module: str) -> bool:
 
 class build_py(_build_py):  # noqa: N801  (setuptools' command name)
     """Leaves the provider's modules out of a client build (single modules of packages that are otherwise kept)."""
+
+    def finalize_options(self) -> None:
+        super().finalize_options()
+        # a provider package is left out whole (pyproject.toml lists every package of src/)
+        self.packages = [p for p in (self.packages or []) if not is_provider(p)]
 
     def find_package_modules(self, package, package_dir):  # type: ignore[no-untyped-def]
         return [m for m in super().find_package_modules(package, package_dir) if not is_provider(f"{m[0]}.{m[1]}")]
@@ -100,9 +110,6 @@ NATIVE_KW = {} if RustExtension is None else {
 
 setup(
     **NATIVE_KW,
-    package_dir={"": "src"},
-    # a provider package is left out whole, with its data files (the platform's pages, the style sheet and fonts)
-    packages=[p for p in find_packages("src") if not is_provider(p)],
     cmdclass={"build_py": build_py},
     options={"bdist_wheel": {"py_limited_api": "cp311"}},
     zip_safe=False,
