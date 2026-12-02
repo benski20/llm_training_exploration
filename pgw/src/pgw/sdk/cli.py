@@ -926,6 +926,65 @@ def join_mask_box_cmd(pairing: str | None, state_dir: Path | None, check: bool, 
 
 
 # ---- the OpenAI-compatible port and the idle-state helper -------------------------------------------------------
+#: the limits of ``pgw sdk serve`` (:class:`pgw.sdk.serve_guard.ServeLimits`): field, flag, help. Each is also
+#: PGW_SERVE_<FIELD> in the environment; the defaults are in docs/sdk/configuration.md
+_SERVE_LIMITS: tuple[tuple[str, str, str], ...] = (
+    ("forwarded_hops", "--forwarded-hops", "Proxies of your own in front of this port whose X-Forwarded-For entry "
+     "gives the caller's address (0: the connection's address; 1 with PGW_SERVE_TRUSTED_PROXY=1)"),
+    ("auth_failures", "--auth-failures", "Wrong tokens one address may send before its first lockout (default 10)"),
+    ("auth_lockout_max_s", "--auth-lockout-max-s", "Longest lockout of an address in seconds; it doubles from 1 s "
+     "(default 900)"),
+    ("auth_failures_per_min", "--auth-failures-per-min", "Wrong tokens per minute from all addresses before only "
+     "known callers are listened to (default 120)"),
+    ("rate_per_min", "--rate-per-min", "Requests per minute with one token (default 600)"),
+    ("rate_total_per_min", "--rate-total-per-min", "Requests per minute overall (default 1200)"),
+    ("max_requests", "--max-requests", "Requests in progress with one token (default 32)"),
+    ("max_requests_total", "--max-requests-total", "Requests in progress overall (default 64)"),
+    ("max_connections", "--max-connections", "Open connections (default 256)"),
+    ("max_header_bytes", "--max-header-bytes", "Request line and headers together, bytes (default 32768)"),
+    ("header_timeout_s", "--header-timeout-s", "Seconds for a request's headers to arrive (default 10)"),
+    ("body_timeout_s", "--body-timeout-s", "Seconds for a request's body to arrive (default 120)"),
+    ("idle_timeout_s", "--idle-timeout-s", "Seconds an idle connection stays open (default 120)"),
+    ("token_grace_min", "--token-grace-min", "Minutes the previous token stays valid after --token-file changed "
+     "(default 15; 0: it ends at once)"),
+)
+
+
+def _serve_limit_options(fn: Any) -> Any:
+    """The flags of :data:`_SERVE_LIMITS` plus ``--access-log``; a flag that is not given leaves the environment
+    variable (or the default) in force."""
+    from dataclasses import fields
+
+    from pgw.sdk.serve_guard import ServeLimits
+
+    kinds = {f.name: type(f.default) for f in fields(ServeLimits)}
+    fn = click.option("--access-log/--no-access-log", "access_log", default=None,
+                      help="One line of metadata per request on standard output, never content (default: on)")(fn)
+    for name, flag, text in reversed(_SERVE_LIMITS):
+        kind: Any = click.IntRange(min=0) if kinds[name] is int else click.FloatRange(min=0)
+        fn = click.option(flag, name, type=kind, default=None, help=text)(fn)
+    return fn
+
+
+def _serve_guard(token_file: Path | None, limit_flags: dict[str, Any], trusted_proxy: bool = False) -> Any:
+    """The limits (flags, else PGW_SERVE_*, else the defaults), the token file and the access log of one server.
+    ``trusted_proxy`` (--trusted-proxy) without --forwarded-hops means one proxy, as the variable does.
+    SIGHUP makes the server re-read the token file at once (it also notices a change by itself within a second)."""
+    import signal
+
+    from pgw.sdk.serve_guard import ServeGuard, ServeLimits
+
+    try:
+        env = {**os.environ, **({"PGW_SERVE_TRUSTED_PROXY": "1"} if trusted_proxy else {})}
+        guard = ServeGuard(token_file=token_file, limits=ServeLimits.from_env(env, **limit_flags))
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from None
+    if hasattr(signal, "SIGHUP"):
+        with contextlib.suppress(ValueError):  # not the main thread (a test): no signal, the file check remains
+            signal.signal(signal.SIGHUP, lambda *_: guard.tick(force=True))
+    return guard
+
+
 @sdk_group.command("serve")
 @click.option("--model", default=None, help="Model used when a request names none (default: as pgw setup, the "
               "service's default model for your key), prepared before the port opens")
@@ -953,12 +1012,16 @@ def join_mask_box_cmd(pairing: str | None, state_dir: Path | None, check: bool, 
               "chat's cookie, Origin check and "
               "sign-in limit use them). Never set it when clients can reach the port directly "
               "[PGW_SERVE_TRUSTED_PROXY=1]")
+@_serve_limit_options
 def serve_cmd(model: str | None, host: str, port: int, api_key_file: Path | None, token_file: Path | None,
               cache_dir: Path | None, state_dir: Path | None, pins: tuple[str, ...], chat: bool,
-              chat_document_tokens: int | None, trusted_proxy: bool) -> None:
+              chat_document_tokens: int | None, trusted_proxy: bool, **limit_flags: Any) -> None:
     """Serve the client library on an OpenAI-compatible HTTP port (POST /v1/chat/completions, GET /v1/models,
     GET /healthz) for applications on this machine or in your network, and PGW Chat under /chat for people. Run
-    'pgw setup' first. Prompts and answers are plaintext on this port: keep it inside your own network."""
+    'pgw setup' first. Prompts and answers are plaintext on this port: keep it inside your own network.
+
+    The token file is re-read when it changes (the previous token stays valid for --token-grace-min). The limits
+    below are also PGW_SERVE_* environment variables."""
     from pgw.core.proc_tuning import apply_malloc_tuning
     from pgw.sdk import profile
     from pgw.sdk.client import OpenAI
@@ -989,7 +1052,8 @@ def serve_cmd(model: str | None, host: str, port: int, api_key_file: Path | None
         rec = profile.apply(opts.state_dir, name, parse_key(key_text).service_url)
         if rec.get("name") == profile.SAME_ZONE and os.environ.get(profile.ENV_PIN, "").strip() != "0":
             profile.pin_process()
-        token = token_file.read_text(encoding="utf-8").strip() if token_file is not None else None
+        guard = _serve_guard(token_file, limit_flags, trusted_proxy)
+        token = guard.tokens.current
         client = OpenAI(api_key=key_text, options=opts)
     except click.ClickException:
         raise
@@ -1025,7 +1089,7 @@ def serve_cmd(model: str | None, host: str, port: int, api_key_file: Path | None
                                      doc_tokens=chat_document_tokens, trusted_proxy=trusted_proxy)
             except Exception as exc:  # the API must not fail to start because of the chat
                 click.echo(f"note: the chat under /chat is off ({type(exc).__name__})", err=True)
-    srv = make_server(client, host, port, model=name, token=token, chat=chat_app)
+    srv = make_server(client, host, port, model=name, token=token, chat=chat_app, guard=guard)
     try:
         click.echo(f"preparing {name} ...", err=True)
         client.warmup(name)

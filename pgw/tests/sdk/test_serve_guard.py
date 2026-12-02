@@ -1,0 +1,635 @@
+"""``pgw sdk serve`` held to the standard of a public API (:mod:`pgw.sdk.serve_guard`): wrong tokens are locked out
+with a back-off (per address and overall), the caller's address comes from a forwarded header only when the operator
+said a proxy of theirs is in front, request rate and requests in progress are limited, a slow or oversized request
+is cut off, the token file is re-read with an overlap for the previous token, and the access log holds metadata only.
+
+No model and no network: a stand-in client behind the real server on a loopback port; time is a fake clock wherever
+a test waits for a lockout or a grace period."""
+
+from __future__ import annotations
+
+import io
+import json
+import logging
+import os
+import socket
+import threading
+import time
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+from click.testing import CliRunner
+
+from pgw.sdk.serve import MAX_BODY, GatewayServer
+from pgw.sdk.serve_guard import (
+    AccessLog,
+    AuthThrottle,
+    RequestGate,
+    ServeGuard,
+    ServeLimits,
+    TokenFile,
+    Tokens,
+    client_address,
+    token_id,
+)
+
+TOKEN = "access-token-current-0123456789abcdefghij"  # noqa: S105 - a test value
+NEW = "access-token-rotated-0123456789abcdefghij"
+PROMPT_TEXT = "the merger closes on friday"
+
+
+class Clock:
+    def __init__(self) -> None:
+        self.t = 1000.0
+
+    def __call__(self) -> float:
+        return self.t
+
+    def advance(self, s: float) -> None:
+        self.t += s
+
+
+class _Models:
+    def list(self) -> dict[str, Any]:
+        return {"object": "list", "data": [{"id": "m", "object": "model"}]}
+
+
+class _Completions:
+    def __init__(self) -> None:
+        self.hold = threading.Event()
+        self.hold.set()
+        self.entered = threading.Semaphore(0)
+
+    def create(self, **body: Any) -> Any:
+        self.entered.release()
+        self.hold.wait(10)
+        if body.get("boom"):
+            raise RuntimeError(f"internal detail about {body['messages']}")
+        return {"id": "c1", "choices": [{"message": {"role": "assistant", "content": "ok"}}]}
+
+
+class _Client:
+    def __init__(self) -> None:
+        self.models = _Models()
+        self.chat = type("Chat", (), {})()
+        self.chat.completions = _Completions()
+
+
+class Server:
+    def __init__(self, token: str | None = TOKEN, *, token_file: Path | None = None, clock: Any = None,
+                 **limits: Any):
+        self.clock = clock or time.monotonic
+        self.out = io.StringIO()
+        self.guard = ServeGuard(token, token_file=token_file, limits=ServeLimits(**limits), clock=self.clock,
+                                log_stream=self.out)
+        self.client = _Client()
+        self.srv = GatewayServer(("127.0.0.1", 0), self.client, model="m", guard=self.guard)
+        self.port = self.srv.server_address[1]
+        self.http = httpx.Client(base_url=f"http://127.0.0.1:{self.port}", timeout=20, trust_env=False)
+        threading.Thread(target=self.srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
+
+    def get(self, token: str | None = TOKEN, path: str = "/v1/models", **headers: str) -> httpx.Response:
+        if token is not None:
+            headers["Authorization"] = f"Bearer {token}"
+        return self.http.get(path, headers={**headers, "Connection": "close"})
+
+    def lines(self) -> list[dict[str, Any]]:
+        for _ in range(100):  # the line is written after the answer: wait for the handler to finish
+            if self.guard._connections == 0:
+                break
+            time.sleep(0.01)
+        return [json.loads(line) for line in self.out.getvalue().splitlines()]
+
+    def close(self) -> None:
+        self.client.chat.completions.hold.set()
+        self.http.close()
+        self.srv.shutdown()
+        self.srv.server_close()
+
+
+@pytest.fixture
+def make() -> Iterator[Any]:
+    made: list[Server] = []
+
+    def _make(*a: Any, **kw: Any) -> Server:
+        made.append(Server(*a, **kw))
+        return made[-1]
+
+    try:
+        yield _make
+    finally:
+        for s in made:
+            s.close()
+
+
+# ---- wrong tokens: lockout and back-off (fake clock) ---------------------------------------------------------------
+def test_lockout_starts_after_the_free_failures_and_doubles() -> None:
+    clock = Clock()
+    t = AuthThrottle(free=3, max_s=8.0, clock=clock)
+    assert [t.fail("10.0.0.1") for _ in range(3)] == [0.0, 0.0, 0.0] and t.blocked("10.0.0.1") == (0.0, "")
+    seen = []
+    for _ in range(6):
+        lock = t.fail("10.0.0.1")
+        seen.append(lock)
+        wait, why = t.blocked("10.0.0.1")
+        assert wait == lock and why == "locked_out"
+        clock.advance(lock - 0.01)
+        assert t.blocked("10.0.0.1")[0] > 0  # still locked just before the end
+        clock.advance(0.02)
+        assert t.blocked("10.0.0.1") == (0.0, "")
+    assert seen == [1.0, 2.0, 4.0, 8.0, 8.0, 8.0]  # 1 s, doubling, capped
+    assert t.blocked("10.0.0.2") == (0.0, "")  # another address is not affected
+
+
+def test_a_success_clears_the_count_and_quiet_time_forgets_it() -> None:
+    clock = Clock()
+    t = AuthThrottle(free=2, max_s=60.0, clock=clock)
+    for _ in range(2):
+        t.fail("10.0.0.1")
+    t.success("10.0.0.1")
+    assert t.fail("10.0.0.1") == 0.0 and t.fail("10.0.0.1") == 0.0 and t.fail("10.0.0.1") == 1.0
+    clock.advance(901)  # 15 minutes without a failure: the count starts again
+    assert t.blocked("10.0.0.1") == (0.0, "") and t.fail("10.0.0.1") == 0.0
+
+
+def test_the_global_cap_slows_a_distributed_guesser_but_not_known_callers() -> None:
+    clock = Clock()
+    t = AuthThrottle(free=10, global_per_min=20, clock=clock)
+    t.success("192.0.2.10")  # a caller that has authenticated before
+    for i in range(20):  # twenty addresses, one wrong token each: nobody reaches a per-address lockout
+        assert t.blocked(f"198.51.100.{i}") == (0.0, "")
+        t.fail(f"198.51.100.{i}")
+    wait, why = t.blocked("198.51.100.200")  # the next unknown address has to wait
+    assert why == "too_many_failures" and 1.0 <= wait <= 60.0
+    assert t.blocked("192.0.2.10") == (0.0, "")  # the known caller does not
+    clock.advance(61)
+    assert t.blocked("198.51.100.200") == (0.0, "")
+
+
+def test_ipv6_failures_are_counted_per_64_and_the_table_is_bounded() -> None:
+    t = AuthThrottle(free=1, max_keys=4, clock=Clock())
+    t.fail("2001:db8:1:2::1")
+    assert t.fail("2001:db8:1:2:ffff::9") == 1.0  # the same /64: the second failure
+    assert t.blocked("2001:db8:1:3::1") == (0.0, "")
+    for i in range(50):
+        t.fail(f"10.1.0.{i}")
+    assert len(t._bad) == 4
+
+
+# ---- the caller's address ----------------------------------------------------------------------------------------
+def test_a_forwarded_address_is_believed_only_as_far_as_the_operator_said() -> None:
+    h = {"X-Forwarded-For": "6.6.6.6, 203.0.113.7, 10.0.1.5"}
+    assert client_address(h, "10.0.9.9", 0) == "10.0.9.9"  # no proxy named: the header is ignored
+    assert client_address(h, "10.0.9.9", 1) == "10.0.1.5"  # what the load balancer saw
+    assert client_address(h, "10.0.9.9", 2) == "203.0.113.7"  # what CloudFront saw; 6.6.6.6 is the caller's claim
+    assert client_address({"X-Forwarded-For": "203.0.113.7"}, "10.0.9.9", 2) == "203.0.113.7"
+    assert client_address({}, "10.0.9.9", 2) == "10.0.9.9"
+    assert client_address({"X-Forwarded-For": "not an address"}, "10.0.9.9", 1) == "10.0.9.9"
+    assert client_address({"X-Forwarded-For": "203.0.113.7:4711"}, "p", 1) == "203.0.113.7"
+    assert client_address({"X-Forwarded-For": "[2001:db8::1]:4711"}, "p", 1) == "2001:db8::1"
+
+
+def test_untrusted_forwarded_header_cannot_evade_or_move_a_lockout(make: Any) -> None:
+    clock = Clock()
+    s = make(clock=clock, auth_failures=2)
+    for i in range(3):  # a different claimed address each time: all counted against the connection's address
+        r = s.get("wrong-token-000000000000000000000000000", **{"X-Forwarded-For": f"203.0.113.{i}"})
+        assert r.status_code == 401
+    assert r.headers["Retry-After"] == "2" and r.headers["WWW-Authenticate"] == "Bearer"
+    r = s.get(TOKEN, **{"X-Forwarded-For": "203.0.113.99"})  # even the right token waits out the lockout
+    assert r.status_code == 429 and int(r.headers["Retry-After"]) >= 1
+    assert r.json()["error"]["code"] == "too_many_attempts"
+    clock.advance(1.5)
+    assert s.get(TOKEN).status_code == 200
+    assert {x["client"] for x in s.lines()} == {"127.0.0.1"}
+
+
+def test_behind_a_trusted_proxy_each_caller_has_its_own_lockout(make: Any) -> None:
+    s = make(clock=Clock(), auth_failures=1, forwarded_hops=2)
+    bad = {"X-Forwarded-For": "9.9.9.9, 203.0.113.7, 10.0.1.5"}  # 9.9.9.9: sent by the caller, ignored
+    for _ in range(2):
+        assert s.get("wrong-token-000000000000000000000000000", **bad).status_code == 401
+    assert s.get(TOKEN, **bad).status_code == 429
+    assert s.get(TOKEN, **{"X-Forwarded-For": "9.9.9.9, 203.0.113.8, 10.0.1.5"}).status_code == 200
+    fails = [x for x in s.lines() if x["event"] == "auth_failure"]
+    assert {x["client"] for x in fails} == {"203.0.113.7"} and [x["reason"] for x in fails] == [
+        "wrong", "wrong", "locked_out"]
+
+
+def test_a_missing_token_is_refused_but_is_not_a_guess(make: Any) -> None:
+    s = make(clock=Clock(), auth_failures=1)
+    for _ in range(5):
+        assert s.get(None).status_code == 401
+    assert s.get(TOKEN).status_code == 200  # no lockout from requests that carried no token
+    assert {x["reason"] for x in s.lines() if x["event"] == "auth_failure"} == {"missing"}
+
+
+# ---- request rate and requests in progress -------------------------------------------------------------------------
+def test_gate_limits_rate_and_requests_in_progress_per_token_and_overall() -> None:
+    clock = Clock()
+    g = RequestGate(ServeLimits(rate_per_min=3, rate_total_per_min=5, max_requests=2, max_requests_total=3), clock)
+    assert g.enter("a") == (0, 0.0, "") and g.enter("a") == (0, 0.0, "")
+    status, wait, why = g.enter("a")
+    assert status == 429 and wait > 0 and "in progress with this token" in why
+    assert g.enter("b")[0] == 0
+    assert g.enter("b")[0] == 503  # three in progress overall
+    for t in ("a", "a", "b"):
+        g.leave(t)
+    assert g.in_progress() == 0
+    assert g.enter("a")[0] == 0  # the third request of this minute with token a
+    g.leave("a")
+    status, wait, why = g.enter("a")
+    assert status == 429 and 1.0 <= wait <= 60.0 and "per minute with this token" in why
+    assert g.enter("b")[0] == 0  # the fifth overall
+    g.leave("b")
+    assert g.enter("b")[0] == 503 and "per minute" in g.enter("b")[2]
+    clock.advance(61)
+    assert g.enter("a")[0] == 0
+    unlimited = RequestGate(ServeLimits(rate_per_min=0, rate_total_per_min=0, max_requests=0, max_requests_total=0),
+                            clock)
+    assert all(unlimited.enter("a")[0] == 0 for _ in range(500))
+
+
+def test_a_request_beyond_the_requests_in_progress_gets_429_with_retry_after(make: Any) -> None:
+    s = make(max_requests=1)
+    comp = s.client.chat.completions
+    comp.hold.clear()
+    body = {"messages": [{"role": "user", "content": "x"}]}
+    first: list[httpx.Response] = []
+    t = threading.Thread(target=lambda: first.append(s.http.post(
+        "/v1/chat/completions", json=body, headers={"Authorization": f"Bearer {TOKEN}"})))
+    t.start()
+    assert comp.entered.acquire(timeout=10)
+    r = s.get(TOKEN)
+    assert r.status_code == 429 and r.headers["Retry-After"] == "6" and r.json()["error"]["code"] == "rate_limit_exceeded"
+    comp.hold.set()
+    t.join(10)
+    assert first[0].status_code == 200 and s.get(TOKEN).status_code == 200  # the slot came back
+
+
+def test_the_defaults_leave_the_measured_use_alone() -> None:
+    lim = ServeLimits()
+    # the client library generates 8 requests at once and queues the rest: the port admits more than that
+    assert lim.max_requests >= 32 and lim.max_requests_total >= 64 and lim.rate_per_min >= 600
+    assert (lim.max_header_bytes, lim.header_timeout_s, lim.body_timeout_s, lim.idle_timeout_s) == (32768, 10, 120, 120)
+    assert lim.token_grace_min == 15 and lim.forwarded_hops == 0 and lim.access_log is True
+    assert MAX_BODY == 8 << 20
+
+
+def test_limits_come_from_the_environment_and_flags_win() -> None:
+    env = {"PGW_SERVE_RATE_PER_MIN": "30", "PGW_SERVE_TOKEN_GRACE_MIN": "0.5", "PGW_SERVE_ACCESS_LOG": "0",
+           "PGW_SERVE_TRUSTED_PROXY": "1"}
+    lim = ServeLimits.from_env(env, max_requests=4, rate_total_per_min=None)
+    assert (lim.rate_per_min, lim.token_grace_min, lim.access_log, lim.max_requests) == (30, 0.5, False, 4)
+    assert lim.forwarded_hops == 1 and lim.rate_total_per_min == 1200
+    assert ServeLimits.from_env({**env, "PGW_SERVE_FORWARDED_HOPS": "2"}).forwarded_hops == 2
+    assert ServeLimits.from_env({}).forwarded_hops == 0
+    with pytest.raises(ValueError, match="PGW_SERVE_RATE_PER_MIN is not a number"):
+        ServeLimits.from_env({"PGW_SERVE_RATE_PER_MIN": "many"})
+    with pytest.raises(ValueError):
+        ServeLimits(header_timeout_s=0)
+
+
+# ---- token rotation ------------------------------------------------------------------------------------------------
+def test_rotation_accepts_the_previous_token_for_the_grace_period_only() -> None:
+    clock = Clock()
+    retired: list[int] = []
+    t = Tokens(TOKEN, grace_s=900, clock=clock)
+    t.on_retire = lambda: retired.append(1)
+    assert t.match(TOKEN) == token_id(TOKEN) and t.match(NEW) is None and t.match("") is None
+    assert t.rotate(NEW) and not t.rotate(NEW)
+    assert t.match(NEW) == token_id(NEW) and t.match(TOKEN) == token_id(TOKEN)  # both during the overlap
+    clock.advance(899)
+    assert t.match(TOKEN) == token_id(TOKEN) and not retired
+    clock.advance(2)
+    assert t.match(TOKEN) is None and t.match(NEW) == token_id(NEW) and retired == [1]
+    third = "access-token-third-0123456789abcdefghijkl"
+    t.rotate(TOKEN)
+    t.rotate(third)  # two rotations in a row: only the one before the current is kept
+    assert t.match(NEW) is None and t.match(TOKEN) and t.match(third)
+    now = Tokens(TOKEN, grace_s=0, clock=clock)  # no grace: the old token ends at once
+    now.rotate(NEW)
+    assert now.match(TOKEN) is None and now.match(NEW)
+    assert len(token_id(TOKEN)) == 8 and token_id(TOKEN) not in TOKEN
+
+
+def test_the_token_file_is_reread_when_it_changes_at_most_once_a_second(tmp_path: Path) -> None:
+    clock = Clock()
+    f = tmp_path / "token"
+    f.write_text(TOKEN + "\n")
+    t = TokenFile(f, grace_s=60, clock=clock)
+    f.write_text(NEW + "\n")
+    assert not t.refresh() and t.match(NEW) is None  # looked at less than a second ago
+    clock.advance(1.1)
+    assert t.refresh() and t.match(NEW) and t.match(TOKEN)
+    replacement = tmp_path / "token.new"  # the way the managed endpoint writes it: a new file moved into place
+    replacement.write_text(TOKEN)
+    os.replace(replacement, f)
+    assert t.refresh(force=True) and t.current == TOKEN  # SIGHUP: now, without waiting for the second
+    clock.advance(5)
+    assert not t.refresh()  # unchanged: not read again
+
+
+@pytest.mark.parametrize("bad", ["", "   \n", "two words\n", "line one\nline two\n", "café-token\n", "x" * 5000])
+def test_a_malformed_token_file_never_disables_or_changes_authentication(
+        tmp_path: Path, bad: str, caplog: pytest.LogCaptureFixture) -> None:
+    clock = Clock()
+    f = tmp_path / "token"
+    f.write_text(TOKEN)
+    t = TokenFile(f, grace_s=60, clock=clock)
+    f.write_text(bad)
+    clock.advance(2)
+    with caplog.at_level(logging.ERROR, logger="pgw.sdk.serve_guard"):
+        assert not t.refresh()
+        clock.advance(2)
+        assert not t.refresh()
+    assert t.required and t.current == TOKEN and t.previous is None and t.match(TOKEN) and t.match(bad.strip()) is None
+    assert len(caplog.records) == 1 and "the current token stays in force" in caplog.text  # once, not per request
+    assert bad.strip()[:12] not in caplog.text or not bad.strip()
+    f.unlink()  # a file that disappears changes nothing either
+    clock.advance(2)
+    assert not t.refresh() and t.match(TOKEN)
+    f.write_text(NEW)  # and a good file afterwards is picked up
+    clock.advance(2)
+    assert t.refresh() and t.match(NEW)
+
+
+def test_a_token_file_that_is_bad_at_start_is_refused(tmp_path: Path) -> None:
+    f = tmp_path / "token"
+    f.write_text("\n")
+    with pytest.raises(ValueError, match="token file"):
+        TokenFile(f)
+
+
+def test_rotating_the_file_switches_callers_without_downtime(make: Any, tmp_path: Path,
+                                                             caplog: pytest.LogCaptureFixture) -> None:
+    clock = Clock()
+    f = tmp_path / "token"
+    f.write_text(TOKEN + "\n")
+    s = make(None, token_file=f, clock=clock, token_grace_min=15)
+    assert s.get(TOKEN).status_code == 200 and s.get(NEW).status_code == 401
+    f.write_text(NEW + "\n")
+    clock.advance(1.5)
+    with caplog.at_level(logging.WARNING, logger="pgw.sdk.serve_guard"):
+        assert s.get(NEW).status_code == 200  # picked up by the next request
+    assert s.get(TOKEN).status_code == 200 and s.srv.token == NEW  # the old one still works: the overlap
+    clock.advance(14 * 60)
+    assert s.get(TOKEN).status_code == 200
+    clock.advance(61)
+    assert s.get(TOKEN).status_code == 401 and s.get(NEW).status_code == 200
+    ids = [x["token"] for x in s.lines() if x["event"] == "access" and x["status"] == 200]
+    assert ids == [token_id(TOKEN), token_id(NEW), token_id(TOKEN), token_id(TOKEN), token_id(NEW)]
+    assert TOKEN not in caplog.text and NEW not in caplog.text and token_id(NEW) in caplog.text
+    f.write_text("")  # a broken rotation: authentication stays as it was
+    clock.advance(2)
+    assert s.get(NEW).status_code == 200 and s.get(None).status_code == 401
+
+
+def test_the_chat_sign_in_follows_the_rotation(tmp_path: Path) -> None:
+    from pgw.chat.documents import MemoryDocuments
+    from pgw.chat.server import ChatApp
+    from pgw.chat.store import MemoryStore
+    from pgw.chat.testing import FakeBackend
+
+    clock = Clock()
+    f = tmp_path / "token"
+    f.write_text(TOKEN)
+    app = ChatApp(FakeBackend(), MemoryStore(), documents=MemoryDocuments(), token=TOKEN, auth="cookie",
+                  mount="/chat", deployment="endpoint", default_model="m", static_dir=tmp_path)
+    guard = ServeGuard(token_file=f, limits=ServeLimits(token_grace_min=1), clock=clock, log_stream=io.StringIO())
+    srv = GatewayServer(("127.0.0.1", 0), _Client(), guard=guard, chat=app)
+    try:
+        app.sessions.create()
+        assert app.check_token(TOKEN) and not app.check_token(NEW) and not app.check_token(None)
+        f.write_text(NEW)
+        clock.advance(2)
+        guard.tick()
+        # the sign-in takes what the API takes: both tokens during the overlap; signed-in browsers stay
+        assert app.check_token(NEW) and app.check_token(TOKEN) and len(app.sessions) == 1
+        clock.advance(61)
+        guard.tick()
+        assert not app.check_token(TOKEN) and app.check_token(NEW)
+        assert len(app.sessions) == 0  # and browsers sign in again, with the new token
+    finally:
+        srv.server_close()
+
+
+# ---- which routes need the token; headers; CORS --------------------------------------------------------------------
+def test_only_healthz_answers_without_the_token_and_it_says_nothing_but_alive(make: Any) -> None:
+    s = make()
+    r = s.http.get("/healthz")
+    assert r.status_code == 200 and r.json() == {"status": "ok"}
+    for method, path in (("GET", "/v1/models"), ("POST", "/v1/chat/completions")):
+        for auth in ({}, {"Authorization": "Bearer nope-nope-nope-nope-nope-nope-nope"}, {"Authorization": TOKEN},
+                     {"Authorization": f"Basic {TOKEN}"}):
+            r = s.http.request(method, path, headers={**auth, "Connection": "close"}, content=b"{}")
+            assert r.status_code == 401 and r.json()["error"]["code"] == "invalid_api_key", (method, path, auth)
+            assert TOKEN not in r.text and "nope" not in r.text
+    # everything else is not a route at all (404, whatever the token), the chat's paths included when it is off
+    for method, path in (("GET", "/"), ("GET", "/v1"), ("GET", "/v1/completions"), ("POST", "/v1/models"),
+                         ("GET", "/chat/api/info"), ("DELETE", "/v1/models"), ("OPTIONS", "/v1/models"),
+                         ("GET", "/metrics"), ("GET", "/healthz/extra")):
+        assert s.http.request(method, path, headers={"Connection": "close"}).status_code == 404, (method, path)
+    assert s.get(TOKEN).status_code == 200
+
+
+def test_api_answers_are_not_cached_or_sniffed_and_cors_is_closed(make: Any) -> None:
+    s = make()
+    origin = {"Origin": "https://evil.example", "Access-Control-Request-Method": "POST"}
+    answers = [s.http.get("/healthz", headers=origin), s.get(TOKEN, **origin), s.get(None, **origin),
+               s.http.options("/v1/chat/completions", headers=origin), s.http.get("/nowhere", headers=origin),
+               s.http.post("/v1/chat/completions", headers={**origin, "Authorization": f"Bearer {TOKEN}"},
+                           json={"messages": [{"role": "user", "content": "x"}]})]
+    for r in answers:
+        assert r.headers["Cache-Control"] == "no-store" and r.headers["X-Content-Type-Options"] == "nosniff"
+        assert not [h for h in r.headers if h.lower().startswith("access-control-")], r.headers
+    assert answers[-1].status_code == 200
+
+
+def test_errors_do_not_repeat_the_request_or_the_token(make: Any) -> None:
+    s = make()
+    auth = {"Authorization": f"Bearer {TOKEN}"}
+    r = s.http.post("/v1/chat/completions", headers=auth, content=f"not json {PROMPT_TEXT}".encode())
+    assert r.status_code == 400 and PROMPT_TEXT not in r.text
+    r = s.http.post("/v1/chat/completions", headers=auth,
+                    json={"boom": True, "messages": [{"role": "user", "content": PROMPT_TEXT}]})
+    assert r.status_code == 500 and r.json()["error"]["message"] == "internal error"
+    assert PROMPT_TEXT not in r.text and TOKEN not in r.text
+    r = s.http.get(f"/v1/{PROMPT_TEXT.replace(' ', '-')}", headers=auth)
+    assert r.status_code == 404 and "merger" not in r.text
+
+
+# ---- the access log ------------------------------------------------------------------------------------------------
+def test_access_log_line_shape_and_no_secrets_or_content(make: Any) -> None:
+    s = make()
+    body = {"messages": [{"role": "user", "content": PROMPT_TEXT}], "user": "alice@example.com"}
+    raw = json.dumps(body).encode()
+    r = s.http.post("/v1/chat/completions?file=quarterly-report.pdf", content=raw, headers={
+        "Authorization": f"Bearer {TOKEN}", "Content-Type": "application/json", "Connection": "close",
+        "X-PGW-Filename": "quarterly-report.pdf", "Cookie": "session=cookie-value-1234"})
+    assert r.status_code == 200
+    s.get("wrong-token-000000000000000000000000000", "/v1/models?q=" + PROMPT_TEXT.replace(" ", "+"))
+    s.http.get(f"/{TOKEN}", headers={"Connection": "close"})  # a token pasted into the address by mistake
+    s.http.get("/healthz")
+    lines = s.lines()
+    text = s.out.getvalue()
+    ok, failure, refused, other = lines
+    assert set(ok) == {"event", "time", "method", "path", "status", "bytes_in", "bytes_out", "duration_ms", "client",
+                       "token"}
+    assert (ok["event"], ok["method"], ok["path"], ok["status"], ok["client"]) == (
+        "access", "POST", "/v1/chat/completions", 200, "127.0.0.1")
+    assert ok["token"] == token_id(TOKEN) and ok["bytes_in"] > len(raw) and ok["bytes_out"] > len(r.content)
+    assert 0 <= ok["duration_ms"] < 10_000 and ok["time"].endswith("Z") and len(ok["time"]) == 24
+    assert failure == {"event": "auth_failure", "time": failure["time"], "path": "/v1/models", "client": "127.0.0.1",
+                       "reason": "wrong", "status": 401, "retry_after": 0}
+    assert (refused["event"], refused["status"], refused["token"], refused["path"]) == ("access", 401, "-", "/v1/models")
+    assert (other["path"], other["status"]) == ("/(other)", 404)
+    for secret in (TOKEN, "Bearer", PROMPT_TEXT, "merger", "quarterly", "alice", "cookie-value", "wrong-token"):
+        assert secret not in text, secret
+    assert "healthz" not in text  # the load balancer's check is not logged
+
+
+def test_the_access_log_can_be_turned_off_and_survives_a_closed_stream() -> None:
+    out = io.StringIO()
+    AccessLog(out, enabled=False).access(method="GET", path="/v1/models", status=200, bytes_in=1, bytes_out=1,
+                                         duration_s=0.1, client="c")
+    assert out.getvalue() == ""
+    out.close()
+    AccessLog(out).auth_failure(path="/v1/models", client="c", reason="wrong", status=401)  # must not raise
+    live = io.StringIO()
+    AccessLog(live, wall=lambda: 1796083200.5).access(method="BREW", path="/chat/api/documents/d_1?name=a.pdf",
+                                                      status=200, bytes_in=1, bytes_out=2, duration_s=0.0123, client="c")
+    rec = json.loads(live.getvalue())
+    assert rec["method"] == "OTHER" and rec["path"] == "/chat/api/documents/d_1" and rec["duration_ms"] == 12.3
+    assert rec["time"] == "2026-12-01T00:00:00.500Z"
+
+
+# ---- size limits and slow requests ---------------------------------------------------------------------------------
+def _raw(port: int, data: bytes, wait: float = 5.0) -> bytes:
+    with socket.create_connection(("127.0.0.1", port), timeout=wait) as c:
+        c.sendall(data)
+        got = b""
+        try:
+            while chunk := c.recv(65536):
+                got += chunk
+        except (TimeoutError, ConnectionError):
+            pass
+        return got
+
+
+def test_an_oversized_head_or_body_is_refused(make: Any) -> None:
+    s = make(max_header_bytes=2048)
+    big = b"GET /v1/models HTTP/1.1\r\nHost: x\r\nX-Pad: " + b"a" * 4096 + b"\r\n\r\n"
+    got = _raw(s.port, big)
+    assert got.startswith(b"HTTP/1.1 431 ") and b"aaaa" not in got and b"Connection: close" in got
+    many = b"GET /v1/models HTTP/1.1\r\n" + b"".join(b"X-%d: y\r\n" % i for i in range(400)) + b"\r\n"
+    assert _raw(s.port, many).startswith(b"HTTP/1.1 431 ")
+    assert _raw(s.port, b"GET /" + b"a" * 70000 + b" HTTP/1.1\r\n\r\n").split(b" ")[1] in (b"414", b"431")
+    too_long = (b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\nAuthorization: Bearer "
+                % (MAX_BODY + 1) + TOKEN.encode() + b"\r\n\r\n{}")
+    got = _raw(s.port, too_long)
+    assert got.startswith(b"HTTP/1.1 413 ") and b"Connection: close" in got
+    chunked = (b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n"
+               b"Authorization: Bearer " + TOKEN.encode() + b"\r\n\r\n2\r\n{}\r\n0\r\n\r\n")
+    assert _raw(s.port, chunked).startswith(b"HTTP/1.1 411 ")
+    assert s.get(TOKEN).status_code == 200
+    assert [x["status"] for x in s.lines()][:2] == [431, 431]
+
+
+def test_a_slow_sender_cannot_hold_a_connection(make: Any) -> None:
+    s = make(header_timeout_s=0.4, body_timeout_s=0.4, idle_timeout_s=30)
+    # 1. a connection that sends nothing, 2. one that trickles its headers: both are closed after the header timeout
+    for trickle in (b"", b"GET /v1/models HTTP/1.1\r\nX-A: "):
+        t0 = time.monotonic()
+        with socket.create_connection(("127.0.0.1", s.port), timeout=10) as c:
+            c.sendall(trickle)
+            got = b""
+            for _ in range(40):  # one byte every 50 ms: each read succeeds, the whole head still runs out of time
+                try:
+                    if trickle:
+                        c.sendall(b"a")
+                except OSError:
+                    break
+                c.settimeout(0.05)
+                try:
+                    chunk = c.recv(4096)
+                except TimeoutError:
+                    continue
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                got += chunk
+            took = time.monotonic() - t0
+        assert took < 1.5 and got == b"", (trickle, took, got)
+    # 3. a body that does not arrive: the request ends with the body timeout, not with the idle timeout
+    t0 = time.monotonic()
+    head = (b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\nAuthorization: Bearer "
+            + TOKEN.encode() + b"\r\n\r\n{")
+    assert _raw(s.port, head, wait=10) == b"" and time.monotonic() - t0 < 1.5
+    assert s.guard.gate.in_progress() == 0  # its slot came back
+    assert s.get(TOKEN).status_code == 200  # and the server still answers
+    statuses = [x["status"] for x in s.lines() if x["event"] == "access"]
+    assert statuses == [408, 408, 200]
+
+
+def test_connections_beyond_the_cap_are_turned_away(make: Any) -> None:
+    s = make(max_connections=2, header_timeout_s=5)
+    held = [socket.create_connection(("127.0.0.1", s.port), timeout=5) for _ in range(2)]
+    try:
+        for _ in range(100):
+            if s.guard._connections == 2:
+                break
+            time.sleep(0.01)
+        got = _raw(s.port, b"GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n")
+        assert got.startswith(b"HTTP/1.1 503 ") and b"Retry-After: 6" in got
+    finally:
+        for c in held:
+            c.close()
+    for _ in range(200):
+        if s.guard._connections == 0:
+            break
+        time.sleep(0.01)
+    assert s.http.get("/healthz").status_code == 200
+
+
+# ---- the command ---------------------------------------------------------------------------------------------------
+def test_the_command_has_a_flag_for_every_limit() -> None:
+    from dataclasses import fields
+
+    from pgw.sdk.cli import _SERVE_LIMITS, sdk_group
+
+    r = CliRunner().invoke(sdk_group, ["serve", "--help"], terminal_width=200)
+    assert r.exit_code == 0, r.output
+    assert {name for name, _, _ in _SERVE_LIMITS} | {"access_log"} == {f.name for f in fields(ServeLimits)}
+    for _, flag, _ in _SERVE_LIMITS:
+        assert flag in r.output, flag
+    assert "--no-access-log" in r.output and "PGW_SERVE_*" in r.output
+
+
+def test_the_command_builds_its_guard_from_flags_environment_and_the_token_file(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import click
+
+    from pgw.sdk.cli import _serve_guard
+
+    f = tmp_path / "token"
+    f.write_text(TOKEN + "\n")
+    monkeypatch.setenv("PGW_SERVE_RATE_PER_MIN", "42")
+    monkeypatch.setenv("PGW_SERVE_TOKEN_GRACE_MIN", "3")
+    guard = _serve_guard(f, {"rate_per_min": None, "max_requests": 5, "access_log": None})
+    assert (guard.limits.rate_per_min, guard.limits.max_requests, guard.limits.access_log) == (42, 5, True)
+    assert guard.tokens.current == TOKEN and guard.tokens.grace_s == 180 and isinstance(guard.tokens, TokenFile)
+    assert not _serve_guard(None, {}).tokens.required  # no token file: no token, as before
+    assert _serve_guard(None, {}).limits.forwarded_hops == 0
+    assert _serve_guard(None, {}, trusted_proxy=True).limits.forwarded_hops == 1  # --trusted-proxy: one proxy
+    assert _serve_guard(None, {"forwarded_hops": 0}, trusted_proxy=True).limits.forwarded_hops == 0
+    f.write_text("\n")  # an empty token file used to mean "no token": now the command refuses to start
+    with pytest.raises(click.ClickException, match="token file"):
+        _serve_guard(f, {})
+    monkeypatch.setenv("PGW_SERVE_MAX_CONNECTIONS", "lots")
+    with pytest.raises(click.ClickException, match="PGW_SERVE_MAX_CONNECTIONS"):
+        _serve_guard(None, {})

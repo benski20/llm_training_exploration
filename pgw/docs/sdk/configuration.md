@@ -532,6 +532,74 @@ Plan the disk per model with [Supported models](models.md#resources-per-model). 
 safe: the next start enrolls again and prepares the model again. In containers, mount the cache directory
 on a persistent volume so that a restart does not repeat the first-start work.
 
+## The OpenAI-compatible port (`pgw sdk serve`)
+
+`pgw sdk serve` puts the client library behind an HTTP port for applications that are not written in Python.
+The routes are `POST /v1/chat/completions`, `GET /v1/models`, `GET /healthz`, and the chat app under `/chat`.
+
+**Who gets an answer.** With `--token-file`, every `/v1` route needs `Authorization: Bearer <token>`, and the
+chat's own calls need a session that was opened with the same token. Without a token these still answer:
+
+| route | what it reveals |
+|---|---|
+| `GET /healthz` | `{"status": "ok"}`: the process is up. Nothing else, not even the model's name |
+| `GET /chat`, `/chat/` and the page's files | the chat's sign-in page and its scripts, the same for everybody |
+| `GET /chat/api/session`, `POST /chat/api/login` | whether this browser is signed in; the sign-in itself, which needs the token and is rate limited |
+
+Any other path is `404`. No answer carries an `Access-Control-Allow-Origin` header, and there is no setting
+that adds one, so a web page from another site cannot read an answer. API answers carry
+`Cache-Control: no-store` and `X-Content-Type-Options: nosniff`. Errors are fixed texts: they never repeat the
+token or the request's messages. An error about a parameter may name that parameter.
+
+**Limits.** Each is a flag of `pgw sdk serve` and an environment variable; the flag wins. `0` turns a limit
+off, except for the timeouts and the header size.
+
+| variable | flag | default | meaning |
+|---|---|---|---|
+| `PGW_SERVE_AUTH_FAILURES` | `--auth-failures` | 10 | wrong tokens one address may send before its first lockout. The lockout is 1 s, then doubles with every further wrong token. A locked-out address gets `429` with `Retry-After`, whatever token it sends. A right token after the lockout clears the count; so do 15 minutes without a wrong one. A request with no token at all is refused with `401` and is not counted |
+| `PGW_SERVE_AUTH_LOCKOUT_MAX_S` | `--auth-lockout-max-s` | 900 | the longest lockout, seconds |
+| `PGW_SERVE_AUTH_FAILURES_PER_MIN` | `--auth-failures-per-min` | 120 | wrong tokens per minute from all addresses together. Above it, only addresses that sent the right token within the last day are listened to; the others get `429` until the rate falls. This slows a guesser who uses many addresses without shutting your callers out |
+| `PGW_SERVE_RATE_PER_MIN` | `--rate-per-min` | 600 | requests per minute with one token; beyond it `429` with `Retry-After` |
+| `PGW_SERVE_RATE_TOTAL_PER_MIN` | `--rate-total-per-min` | 1200 | requests per minute with all tokens; beyond it `503` with `Retry-After` |
+| `PGW_SERVE_MAX_REQUESTS` | `--max-requests` | 32 | requests in progress with one token (answering, or waiting for their turn); beyond it `429` |
+| `PGW_SERVE_MAX_REQUESTS_TOTAL` | `--max-requests-total` | 64 | requests in progress with all tokens; beyond it `503` |
+| `PGW_SERVE_MAX_CONNECTIONS` | `--max-connections` | 256 | open connections; one more gets `503` and is closed |
+| `PGW_SERVE_MAX_HEADER_BYTES` | `--max-header-bytes` | 32768 | request line and headers together; beyond it `431`. A request body may have 8 MiB (`413` beyond; not a setting) |
+| `PGW_SERVE_HEADER_TIMEOUT_S` | `--header-timeout-s` | 10 | seconds for the whole of a request's headers to arrive, however slowly they are sent |
+| `PGW_SERVE_BODY_TIMEOUT_S` | `--body-timeout-s` | 120 | seconds for the whole body to arrive after the headers |
+| `PGW_SERVE_IDLE_TIMEOUT_S` | `--idle-timeout-s` | 120 | seconds an idle connection stays open between two requests, and the longest a caller may stop reading an answer |
+| `PGW_SERVE_TOKEN_GRACE_MIN` | `--token-grace-min` | 15 | minutes the previous token stays valid after the token file changed; `0`: it ends at once |
+| `PGW_SERVE_FORWARDED_HOPS` | `--forwarded-hops` | 0 | proxies of your own in front of the port. `0`: the caller's address is the connection's, and no header is believed. `1`: it is the last entry of `X-Forwarded-For`, the one your proxy added; `2`: the entry before that. Entries further left were sent by the caller and are never used |
+| `PGW_SERVE_TRUSTED_PROXY` | `--trusted-proxy` | unset | `1`: a proxy of yours ends TLS in front of the port. Unless `PGW_SERVE_FORWARDED_HOPS` is set, it also means one proxy |
+| `PGW_SERVE_ACCESS_LOG` | `--access-log`, `--no-access-log` | on | the access log below; `0` turns it off |
+
+How these sit with the client's own admission: one client generates up to `max_concurrent` (8) requests at a
+time and queues the rest for up to `timeout`. The port admits 64 requests in progress, so eight generate and
+the others wait their turn as before; the limit only stops an unbounded pile of waiting requests. The limits
+count `/v1` requests. The chat under `/chat` has its own sign-in limit and is covered by the connection cap,
+the size limits and the timeouts.
+
+**Rotating the token.** The token file is looked at when a request arrives, at most once a second, and read
+again when it has changed (`kill -HUP` makes the server read it at once). From then on the new token is
+accepted, and the previous one for `PGW_SERVE_TOKEN_GRACE_MIN` more minutes, so callers switch without an
+outage. Replace the file in one step (write a new file, then rename it over the old one). A file that is
+missing, empty or not one token (printable characters without spaces, at most 4096) changes nothing: the
+last good token stays in force and one error is logged. The chat's sign-in takes the same tokens as the
+API; browsers that are signed in stay so until the previous token ends, then sign in again.
+
+**Access log.** One JSON line per request on standard output, and one more for each failed authentication:
+
+```
+{"event":"access","time":"2026-12-02T09:14:07.512Z","method":"POST","path":"/v1/chat/completions","status":200,"bytes_in":412,"bytes_out":2290,"duration_ms":5120.4,"client":"203.0.113.7","token":"5f2a9c1e"}
+{"event":"auth_failure","time":"2026-12-02T09:14:09.120Z","path":"/v1/models","client":"203.0.113.9","reason":"wrong","status":401,"retry_after":0}
+```
+
+`path` has no query and is `/(other)` for anything that is not a route. `token` is the first eight hex digits
+of the token's SHA-256: enough to tell the current token from the previous one, useless for guessing it.
+`reason` is `missing`, `wrong`, `locked_out` or `too_many_failures`. A wrong token at the chat's sign-in
+writes the same `auth_failure` line. The log never holds a header's value, a body, a prompt, an answer or a
+file name. A successful `GET /healthz` is not logged, because a load balancer asks every few seconds.
+
 ## Logging
 
 The library logs through Python's `logging` module under the `pgw` logger name. It does not log prompts,

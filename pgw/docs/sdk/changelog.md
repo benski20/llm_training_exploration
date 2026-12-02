@@ -5,6 +5,27 @@ major version is 0, minor versions may change interfaces, and such changes are l
 
 ## Unreleased: automatic machine settings, a short setup, an AWS launch template
 
+* **`pgw sdk serve` is held to the standard of a public API**
+  ([settings](configuration.md#the-openai-compatible-port-pgw-sdk-serve)).
+  * Wrong tokens are limited: after 10 from one address a lockout that starts at 1 s and doubles up to 15
+    minutes (`429` with `Retry-After`), and a cap of 120 a minute over all addresses, above which only
+    addresses that have authenticated before are listened to.
+  * Request rate and requests in progress are limited per token and overall (600 and 1200 a minute, 32 and
+    64 in progress), open connections to 256, a request's headers to 32 KiB within 10 s and its body to 120 s.
+    All are `PGW_SERVE_*` variables and flags.
+  * The token file is read again when it changes; the previous token stays valid for 15 minutes
+    (`PGW_SERVE_TOKEN_GRACE_MIN`). A missing, empty or malformed file never turns authentication off. On the
+    managed endpoint the servers read the secret again every minute, so changing it in Secrets Manager takes
+    effect in about two minutes without replacing a server.
+  * One line of metadata per request on standard output and a separate line per failed authentication; never
+    a header, a body or a file name. The managed endpoint ships them to your CloudWatch log group.
+  * Behind a proxy the caller's address is taken from `X-Forwarded-For` only as far as
+    `PGW_SERVE_FORWARDED_HOPS` says.
+  * Changed: a `--token-file` that is empty stops the command at start (it used to mean no token).
+    `GET /healthz` answers `{"status": "ok"}` and no longer names the model (it needs no token). A
+    request that is refused with `401`, `411`, `413` or `429` closes its connection. API answers carry
+    `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`.
+
 * **A private chat with document upload on your endpoint** ([PGW Chat](chat.md#on-your-endpoint)).
   * `pgw sdk serve` now serves PGW Chat under `/chat/` on the API's port (`--no-chat` turns it off). Its sign-in
     takes the port's bearer token; without `--token-file` the chat is off except on `127.0.0.1`.

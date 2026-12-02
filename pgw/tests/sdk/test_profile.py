@@ -535,7 +535,7 @@ def test_openai_compatible_port() -> None:
     port = srv.server_address[1]
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     try:
-        assert _call(port, "GET", "/healthz") == (200, b'{"status": "ok", "model": "m"}')
+        assert _call(port, "GET", "/healthz") == (200, b'{"status": "ok"}')  # liveness only: it needs no token
         msgs = [{"role": "user", "content": "hi"}]
         assert _call(port, "POST", "/v1/chat/completions", {"messages": msgs})[0] == 401  # the token is required
         assert _call(port, "GET", "/v1/models")[0] == 401 and not client.seen

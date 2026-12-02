@@ -197,8 +197,13 @@ Limits to know:
   each month the first 1 TB to the internet, 10 million requests and 2 million function runs are free. Beyond
   that you pay CloudFront's request and transfer prices.
 - Flood protection: AWS Shield Standard covers CloudFront at no charge (from memory, to verify against AWS's
-  Shield page). The service itself has no rate limit and no token rotation with an overlap yet; the customer
-  page says so.
+  Shield page). The service limits wrong tokens, request rate and requests in progress itself and rotates the
+  token with an overlap (`pgw.sdk.serve_guard`; the customer page lists the numbers). Behind CloudFront it
+  takes the caller's address from the entry CloudFront adds to `X-Forwarded-For` (`PGW_PROXY_HOPS=1` in
+  `bootstrap.sh`, `PGW_SERVE_FORWARDED_HOPS` for the service); on every other path the network load balancer
+  passes the caller's own address through and no header is believed. An application in the client group that
+  calls the load balancer directly on a public stack could state another address in that header: it affects
+  only which address its own wrong tokens are counted against.
 - Switching a stack between private and public changes `EndpointUrl`.
 
 What only a launch can confirm (nothing here could be created from the build machine):
@@ -261,7 +266,9 @@ access control. `TryIt` and `TryItPython` are complete first requests that fetch
 - **Your own secret** (`AccessTokenSecretArn`): the ARN of a secret in this account and region whose value is
   the token as plain text (not JSON). The stack then makes none; the servers' role may read yours. A secret
   encrypted with your own KMS key also needs `kms:Decrypt` for the servers' role, which this template does not
-  add. To rotate either kind: change the secret's value, then replace the servers (output `Servers`).
+  add. To rotate either kind: change the secret's value. Each server reads it again once a minute
+  (`pgw-token-refresh.timer`) and the service accepts the new token from then on and the old one for 15 more
+  minutes; no server is replaced. Replacing the servers (output `Servers`) ends the old token at once.
 - **No token** (`RequireToken=no`, private path only): anyone the network admits may call, and you cannot tell
   callers apart or shut one out without changing network rules. Clients still send some `api_key`; the outputs
   use `not-needed`.

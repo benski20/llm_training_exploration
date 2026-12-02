@@ -92,7 +92,7 @@ def test_chat_is_served_under_its_mount_with_the_strict_csp(ep: Endpoint) -> Non
 
 
 def test_the_api_next_to_it_is_unchanged(ep: Endpoint) -> None:
-    assert ep.http.get("/healthz").json() == {"status": "ok", "model": MODEL}
+    assert ep.http.get("/healthz").json() == {"status": "ok"}  # liveness only: no token is needed to read it
     assert ep.http.get("/v1/models").status_code == 401
     assert ep.http.get("/v1/models", headers={"Authorization": f"Bearer {TOKEN}"}).status_code == 200
     assert ep.http.get("/nothing").status_code == 404
