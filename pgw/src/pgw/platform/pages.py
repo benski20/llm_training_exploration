@@ -974,7 +974,7 @@ def _event_label(event: str) -> str:
 # =====================================================================================================
 def login_page(*, prefix: str, token_enabled: bool, sso_label: str | None, error: str | None = None,
                unavailable: str | None = None) -> str:
-    from pgw.platform.ui import LOGO
+    from pgw.platform.ui import WORDMARK
 
     err = callout(e(error), tone="bad") if error else ""
     body = ""
@@ -1000,7 +1000,7 @@ def login_page(*, prefix: str, token_enabled: bool, sso_label: str | None, error
     return (
         '<main class="login" id="main">'
         '<div class="login-card">'
-        f'<div class="login-brand">{LOGO}</div>'
+        f'<div class="login-brand">{WORDMARK}</div>'
         '<h1 class="login-title">Sign in to PGW</h1>'
         '<p class="login-sub">Keys, usage and request logs for your organisation.</p>'
         f'<div class="login-callout">{err}</div>{body}'
@@ -1014,7 +1014,7 @@ def signup_page(*, prefix: str, error: str | None = None, code: str = "", org_na
                 unavailable: str | None = None) -> str:
     """Sign-up with a link ``<prefix>/signup#<code>``. The code is in the URL fragment, which browsers never send:
     ``platform.js`` moves it into the form's hidden field and removes it from the address bar."""
-    from pgw.platform.ui import LOGO
+    from pgw.platform.ui import WORDMARK
 
     err = callout(e(error), tone="bad") if error else ""
     if unavailable:
@@ -1036,7 +1036,7 @@ def signup_page(*, prefix: str, error: str | None = None, code: str = "", org_na
     return (
         '<main class="login" id="main">'
         '<div class="login-card">'
-        f'<div class="login-brand">{LOGO}</div>'
+        f'<div class="login-brand">{WORDMARK}</div>'
         '<h1 class="login-title">Get started with PGW</h1>'
         '<p class="login-sub">Create your organisation. You can then create the API keys your code uses.</p>'
         f'<div class="login-callout">{err}</div>{body}'

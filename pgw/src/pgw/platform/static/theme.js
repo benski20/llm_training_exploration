@@ -1,10 +1,15 @@
-// Apply the stored theme before first paint (loaded synchronously in <head>; no inline script under the CSP).
+// Apply the theme before first paint (loaded synchronously in <head>; no inline script under the CSP).
+// Light is the default. "dark" is the visitor's choice; "system" follows the device setting.
 (function () {
+  var root = document.documentElement;
+  var t = null;
   try {
-    var t = localStorage.getItem("pgw-theme");
-    if (t === "light" || t === "dark") document.documentElement.setAttribute("data-theme", t);
+    t = localStorage.getItem("pgw-theme");
   } catch (e) {
-    /* storage unavailable: follow the system theme */
+    /* storage unavailable: the default applies */
   }
-  document.documentElement.classList.add("js");
+  var dark = t === "dark";
+  if (t === "system" && window.matchMedia) dark = window.matchMedia("(prefers-color-scheme: dark)").matches;
+  root.setAttribute("data-theme", dark ? "dark" : "light");
+  root.classList.add("js");
 })();

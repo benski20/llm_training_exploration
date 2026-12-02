@@ -73,7 +73,12 @@ _ASSETS: dict[str, tuple[Path, str]] = {
     "favicon.svg": (STATIC_DIR / "favicon.svg", "image/svg+xml"),
     **{f"fonts/{f}": (DESIGN_DIR / "fonts" / f, "font/woff2") for f in (
         "ibm-plex-sans-latin-wght-normal.woff2", "ibm-plex-sans-latin-ext-wght-normal.woff2",
-        "ibm-plex-mono-latin-400-normal.woff2", "ibm-plex-mono-latin-500-normal.woff2")},
+        "ibm-plex-mono-latin-400-normal.woff2", "ibm-plex-mono-latin-500-normal.woff2",
+        "source-serif-4-latin-wght-normal.woff2", "source-serif-4-latin-ext-wght-normal.woff2",
+        "source-serif-4-latin-wght-italic.woff2")},
+    # the fonts' licences (SIL OFL 1.1), served next to them
+    **{f"fonts/{f}": (DESIGN_DIR / "fonts" / f, "text/plain; charset=utf-8") for f in (
+        "LICENSE-IBMPlexSans.txt", "LICENSE-IBMPlexMono.txt", "LICENSE-SourceSerif4.txt")},
 }
 _MAX_FORM = 64 * 1024
 _KEY_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
