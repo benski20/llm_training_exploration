@@ -182,6 +182,38 @@ are JSON `404`s. Paths with `..`, hidden (dot) segments or backslashes never res
 static directory. If the console has not been built (`src/pgw/console/static/index.html` missing),
 `/console/` and client routes answer `200` with a short page saying so.
 
+## The web listener: the address browsers use
+
+A provider that verifies client certificates (`PGW_SERVICE_TLS__CA_FILE`: SDK installations get a certificate when
+they enrol) sends a certificate request in every TLS handshake on its main port, before it knows who is calling. A
+browser answers a certificate request by searching the user's certificate stores, and Chrome on macOS then shows a
+system dialog asking for an administrator's password ("wants to use the System keychain"). So the developer platform
+has its own listener:
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `PGW_SERVICE_WEB_LISTENER` | unset | unset: on when the platform is mounted (`PGW_PLATFORM_ENABLED=1`) and a client CA is configured; nothing changes otherwise. `true`: on whenever the platform is mounted and TLS is on. `false`: off |
+| `PGW_SERVICE_WEB_PORT` | `8442` | its port. Same server certificate, key, TLS versions and ciphers as the main port; no client CA, so no certificate request is ever sent |
+| `PGW_SERVICE_WEB_HOST` | the service's host | its bind address |
+| `PGW_SERVICE_WEB_PUBLIC_URL` | the public URL with the web port | the address browsers reach it at (`https://platform.example.com`), written into sign-up links |
+
+* It serves the platform's mount path only. Every other path (SDK, compute, enrolment, provisioning, admin API,
+  `/metrics`, `/readyz`, the stream channel) is answered `421` there (`GET /` redirects to the platform,
+  `GET /healthz` answers `ok` for a load balancer). A request on it never carries a client identity: no certificate
+  is asked for, and the trusted client-certificate headers are dropped.
+* Sessions, cookies, the same-origin and CSRF rules, security headers and rate limits are the platform's own and
+  identical on both listeners.
+* SDK keys and enrolment codes keep the API address (`PGW_SERVICE_PUBLIC_URL`). The platform still answers on the
+  main port (links from before the web listener keep working, with the browser prompt), but nothing we generate
+  points there.
+* Open the web port to the people who use the platform. With single sign-on, register the redirect address on the
+  web listener (the platform's OIDC redirect URL: `https://<web address>/platform/sso/callback`).
+* If the port cannot be bound the service does not start. Two providers on one host need different web ports.
+* Behind a TLS-terminating proxy (`trusted_client_cert_header`, no TLS on the service) there is no web listener: give
+  the platform a server block in the proxy that does not ask for client certificates.
+* Not built yet: choosing by server name on one port (the platform's own DNS name on 443, selected in the TLS
+  handshake). Until then a deployment that wants the platform on 443 sets `PGW_SERVICE_WEB_PORT=443`.
+
 ## Developer platform sign-up links (`/platform/signup`)
 
 The developer platform (`/platform`, `PGW_PLATFORM_ENABLED=1` on the provider service) can onboard a client with
@@ -191,13 +223,15 @@ Operator (on the accounts database, like the other `pgw service` account command
 
 ```bash
 pgw service signup-link create [--max-uses 1] [--expires-in 7d] [--org-quota TOKENS_PER_DAY] [--models a,b]
-# -> https://provider.example.com/platform/signup#pgws-...   (printed once; send it to the client)
+# -> https://provider.example.com:8442/platform/signup#pgws-...   (printed once; send it to the client)
 pgw service signup-link list                # link_id, state (active|used|expired|revoked), uses/max_uses, expiry
 pgw service signup-link revoke sl_...       # withdraw it; organisations it already created are not affected
 ```
 
-The provider URL comes from `--service-url` or `PGW_SERVICE_PUBLIC_URL` (https, or plain http to loopback only),
-the mount path from `--platform-path` or `PGW_PLATFORM_PATH_PREFIX` (default `/platform`). `--expires-in` is at
+The address in the link is the one browsers use, from `--web-url` (`--service-url` is its older name), else
+`PGW_SERVICE_WEB_PUBLIC_URL`, else the service's web listener (`PGW_SERVICE_PUBLIC_URL` with `PGW_SERVICE_WEB_PORT`,
+when the command runs in the service's environment and that service runs one), else `PGW_SERVICE_PUBLIC_URL` (https,
+or plain http to loopback only); the mount path from `--platform-path` or `PGW_PLATFORM_PATH_PREFIX` (default `/platform`). `--expires-in` is at
 most 90 days, `--max-uses` 1 to 1000. Only the SHA-256 of the code is stored; it is looked up by hash and compared
 in constant time, as admin tokens are.
 

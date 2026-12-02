@@ -46,7 +46,7 @@ answer; most of that time is the one-time model preparation on first use.
 | Operating system | Linux x86_64 with glibc 2.34 or newer (Amazon Linux 2023, Ubuntu 22.04+, Debian 12, RHEL 9). Linux aarch64, older Linux (glibc 2.28) and macOS on Apple silicon are planned, not yet released: [platforms](installing.md#platforms) |
 | Hardware | CPU only. No GPU, no CUDA. See [Supported models](models.md) for the CPU, memory and disk to plan per model |
 | Network | outbound HTTPS to the provider address encoded in your key. Run in the **same data center** as our GPU service (see [Concepts](concepts.md#why-your-application-should-run-near-our-gpu)) |
-| Key | an SDK key that starts with `pgw_`: create it in the developer platform (`<provider URL>/platform`, sign in with the access token we send you), or we issue one to you |
+| Key | an SDK key that starts with `pgw_`: create it in the developer platform (the platform address we send you, `https://<provider host>:8442/platform` unless we say otherwise; sign in with the access token we send you), or we issue one to you |
 
 Alpine Linux (musl) and Windows are not supported in this release. For an install where every file is named and checked in advance, see [Installing and verifying a release](installing.md).
 

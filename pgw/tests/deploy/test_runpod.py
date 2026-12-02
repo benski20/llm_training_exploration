@@ -385,6 +385,32 @@ def test_pki_keeps_the_ca_and_reissues_the_server_cert(tmp_path: Path) -> None:
         assert stat.S_IMODE(b[k].stat().st_mode) == 0o600
 
 
+def test_platform_links_name_the_web_listener(capsys: pytest.CaptureFixture[str]) -> None:
+    """Browsers get the web listener's address (8442: no client-certificate request, so no browser prompt), never
+    the service port; the launcher exposes that port when the platform is on."""
+    env = {"RUNPOD_PUBLIC_IP": "203.0.113.7", "RUNPOD_TCP_PORT_8443": "41234", "RUNPOD_TCP_PORT_8442": "41300"}
+    on = {"PGW_PLATFORM_ENABLED": "1"}
+    assert pod_boot.WEB_PORT == 8442 and pod_boot.WEB_PORT not in (pod_boot.SERVICE_PORT, pod_boot.LANE_PORT)
+    assert pod_boot.web_endpoint(env, {}, "203.0.113.7") is None  # platform off: nothing for browsers
+    assert pod_boot.web_endpoint(env, on, "203.0.113.7") == "https://203.0.113.7:41300"
+    assert pod_boot.web_endpoint(env, {**on, "PGW_SERVICE_WEB_PUBLIC_URL": "https://platform.example/"},
+                                 "203.0.113.7") == "https://platform.example"
+    # no mapping published (a host with its own address): the listener's port, and the operator is told to open it
+    assert pod_boot.web_endpoint({}, on, "10.0.0.5") == "https://10.0.0.5:8442"
+    assert "open TCP 8442" in capsys.readouterr().out
+    assert pod_boot.web_endpoint({"RUNPOD_TCP_PORT_9443": "9443"}, {**on, "PGW_SERVICE_WEB_PORT": "9443"},
+                                 "10.0.0.5") == "https://10.0.0.5:9443"
+
+    def no_api() -> object:
+        raise AssertionError("--dry-run must not build an API client")
+
+    assert launch.main(["--dc", "EU-RO-1", "--ttl-min", "30", "--max-usd", "2", "--dry-run", "--service-env",
+                        "PGW_PLATFORM_ENABLED=1"], api_factory=no_api) == 0
+    out = capsys.readouterr().out
+    assert json.loads(out[out.index("{"):out.rindex("}") + 1])["create_pod"]["ports"] == [
+        "8443/tcp", "8444/tcp", "8442/tcp"]
+
+
 def test_public_endpoint_and_models() -> None:
     env = {"RUNPOD_PUBLIC_IP": "203.0.113.7", "RUNPOD_TCP_PORT_8443": "41234", "RUNPOD_TCP_PORT_8444": "41235"}
     assert pod_boot.public_endpoint(env) == ("203.0.113.7", 41234, 41235)

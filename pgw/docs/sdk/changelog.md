@@ -40,6 +40,11 @@ major version is 0, minor versions may change interfaces, and such changes are l
   (`0`: the previous behaviour). On the fused schedule, whose lane has no slower channel behind it, a client
   used to fail every request after a provider restart until its own process was restarted; it now opens a new
   lane connection at the next round trip. See [reliability](reliability.md).
+* **The developer platform has its own address for browsers.** Sign-up links and the platform now use the
+  provider's web listener (port 8442 by default), which never asks a browser for a client certificate. Before, the
+  platform was on the port SDK clients use, and Chrome on macOS could ask for an administrator password when the
+  page opened. SDK keys are unchanged: they keep the service address.
+
 * **Onboarding in two steps.** `pip install pgw-sdk && pgw setup`, then the code it prints. `pgw setup` without
   `PGW_API_KEY` asks for the key at a hidden prompt, checks it with our service and stores it for your user
   (`~/.local/state/pgw/api-key`, 0600 in a 0700 directory), so `OpenAI()`, `pgw sdk serve`, `pgw sdk doctor`,

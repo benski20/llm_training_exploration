@@ -366,7 +366,9 @@ scoped to the organisation of the signed-in session; no organisation id is taken
      client-side", never that the provider verified anything.
 
 Mounting on the provider service (`pgw.service.app._mount_platform`, called by `create_app`): with
-`PGW_PLATFORM_ENABLED=1` the console is mounted at `/platform` on
+`PGW_PLATFORM_ENABLED=1` the console is mounted at `/platform` (for browsers: on the web listener,
+`PGW_SERVICE_WEB_PORT`, default 8442, which sends no TLS certificate request; `pgw.service.web_listener`,
+[console-api.md](../api/console-api.md#the-web-listener-the-address-browsers-use)) on
 `pgw.service.platform_accounts.ServiceAccountsClient` (the same store and runtime as the admin API: sign-in with an
 organisation admin token, `pgw service admin-token create --org ORG`), or, with `PGW_PLATFORM_ACCOUNTS_URL` (+
 `_TOKEN_FILE`, `_CA_FILE`), on `HttpAccountsClient` against another provider's admin API. Enabling it without

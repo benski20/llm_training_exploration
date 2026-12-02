@@ -71,10 +71,10 @@ def test_client_signs_up_with_one_link(prov: Provider, tmp_path_factory: pytest.
     shots.mkdir(parents=True, exist_ok=True)
     db = str(prov.root / "secrets" / "accounts.db")
     def one(width: int, height: int, org_name: str) -> None:
-        r = _pgw("service", "signup-link", "create", "--service-url", prov.url, "--accounts-db", db)
+        r = _pgw("service", "signup-link", "create", "--web-url", prov.web_url, "--accounts-db", db)
         assert r.returncode == 0, r.stderr[-2000:]
         link = r.stdout.strip()
-        assert re.fullmatch(re.escape(prov.url) + r"/platform/signup#pgws-[A-Za-z0-9_-]+", link), link
+        assert re.fullmatch(re.escape(prov.web_url) + r"/platform/signup#pgws-[A-Za-z0-9_-]+", link), link
         code = link.split("#", 1)[1]
         errors: list[str] = []
         urls: list[str] = []
@@ -93,14 +93,14 @@ def test_client_signs_up_with_one_link(prov: Provider, tmp_path_factory: pytest.
                     "document.documentElement.scrollWidth - document.documentElement.clientWidth"))
 
             page.goto(link)
-            assert page.url == f"{prov.url}/platform/signup", "the code is removed from the address bar"
+            assert page.url == f"{prov.web_url}/platform/signup", "the code is removed from the address bar"
             assert "Get started with PGW" in page.content() and overflow() <= 0
             assert page.input_value("#signup-code") == code
             page.screenshot(path=str(shots / f"10-signup-{width}.png"), full_page=True)
             page.fill("#org-name", org_name)
             with page.expect_navigation():
                 page.click("button[type=submit]")
-            page.wait_for_url(f"{prov.url}/platform/keys?welcome=1")
+            page.wait_for_url(f"{prov.web_url}/platform/keys?welcome=1")
             html = page.content()
             assert org_name in html and "Save this access token now" in html and "Quickstart" in html
             token = page.inner_text("#access-token").strip()
@@ -109,14 +109,14 @@ def test_client_signs_up_with_one_link(prov: Provider, tmp_path_factory: pytest.
             page.screenshot(path=str(shots / f"11-signup-keys-{width}.png"), full_page=True)
 
             page.click("text=Create an API key")
-            page.wait_for_url(f"{prov.url}/platform/keys/new")
+            page.wait_for_url(f"{prov.web_url}/platform/keys/new")
             page.fill("#key-name", "backend")
             with page.expect_navigation():
                 page.click("button[type=submit].btn-primary")
             key = page.inner_text("#new-key").strip()
             assert re.fullmatch(r"pgw_live_\S+", key)
             assert overflow() <= 0, (width, overflow())
-            page.goto(f"{prov.url}/platform/keys")
+            page.goto(f"{prov.web_url}/platform/keys")
             assert token not in page.content() and key not in page.content()  # each shown once
 
             # the same link again: used up, with a clear message (a fresh browser, no session)
@@ -178,7 +178,7 @@ def test_client_onboards_through_the_platform(prov: Provider, sdk_pack_dir: Path
             with page.expect_navigation():
                 page.click(selector)
 
-        page.goto(f"{prov.url}/platform")  # the link a client is given
+        page.goto(f"{prov.web_url}/platform")  # the link a client is given
         assert page.url.endswith("/platform/login")
         assert "Sign in to PGW" in page.content() and "your PGW contact" in page.content()
         shot("01-login")
@@ -188,12 +188,12 @@ def test_client_onboards_through_the_platform(prov: Provider, sdk_pack_dir: Path
         errors.clear()  # the 401 of the wrong token is expected
         page.fill("#token", token)
         submit("button[type=submit]")
-        page.wait_for_url(f"{prov.url}/platform/")
+        page.wait_for_url(f"{prov.web_url}/platform/")
         assert "NewCo Ltd" in page.content() and "Get started" in page.content()
         shot("02-overview-new-org")
 
         submit("text=Create an API key")
-        page.wait_for_url(f"{prov.url}/platform/keys/new")
+        page.wait_for_url(f"{prov.web_url}/platform/keys/new")
         assert MODEL in page.content()  # the served model is offered for scoping
         page.fill("#key-name", "backend")
         submit("button[type=submit].btn-primary")
@@ -201,10 +201,10 @@ def test_client_onboards_through_the_platform(prov: Provider, sdk_pack_dir: Path
         assert re.fullmatch(r"pgw_live_\S+", key), "the one-time reveal shows the key"
         assert "will not be shown again" in page.content()
         shot("03-key-created")
-        page.goto(f"{prov.url}/platform/keys")
+        page.goto(f"{prov.web_url}/platform/keys")
         assert key not in page.content() and "backend" in page.content()  # shown once only
 
-        page.goto(f"{prov.url}/platform/quickstart")
+        page.goto(f"{prov.web_url}/platform/quickstart")
         html = page.content()
         # two steps on one screen: the one line, the region line, the smallest call; nothing else is open
         assert page.inner_text("#qs-command").strip() == "pip install pgw-sdk && pgw setup"
@@ -236,7 +236,7 @@ def test_client_onboards_through_the_platform(prov: Provider, sdk_pack_dir: Path
         key2 = page.inner_text("#qs-key").strip()
         assert re.fullmatch(r"pgw_live_\S+", key2) and key2 != key and page.is_visible('[data-copy="#qs-key"]')
         shot("04c-quickstart-key")
-        page.goto(f"{prov.url}/platform/quickstart")
+        page.goto(f"{prov.web_url}/platform/quickstart")
         assert key2 not in page.content()  # shown once
 
         # phone and common laptop widths: nothing scrolls sideways
@@ -244,10 +244,10 @@ def test_client_onboards_through_the_platform(prov: Provider, sdk_pack_dir: Path
             page.set_viewport_size({"width": w, "height": h})
             for path in ("/platform/quickstart", "/platform/quickstart?path=need", "/platform/keys", "/platform/",
                          "/platform/models"):
-                page.goto(prov.url + path)
+                page.goto(prov.web_url + path)
                 over = page.evaluate("document.documentElement.scrollWidth - document.documentElement.clientWidth")
                 assert over <= 0, (w, path, over)
-            page.goto(prov.url + "/platform/quickstart")
+            page.goto(prov.web_url + "/platform/quickstart")
             page.click("#qs-details > summary")  # the opened details do not scroll sideways either
             over = page.evaluate("document.documentElement.scrollWidth - document.documentElement.clientWidth")
             assert over <= 0, (w, "details", over)
@@ -284,7 +284,7 @@ def test_client_onboards_through_the_platform(prov: Provider, sdk_pack_dir: Path
         print(f"first completion ({MODEL}, tiny random weights): {resp.choices[0].message.content!r}")
 
         # 5. the request in the platform's log, without content
-        page.goto(f"{prov.url}/platform/requests")
+        page.goto(f"{prov.web_url}/platform/requests")
         for _ in range(60):
             if MODEL in page.content():
                 break
@@ -304,9 +304,12 @@ def test_live_signup_script_makes_a_key(prov: Provider, tmp_path_factory: pytest
     """``deploy/runpod/signup_check.py`` (the live run's onboarding step) against this provider: the link becomes an
     SDK key in a 0600 file, every check passes, and no secret is written to its results."""
     db = str(prov.root / "secrets" / "accounts.db")
-    r = _pgw("service", "signup-link", "create", "--service-url", prov.url, "--accounts-db", db)
+    # no address given: the link comes from the service's own environment and names its web listener
+    r = _pgw("service", "signup-link", "create", "--accounts-db", db,
+             env={k: v for k, v in (prov.env or {}).items() if k.startswith("PGW_")})
     assert r.returncode == 0, r.stderr[-2000:]
     link = r.stdout.strip()
+    assert link.startswith(prov.web_url + "/platform/signup#") and prov.web_url != prov.url
     out = tmp_path_factory.mktemp("signup-live")
     key_file = out / "key"
     lf = out / "link"

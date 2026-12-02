@@ -78,6 +78,14 @@ The service's certificate authority is pinned by your key. A TLS error usually m
 different environment than the service you reach, or a proxy intercepts TLS. PGW does not accept an
 intercepting proxy's certificate by design: allow direct HTTPS to the provider address, or contact us.
 
+### The browser asks for a certificate or an administrator password when the platform opens
+
+You opened the platform on the address SDK clients use (the one inside your key, usually port 8443). That port
+asks every connection for a client certificate, and a browser answers by searching your certificate stores
+(Chrome on macOS: "Google Chrome wants to make changes ... wants to use the System keychain"). Cancel the dialog
+and open the platform address we sent you instead (port 8442 unless we said otherwise): it never asks for a
+certificate. Your key and the client library are not affected.
+
 ### `unauthenticated` (401)
 
 The key is mistyped, truncated, or revoked. Check that `PGW_API_KEY` holds the complete key, including the
