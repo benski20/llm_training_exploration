@@ -141,6 +141,8 @@ class Provider:
     org: str = "acme"
     env: dict[str, str] | None = None
     port: int = 0
+    #: The platform's address for browsers (the web listener: no client-certificate request).
+    web_url: str = ""
 
     def admin(self, method: str, path: str, **kw: Any) -> Any:
         """One admin API call (``/pgw/v1/admin``) with the bootstrap admin token; returns the JSON reply."""
@@ -183,6 +185,7 @@ def start_provider(root: Path, pack_dir: Path, pki: dict[str, Any], *, extra_env
     import secrets as _secrets
 
     port, lane_port = port or free_port(), lane_port or free_port()
+    web_port = free_port()  # the platform's listener for browsers (its default port is one per machine)
     url = f"https://127.0.0.1:{public_port or port}"
     secrets = root / "secrets"
     secrets.mkdir(mode=0o700, exist_ok=True)
@@ -193,7 +196,7 @@ def start_provider(root: Path, pack_dir: Path, pki: dict[str, Any], *, extra_env
     env.update({
         "PYTHONPATH": os.pathsep.join([str(ROOT / "src"), str(ROOT), env.get("PYTHONPATH", "")]),
         "OMP_NUM_THREADS": "2",
-        "PGW_SERVICE_HOST": "127.0.0.1", "PGW_SERVICE_PORT": str(port),
+        "PGW_SERVICE_HOST": "127.0.0.1", "PGW_SERVICE_PORT": str(port), "PGW_SERVICE_WEB_PORT": str(web_port),
         "PGW_SERVICE_PACKS": json.dumps([str(pack_dir)]), "PGW_SERVICE_RINGS": json.dumps(["K32A12C27"]),
         "PGW_SERVICE_DEVICE": "cpu", "PGW_SERVICE_VERIFY_PACKS": "full", "PGW_SERVICE_CPU_WORKERS": "2",
         "PGW_SERVICE_WARMUP": "false", "PGW_SERVICE_BATCH_WINDOW_MS": "1",
@@ -221,7 +224,7 @@ def start_provider(root: Path, pack_dir: Path, pki: dict[str, Any], *, extra_env
     (secrets / "mtls_tenants").touch(mode=0o600)
     env.update(extra_env or {})
     prov = Provider(url, None, root / "provider.log", tamper, pki["ca_sha256"], lane_port, pack_dir,  # type: ignore[arg-type]
-                    pki["ca.pem"], admin_token, root, env=env, port=port)
+                    pki["ca.pem"], admin_token, root, env=env, port=port, web_url=f"https://127.0.0.1:{web_port}")
     _launch(prov, ready_timeout_s)
     if create_org:
         prov.admin("POST", "/orgs", json={"org_id": prov.org, "name": "Acme"})

@@ -176,6 +176,9 @@ def pod_spec(*, name: str, image: str, gpu: str, gpu_count: int, dc: str, commun
         "ports": [f"{pod_boot.SERVICE_PORT}/tcp", f"{pod_boot.LANE_PORT}/tcp"], "supportPublicIp": True,
         "dockerStartCmd": ["pgw-runpod-boot"], "env": env, "interruptible": False,
     }
+    if str((service_env or {}).get("PGW_PLATFORM_ENABLED", "")).strip().lower() in ("1", "true", "yes", "on"):
+        # the platform's listener for browsers (no client-certificate request): sign-up links name its public port
+        spec["ports"].append(f"{(service_env or {}).get('PGW_SERVICE_WEB_PORT') or pod_boot.WEB_PORT}/tcp")
     if network_volume_id:
         spec["networkVolumeId"] = network_volume_id
     else:
