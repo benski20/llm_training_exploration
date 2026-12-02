@@ -15,7 +15,8 @@ Start: 5.17 tokens/s the night before ([20261201-useast2-7b](../20261201-useast2
   move it (g7e.2xlarge, RTX PRO 6000 Blackwell) had no capacity all day.
 * **14B: 15.36 tokens/s on chat** with the factory idle (65.1 ms = GPU 15.2 + lane 28.4 + client 22.3) and 15.43 on
   the edit prompt with the engine at 2 rows; 8.96 on chat when the factory runs beside the decode.
-* **7B: 26.1 tokens/s on chat** on the evening's head (38.3 ms = GPU 8.3 + lane 18.9 + client 11.1); 23.50 at midday
+* **7B: 28.7 tokens/s on chat** on the evening's head with a c8in.8xlarge client (34.9 ms = GPU 8.4 + lane 16.9 +
+  client 9.3; 26.1 on a c7i.8xlarge); 23.50 at midday
   with the two NIC settings found today (was 20.0-21.2).
 
 What moved the numbers: the same-zone profile's thread split (client 79 -> 52 ms at 32B), NIC interrupt coalescing
@@ -137,6 +138,10 @@ NIC options (no manual tune). Speculation off, chat prompt, 64 tokens x 3, bit-i
 | 7B, client e40fc1f | 25.71 (24.44-26.59) | 38.9 = 8.3 + 19.2 + 12.2 |
 | 7B, client 06c08ff (two heads older) | 23.97 (23.85-25.55) | 41.7 = 8.3 + 18.8 + 14.0 |
 
+* **A 50 Gbit client does not shorten the lane** (`c13/`; us-east-2 has no c7in: a c8in.8xlarge, the c8i's CPU): 7B
+  chat 26.72 and 28.67 tokens/s (37.4 = 8.4 + 19.9 + 8.8; 34.9 = 8.4 + 16.9 + 9.3), edit 26.88; lane 16.9-19.9 ms
+  against 18.9-19.2 on the 12.5 Gbit c7i; its ENA allowance counters stayed at zero. Path test at 7B sizes: round
+  trip 60.6, bytes 44.5, lane beyond a plain exchange 40.1 us per trip. One flow 9.53 Gbit/s, four flows 17-20.
 * On these heads the factory beside the decode no longer costs the client what it did on 06c08ff: yield on against
   off is 1.5 ms at both sizes. The automatic trip split is worth 6.8 ms per 32B token; the one-pass prime check
   shows in the lane part (its work sits inside the wait for the reply).
