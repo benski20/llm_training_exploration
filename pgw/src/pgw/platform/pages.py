@@ -631,6 +631,12 @@ def aws_launch_url(config: QuickstartConfig, region: str | None, model: str, def
     return f"https://console.aws.amazon.com/cloudformation/home?region={region}#/stacks/quickcreate?{query}"
 
 
+def launch_is_public(config: QuickstartConfig) -> bool:
+    """Whether the operator's launch link presets ``Access=public`` (``PGW_PLATFORM_LAUNCH_PARAMS``): the endpoint
+    then gets an https address at Amazon CloudFront in the customer's account that works from anywhere."""
+    return dict(parse_qsl(config.launch_params or "")).get("Access") == "public"
+
+
 def endpoint_connect(region: str, stack: str = AWS_STACK) -> str:
     """Step 2 for a launched server: one line that takes the finished stack's ``Connect`` output (an ``export`` of
     the endpoint's address and of the access token, which the customer's own AWS command line reads from their
@@ -791,10 +797,12 @@ def _details(ctx: Ctx, *, model: str, default: str, models: Sequence[ModelInfo],
             "region), its disk, the load balancer, the two secrets, the logs and the network traffic between the "
             "server and our service, which can be a real item at volume. Updates wait for your approval by "
             "default. Deleting the stack removes all of it.</p>"
-            "<p>The endpoint has a private address: your applications reach it from the same VPC, or over peering, "
-            "a transit gateway or your VPN. To reach it from outside, the form takes a certificate "
-            "(<code>CertificateArn</code>) and the list of addresses that may call (<code>AllowedCidr</code>); it "
-            "is never plain HTTP on a public address.</p>"
+            "<p>By default the endpoint has a private address: your applications reach it from the same VPC, or "
+            "over peering, a transit gateway or your VPN. With <code>Access</code> set to public in the form it "
+            "gets an https address that works from anywhere, at Amazon CloudFront in your own account, protected "
+            "by the access token: no domain or certificate needed, and we are not in its path. With a domain of "
+            "your own, the form takes a certificate (<code>CertificateArn</code>) and the list of addresses that "
+            "may call (<code>AllowedCidr</code>). It is never plain HTTP on a public address.</p>"
             "<p>Every request carries an access token that the stack made and keeps in your Secrets Manager; we "
             "never see it. When the stack is complete, its Outputs tab shows <code>Connect</code> (one line that "
             "sets <code>OPENAI_BASE_URL</code> and <code>OPENAI_API_KEY</code>, reading the token with your own "
@@ -854,11 +862,16 @@ def quickstart_page(ctx: Ctx, *, models: Sequence[ModelInfo], has_keys: bool, mo
     itype, vcpus, price, price_region, price_date = AWS_SERVER
     launch = aws_launch_url(config, region_name, model, default)
     if launch is not None:  # only when the provider turned it on: template address, zone and package source
+        public = launch_is_public(config)
+        address = ("an https address that works from anywhere (at Amazon CloudFront in your account, protected by "
+                   "an access token)" if public else "an internal address")
+        where = ("from anywhere (the endpoint has an https address; the access token protects it)" if public
+                 else "on a machine inside your network (the endpoint has a private address)")
         need1 = (
             f'<div class="qs-actions"><a class="btn btn-primary qs-launch" id="qs-launch" href="{e(launch)}" '
             f'target="_blank" rel="noopener noreferrer">Launch in AWS{icon("arrow-right", 14)}</a></div>'
             f'<p class="qs-note" id="qs-creates">Creates, in your own AWS account: one {vcpus}-CPU server next to '
-            'our GPUs, an internal address for it, and your API key as a secret in your Secrets Manager. We get no '
+            f'our GPUs, {address} for it, and your API key as a secret in your Secrets Manager. We get no '
             f'access. AWS bills you for it: about {price} an hour for the server (on-demand {itype} in '
             f'{price_region} on {price_date}; check your region), plus disk, load balancer and data transfer.</p>'
             + _key_box(ctx, created=created, model=picked, path="need", suffix="-aws",
@@ -875,7 +888,7 @@ def quickstart_page(ctx: Ctx, *, models: Sequence[ModelInfo], has_keys: bool, mo
                          "print(reply.choices[0].message.content)\n",
                          lang="python", block_id="qs-aws-call", title="Python")
             + '<p class="qs-note" id="qs-aws-note">Run the line once the stack is complete, in a shell signed in to '
-            'your AWS account, on a machine inside your network (the endpoint has a private address). It sets '
+            f'your AWS account, {where}. It sets '
             '<code>OPENAI_BASE_URL</code> and <code>OPENAI_API_KEY</code>: the address, and the access token, read '
             'from your own Secrets Manager. Your existing OpenAI code then runs unchanged. Both are also in the '
             "stack's Outputs tab: <code>EndpointUrl</code>, and <code>AccessTokenConsole</code>, a link to the "

@@ -15,7 +15,8 @@ that server; our GPUs only ever see masked data, and we get no role, login or da
 2. **Paste your API key** into the one empty field, tick the box that allows the stack to create its own roles,
    and create the stack.
 3. **Use it.** When the stack is complete, run the line in its *Outputs* tab called `Connect` in a shell inside
-   your network. Your existing OpenAI code then uses the endpoint unchanged. `TryIt` is a ready `curl` line.
+   your network (with `Access=public`: in any shell, anywhere). Your existing OpenAI code then uses the endpoint
+   unchanged. `TryIt` is a ready `curl` line.
 
 That is all. Everything below is reference.
 
@@ -49,6 +50,8 @@ stack a name that starts with `pgw-ep-`. These parameters are not secret and can
 | `Model` | the model chosen in the console (`default` when it is the key's own model) |
 | `ProviderCidr` | the service's public address as `a.b.c.d/32` |
 | `ProviderPortFrom`, `ProviderPortTo` | only when the service does not use 8443 and 8444 |
+| `Access` | `public` for a customer who wants an https address that works from anywhere; leave it out for the private default. The customer still sees and can change it in the form |
+| `CloudFrontPrefixListId` | with `Access=public` in a region the template has no value for (see "Public access" below) |
 | `PackageVersion`, `PackageUrl`, `PackageSha256` | the current client release, the address of its wheel and the wheel's SHA-256 |
 
 **Never pre-fill `ApiKey`.** A link is stored in browser histories and proxies. The key is typed into the form.
@@ -91,12 +94,14 @@ aws cloudformation create-stack --stack-name pgw-ep-endpoint --template-url TEMP
 
 ### Reaching the endpoint
 
-Two ways, each one choice in the form. None of this has been launched yet; the first launch has to confirm it.
+Three ways, each one choice in the form. The private way has been launched; the other two have not, and
+their first launch has to confirm them.
 
 | | set | who can connect | encryption |
 |---|---|---|---|
+| **public** | `Access=public` | anyone on the internet who has the access token, at `https://dXXXX.cloudfront.net`; with `AllowedCidr`, only those public addresses. No domain, no certificate. See "Public access" below | HTTPS only, TLS 1.2 or newer, to Amazon CloudFront in your account; plain HTTP from there to the server inside your VPC |
 | **private** (default) | nothing | private addresses (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16) that have a route to the load balancer: the same VPC, a peered VPC, a transit gateway, your VPN or Direct Connect. Narrow it with `AllowedCidr` (up to eight ranges), or attach `ClientSecurityGroup` to the applications that may call | plain HTTP inside your network; TLS with `CertificateArn` |
-| **from outside your network** | `InternetFacing=yes`, `AllowedCidr`, `CertificateArn` (and `DomainName`) | only the public address ranges in `AllowedCidr` (up to eight, none wider than /8) | always TLS 1.2 or newer, port 443 |
+| **your own name and certificate** | `InternetFacing=yes`, `AllowedCidr`, `CertificateArn` (and `DomainName`) | only the public address ranges in `AllowedCidr` (up to eight, none wider than /8) | always TLS 1.2 or newer, port 443 |
 
 - The form refuses `InternetFacing=yes` without `AllowedCidr`, without `CertificateArn`, or with
   `RequireToken=no`. A public address needs a public subnet (one whose route table has an internet gateway).
@@ -114,6 +119,117 @@ Two ways, each one choice in the form. None of this has been launched yet; the f
   unencrypted, and a caller whose public address changes is no longer admitted (the request then hangs until it
   times out). The output `Encryption` says which of the three cases a stack is in. Do not use it otherwise.
 - Changing `InternetFacing` replaces the load balancer: `EndpointUrl` changes unless you use `DomainName`.
+
+### Public access (`Access=public`): Amazon CloudFront in your account
+
+**Not launched yet.** Everything here is from the AWS documentation (links below) and offline checks; the list
+"What only a launch can confirm" at the end of this section is what remains to verify.
+
+What it is: a CloudFront distribution in your account whose origin is the stack's load balancer, reached through
+a CloudFront *VPC origin*. The load balancer stays internal and the servers get no public address. The address is
+the distribution's own `dXXXX.cloudfront.net` name with AWS's certificate. We are not in the path, hold no
+certificate key and own no name: an address under a domain of ours would let whoever controls that domain point
+it elsewhere and impersonate your endpoint, so the template never uses one.
+
+Why CloudFront, and what was ruled out (AWS documentation read on 2026-12-02):
+
+| | streams an answer as it is produced | time limits | request body | origin stays private | idle cost | verdict |
+|---|---|---|---|---|---|---|
+| **CloudFront with a VPC origin** | yes: a chunked answer is passed on "as the object is received" | 120 s for the first byte and between two pieces (default 30 s; more by quota request); no limit on the whole answer unless one is set | 64 GB | yes: internal load balancer or instance in a private subnet; Network Load Balancers are supported, but not with a TLS listener | none: no fixed fee, VPC origins free | **chosen** |
+| API Gateway HTTP API with a VPC link | no (answers are buffered) | 30 s, fixed | 10 MB | yes | none | ruled out: 30 s |
+| API Gateway REST API with a VPC link, response streaming | yes | 15 minutes per answer, 5 minutes idle | 10 MB | yes | none | second choice: the 15-minute cap, a price per request, and its traffic reaches the load balancer through an AWS-managed private connection that our security-group rules do not cover yet |
+| Lambda function URL | yes, but only from code in a Lambda function | 15 minutes (from memory, to verify) | 6 MB (from memory, to verify) | n/a | none | ruled out: it would put a program of ours in the path of every prompt, with a hard time limit |
+| a public address on the load balancer with TLS | yes | none | none | no | none | needs a certificate, which needs a domain: that is `InternetFacing=yes` |
+
+Sources: [VPC origins](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/private-content-vpc-origins.html),
+[origin settings and timeouts](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/DownloadDistValuesOrigin.html),
+[CloudFront quotas](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/cloudfront-limits.html),
+[request and response behaviour](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/RequestAndResponseBehaviorCustomOrigin.html),
+[the security policy of the default certificate](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/DownloadDistValuesGeneral.html),
+[CloudFront prices](https://aws.amazon.com/cloudfront/pricing/pay-as-you-go/),
+[HTTP API quotas](https://docs.aws.amazon.com/apigateway/latest/developerguide/http-api-quotas.html),
+[REST API quotas](https://docs.aws.amazon.com/apigateway/latest/developerguide/api-gateway-execution-service-limits-table.html),
+[REST API response streaming](https://docs.aws.amazon.com/apigateway/latest/developerguide/response-transfer-mode.html).
+
+What the stack creates for it (resource names in the template):
+
+- `VpcOrigin`: CloudFront's private way to the load balancer, over HTTP on `EndpointPort`.
+- The load balancer's security group then admits two sources only: CloudFront's origin-facing servers (the AWS
+  prefix list `com.amazonaws.global.cloudfront.origin-facing`, which counts as 55 of a group's 60 rules) and the
+  client group. The servers still admit the load balancer only. There is no way to the endpoint from the
+  internet that does not pass CloudFront.
+- `Distribution`: HTTPS only (plain HTTP is refused with 403, not redirected), the AWS managed policy
+  *CachingDisabled* (nothing is cached; error answers are not remembered either), no compression, every method,
+  and every header, cookie and query string of the caller passed on, the Authorization header and the Host
+  the caller used among them. The server is told that TLS ends in front of it (`PGW_TLS_FRONT_DOOR` in
+  `bootstrap.sh`, which sets `PGW_SERVE_TRUSTED_PROXY=1` for the service).
+- `Gate`, a CloudFront Function that runs before a request is passed on. It refuses TLS 1.0 and 1.1 (with the
+  `cloudfront.net` certificate AWS fixes the distribution's own minimum at TLS 1.0, so the function is what
+  enforces 1.2) and, with `AllowedCidr`, every caller whose address is not on the list (IPv6 is then turned
+  off, because the list is IPv4). It sees headers, never a body.
+- `AnswerHeaders`: `Strict-Transport-Security` (one year) and `X-Content-Type-Options` on every answer. No CORS
+  header is added.
+- Logs: CloudFront keeps no access log unless `AccessLogs=yes`. Then its standard log (time, caller address,
+  path, status, bytes, user agent; never a body, a cookie or the Authorization header) goes to an S3 bucket the
+  stack creates (`AccessLogBucket`), kept for `LogRetentionDays`; the bucket stays when the stack is deleted.
+- `WebAclArn`: optionally attach an AWS WAF web ACL of your own, for example a rate limit per caller address.
+  A web ACL for CloudFront lives in us-east-1, so a stack in another region cannot create it; you create it
+  once and give its ARN. AWS charges 5 USD a month per web ACL, 1 USD per rule and 0.60 USD per million
+  requests ([AWS WAF prices](https://aws.amazon.com/waf/pricing/), until 2027-01-31).
+
+Limits to know:
+
+- **120 seconds** without a byte from the server ends a request (504). A streamed answer sends a piece per
+  token, so only the wait for the first token counts. An answer that is *not* streamed sends nothing until it
+  is complete: through the public address, ask for `stream=True` for anything that can take longer than two
+  minutes, or have the quota raised (CloudFront, "Response timeout per origin").
+- The server accepts request bodies up to 8 MiB (`MAX_BODY` in `src/pgw/sdk/serve.py`); CloudFront's own limit
+  is 64 GB, and a request's headers and URL may total 32,768 bytes.
+- The VPC needs an internet gateway (CloudFront requires one as a sign that the VPC may take internet traffic;
+  it is not used to route). The VPC the stack creates has one. A few zones are excluded (use1-az3, usw1-az2,
+  apne1-az3, cac1-az3).
+- The prefix list's ID differs by region and CloudFormation cannot look it up. The template knows us-east-1,
+  us-east-2, us-west-2, eu-central-1, ap-southeast-1 and ap-northeast-1; elsewhere give
+  `CloudFrontPrefixListId` (`aws ec2 describe-managed-prefix-lists --filters
+  Name=prefix-list-name,Values=com.amazonaws.global.cloudfront.origin-facing --query
+  "PrefixLists[0].PrefixListId" --output text`). A wrong ID fails the stack in its first minutes.
+- Cost at idle: nothing. CloudFront has no fixed fee, VPC origins and the traffic from the origin are free, and
+  each month the first 1 TB to the internet, 10 million requests and 2 million function runs are free. Beyond
+  that you pay CloudFront's request and transfer prices.
+- Flood protection: AWS Shield Standard covers CloudFront at no charge (from memory, to verify against AWS's
+  Shield page). The service itself has no rate limit and no token rotation with an overlap yet; the customer
+  page says so.
+- Switching a stack between private and public changes `EndpointUrl`.
+
+What only a launch can confirm (nothing here could be created from the build machine):
+
+1. `AWS::CloudFront::VpcOrigin` on this load balancer: a Network Load Balancer with a TCP listener on port
+   8000 and one security group, in the stack's own subnet (which has a route to the internet gateway; the
+   documentation speaks of private subnets). It becomes *Deployed* within about 15 minutes.
+2. The security-group rule with the prefix list: the ID for the region is right (us-east-2 `pl-b6a144df`,
+   us-east-1 `pl-3b927c52` and us-west-2 `pl-82a045eb` are from memory, to verify; the other three were found
+   in AWS and user posts), and CloudFront's traffic through the VPC origin matches it (the documentation says
+   so). If requests end in 504, this rule is the first suspect: compare with the group named
+   `CloudFront-VPCOrigins-Service-SG` that CloudFront creates.
+3. A streamed answer arrives token by token (`curl -N` on `TryIt` with `"stream": true`), and one that lasts
+   several minutes is not cut.
+4. The Authorization header reaches the server on GET as well (`GET /v1/models` answers 200 with the token,
+   401 without).
+5. `Gate` sees the `CloudFront-Viewer-TLS` header: `curl --tls-max 1.1` must get 403. If it does not, the
+   header is not visible to a viewer-request function and TLS 1.0 and 1.1 are still accepted (the function
+   passes a request without the header on).
+6. `http://` is refused with 403; answers carry `Strict-Transport-Security`; `x-cache` never says *Hit*.
+7. With `AllowedCidr`: a call from another address gets 403.
+8. With `AccessLogs=yes`: the bucket is created and CloudFront may write to it (it adds its own grant to the
+   bucket's ACL), and no line contains a token.
+9. The chat page at `ChatUrl`: sign-in, the cookie, an upload.
+10. Deleting the stack removes the distribution and the VPC origin (this can take 15 minutes or more).
+11. The launch policy's CloudFront, WAF and S3 actions are enough (they are from the action list, not from a
+    run), and the service-linked role `AWSServiceRoleForCloudFrontVPCOrigin` is created on first use.
+
+For the next test, pre-fill `&param_Access=public` (in the platform: `PGW_PLATFORM_LAUNCH_PARAMS` with
+`Access=public`), keep the VPC the stack creates, and leave `AllowedCidr`, `WebAclArn` and `AccessLogs` at
+their defaults.
 
 ### The access token
 
@@ -365,6 +481,10 @@ applications' requests and answers, a few kilobytes per answer.
 | `CertificateArn` | empty | an ACM certificate: TLS 1.2 or newer on port 443 at the load balancer; required with `InternetFacing=yes` |
 | `DomainName` | empty | the name on the certificate that your applications use; the outputs then use it |
 | `HostedZoneId` | empty | a Route 53 zone that contains `DomainName`: the stack creates the record |
+| `Access` | private | `public`: an https address at Amazon CloudFront in your account that works from anywhere, protected by the access token |
+| `WebAclArn` | empty | with `Access=public`: an AWS WAF web ACL of your own (scope CloudFront) to attach |
+| `AccessLogs` | no | with `Access=public`, `yes`: CloudFront's access log (no bodies, no tokens) in an S3 bucket of the stack |
+| `CloudFrontPrefixListId` | empty | with `Access=public` in a region the template has no value for |
 | `InternetFacing` | no | `yes`: a public address that admits exactly `AllowedCidr`, with TLS; needs `AllowedCidr`, `CertificateArn` and `RequireToken=yes` |
 | `AllowUnencryptedTest` | no | `yes`: lets `InternetFacing=yes` start without a certificate, for a functional test with made-up prompts only |
 | `PublicIp` | auto | `auto`, `no`, `yes`: a public address for outbound connections |
@@ -380,7 +500,9 @@ applications' requests and answers, a few kilobytes per answer.
 | `LogRetentionDays` | 30 | how long logs are kept |
 | `ImageId` | newest Amazon Linux 2023 at each server start | the machine image |
 
-Outputs: `EndpointUrl` (the `base_url`), `Connect` (one shell line that sets `OPENAI_BASE_URL` and
+Outputs: `EndpointUrl` (the `base_url`; with `Access=public` the https address at CloudFront), `ChatUrl` (the
+chat page, the same address with `/chat`), `Access` (who can reach the endpoint), `AccessLogBucket` (the bucket
+of `AccessLogs=yes`, or `none`), `Connect` (one shell line that sets `OPENAI_BASE_URL` and
 `OPENAI_API_KEY`), `TryIt` and `TryItPython` (a first request with `curl` and in Python), `AccessTokenSecret`
 (the secret's ARN, or `none`), `AccessTokenConsole` (a link to the secret's page in your console),
 `ClientSecurityGroup` (attach it to an application that may call), `Encryption` (TLS, or none and where),
