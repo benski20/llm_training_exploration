@@ -53,11 +53,13 @@ fi
 python3.12 -m venv /opt/pgw-wheel-venv
 rm -f "$OUT"/pgw_sdk-*.whl
 rm -rf "$OUT/raw"
-PGW_REQUIRE_NATIVE=1 /opt/pgw-wheel-venv/bin/pip wheel . --no-deps -w "$OUT/raw" 2>&1 | tail -3
+# PGW_DIST=client: the customer's wheel carries no provider code (provider-modules.txt; setup.py)
+PGW_DIST=client PGW_REQUIRE_NATIVE=1 /opt/pgw-wheel-venv/bin/pip wheel . --no-deps -w "$OUT/raw" 2>&1 | tail -3
 
 # ---- the tag and the check: auditwheel names the glibc the extensions really need (manylinux_2_34 from an Amazon
 # Linux 2023 build) and refuses a tag they do not keep; scripts/check_wheel.py then checks the result on its own
-# (extensions present, no glibc symbol above the tag or above MAX_GLIBC, licence files, nothing but the package)
+# (extensions present, no glibc symbol above the tag or above MAX_GLIBC, licence files, nothing but the package,
+# no module of the provider)
 /opt/pgw-wheel-venv/bin/pip install -q "auditwheel>=6" "patchelf>=0.17"
 RAW="$(ls "$OUT"/raw/pgw_sdk-*.whl | head -n 1)"
 PLAT="manylinux_${MAX_GLIBC/./_}_$(uname -m)"

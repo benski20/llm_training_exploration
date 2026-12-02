@@ -104,6 +104,10 @@ def settings_dump(role: str) -> dict[str, Any]:
     try:
         cls = getattr(importlib.import_module(module), cls_name)
     except ImportError as exc:
+        if module.startswith("pgw.service") and str(getattr(exc, "name", "") or "").startswith("pgw.service"):
+            from pgw.cli._common import provider_hint
+
+            raise ConfigError(f"settings for {role!r} need {provider_hint()}") from exc
         raise ConfigError(f"settings for {role!r} need the '{role}' extra: {exc}") from exc
     data: dict[str, Any] = cls().model_dump(mode="json")  # SecretStr dumps as '**********'
     return data

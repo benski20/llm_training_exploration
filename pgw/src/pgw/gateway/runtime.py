@@ -1075,7 +1075,7 @@ class ModelRuntime:
         (the store inventory key and the lane model), and the weight-free tables the engine uses."""
         from pgw.engine.fused2_masks import gateway_tables
         from pgw.gateway.fused2 import load_fused2_weights
-        from pgw.service.fused2_lane import fused2_fingerprint
+        from pgw.wire.fused2_items import fused2_fingerprint
 
         c = self.config
         if c.fused2_tables_path is not None:  # precomputed, pinned tables: the int8 pack is never opened

@@ -158,6 +158,15 @@ def test_what_is_not_released(tmp_path: Path, gpg_key: tuple[str, str], capsys: 
     assert release.main(args) == 1 and "does not state a glibc floor" in capsys.readouterr().err
     plain.unlink()
     assert sorted(p.name for p in out.iterdir()) == [wheel.name]  # nothing was written by the refused runs
+    full = _wheel(tmp_path / "full", wheel.name.split("-")[-1].removesuffix(".whl"), _some_shared_object(),
+                  extra={"pgw/service/app.py": b""})  # a build of the full tree under the client's name
+    shutil.copy(full, wheel)
+    assert release.main(args) == 1 and "provider's code" in capsys.readouterr().err
+    shutil.copy(_wheel(tmp_path / "good", wheel.name.split("-")[-1].removesuffix(".whl"), _some_shared_object()), wheel)
+    (out / f"pgw_provider-{VERSION}-py3-none-any.whl").write_bytes(b"x")  # the provider wheel is never released
+    assert release.main(args) == 1 and "only the client wheel" in capsys.readouterr().err
+    (out / f"pgw_provider-{VERSION}-py3-none-any.whl").unlink()
+    assert sorted(p.name for p in out.iterdir()) == [wheel.name]
     (locks / f"py311-linux-{ARCH}.txt").write_text("click>=8\n")  # not hash-locked
     assert release.main(args) == 1 and "not a hash-locked dependency list" in capsys.readouterr().err
     assert sorted(p.name for p in out.iterdir()) == [wheel.name]

@@ -781,3 +781,18 @@ def pack_y_v2(y: np.ndarray, b_bits: int, y_bits: int, *, inplace: bool = False)
     v = np.add(y, np.uint64(1 << (d - 1)), out=y if own else None)  # wraps mod 2^64; one pass, also for read-only y
     v >>= np.uint64(d)  # bits from b_bits up are not packed
     return pack_bits(v, y_bits)
+
+
+def pack_ksk(beta: np.ndarray) -> bytearray:
+    """Inverse of :func:`pgw.service.pks_provider.unpack_ksk` (customer side; natively when ``pgw_pks`` has
+    ``pack_ksk``, same bytes)."""
+    from pgw.hemask.pks_native import native
+
+    nat = native()
+    if nat is not None and hasattr(nat, "pack_ksk") and beta.ndim == 4 and beta.shape[1] == len(V3_KSK_BITS):
+        return bytearray(nat.pack_ksk(np.ascontiguousarray(beta, dtype=np.uint32), list(V3_KSK_BITS)))
+    out = bytearray()
+    for g in range(beta.shape[0]):
+        for i, bits in enumerate(V3_KSK_BITS):
+            out += pack_bits(np.ascontiguousarray(beta[g, i], dtype=np.uint64).reshape(-1), bits)
+    return out

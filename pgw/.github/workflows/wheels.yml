@@ -9,7 +9,10 @@
 #   build    cibuildwheel: linux x86_64 + aarch64 (manylinux_2_28, native arm runner), macOS arm64.
 #            Rust stable is installed in the build environment; PGW_REQUIRE_NATIVE=1 fails the build
 #            if any of pgw_fast / pgw_ntt / pgw_pks does not compile. Each wheel is smoke-tested and checked
-#            (scripts/check_wheel.py: no extension needs a newer glibc than the wheel's tag says).
+#            (scripts/check_wheel.py: no extension needs a newer glibc than the wheel's tag says). The wheels are
+#            the CLIENT distribution (PGW_DIST=client in pyproject.toml): no provider module is inside, and the
+#            check refuses a wheel that has one. The provider wheel (pgw-provider) is built in the test job
+#            only, to run the service-side tests; it is never an artefact of a release.
 #   sdist    a source distribution is built only to prove that it builds, with and without Rust. It is NOT an
 #            artefact and is never published: the source of this package is proprietary.
 #   test     every wheel x CPython 3.11 / 3.12 / 3.13 in a fresh venv: smoke test + native bit-identity tests.
@@ -138,7 +141,7 @@ jobs:
       - name: smoke test (outside the source tree)
         run: |
           cd "$RUNNER_TEMP"
-          "$RUNNER_TEMP/venv/bin/python" "$GITHUB_WORKSPACE/$PGW_DIR/scripts/smoke_installed.py"
+          "$RUNNER_TEMP/venv/bin/python" "$GITHUB_WORKSPACE/$PGW_DIR/scripts/smoke_installed.py" --client-only
           PGW_NATIVE=0 "$RUNNER_TEMP/venv/bin/python" "$GITHUB_WORKSPACE/$PGW_DIR/scripts/smoke_installed.py" --allow-pure
       - name: native bit-identity tests against the installed wheel
         working-directory: ${{ env.PGW_DIR }}
@@ -147,8 +150,10 @@ jobs:
         run: |
           V="$RUNNER_TEMP/venv/bin"
           W="$(ls "$GITHUB_WORKSPACE"/wheelhouse/*.whl)"
+          # these tests drive the service's lane in-process: the provider wheel on top of the client wheel
+          python scripts/build_provider_wheel.py "$RUNNER_TEMP/provider"
           "$V/pip" install --extra-index-url https://download.pytorch.org/whl/cpu "$W[service]" \
-            pytest pytest-asyncio pytest-timeout
+            "$RUNNER_TEMP"/provider/*.whl pytest pytest-asyncio pytest-timeout
           "$V/python" -m pytest -q -p no:cacheprovider -o addopts="" --import-mode=importlib \
             tests/native tests/hemask/test_ntt.py tests/hemask/test_pks.py \
             --deselect tests/native/test_scale32_knobs.py::test_fused2_driver_with_split_and_prefetch

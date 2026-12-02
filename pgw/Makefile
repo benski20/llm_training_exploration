@@ -1,9 +1,11 @@
 # Packaging shortcuts (see docs/sdk/ and scripts/release_check.sh).
 .PHONY: wheel release-check release-check-full release notices
 
-## Build sdist + wheel into dist/ (native extensions required). The tag is the host's: not a release.
+## Build the client wheel (pgw-sdk, no provider code) and the provider wheel (pgw-provider) into dist/.
+## Native extensions required. The client wheel's tag is the host's: not a release (see release-check).
 wheel:
-	PGW_REQUIRE_NATIVE=1 python -m build --outdir dist .
+	PGW_DIST=client PGW_REQUIRE_NATIVE=1 python -m build --wheel --outdir dist .
+	python scripts/build_provider_wheel.py dist
 
 ## Build, install into a fresh venv (CPU torch), smoke test.
 release-check:

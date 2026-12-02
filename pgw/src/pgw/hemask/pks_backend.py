@@ -637,7 +637,7 @@ class PKSMaskBackend:
     def matmul(self, linear: str, r: torch.Tensor, *, compact: bool = False) -> torch.Tensor:
         """``W8 r mod 2^32`` for ``r`` ``(rows, n)``: int64 ``(rows, m)``, or with ``compact`` int32 holding the low
         32 bits (the same values mod 2^32; the decryption's own buffer when one request covers every row)."""
-        from pgw.service.pks_provider import pack_ksk
+        from pgw.hemask.wire import pack_ksk
 
         spec = self.specs[linear]
         rn = r.detach().cpu().numpy().astype(np.int64, copy=False)

@@ -36,6 +36,8 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--allow-pure", action="store_true", help="accept missing native extensions (fallback)")
     ap.add_argument("--require-sdk", action="store_true", help="fail if pgw.sdk (from pgw import OpenAI) is absent")
+    ap.add_argument("--client-only", action="store_true",
+                    help="fail if the provider's code (pgw.service, pgw.platform, pgw.placement) is installed")
     args = ap.parse_args()
 
     import pgw
@@ -50,6 +52,10 @@ def main() -> int:
     meta = md.metadata(DIST)
     check("license metadata", meta.get("License-Expression") == "LicenseRef-Proprietary",
           str(meta.get("License-Expression")))
+
+    present = [m for m in ("pgw.service", "pgw.platform", "pgw.placement") if importlib.util.find_spec(m) is not None]
+    check("client distribution", not (args.client_only and present),
+          "no provider code installed" if not present else "provider code installed: " + ", ".join(present))
 
     # --- native extensions -------------------------------------------------------------------------
     from pgw.core import native as fast_mod

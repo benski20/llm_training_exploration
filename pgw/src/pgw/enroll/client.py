@@ -99,7 +99,7 @@ def _fetch_pinned_ca(code: EnrollmentCode, transport: Any, timeout: float) -> st
     """The service CA (PEM) whose SHA-256 equals the code's pin; ``None`` for an unpinned loopback code."""
     import httpx
 
-    from pgw.enroll.service import pinned_ca
+    from pgw.enroll.ca import pinned_ca
 
     # Unverified on purpose: the certificate is checked against the pin below before any secret is sent.
     try:

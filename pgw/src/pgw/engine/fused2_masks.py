@@ -80,7 +80,7 @@ class Fused2MaskFactory(Fused2MaskSource):
 
     def segment(self, rows: int) -> bytes:
         """The next ``rows`` slots as one segment (advances the factory's cursor)."""
-        from pgw.service.fused2_lane import fused2_items
+        from pgw.wire.fused2_items import fused2_items
 
         if rows < 1:
             raise ConfigError("a segment holds at least one slot")
@@ -134,7 +134,7 @@ class Fused2SegmentMasks:
     """
 
     def __init__(self, weights: Any, ring: RingParams, check_blob: bytes, *, lane_fingerprint: str = ""):
-        from pgw.service.fused2_lane import fused2_items
+        from pgw.wire.fused2_items import fused2_items
 
         self.w = weights
         self.ring = ring

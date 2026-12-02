@@ -126,8 +126,8 @@ pgw = "pgw.cli.main:main"
 [tool.setuptools.dynamic]
 version = { attr = "pgw.__version__" }
 
-[tool.setuptools.packages.find]
-where = ["src"]
+# The package list is computed in setup.py: PGW_DIST=client leaves the provider's packages out
+# (provider-modules.txt).
 
 [tool.setuptools.package-data]
 pgw = ["py.typed", "observability/static/*", "console/static/**/*", "design/*.css", "design/fonts/*", "chat/static/**/*", "platform/static/*", "platform/aws/*.yaml",
@@ -142,6 +142,8 @@ test-command = "python {package}/scripts/smoke_installed.py"
 
 [tool.cibuildwheel.environment]
 PGW_REQUIRE_NATIVE = "1"
+# the customer's wheel: without the provider's modules (provider-modules.txt)
+PGW_DIST = "client"
 PATH = "$HOME/.cargo/bin:$PATH"
 # smoke-test install: the CPU build of torch (the default Linux x86_64 wheel pulls CUDA)
 PIP_EXTRA_INDEX_URL = "https://download.pytorch.org/whl/cpu"
@@ -155,7 +157,7 @@ repair-wheel-command = "auditwheel repair --plat manylinux_2_28_$(uname -m) -w {
 [tool.cibuildwheel.macos]
 archs = ["arm64"]
 before-all = "rustup update stable && rustup default stable"
-environment = { PGW_REQUIRE_NATIVE = "1", MACOSX_DEPLOYMENT_TARGET = "11.0" }
+environment = { PGW_REQUIRE_NATIVE = "1", PGW_DIST = "client", MACOSX_DEPLOYMENT_TARGET = "11.0" }
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

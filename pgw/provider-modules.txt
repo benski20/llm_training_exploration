@@ -1,0 +1,28 @@
+# Modules of src/pgw that are the PROVIDER's: they are not in the client distribution (pgw-sdk), the wheel
+# customers install. One shell pattern per line over dotted module names; a package covers its sub-modules.
+#
+# Read by setup.py (PGW_DIST=client leaves them out of the wheel), scripts/build_provider_wheel.py (the
+# pgw-provider wheel is exactly these), scripts/check_wheel.py (a pgw-sdk wheel that contains one is refused) and
+# scripts/client_boundary.py (no client module may import one; tests/packaging/test_client_boundary.py).
+pgw.service
+pgw.platform
+pgw.placement
+pgw.enroll.service
+pgw.cli.accounts_cli
+# a client-GPU prototype of the mask kernels that is built on the service's device kernels (not wired anywhere)
+pgw.hemask.pks_torch
+# the service's side of shared packages: the encrypted mask generation server, the enrollment records, the
+# fused pair kernels the service executes, the platform's style sheet and fonts
+pgw.hemask.server
+pgw.enroll.store
+pgw.core.ring64
+pgw.core._ring64_kernel
+pgw.design
+# experiments that no entry point of the client reaches (tests and benchmarks use them from the full tree)
+pgw.engine.fused2_remote
+pgw.engine.narrow_backend
+pgw.core.narrow
+pgw.hemask.pks56
+pgw.hemask.pks_narrow
+pgw.moe
+pgw.provision.streaming

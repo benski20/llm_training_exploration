@@ -256,7 +256,7 @@ class LaneFused2Provider:
 def single_multipliers(weights: Any) -> dict[str, torch.Tensor]:
     """``{k1: hmul}`` of the single items whose first linear has public multipliers (the last down with the folded
     head: its rows without logits)."""
-    from pgw.service.fused2_lane import fused2_items
+    from pgw.wire.fused2_items import fused2_items
 
     by_key = {lin.key: lin for lin in weights.all_linears()}
     return {it.k1: by_key[it.k1].hmul for it in fused2_items(weights)
@@ -265,7 +265,7 @@ def single_multipliers(weights: Any) -> dict[str, torch.Tensor]:
 
 def items_of(weights: Any) -> dict[str, tuple[int, int, int]]:
     """``{item name: (n1, m1, m2)}`` from the gateway's public fused2 tables (no weights needed)."""
-    from pgw.service.fused2_lane import fused2_items
+    from pgw.wire.fused2_items import fused2_items
 
     return {it.name: (it.n1, it.m1, it.m2) for it in fused2_items(weights)}
 
