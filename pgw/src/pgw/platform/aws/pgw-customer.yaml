@@ -378,7 +378,7 @@ Resources:
         - {IpProtocol: tcp, FromPort: !Ref ProviderPortFrom, ToPort: !Ref ProviderPortTo, CidrIp: !Ref ProviderCidr,
            Description: the PGW service}
         - {IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0,
-           Description: HTTPS - the package index and the machine image's packages and this account's AWS APIs}
+           Description: HTTPS - the package index and the packages of the machine image and the AWS APIs of this account}
       Tags:
         - {Key: Name, Value: !Sub "${AWS::StackName}-servers"}
 

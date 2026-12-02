@@ -645,3 +645,18 @@ def test_cfn_lint_when_installed() -> None:
         pytest.skip("cfn-lint is not installed (pip install cfn-lint)")
     r = subprocess.run([exe, str(TEMPLATE)], capture_output=True, text=True, check=False, timeout=300)  # noqa: S603
     assert r.returncode == 0, r.stdout + r.stderr
+
+
+def test_security_group_descriptions_use_only_characters_ec2_accepts() -> None:
+    """EC2 rejects a rule or group description with any character outside its set (the first real launch failed
+    on an apostrophe: "Invalid rule description")."""
+    import re
+
+    allowed = re.compile(r"^[a-zA-Z0-9. _\-:/()#,@\[\]+=&;{}!$*]{0,255}$")
+    text = (Path(__file__).resolve().parents[2] / "deploy/aws/customer/pgw-customer.yaml").read_text()
+    blocks = re.findall(r"Type: AWS::EC2::SecurityGroup(?:Ingress|Egress)?\n(.*?)(?=\n  [A-Za-z0-9]+:\n|\Z)", text, re.S)
+    assert blocks
+    found = [d.strip().rstrip("}").strip() for b in blocks for d in re.findall(r"(?:Group)?Description: ([^\n]*)", b)]
+    assert len(found) >= 8
+    bad = [d for d in found if not allowed.match(d)]
+    assert not bad, bad
