@@ -135,7 +135,7 @@ def icon(name: str, size: int = 16, cls: str = "") -> str:
             f'focusable="false">{ICONS[name]}</svg>')
 
 
-#: The mark: an ink square with the letter and one dot (the masked value). The same drawing is the favicon.
+#: The mark: an ink square with the letter and one dot (the encrypted value). The same drawing is the favicon.
 LOGO = ('<svg class="logo-mark" width="24" height="24" viewBox="0 0 32 32" aria-hidden="true" focusable="false">'
         '<rect width="32" height="32" rx="6" class="logo-bg"/><path d="M11 23.5V9h6.1a4.55 4.55 0 0 1 0 9.1H11" '
         'fill="none" class="logo-fg" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>'
@@ -155,22 +155,36 @@ def badge(text: str, tone: str = "neutral", *, dot: bool = False, title: str | N
     return f'<span class="{cls}"{t}>{d}{e(text)}</span>'
 
 
+#: The review status, in one sentence: within reach wherever a page leads with encryption.
+REVIEW_STATUS = "The protocol and its implementation have not had an independent security review yet."
+#: The product in one line, and in three (the sign-up page; ``README.sdk.md`` carries the same text).
+PRODUCT_ONE_LINE = ("PGW is encrypted LLM inference: your prompts and answers are encrypted on your own server before "
+                    "they reach our GPUs, which compute on encrypted data and never hold the keys.")
+PRODUCT_THREE_LINES = (
+    "Your own server encrypts every value it sends to our GPUs with a fresh one-time key (a mask). We never hold "
+    "the keys.",
+    "Our GPUs compute on encrypted data. We learn only metadata: which model, how many tokens, and when.",
+    "Your server checks every result with a cryptographic integrity check, then decrypts it.",
+)
+
+
 def private_pill(verified: bool, private: bool = True) -> str:
-    """The request log's privacy column: ``Private · checked`` (or what is not true about the request).
+    """The request log's encryption column: ``Encrypted · checked`` (or what is not true about the request).
 
     ``verified`` is the client library's report that every integrity check of the request passed: results are
-    checked in the customer's process (the provider only sees masked data and cannot check them), so the pill says
+    checked in the customer's process (the provider only sees encrypted data and cannot check them), so the pill says
     "checked client-side" rather than claiming a provider-side verification."""
     if private and verified:
-        return (f'<span class="pill pill-ok" title="Masked in your process; your client reported that every result '
-                f'passed its integrity check (checked client-side; the provider cannot check results itself)">'
-                f'{icon("lock", 12)}Private<span class="pill-sep" aria-hidden="true">·</span>checked client-side'
+        return (f'<span class="pill pill-ok" title="Encrypted in your process with one-time masks; your client reported that '
+                f'every result passed its cryptographic integrity check (checked client-side; the provider cannot '
+                f'check results itself)">'
+                f'{icon("lock", 12)}Encrypted<span class="pill-sep" aria-hidden="true">·</span>checked client-side'
                 f'</span>')
     if private:
-        return (f'<span class="pill" title="Masked in your process; the client did not report a fully checked '
-                f'result (the request failed or ended early)">'
-                f'{icon("lock", 12)}Private<span class="pill-sep" aria-hidden="true">·</span>not completed</span>')
-    return f'<span class="pill pill-warn">{icon("alert", 12)}Not private</span>'
+        return (f'<span class="pill" title="Encrypted in your process with one-time masks; the client did not '
+                f'report a fully checked result (the request failed or ended early)">'
+                f'{icon("lock", 12)}Encrypted<span class="pill-sep" aria-hidden="true">·</span>not completed</span>')
+    return f'<span class="pill pill-warn">{icon("alert", 12)}Not encrypted</span>'
 
 
 def copy_button(target_id: str, label: str = "Copy", *, text: bool = False) -> str:
@@ -373,7 +387,7 @@ def shell(*, prefix: str, active: str, title: str, content: str, org_name: str, 
         f'<a class="brand" href="{e(prefix)}/">{WORDMARK}</a>'
         f'<nav class="nav" aria-label="Platform">{"".join(groups)}</nav>'
         '<div class="sidebar-foot"><div class="privacy-note">'
-        f'{icon("shield", 14)}<span>Prompts and completions are masked in your process and never stored.</span>'
+        f'{icon("shield", 14)}<span>Prompts and answers are encrypted on your own server. PGW never holds the keys and stores no content.</span>'
         '</div></div></aside>'
     )
     topbar = (

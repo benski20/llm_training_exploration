@@ -4,6 +4,10 @@ This page is for the person who installs `pgw-sdk` and for the person who has to
 says what one install command pulls onto the machine, how to install exactly the files of a release and
 nothing else, how to check that a release is ours, and on which platforms the package has been built and run.
 
+`pgw-sdk` is the client of PGW's encrypted inference: it is the software that encrypts your data with one-time
+masks, holds the keys and checks every result. Whoever can change it could read what it handles, which is why this
+page is about installing exactly the files you approved.
+
 ## The standard install
 
 ```bash

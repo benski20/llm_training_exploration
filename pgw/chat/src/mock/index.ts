@@ -13,16 +13,16 @@ const MODELS = [
 ];
 
 export const ANSWER =
-  "Masking keeps your words on this computer. Before each layer runs on the GPU, the app adds a fresh random " +
-  "mask to its input, so the GPU only ever sees noise-like numbers:\n\n" +
-  "1. **Mask** the input `x` with a one-time value `r`.\n" +
-  "2. The GPU computes `W(x + r)` on the masked row.\n" +
+  "The encryption keeps your words on this computer. Before each layer runs on the GPU, the app encrypts its " +
+  "input with a fresh one-time mask, so the GPU only ever sees noise-like numbers:\n\n" +
+  "1. **Encrypt** the input `x` with a one-time mask `r`.\n" +
+  "2. The GPU computes `W(x + r)` on the encrypted row.\n" +
   "3. This computer removes `W r` and **checks** the result before using it.\n\n" +
   "```python\ny = unmask(gpu_matmul(x + r)) # verified here\n```\n\n" +
   "The GPU service still sees *metadata*: the model, token counts and timing.";
 
 export const VARIANTS = [
-  "One way to put it: every layer runs on **masked** numbers on the GPU, and this computer checks every result.",
+  "One way to put it: every layer runs on **encrypted** numbers on the GPU, and this computer checks every result.",
   "Another take: the GPU only sees one-time-padded rows; this computer removes the pads and verifies the product.",
   "In short: your words stay here, the provider computes on noise, and a cheap random test catches wrong answers.",
   "Put simply: masks hide the inputs, Freivalds' test checks the outputs, and nothing leaves in the clear.",
@@ -65,8 +65,8 @@ function seed(): Map<string, Conversation> {
     ]),
   });
   const convs = [
-    mk("c_000000000000000000000001", "How does masking keep my words private?", 600, [
-      ["How does masking keep my words private?", ANSWER],
+    mk("c_000000000000000000000001", "How does the encryption keep my words private?", 600, [
+      ["How does the encryption keep my words private?", ANSWER],
     ]),
     mk("c_000000000000000000000002", "Draft a polite note to my landlord", 7200, [
       ["Draft a polite note to my landlord about the heating.", "Here is a short draft:\n\n> Dear Ms Rossi, the heating in flat 3 has not worked since Monday..."],

@@ -9,7 +9,7 @@ build-backend = "setuptools.build_meta"
 # The import name stays `pgw` (`from pgw import OpenAI`).
 name = "pgw-sdk"
 dynamic = ["version"]  # single source: pgw.__version__
-description = "PGW (Private Gateway): private LLM inference over public open weights with one-time masks"
+description = "PGW (Private Gateway): encrypted LLM inference on open-weight models. Your server encrypts with one-time masks; the GPUs compute on encrypted data"
 # The long description customers see on a package index: README.sdk.md. README.md is the repository's own page
 # (it links files that are not in the wheel).
 readme = "README.sdk.md"

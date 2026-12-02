@@ -53,8 +53,9 @@ export function SignIn({ onSignedIn }: { onSignedIn(s: SessionInfo): void }) {
     <div className="gate">
       <InsecureBanner />
       <Mark size={36} />
-      <h1>Sign in to your private chat</h1>
-      <p>This chat runs on your own server. Enter the endpoint&rsquo;s access token to open it.</p>
+      <h1>Sign in to your chat</h1>
+      <p>This chat runs on your own server. What it sends to our GPUs is encrypted there. Enter the endpoint&rsquo;s
+        access token to open it.</p>
       <form className="signin" onSubmit={submit}>
         <input type="password" className="field" aria-label="Access token" placeholder="Access token" autoComplete="off"
           autoFocus spellCheck={false} value={value} onChange={(e) => setValue(e.target.value)} />

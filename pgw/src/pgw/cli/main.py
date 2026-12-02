@@ -18,7 +18,7 @@
     pgw sdk net-restore                   put the network settings back as they were (pgw.core.nettune)
     pgw endpoint env [--stack NAME]       a managed endpoint in your AWS account: its address and token as
                                           OPENAI_BASE_URL / OPENAI_API_KEY (pgw.sdk.endpoint)
-    pgw chat [--model M] [--no-browser]   private chat on this computer (pgw.chat.cli)
+    pgw chat [--model M] [--no-browser]   chat on this computer, by encrypted inference (pgw.chat.cli)
     pgw bench ring|factory|service
     pgw config show ROLE | config render TEMPLATE OUT
 
@@ -67,7 +67,7 @@ _LAZY = {
 @click.version_option(__version__, "-V", "--version", prog_name="pgw",
                       message=f"%(prog)s %(version)s (protocol v{PROTOCOL_VERSION})")
 def cli(log_level: str, log_json: bool) -> None:
-    """PGW: private LLM inference over public weights with one-time masks."""
+    """PGW: encrypted LLM inference over public weights. One-time masks encrypt what the GPUs compute on."""
     configure_logging(log_level.upper(), json_lines=log_json)
 
 

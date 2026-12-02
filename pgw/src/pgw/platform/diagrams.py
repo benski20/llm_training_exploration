@@ -72,9 +72,9 @@ def _figure(name: str, title: str, desc: str, wide: tuple[int, int, str], tall: 
 
 # ---- (a) how a request flows ----------------------------------------------------------------------------
 _FLOW_TITLE = "How a request flows"
-_FLOW_DESC = ("Your application sends a prompt to your server, inside your network. Your server masks the data. "
-              "Our GPUs compute on the masked data and return a masked result. Your server checks the result, "
-              "removes the mask and gives your application the answer.")
+_FLOW_DESC = ("Your application sends a prompt to your server, inside your network. Your server encrypts the data "
+              "with one-time masks. Our GPUs compute on the encrypted data and return an encrypted result. Your "
+              "server verifies the result, decrypts it and gives your application the answer.")
 
 
 def request_flow() -> str:
@@ -87,16 +87,16 @@ def request_flow() -> str:
         + _box(186, 62, 160, 136) + _text(266, 88, "Your server", "dgm-t", "middle")
         + _text(266, 105, "PGW client library", "dgm-s", "middle")
         + '<path d="M202,118 H330" class="dgm-rule"/>'
-        + _step(212, 140, 1) + _text(228, 144, "masks the data")
-        + _step(212, 172, 3) + _text(228, 176, "checks, unmasks")
+        + _step(212, 140, 1) + _text(228, 144, "encrypts the data")
+        + _step(212, 172, 3) + _text(228, 176, "verifies, decrypts")
         # our GPUs
         + _box(450, 92, 134, 76) + _text(517, 116, "Our GPUs", "dgm-t", "middle")
-        + _step(470, 142, 2) + _text(486, 139, "compute on") + _text(486, 154, "masked data")
+        + _step(470, 142, 2) + _text(486, 139, "compute on") + _text(486, 154, "encrypted data")
         # arrows
         + _arrow(130, 116, 186, 116) + _text(158, 108, "prompt", "dgm-s", "middle")
         + _arrow(186, 146, 130, 146) + _text(158, 163, "answer", "dgm-s", "middle")
-        + _arrow(346, 116, 450, 116) + _text(398, 108, "masked data", "dgm-s", "middle")
-        + _arrow(450, 146, 346, 146) + _text(398, 163, "masked result", "dgm-s", "middle")
+        + _arrow(346, 116, 450, 116) + _text(398, 95, "encrypted", "dgm-s", "middle") + _text(398, 108, "data", "dgm-s", "middle")
+        + _arrow(450, 146, 346, 146) + _text(398, 163, "encrypted", "dgm-s", "middle") + _text(398, 176, "result", "dgm-s", "middle")
     )
     tall = (
         _box(4, 4, 332, 326, "dgm-zone", 6) + _text(20, 27, "Your network", "dgm-l")
@@ -104,26 +104,27 @@ def request_flow() -> str:
         + _box(50, 160, 240, 150) + _text(170, 186, "Your server", "dgm-t", "middle")
         + _text(170, 203, "PGW client library", "dgm-s", "middle")
         + '<path d="M66,218 H274" class="dgm-rule"/>'
-        + _step(80, 246, 1) + _text(98, 250, "masks the data")
-        + _step(80, 280, 3) + _text(98, 284, "checks, then unmasks")
+        + _step(80, 246, 1) + _text(98, 250, "encrypts the data")
+        + _step(80, 280, 3) + _text(98, 284, "verifies, then decrypts")
         + _arrow(140, 92, 140, 160) + _text(130, 130, "prompt", "dgm-s", "end")
         + _arrow(200, 160, 200, 92) + _text(210, 130, "answer")
         + _box(4, 396, 332, 120, "dgm-zone-plain", 6) + _text(20, 419, "PGW service", "dgm-l")
         + _box(60, 434, 220, 64) + _text(170, 458, "Our GPUs", "dgm-t", "middle")
-        + _step(96, 478, 2) + _text(114, 482, "compute on masked data")
-        + _arrow(140, 310, 140, 434) + _text(130, 368, "masked data", "dgm-s", "end")
-        + _arrow(200, 434, 200, 310) + _text(210, 368, "masked result")
+        + _step(96, 478, 2) + _text(114, 482, "compute on encrypted data")
+        + _arrow(140, 310, 140, 434) + _text(130, 368, "encrypted data", "dgm-s", "end")
+        + _arrow(200, 434, 200, 310) + _text(210, 368, "encrypted result")
     )
     return _figure("flow", _FLOW_TITLE, _FLOW_DESC, (600, 250, wide), (340, 520, tall),
-                   "Your application talks to your server, inside your network. The server masks the data (1), our "
-                   "GPUs compute on masked data (2), and the server checks each result and removes the mask (3). "
-                   "Prompts and answers are in plain text only on your side.")
+                   "Your application talks to your server, inside your network. The server encrypts the data with "
+                   "one-time masks (1), our GPUs compute on encrypted data (2), and the server verifies each result "
+                   "and decrypts it by removing the mask (3). Prompts and answers are in plain text only on your "
+                   "side; the masks, which are the keys, stay there too.")
 
 
 # ---- (b) what we can and cannot see ---------------------------------------------------------------------
 _YOURS = ("Prompts and conversation history", "Answers and token probabilities", "The model's intermediate values",
-          "Your one-time masks and their keys")
-_OURS = ("Masked data, random to us", "Which model you use", "How many tokens, and when",
+          "Encryption keys (one-time masks)")
+_OURS = ("Encrypted data, random to us", "Which model you use", "How many tokens, and when",
          "Timing and sizes on the network")
 _VIS_TITLE = "What we can and cannot see"
 _VIS_DESC = ("Readable only by you: " + "; ".join(_YOURS).lower() + ". Visible to PGW: "
@@ -155,8 +156,8 @@ def visibility() -> str:
 # ---- (c) the two ways to start --------------------------------------------------------------------------
 _WAYS_TITLE = "Two ways to start"
 _WAYS_DESC = ("If you have a server: run one line on it, then use it from your code. If you need a server: start "
-              "one next to this service, in your own cloud account, then use it. Both end with a first private "
-              "answer.")
+              "one next to this service, in your own cloud account, then use it. Both end with a first "
+              "encrypted request.")
 
 
 def _lane(x: float, y: float, label: str, a: tuple[str, str], b: tuple[str, str, str], wa: float, wb: float,
@@ -177,8 +178,8 @@ def two_ways() -> str:
         + '<path d="M414,54 H436 V92 H462" class="dgm-line"/><path d="M414,156 H436 V112 H462" class="dgm-line"/>'
         + '<polygon points="470,92 462,87.5 462,96.5" class="dgm-head"/>'
         + '<polygon points="470,112 462,107.5 462,116.5" class="dgm-head"/>'
-        + _box(470, 72, 126, 60, "dgm-box", 30) + _text(533, 98, "First private", "dgm-t", "middle")
-        + _text(533, 115, "answer", "dgm-t", "middle")
+        + _box(470, 72, 126, 60, "dgm-box", 30) + _text(533, 98, "First encrypted", "dgm-t", "middle")
+        + _text(533, 115, "request", "dgm-t", "middle")
     )
 
     def stack(y: float, label: str, a: tuple[str, str], b: tuple[str, str, str]) -> str:
@@ -189,5 +190,5 @@ def two_ways() -> str:
 
     tall = stack(14, "I have a server", have[0], have[1]) + stack(196, "I need a server", need[0], need[1])
     return _figure("ways", _WAYS_TITLE, _WAYS_DESC, (600, 190, wide), (340, 350, tall),
-                   "Either way, the machine that runs the PGW client library is yours, and it is in the same "
-                   "data center as our GPUs.")
+                   "Either way, the machine that runs the PGW client library, encrypts your data and keeps the "
+                   "keys is yours, and it is in the same data center as our GPUs.")

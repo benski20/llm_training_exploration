@@ -101,9 +101,9 @@ function Meta({ m, last, onRetry, alternatives, onAlternatives, onSelect }: {
         <VariantSwitch index={m.selected ?? 0} count={alts.length} onPick={(i) => onSelect?.(m, i)} disabled={!onSelect} />
       ) : null}
       {m.verified ? (
-        <span className="private-tag" title={`Plaintext never left ${here()}; every GPU result was checked there before use.`}>
+        <span className="private-tag" title={`The GPU computed on encrypted data. Plaintext never left ${here()}; every GPU result passed its integrity check there before use.`}>
           <IconCheck />
-          Computed privately
+          Computed on encrypted data
         </span>
       ) : null}
       {m.status === "stopped" ? <span className="meta-item">Stopped</span> : null}
@@ -197,7 +197,7 @@ export function Thread({ messages, live, now, tripsPerToken, onRetry, failure, a
                 <i />
                 <i />
               </span>
-              <span>{waitingFor > 3 ? "Waiting for the GPU" : "Computing privately"}</span>
+              <span>{waitingFor > 3 ? "Waiting for the GPU" : "Computing on encrypted data"}</span>
             </div>
           )}
           <div className="msg-meta">
@@ -206,7 +206,7 @@ export function Thread({ messages, live, now, tripsPerToken, onRetry, failure, a
             ) : null}
             <span className="private-tag is-live">
               <IconCheck />
-              Computing privately
+              Computing on encrypted data
             </span>
             {live.rate ? <span className="meta-item">{tokensPerSecond(live.rate)}</span> : null}
           </div>

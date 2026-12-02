@@ -223,9 +223,9 @@ def test_diagrams_are_inline_accessible_and_policy_clean(name: str) -> None:
 
 def test_flow_diagram_states_the_four_stages() -> None:
     text = " ".join(_text(diagrams.request_flow()).split())
-    for s in ("Your application", "Your server", "masks the data", "Our GPUs", "compute on masked data",
-              "checks", "masked result", "Your network", "PGW service"):
-        assert s in text or s.replace(" on masked data", " on") in text, s
+    for s in ("Your application", "Your server", "encrypts the data", "Our GPUs", "compute on encrypted data",
+              "verifies", "decrypts", "encrypted result", "encrypted data", "Your network", "PGW service"):
+        assert s in text or s.replace(" on encrypted data", " on") in text, s
 
 
 # ---- no external requests --------------------------------------------------------------------------------

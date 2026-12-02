@@ -16,6 +16,9 @@ from urllib.parse import parse_qsl, urlencode
 from pgw.platform import diagrams, papers
 from pgw.platform.client import AuditEvent, CreatedKey, ModelInfo, Org, Principal, RequestPage, SdkKey, UsageRow
 from pgw.platform.ui import (
+    PRODUCT_ONE_LINE,
+    PRODUCT_THREE_LINES,
+    REVIEW_STATUS,
     badge,
     bar_chart,
     callout,
@@ -143,11 +146,11 @@ def overview(ctx: Ctx, *, rng: str, usage: Sequence[UsageRow], prev: Sequence[Us
     verified_head = (f"{verified_rate} checked client-side" if cur.verified is not None
                      else "Checked in your process")
     posture = (
-        '<section class="posture-strip" aria-label="Privacy posture">'
-        f'<div class="posture-item">{icon("lock", 14)}<span><strong>Masked in your process</strong>'
-        '<span class="muted"> Our GPUs only see masked data</span></span></div>'
+        '<section class="posture-strip" aria-label="Encryption and integrity">'
+        f'<div class="posture-item">{icon("lock", 14)}<span><strong>Encrypted on your server</strong>'
+        '<span class="muted"> Our GPUs compute on encrypted data and never hold the keys</span></span></div>'
         f'<div class="posture-item">{icon("shield", 14)}<span><strong>{e(verified_head)}</strong>'
-        '<span class="muted"> Every result is integrity-checked by your client</span></span></div>'
+        '<span class="muted"> A cryptographic integrity check on every result, by your client</span></span></div>'
         f'<div class="posture-item">{icon("check", 14)}<span><strong>No content stored</strong>'
         '<span class="muted"> Only metadata is logged</span></span></div>'
         '</section>'
@@ -186,7 +189,7 @@ def overview(ctx: Ctx, *, rng: str, usage: Sequence[UsageRow], prev: Sequence[Us
             f'<td class="al-right num hide-sm">{integer(r.prompt_tokens)}<span class="muted"> → </span>'
             f'{integer(r.completion_tokens)}</td>'
             f'<td class="al-right num">{e(fmt_ms(r.latency_ms))}</td></tr>' for r in recent.records)
-        recent_html = table([("Time", ""), ("Key", "hide-sm"), ("Model", "hide-sm"), ("Privacy", ""),
+        recent_html = table([("Time", ""), ("Key", "hide-sm"), ("Model", "hide-sm"), ("Encryption", ""),
                              ("Tokens in → out", "al-right hide-sm"), ("Latency", "al-right")],
                             [rows], caption="Most recent requests")
     else:
@@ -228,7 +231,7 @@ def start_card(ctx: Ctx) -> str:
         '<section class="card start" aria-labelledby="start-title"><div>'
         '<h2 class="start-title" id="start-title">Start with one command</h2>'
         '<p class="start-text">Run one line on a server in the same cloud region as this service. Then make your '
-        'first private request.</p>'
+        'first encrypted request.</p>'
         f'<div class="start-actions"><a class="btn btn-primary btn-lg" href="{e(ctx.url("/quickstart"))}">'
         f'Open the quickstart{icon("arrow-right", 14)}</a>{key}</div></div>'
         f'{diagrams.two_ways()}</section>'
@@ -236,12 +239,14 @@ def start_card(ctx: Ctx) -> str:
 
 
 def learn_strip(ctx: Ctx) -> str:
-    """Three links to the papers, at the foot of the overview."""
+    """Three links to the papers and the review status, at the foot of the overview."""
     items = "".join(
         f'<a class="learn-item" href="{e(ctx.url("/resources/" + p.slug))}"><span class="learn-kicker">Paper</span>'
         f'<span class="learn-title">{e(p.title)}</span><span class="learn-text">{e(p.teaser)}</span></a>'
         for p in papers.PAPERS)
-    return f'<section class="card" aria-label="Papers"><div class="learn">{items}</div></section>'
+    status = (f'<p class="review-status" id="review-status">{icon("info", 14)}<span>{e(REVIEW_STATUS)} '
+              f'<a href="{e(ctx.url("/resources/security"))}#review">Review status and limits</a></span></p>')
+    return f'<section class="card" aria-label="Papers"><div class="learn">{items}</div></section>{status}'
 
 
 # =====================================================================================================
@@ -311,7 +316,7 @@ def key_new_page(ctx: Ctx, *, models: Sequence[ModelInfo], error: str | None = N
         f'<span class="radio-card-body"><span class="radio-card-title">{t}</span><span class="radio-card-text">{d}'
         f'</span></span></label>'
         for v, t, d in (("live", "Live", "For production traffic."),
-                        ("test", "Test", "For development and CI. The same privacy.")))
+                        ("test", "Test", "For development and CI. The same encryption.")))
     form = (
         f'<form class="form" method="post" action="{e(ctx.url("/keys"))}">{_hidden_csrf(ctx)}'
         '<div class="field"><label class="field-label" for="key-name">Name</label>'
@@ -456,7 +461,8 @@ def requests_page(ctx: Ctx, *, page: RequestPage | None, keys: Sequence[SdkKey],
                   key_id: str | None, model: str | None, status: str | None, before: str | None) -> str:
     by_key = {k.id: k for k in keys}
     head = page_head("Requests", "One line of metadata for every request made with your keys. Prompts and "
-                     "completions never reach PGW in readable form, so there is nothing to show or store.")
+                     "completions are encrypted on your own server and never reach PGW in readable form, so "
+                     "there is nothing to show or store.")
 
     def opts(values: Sequence[tuple[str, str]], cur: str | None, all_label: str) -> str:
         o = [f'<option value="">{e(all_label)}</option>']
@@ -497,7 +503,7 @@ def requests_page(ctx: Ctx, *, page: RequestPage | None, keys: Sequence[SdkKey],
                 f'<td class="al-right num hide-sm">{toks}</td>'
                 f'<td class="al-right num hide-sm">{e(fmt_ms(r.ttft_ms))}</td><td class="al-right num">'
                 f'{e(fmt_ms(r.latency_ms))}</td></tr>')
-        tbl = table([("Time", ""), ("Request", "hide-md"), ("Key", "hide-sm"), ("Model", "hide-sm"), ("Privacy", ""),
+        tbl = table([("Time", ""), ("Request", "hide-md"), ("Key", "hide-sm"), ("Model", "hide-sm"), ("Encryption", ""),
                      ("Tokens in → out", "al-right hide-sm"), ("TTFT", "al-right hide-sm"), ("Latency", "al-right")], rows,
                     caption="Request log")
     else:
@@ -517,8 +523,9 @@ def requests_page(ctx: Ctx, *, page: RequestPage | None, keys: Sequence[SdkKey],
 # Models
 # =====================================================================================================
 def models_page(ctx: Ctx, *, models: Sequence[ModelInfo]) -> str:
-    head = page_head("Models", "Open-weight models served privately: the weights are public, your data stays masked. "
-                     "Outputs are identical to the reference model.")
+    head = page_head("Models", "Open-weight models, served by encrypted inference: the weights are public, and your "
+                     "data is encrypted on your server before our GPUs compute on it. Outputs are identical to "
+                     "the reference model.")
     if not models:
         return head + card(empty_state("No models yet", "No model is enabled for your organisation. Ask your PGW "
                                        "contact to enable one.", icon_name="cube"))
@@ -738,12 +745,16 @@ def _details(ctx: Ctx, *, model: str, default: str, models: Sequence[ModelInfo],
     )
     how = (
         '<ul class="how">'
-        f'<li>{icon("lock", 14)}<span><strong>Masked before it leaves.</strong> Prompts, activations and outputs are '
-        'masked in your process with one-time masks; our GPUs compute on data that is random to them.</span></li>'
-        f'<li>{icon("shield", 14)}<span><strong>Every result verified.</strong> Each masked result is integrity-checked '
-        'before it is used, so a wrong answer from the server is caught, not returned.</span></li>'
+        f'<li>{icon("lock", 14)}<span><strong>Encrypted before it leaves.</strong> Every value your server sends is '
+        'encrypted in your process with a fresh one-time mask (a one-time key). Our GPUs compute on encrypted data '
+        'that is random to them, and never hold the keys.</span></li>'
+        f'<li>{icon("shield", 14)}<span><strong>Every result checked.</strong> Your process runs a cryptographic '
+        'integrity check on each result before it decrypts and uses it, so a wrong answer from the server is caught, '
+        'not returned.</span></li>'
         f'<li>{icon("check", 14)}<span><strong>Nothing stored.</strong> The platform logs metadata only: time, key, '
         'model, token counts and timing.</span></li></ul>'
+        f'<p class="qs-note" id="qs-review">{e(REVIEW_STATUS)} '
+        f'<a href="{e(ctx.url("/resources/security"))}#review">Review status and limits</a>.</p>'
     )
     itype, vcpus, price, price_region, price_date = AWS_SERVER
     template = e(ctx.url("/customer-template.yaml"))
@@ -762,8 +773,9 @@ def _details(ctx: Ctx, *, model: str, default: str, models: Sequence[ModelInfo],
                      "when you want to check it before installing" if config.package_sha256 else "") + ".</p>")
     sections: list[tuple[str, str]] = [
         ("The server",
-         "<p>Linux x86_64 or aarch64 (glibc 2.28 or newer) or macOS on Apple silicon, Python 3.11 to 3.13, outbound "
-         "HTTPS. No GPU. For a 7B model plan 16 vCPUs, 32 GB of memory and 30 GB of free disk.</p>"),
+         "<p>Linux x86_64 with glibc 2.34 or newer (Amazon Linux 2023, Ubuntu 22.04 and later, Debian 12, RHEL 9), "
+         "Python 3.11 to 3.13, outbound HTTPS. No GPU. Linux aarch64, Linux with an older glibc and macOS are "
+         "planned and not yet released. For a 7B model plan 16 vCPUs, 32 GB of memory and 30 GB of free disk.</p>"),
         ("Where to run it",
          f"<p>In {region}, the same data center as our GPU service: every generated token needs about a hundred "
          "round trips to it, so a machine in another region is many times slower. Your users can be anywhere; only "
@@ -788,8 +800,7 @@ def _details(ctx: Ctx, *, model: str, default: str, models: Sequence[ModelInfo],
          "<code>base_url</code> to set.</p>"),
         ("A smaller install, step by step",
          "<p>In a virtual environment, with the CPU build of PyTorch: about 1.3 GB instead of the several GB that "
-         "plain <code>pip</code> installs on Linux (PGW uses no GPU on your side). On macOS the plain install is "
-         "already the small one. The package is <code>pgw-sdk</code> (the <code>pgw</code> project "
+         "plain <code>pip</code> installs on Linux (PGW uses no GPU on your side). The package is <code>pgw-sdk</code> (the <code>pgw</code> project "
          "on PyPI is unrelated).</p>" + source
          + code_block(install, lang="shell", block_id="qs-install", title="Terminal")
          + "<p>The same path one command at a time, when you want to see each step:</p>"
@@ -866,7 +877,7 @@ def quickstart_page(ctx: Ctx, *, models: Sequence[ModelInfo], has_keys: bool, mo
     region_name = ctx.org.region or config.region or ""
     region = f"<strong>{e(region_name)}</strong>" if region_name else "the region of this service"
     aws = bool(_AWS_REGION.match(region_name))
-    head = page_head("Quickstart", "Two steps to a first private answer.")
+    head = page_head("Quickstart", "Two steps to encrypted inference: your first answer, computed on encrypted data.")
     picked = model if chosen else None
     one_line = setup_command(model, default, config.package)
 
@@ -884,8 +895,8 @@ def quickstart_page(ctx: Ctx, *, models: Sequence[ModelInfo], has_keys: bool, mo
         + '<p class="qs-note">The same interface as the OpenAI SDK: change one import. Or keep your code: run '
         f'<code>pgw sdk serve</code> and set <code id="qs-base-url">base_url="{e(SERVE_URL)}"</code> in your OpenAI '
         'client.</p>'
-        + (f'<p class="qs-note" id="qs-chat">Or just talk to it: <code>pgw sdk serve</code> also serves a private '
-           f'chat with document upload. <a href="{e(ctx.url("/chat"))}">Chat</a> opens it.</p>' if config.chat else "")
+        + (f'<p class="qs-note" id="qs-chat">Or just talk to it: <code>pgw sdk serve</code> also serves a chat '
+           f'with document upload, on your server and by the same encrypted inference. <a href="{e(ctx.url("/chat"))}">Chat</a> opens it.</p>' if config.chat else "")
     )
     have = _step(1, "Run this on your server", have1) + _step(2, "Use it", have2)
 
@@ -930,7 +941,7 @@ def quickstart_page(ctx: Ctx, *, models: Sequence[ModelInfo], has_keys: bool, mo
                      '<p class="qs-lead">One Linux server '
                      + (f'in {region}, ' if region_name else 'in ')
                      + 'the same cloud region as this service: '
-                     '16 vCPUs, 32 GB of memory, 30 GB of free disk, Python 3.11 or newer. No GPU.</p>'
+                     '16 vCPUs, 32 GB of memory, 30 GB of free disk, Python 3.11 to 3.13. No GPU.</p>'
                      '<p class="qs-note">It has to be in the same data center as this service: ask us which provider '
                      'and zone that is when you are not sure.</p>') \
             + _step(2, "Then run the one line", _command(one_line, "qs-command-need", "Command"))
@@ -954,7 +965,8 @@ def quickstart_page(ctx: Ctx, *, models: Sequence[ModelInfo], has_keys: bool, mo
 # Chat
 # =====================================================================================================
 #: The one sentence that states who runs the chat.
-CHAT_TRUST = "Your chat runs on your own server; we never see it."
+CHAT_TRUST = ("Your chat runs on your own server. What it sends to our GPUs is encrypted there; we never see "
+              "your words.")
 
 
 def chat_ready(keys: Sequence[SdkKey]) -> tuple[bool, bool]:
@@ -1002,8 +1014,8 @@ def chat_page(ctx: Ctx, *, keys: Sequence[SdkKey]) -> str:
                         "connected, never what is said."))
         body = (f'<div class="chat-locked" id="chat-locked"><div class="chat-locked-icon">{icon("lock", 20)}</div>'
                 '<h2 class="chat-locked-title">Chat opens when your quickstart is done</h2>'
-                '<p class="chat-locked-text">A private chat with document upload comes with your server. Two '
-                'steps to go:</p>'
+                '<p class="chat-locked-text">A chat with document upload comes with your server. It '
+                'answers by encrypted inference: our GPUs compute on encrypted data. Two steps to go:</p>'
                 f'<ol class="chat-steps">{steps}</ol>'
                 f'<a class="btn btn-primary" href="{e(ctx.url("/quickstart"))}">Open the quickstart'
                 f'{icon("arrow-right", 14)}</a></div>')
@@ -1033,6 +1045,8 @@ def chat_page(ctx: Ctx, *, keys: Sequence[SdkKey]) -> str:
            '<li>It opens in a new tab, on your server. Sign in there with your endpoint\'s access token (in AWS: '
            'the <code>AccessTokenConsole</code> output shows it).</li>'
            '<li>Conversations and uploaded documents are kept on your server and can be deleted there.</li>'
+           '<li>The chat encrypts what it sends to our GPUs on your server, and checks every result there '
+           'before it shows an answer.</li>'
            '<li>Bookmark the chat once it is open: you do not need this page to reach it.</li>'
            '</ul>')
     return head + card(body) + card(how, title="How it works")
@@ -1142,8 +1156,8 @@ def login_page(*, prefix: str, token_enabled: bool, sso_label: str | None, error
         '<p class="login-sub">Keys, usage and request logs for your organisation.</p>'
         f'<div class="login-callout">{err}</div>{body}'
         f'<div class="login-foot">{icon("lock", 14)}<span>This console shows metadata only. Prompts and completions '
-        'are masked in your process and never stored by PGW.</span></div>'
-        f'<p class="login-links"><a href="{e(prefix)}/resources/security">Read the security and privacy paper</a></p>'
+        'are encrypted on your own server and never stored by PGW.</span></div>'
+        f'<p class="login-links"><a href="{e(prefix)}/resources/security">Read the encryption and security paper</a></p>'
         '</div></main>'
     )
 
@@ -1177,6 +1191,10 @@ def signup_page(*, prefix: str, error: str | None = None, code: str = "", org_na
         f'<div class="login-brand">{WORDMARK}</div>'
         '<h1 class="login-title">Get started with PGW</h1>'
         '<p class="login-sub">Create your organisation. You can then create the API keys your code uses.</p>'
+        f'<div class="login-pitch" id="product"><p class="login-pitch-lead">{e(PRODUCT_ONE_LINE)}</p>'
+        '<ul>' + "".join(f"<li>{e(line)}</li>" for line in PRODUCT_THREE_LINES) + '</ul>'
+        f'<p class="login-pitch-status">{e(REVIEW_STATUS)} '
+        f'<a href="{e(prefix)}/resources/security">Encryption and security paper</a></p></div>'
         f'<div class="login-callout">{err}</div>{body}'
         f'<div class="login-foot">{icon("lock", 14)}<span>Already have an access token? '
         f'<a href="{e(prefix)}/login">Sign in</a>.</span></div>'
@@ -1192,7 +1210,7 @@ def welcome_card(ctx: Ctx, *, token: str, org_name: str) -> str:
         f'<code>{e(ctx.url("/login"))}</code>.</li>'
         f'<li><a href="{e(ctx.url("/keys/new"))}">Create an API key</a> for your code (<code>pgw_…</code>).</li>'
         f'<li>Follow the <a href="{e(ctx.url("/quickstart"))}">quickstart</a>: one command on your server, then '
-        'your first private call. You can create the key there too.</li></ol>'
+        'your first encrypted call. You can create the key there too.</li></ol>'
     )
     return (
         '<section class="card reveal" aria-labelledby="welcome-title">'

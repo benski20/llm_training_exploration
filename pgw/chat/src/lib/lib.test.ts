@@ -73,6 +73,6 @@ describe("privacy copy", () => {
     expect(indicator({ ...INFO, demo: true }, ST).label).toBe("Demo");
     expect(facts({ ...INFO, demo: true }, ST)[0].id).toBe("demo");
     expect(indicator(INFO, { ...ST, integrity_failures: 1 }).tone).toBe("bad");
-    expect(indicator(INFO, ST)).toEqual({ tone: "ok", label: "Private", detail: "2 answers verified this session" });
+    expect(indicator(INFO, ST)).toEqual({ tone: "ok", label: "Encrypted", detail: "2 answers verified this session" });
   });
 });

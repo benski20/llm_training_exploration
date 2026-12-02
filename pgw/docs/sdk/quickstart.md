@@ -1,8 +1,11 @@
 # Quickstart: the PGW client library
 
-PGW lets your application use an open-weight LLM on our GPUs without our GPUs ever seeing your prompts or
-the answers. You install one Python package and change one import. Your code keeps the OpenAI client
-interface it already uses.
+PGW is encrypted LLM inference: your application uses an open-weight LLM on our GPUs, and your prompts and answers
+are encrypted on your own server before they reach those GPUs. Our GPUs compute on encrypted data and never hold
+the keys; your server checks every result with a cryptographic integrity check before it uses it
+([Concepts](concepts.md) has the mechanism, [Security model](security.md) the assumptions and the review status:
+no independent security review yet). You install one Python package and change one import. Your code keeps the
+OpenAI client interface it already uses.
 
 ## The two steps
 
@@ -205,7 +208,7 @@ per process and reuse it, rather than one per request.
 ## 7. Next steps
 
 * [Onboarding](onboarding.md): `pgw setup` and `pgw status`, the same-region requirement, the automatic mask rule.
-* [Concepts](concepts.md): what stays private, what runs where, and why placement matters.
+* [Concepts](concepts.md): what is encrypted and how, what stays private, what runs where, and why placement matters.
 * [Configuration reference](configuration.md): client options, request parameters, environment variables.
 * [Examples](../../examples/README.md): chat, streaming, async, and a FastAPI service.
 * [Troubleshooting](troubleshooting.md) and the [security model](security.md).

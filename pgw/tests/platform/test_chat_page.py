@@ -66,7 +66,7 @@ def test_unlocked_page_is_a_door_and_nothing_more() -> None:
     r = c.get("/platform/chat")
     html = r.text
     assert r.status_code == 200 and 'id="chat-open"' in html and 'id="chat-locked"' not in html
-    assert "Your chat runs on your own server; we never see it." in html
+    assert "Your chat runs on your own server. What it sends to our GPUs is encrypted there; we never see your words." in html
     assert "ChatUrl" in html and "not sent to us" in html
     main = html[html.index('<main id="main"'):html.index("</main>")]
     # the address field cannot be submitted: it has no name and no form around it (the page's only form is sign-out)
@@ -112,7 +112,7 @@ def test_navigation_and_quickstart_mention_the_chat() -> None:
     assert 'aria-current="page" title="Chat"' in c.get("/platform/chat").text
     qs = c.get("/platform/quickstart").text
     note = qs[qs.index('id="qs-chat"'):]
-    assert "private chat" in note[:300] and 'href="/platform/chat"' in note[:300]
+    assert "encrypted inference" in note[:300] and 'href="/platform/chat"' in note[:300]
 
 
 def test_the_script_cannot_send_anything_anywhere() -> None:

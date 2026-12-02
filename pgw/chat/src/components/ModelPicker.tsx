@@ -66,7 +66,7 @@ export function ModelPicker({ info, model, onSelect, disabled }: Props) {
             );
           })}
           <p className="picker-foot">
-            Models run their non-linear steps on this computer and their large matrix products, masked, on our GPUs.
+            Models run their non-linear steps on this computer and their large matrix products on our GPUs, on encrypted data.
             Bigger models answer better but take more disk, memory and setup time.
           </p>
         </div>

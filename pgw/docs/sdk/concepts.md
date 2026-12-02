@@ -1,19 +1,35 @@
 # Concepts
 
-This page explains what the PGW client library does inside your process, what our service sees, how
-results are verified, and why your application should run close to our GPU.
+PGW is encrypted inference: our GPUs compute on data that your own process encrypted, and never hold the keys.
+This page explains what the PGW client library encrypts inside your process, what our service sees, how results
+are verified, and why your application should run close to our GPU.
 
 ## The short version
 
 * The model is a public open-weight model (Qwen2.5-Instruct). Its weights are not secret.
 * Your prompts, the model's intermediate values and its answers are secret. They exist in readable form
   only inside your process.
-* The expensive part of inference, multiplying activations by large weight matrices, runs on our GPU. Before
-  any activation leaves your process, the library adds a fresh random mask that is used once and never
-  again. To our GPU the data is uniformly random noise. The library removes the mask from the result.
-* Every result that comes back is checked before it is used. A wrong result is detected and the request
-  fails; it is never silently accepted.
+* The expensive part of inference, multiplying activations by large weight matrices, runs on our GPU, on
+  encrypted data. Before any activation leaves your process, the library encrypts it with a one-time mask: it
+  adds a fresh random value that is used once and never again. To our GPU the data is uniformly random noise.
+  The library removes the mask from the result (it decrypts it).
+* Every result that comes back passes a cryptographic integrity check before it is used. A wrong result is
+  detected and the request fails; it is never silently accepted.
 * The answer is the same, bit for bit, as running the same quantized model yourself.
+
+## The words on these pages
+
+* **Encrypted** means *encrypted with one-time masks*: for a value `x` the library draws a fresh, uniformly random
+  `r`, sends `x + r` (in a ring of integers) and keeps `r`. This is one-time-pad encryption over a ring. **Mask** is
+  the precise technical term for `r`, and the mask is the **key**: it is made in your process and our GPUs never
+  hold it. The pages that explain the mechanism say "mask" and "masked".
+* **Cryptographic mode** is this protocol: encryption with one-time masks, plus a **cryptographic integrity
+  check** (Freivalds' algorithm with secret random vectors, and a range check) on every result.
+* **Transport encryption** is TLS, the standard protection of the connection. It is used as well, and it is not
+  what keeps your data from us: TLS ends at our service, the one-time masks do not.
+* Your API key and an endpoint's access token are credentials. They are not keys of the encryption.
+* What rests on which assumption, and what has not been independently reviewed, is on the
+  [Security model](security.md#review-status-stated-plainly) page.
 
 ## What stays private
 
@@ -21,8 +37,8 @@ results are verified, and why your application should run close to our GPU.
 |---|---|---|
 | Prompts, system prompts, conversation history | yes | no |
 | Generated text, token ids, logits, log-probabilities | yes | no |
-| Intermediate activations of the model | yes | no (masked) |
-| Your one-time masks and their secret keys | yes (generated in your process) | no |
+| Intermediate activations of the model | yes | no (encrypted with one-time masks) |
+| Your one-time masks (the encryption keys) and their secret keys | yes (generated in your process) | no |
 | Which model you use, how many tokens, when | yes | **yes** (needed to run and bill the service) |
 | Request timing and sizes on the network | yes | **yes** |
 
@@ -50,14 +66,16 @@ In your process:
 
 * the tokenizer and chat template, the embedding lookup, attention, normalisation and sampling, all on CPU
   and in plaintext;
-* masking and unmasking of every activation sent to us, and the integrity check of every result;
+* encryption (masking) and decryption (unmasking) of every activation sent to us, and the cryptographic
+  integrity check of every result;
 * background threads that prepare one-time masks ahead of use;
 * a cache directory with your enrollment credentials and the non-secret model data
   ([Configuration](configuration.md#cache-directory)).
 
 Your process does not hold the large weight matrices of the model, needs no GPU and keeps no large mask store.
 
-On our side: the int8 matrix products on masked data, and help with mask generation on encrypted data.
+On our side: the int8 matrix products on encrypted (masked) data, and, with some mask schemes, help with mask
+generation on data encrypted under a lattice scheme keyed in your process.
 We store no prompts or answers because we never receive them.
 
 ## Verification
@@ -80,7 +98,7 @@ We store no prompts or answers because we never receive them.
 
 ## Exactness
 
-The model runs with int8 weights and a fixed quantization of activations. Masking does not change any bit of
+The model runs with int8 weights and a fixed quantization of activations. The encryption does not change any bit of
 the result: tokens and log-probabilities equal those of the same quantized model run in plaintext (measured,
 max logit difference 0.0 on Qwen2.5-0.5B; see the [docs index](../README.md#key-facts-at-a-glance)).
 Greedy decoding (`temperature=0`) is therefore reproducible across runs.
@@ -121,6 +139,6 @@ How masks are generated is selected with the client option `mask_scheme`
 
 | scheme | how masks are made | setup in your cache | status |
 |---|---|---|---|
-| `plain` (the client library's default on the standard schedule, `mask_scheme="auto"`) | computed on your machine without our help, no encryption assumption, no network | the model's int8 weights (several GB at 7B; kept anyway for the checks) | uses your idle CPU: at 7B on 4 vCPUs about 30 mask slots/s with AMX, 3.6 with AVX2 only |
+| `plain` (the client library's default on the standard schedule, `mask_scheme="auto"`) | computed on your machine without our help, no lattice assumption, no network | the model's int8 weights (several GB at 7B; kept anyway for the checks) | uses your idle CPU: at 7B on 4 vCPUs about 30 mask slots/s with AMX, 3.6 with AVX2 only |
 | `pks-v3` (the default on the fused schedule; opt-in elsewhere) | encrypted with a compact ring-LWE scheme; our GPU computes on ciphertexts; your process decrypts and self-checks | about 2 GB at 7B | **pending external review** (see [Security model](security.md)); about 13 MB of network per mask slot at 7B |
 | `mlwe` | encrypted with module-LWE, the scheme of our server deployments | much larger one-time setup (tens of GB at 7B) | default of our server-side deployments; no external audit yet |

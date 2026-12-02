@@ -77,7 +77,7 @@ export function OptionsPanel({ info, instructions, onInstructions, sampling, onS
           <h3 id="instructions-title">Instructions for this chat</h3>
           <p className="settings-text">
             How the assistant should behave in this conversation: a role, a tone, a format. Sent with every message of
-            this chat, masked like the rest.
+            this chat, encrypted like the rest.
           </p>
           <textarea className="field" aria-label="Instructions for this chat" rows={5} maxLength={maxInstr} value={text}
             placeholder="For example: You are a careful analyst. Answer briefly and name the page you rely on."

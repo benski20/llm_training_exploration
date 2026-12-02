@@ -36,8 +36,8 @@ export function PrivacyPanel({ info, status, onClose }: { info: Info; status: St
           ))}
         </ul>
         <p className="privacy-foot">
-          PGW Chat {info.version}. The masking and checks are the PGW client library's; its design and review status
-          are in the security documentation. No external audit has been completed yet.
+          PGW Chat {info.version}. The encryption (one-time masks) and the integrity checks are the PGW client
+          library's; its design and review status are in the security documentation. No external audit has been completed yet.
         </p>
       </div>
     </dialog>

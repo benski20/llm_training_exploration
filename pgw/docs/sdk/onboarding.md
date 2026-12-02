@@ -1,5 +1,9 @@
 # Onboarding: from sign-up to the first answer
 
+PGW is encrypted inference: the server you set up here encrypts what it sends to our GPUs with one-time masks,
+keeps the keys, and checks every result with a cryptographic integrity check
+([Concepts](concepts.md), [Security model](security.md)).
+
 You need a Linux server in the same cloud region as our GPUs, Python 3.11 to 3.13 and outbound HTTPS. No GPU on
 your side.
 
