@@ -33,7 +33,7 @@ _IMPORTS = _HIDE + """
 import importlib, pkgutil
 sys.path.insert(0, sys.argv[1])
 import pgw.sdk
-names = ["pgw", "pgw.cli.main", "pgw.cli.doctor"]
+names = ["pgw", "pgw.cli.main", "pgw.cli.doctor", "pgw.cli.verify_release"]
 names += [m.name for m in pkgutil.iter_modules(pgw.sdk.__path__, "pgw.sdk.")]
 for n in names:
     importlib.import_module(n)

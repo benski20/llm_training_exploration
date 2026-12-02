@@ -45,10 +45,12 @@ __all__ = ["cli", "main"]
 _LAZY = {
     "factory": ("pgw.factory.cli", "factory_group", "factory"),
     "gateway": ("pgw.gateway.cli", "gateway_group", "gateway"),
-    "sdk": ("pgw.sdk.cli", "sdk_group", "gateway"),
-    "setup": ("pgw.sdk.cli", "setup_cmd", "gateway"),
-    "status": ("pgw.sdk.cli", "status_cmd", "gateway"),
-    "logout": ("pgw.sdk.cli", "logout_cmd", "gateway"),
+    # the client library's commands need the base install only (tests/sdk/test_base_install.py)
+    "sdk": ("pgw.sdk.cli", "sdk_group", "client"),
+    "setup": ("pgw.sdk.cli", "setup_cmd", "client"),
+    "status": ("pgw.sdk.cli", "status_cmd", "client"),
+    "logout": ("pgw.sdk.cli", "logout_cmd", "client"),
+    "verify-release": ("pgw.cli.verify_release", "verify_release_cmd", "client"),
     "chat": ("pgw.chat.cli", "chat_command", "client"),
     "maskbox": ("pgw.maskbox.cli", "maskbox_group", "factory"),
 }

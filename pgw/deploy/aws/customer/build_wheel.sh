@@ -4,7 +4,11 @@
 #
 # Build it on AMAZON LINUX 2023 (glibc 2.34), the template's own image: a wheel built on Ubuntu 24.04 (glibc 2.39)
 # has extensions that need GLIBC_2.38 and does not load on Amazon Linux 2023. This script FAILS when an extension
-# in the wheel needs a glibc symbol version above MAX_GLIBC (default 2.34), wherever it was built.
+# in the wheel needs a glibc symbol version above MAX_GLIBC (default 2.34), wherever it was built, and tags the
+# wheel with that floor: pgw_sdk-<version>-cp311-abi3-manylinux_2_34_x86_64.whl. (A manylinux_2_28 wheel, for RHEL 8
+# and Debian 11, comes from scripts/release_check.sh or the CI workflow, which link against glibc 2.28.)
+# The manylinux tag and scripts/check_wheel.py were added on 2026-12-02 and have NOT been run on Amazon Linux 2023
+# yet (on Ubuntu 24.04 the same steps were run with a glibc-2.28 build).
 #
 #   bash deploy/aws/customer/build_wheel.sh [OUT_DIR]        # from pgw/ (a checkout or an extracted bundle), as root
 #   As a test-kit job on a fresh instance launched with --ami al2023 (no jobs/setup.sh):
@@ -48,22 +52,21 @@ if [ ! -x "$CARGO_HOME/bin/cargo" ]; then
 fi
 python3.12 -m venv /opt/pgw-wheel-venv
 rm -f "$OUT"/pgw_sdk-*.whl
-PGW_REQUIRE_NATIVE=1 /opt/pgw-wheel-venv/bin/pip wheel . --no-deps -w "$OUT" 2>&1 | tail -3
-WHEEL="$(ls "$OUT"/pgw_sdk-*.whl | head -n 1)"
+rm -rf "$OUT/raw"
+PGW_REQUIRE_NATIVE=1 /opt/pgw-wheel-venv/bin/pip wheel . --no-deps -w "$OUT/raw" 2>&1 | tail -3
 
-# ---- the check: every extension is in the wheel and none needs a glibc newer than MAX_GLIBC -------------------
-X="$(mktemp -d)"
-/opt/pgw-wheel-venv/bin/python -m zipfile -e "$WHEEL" "$X"
+# ---- the tag and the check: auditwheel names the glibc the extensions really need (manylinux_2_34 from an Amazon
+# Linux 2023 build) and refuses a tag they do not keep; scripts/check_wheel.py then checks the result on its own
+# (extensions present, no glibc symbol above the tag or above MAX_GLIBC, licence files, nothing but the package)
+/opt/pgw-wheel-venv/bin/pip install -q "auditwheel>=6" "patchelf>=0.17"
+RAW="$(ls "$OUT"/raw/pgw_sdk-*.whl | head -n 1)"
+PLAT="manylinux_${MAX_GLIBC/./_}_$(uname -m)"
 bad=0
-for m in pgw_fast pgw_ntt pgw_pks; do
-  so="$(ls "$X"/$m*.so 2>/dev/null | head -n 1)"
-  [ -n "$so" ] || { echo "FAIL: $m is not in the wheel"; bad=1; continue; }
-  need="$(objdump -T "$so" | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -V | tail -n 1)"
-  top="$(printf '%s\n%s\n' "$need" "$MAX_GLIBC" | sort -V | tail -n 1)"
-  if [ "$top" = "$MAX_GLIBC" ]; then echo "ok:   $m needs glibc up to $need (limit $MAX_GLIBC)"
-  else echo "FAIL: $m needs glibc $need, above the limit $MAX_GLIBC: build on Amazon Linux 2023 or an older base"; bad=1; fi
-done
-rm -rf "$X"
+PATH="/opt/pgw-wheel-venv/bin:$PATH" /opt/pgw-wheel-venv/bin/auditwheel repair --plat "$PLAT" -w "$OUT" "$RAW" 2>&1 | tail -n 2 || bad=1
+rm -rf "$OUT/raw"
+WHEEL="$(ls "$OUT"/pgw_sdk-*.whl 2>/dev/null | head -n 1)"
+[ -n "$WHEEL" ] || { echo "no wheel: the extensions need a glibc newer than $MAX_GLIBC; build on Amazon Linux 2023 or an older base"; exit 1; }
+/opt/pgw-wheel-venv/bin/python scripts/check_wheel.py --max-glibc "$MAX_GLIBC" "$WHEEL" || bad=1
 { . /etc/os-release && echo "built on: $PRETTY_NAME"; ldd --version 2>&1 | sed -n 1p; python3.12 -V; rustc --version 2>/dev/null; } | tee "$OUT/build-host.txt"
 /opt/pgw-wheel-venv/bin/python -c 'import sys, zipfile
 z = zipfile.ZipFile(sys.argv[1])

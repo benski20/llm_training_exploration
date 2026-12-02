@@ -203,7 +203,16 @@ def _check_packages() -> tuple[Status, str, dict[str, Any]]:
             missing.append(m)
     if missing:
         return "fail", f"missing core modules: {', '.join(missing)}", data
-    return "ok", f"torch {data.get('torch')}, numpy {data.get('numpy')}, cryptography {data.get('cryptography')}", data
+    note = ""
+    import torch
+
+    if getattr(torch.version, "cuda", None) and not torch.cuda.is_available():
+        # plain `pip install pgw-sdk` on Linux x86_64: PyPI's default torch brings CUDA libraries the client never uses
+        data["torch_build"] = "cuda"
+        note = ("; this PyTorch is the CUDA build and no GPU is present: it works, the CPU build is several GB "
+                "smaller (pip install torch --index-url https://download.pytorch.org/whl/cpu)")
+    return "ok", (f"torch {data.get('torch')}, numpy {data.get('numpy')}, cryptography {data.get('cryptography')}"
+                  + note), data
 
 
 def _check_extras(roles: Iterable[str], required: bool) -> tuple[Status, str, dict[str, Any]]:
@@ -217,7 +226,9 @@ def _check_extras(roles: Iterable[str], required: bool) -> tuple[Status, str, di
     if not missing:
         return "ok", "all extras for " + ", ".join(roles), data
     msg = "; ".join(f"{r}: {', '.join(m)} (pip install 'pgw-sdk[{r}]')" for r, m in missing.items())
-    return ("fail" if required else "warn"), msg, data
+    if not required:  # `pgw doctor` after a plain `pip install pgw-sdk`: nothing the client library needs is missing
+        return "warn", "server roles only (the client library and pgw sdk serve need none of these): " + msg, data
+    return "fail", msg, data
 
 
 def _check_entropy() -> tuple[Status, str, dict[str, Any]]:

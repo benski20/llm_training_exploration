@@ -10,26 +10,42 @@ build-backend = "setuptools.build_meta"
 name = "pgw-sdk"
 dynamic = ["version"]  # single source: pgw.__version__
 description = "PGW (Private Gateway): private LLM inference over public open weights with one-time masks"
-readme = "README.md"
+# The long description customers see on a package index: README.sdk.md. README.md is the repository's own page
+# (it links files that are not in the wheel).
+readme = "README.sdk.md"
 requires-python = ">=3.11"
+# Proprietary (the owner's decision): the expression below, the LICENSE file in the wheel and the Licence section
+# of README.sdk.md say the same thing. PEP 639: with a licence expression there is no "License ::" classifier.
 license = "LicenseRef-Proprietary"
 license-files = ["LICENSE", "THIRD_PARTY_NOTICES.txt"]
 authors = [{ name = "PGW maintainers" }]
+keywords = ["llm", "private inference", "openai", "one-time mask", "confidential computing"]
+# No [project.urls]: there is no public home page, documentation site or issue tracker yet (RELEASING.md).
+# Operating systems: only what has been built, installed and run. Linux aarch64 and macOS arm64 wheels are
+# configured ([tool.cibuildwheel]) but not yet built: add their classifiers with the first release that has them.
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
+    "Intended Audience :: Information Technology",
+    "Topic :: Security :: Cryptography",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Rust",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: Implementation :: CPython",
     "Operating System :: POSIX :: Linux",
-    "Operating System :: MacOS",
     "Typing :: Typed",
 ]
-# Base install = the client library (`from pgw import OpenAI`): the in-process gateway runs on CPU.
-# torch is needed for the CPU tensor work of the gateway; install the CPU build (see docs/sdk/quickstart.md:
-# `--extra-index-url https://download.pytorch.org/whl/cpu`), the default Linux x86_64 wheel on PyPI pulls CUDA.
+# Base install = the client library (`from pgw import OpenAI`) AND everything `pgw setup` and `pgw sdk serve`
+# need (the serve port is the standard library's HTTP server): the quickstart's one line needs no extra
+# (tests/sdk/test_base_install.py runs both with the server extras' packages hidden).
+# torch does the CPU tensor work of the in-process gateway. A package cannot name an index for one dependency, so
+# plain `pip install pgw-sdk` on Linux x86_64 takes PyPI's default torch, which brings CUDA libraries (works, several
+# GB larger; `pgw setup` and `pgw doctor` say so in one line). The CPU build comes with
+# `--extra-index-url https://download.pytorch.org/whl/cpu` or with the hash-locked files in requirements/client/.
 dependencies = [
     "numpy>=1.26",
     "torch>=2.4",
@@ -51,7 +67,8 @@ dependencies = [
 client = []
 # CUDA int8 GEMMs come from the CUDA build of torch; this extra adds GPU helpers only.
 gpu = ["nvidia-ml-py>=12"]
-# Customer-side OpenAI-compatible gateway as a standalone server (pgw gateway serve).
+# Customer-side OpenAI-compatible gateway as a standalone server (pgw gateway serve): keys, quotas, audit log,
+# metrics. NOT needed for `pgw sdk serve`.
 gateway = [
     "fastapi>=0.110",
     "uvicorn[standard]>=0.29",
@@ -89,8 +106,10 @@ kms-gcp = ["google-cloud-kms>=2.21"]
 kms-azure = ["azure-identity>=1.15", "azure-keyvault-keys>=4.9"]
 # Optional Rust reference core as a Python extension (pgw/rust/pgw-core-rs, feature "python").
 rust = ["maturin>=1.5"]
-# Wheel builds and the release check (scripts/release_check.sh).
-release = ["build>=1.2", "setuptools-rust>=1.9", "auditwheel>=6; sys_platform == 'linux'", "twine>=5"]
+# Wheel builds, the release check (scripts/release_check.sh) and the release files (scripts/release.py).
+# Signing uses the gpg or cosign program, or `pip install sigstore` (not listed: large, and only one is needed).
+release = ["build>=1.2", "setuptools-rust>=1.9", "auditwheel>=6; sys_platform == 'linux'",
+           "patchelf>=0.17; sys_platform == 'linux'", "twine>=5"]
 dev = [
     "pgw-sdk[gateway,service,factory,pack]",
     "pytest>=8",
@@ -119,7 +138,7 @@ pgw = ["py.typed", "observability/static/*", "console/static/**/*", "design/*.cs
 build = "cp311-*"
 skip = "*-musllinux_*"
 build-frontend = "build"
-test-command = "python {project}/scripts/smoke_installed.py"
+test-command = "python {package}/scripts/smoke_installed.py"
 
 [tool.cibuildwheel.environment]
 PGW_REQUIRE_NATIVE = "1"
@@ -131,7 +150,7 @@ PIP_EXTRA_INDEX_URL = "https://download.pytorch.org/whl/cpu"
 manylinux-x86_64-image = "manylinux_2_28"
 manylinux-aarch64-image = "manylinux_2_28"
 before-all = "curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable"
-repair-wheel-command = "auditwheel repair --plat manylinux_2_28_$(uname -m) -w {dest_dir} {wheel}"
+repair-wheel-command = "auditwheel repair --plat manylinux_2_28_$(uname -m) -w {dest_dir} {wheel} && python {package}/scripts/check_wheel.py {dest_dir}/*.whl"
 
 [tool.cibuildwheel.macos]
 archs = ["arm64"]

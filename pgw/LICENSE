@@ -6,7 +6,21 @@ This software, including its source code, compiled native extensions and documen
 proprietary and confidential. It is licensed, not sold. Use is permitted only under a written
 agreement (pilot, evaluation or commercial) with the PGW maintainers and only for the term and
 purposes stated there. Without such an agreement you may not use, copy, modify, distribute,
-sublicense or reverse engineer it.
+sublicense or reverse engineer it. Obtaining the software, from a package index or elsewhere,
+grants no licence.
+
+What a licensee may do. Under such an agreement, and unless it says otherwise, you may:
+  1. install and run the software on machines you own or control, for your own organisation's
+     use of the PGW service with the API keys issued to you;
+  2. make the copies that installing, backing up and operating it need, including a copy in
+     your organisation's own private package index or artefact store and in your own machine
+     or container images, with this notice kept intact;
+  3. verify a release (its checksums and signatures) and audit what it sends over the network.
+You may not: give or make available the software to anyone outside your organisation; modify
+it or build derived works from it; reverse engineer, decompile or disassemble the compiled
+parts, except where the law permits it despite this term; remove or alter this notice or the
+third-party notices; or keep using it after the agreement has ended. Where this notice and
+the agreement differ, the agreement governs.
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING
 BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND

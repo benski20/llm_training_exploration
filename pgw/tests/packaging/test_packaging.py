@@ -35,6 +35,21 @@ def test_distribution_metadata() -> None:
     assert p["scripts"]["pgw"] == "pgw.cli.main:main"
 
 
+def test_long_description_is_the_customer_page() -> None:
+    p = PY["project"]
+    assert p["readme"] == "README.sdk.md"
+    text = (ROOT / "README.sdk.md").read_text()
+    assert text.startswith("# pgw-sdk") and "LicenseRef-Proprietary" in text
+    assert "pip install pgw-sdk && pgw setup" in text
+    assert not re.findall(r"\]\((?!https?://)[^)]+\)", text)  # a package index cannot follow links into the repository
+    # only what has been built and run is claimed; a licence classifier would contradict the licence expression
+    assert "Operating System :: POSIX :: Linux" in p["classifiers"]
+    assert not [c for c in p["classifiers"] if c.startswith(("License ::", "Operating System :: MacOS"))]
+    assert "urls" not in p  # none is real yet
+    lic = (ROOT / "LICENSE").read_text()
+    assert "Proprietary License" in lic and "What a licensee may do" in lic and "All rights reserved" in lic
+
+
 def test_client_install_is_the_base_install() -> None:
     deps = {re.split(r"[<>=\[;]", d)[0] for d in PY["project"]["dependencies"]}
     # what the in-process gateway imports (tokenizer, chat template, provider connection)
