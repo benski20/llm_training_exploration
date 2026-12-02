@@ -1,0 +1,193 @@
+# HTML/SVG templates: long markup lines are intended.
+# ruff: noqa: E501, RUF001
+"""Inline SVG diagrams of the developer platform (static, no customer data).
+
+Three drawings, each in a wide form and a tall form for narrow screens (CSS shows one):
+
+* :func:`request_flow`: how one request travels (application, the customer's server, our GPUs and back);
+* :func:`visibility`: what stays with the customer and what the provider sees;
+* :func:`two_ways`: the two ways to start (a server the customer has, or one the customer starts).
+
+Rules: geometry in attributes only and colour by class (the content security policy allows no ``style``
+attribute; ``static/platform.css`` section 7 has the classes, for both themes); no external asset; every drawing has
+a ``<title>`` and ``<desc>`` for screen readers and a visible caption that says the same in words. The statements
+are those of ``docs/sdk/concepts.md`` and ``docs/sdk/managed-endpoint.md``.
+"""
+
+from __future__ import annotations
+
+from pgw.platform.ui import e
+
+__all__ = ["request_flow", "two_ways", "visibility"]
+
+_LOCK = '<rect x="3" y="7" width="10" height="7" rx="1.5"/><path d="M5.2 7V5a2.8 2.8 0 0 1 5.6 0v2"/>'
+_EYE = '<path d="M1.5 8s2.4-4.5 6.5-4.5S14.5 8 14.5 8s-2.4 4.5-6.5 4.5S1.5 8 1.5 8z"/><circle cx="8" cy="8" r="1.9"/>'
+
+
+def _text(x: float, y: float, s: str, cls: str = "dgm-s", anchor: str = "start") -> str:
+    a = "" if anchor == "start" else f' text-anchor="{anchor}"'
+    return f'<text x="{x:g}" y="{y:g}" class="{cls}"{a}>{e(s)}</text>'
+
+
+def _box(x: float, y: float, w: float, h: float, cls: str = "dgm-box", rx: float = 4) -> str:
+    return f'<rect x="{x:g}" y="{y:g}" width="{w:g}" height="{h:g}" rx="{rx:g}" class="{cls}"/>'
+
+
+def _arrow(x1: float, y1: float, x2: float, y2: float, *, soft: bool = False) -> str:
+    """A straight, axis-aligned arrow from (x1, y1) to (x2, y2)."""
+    line, head = ("dgm-line-soft", "dgm-head-soft") if soft else ("dgm-line", "dgm-head")
+    s = 4.5
+    if y1 == y2:  # horizontal
+        d = 1 if x2 > x1 else -1
+        pts = f"{x2:g},{y2:g} {x2 - d * 8:g},{y2 - s:g} {x2 - d * 8:g},{y2 + s:g}"
+        end = f"{x2 - d * 7:g},{y2:g}"
+    else:  # vertical
+        d = 1 if y2 > y1 else -1
+        pts = f"{x2:g},{y2:g} {x2 - s:g},{y2 - d * 8:g} {x2 + s:g},{y2 - d * 8:g}"
+        end = f"{x2:g},{y2 - d * 7:g}"
+    return f'<path d="M{x1:g},{y1:g} L{end}" class="{line}"/><polygon points="{pts}" class="{head}"/>'
+
+
+def _step(x: float, y: float, n: int) -> str:
+    return (f'<circle cx="{x:g}" cy="{y:g}" r="8.5" class="dgm-head"/>'
+            + _text(x, y + 4, str(n), "dgm-n", "middle"))
+
+
+def _icon(x: float, y: float, body: str) -> str:
+    return f'<g transform="translate({x:g} {y:g})" class="dgm-icon">{body}</g>'
+
+
+def _svg(cls: str, uid: str, w: int, h: int, title: str, desc: str, body: str) -> str:
+    return (f'<svg class="{cls}" viewBox="0 0 {w} {h}" role="img" aria-labelledby="{uid}-t {uid}-d">'
+            f'<title id="{uid}-t">{e(title)}</title><desc id="{uid}-d">{e(desc)}</desc>{body}</svg>')
+
+
+def _figure(name: str, title: str, desc: str, wide: tuple[int, int, str], tall: tuple[int, int, str],
+            caption: str) -> str:
+    return (f'<figure class="dgm dgm-{name}">'
+            + _svg("dgm-wide", f"dgm-{name}-w", wide[0], wide[1], title, desc, wide[2])
+            + _svg("dgm-tall", f"dgm-{name}-n", tall[0], tall[1], title, desc, tall[2])
+            + f'<figcaption>{caption}</figcaption></figure>')
+
+
+# ---- (a) how a request flows ----------------------------------------------------------------------------
+_FLOW_TITLE = "How a request flows"
+_FLOW_DESC = ("Your application sends a prompt to your server, inside your network. Your server masks the data. "
+              "Our GPUs compute on the masked data and return a masked result. Your server checks the result, "
+              "removes the mask and gives your application the answer.")
+
+
+def request_flow() -> str:
+    wide = (
+        _box(4, 4, 358, 242, "dgm-zone", 6) + _text(20, 27, "Your network", "dgm-l")
+        + _box(438, 4, 158, 242, "dgm-zone-plain", 6) + _text(454, 27, "PGW service", "dgm-l")
+        # your application
+        + _box(20, 92, 110, 76) + _text(75, 126, "Your", "dgm-t", "middle") + _text(75, 143, "application", "dgm-t", "middle")
+        # your server
+        + _box(186, 62, 160, 136) + _text(266, 88, "Your server", "dgm-t", "middle")
+        + _text(266, 105, "PGW client library", "dgm-s", "middle")
+        + '<path d="M202,118 H330" class="dgm-rule"/>'
+        + _step(212, 140, 1) + _text(228, 144, "masks the data")
+        + _step(212, 172, 3) + _text(228, 176, "checks, unmasks")
+        # our GPUs
+        + _box(450, 92, 134, 76) + _text(517, 116, "Our GPUs", "dgm-t", "middle")
+        + _step(470, 142, 2) + _text(486, 139, "compute on") + _text(486, 154, "masked data")
+        # arrows
+        + _arrow(130, 116, 186, 116) + _text(158, 108, "prompt", "dgm-s", "middle")
+        + _arrow(186, 146, 130, 146) + _text(158, 163, "answer", "dgm-s", "middle")
+        + _arrow(346, 116, 450, 116) + _text(398, 108, "masked data", "dgm-s", "middle")
+        + _arrow(450, 146, 346, 146) + _text(398, 163, "masked result", "dgm-s", "middle")
+    )
+    tall = (
+        _box(4, 4, 332, 326, "dgm-zone", 6) + _text(20, 27, "Your network", "dgm-l")
+        + _box(70, 40, 200, 52) + _text(170, 71, "Your application", "dgm-t", "middle")
+        + _box(50, 160, 240, 150) + _text(170, 186, "Your server", "dgm-t", "middle")
+        + _text(170, 203, "PGW client library", "dgm-s", "middle")
+        + '<path d="M66,218 H274" class="dgm-rule"/>'
+        + _step(80, 246, 1) + _text(98, 250, "masks the data")
+        + _step(80, 280, 3) + _text(98, 284, "checks, then unmasks")
+        + _arrow(140, 92, 140, 160) + _text(130, 130, "prompt", "dgm-s", "end")
+        + _arrow(200, 160, 200, 92) + _text(210, 130, "answer")
+        + _box(4, 396, 332, 120, "dgm-zone-plain", 6) + _text(20, 419, "PGW service", "dgm-l")
+        + _box(60, 434, 220, 64) + _text(170, 458, "Our GPUs", "dgm-t", "middle")
+        + _step(96, 478, 2) + _text(114, 482, "compute on masked data")
+        + _arrow(140, 310, 140, 434) + _text(130, 368, "masked data", "dgm-s", "end")
+        + _arrow(200, 434, 200, 310) + _text(210, 368, "masked result")
+    )
+    return _figure("flow", _FLOW_TITLE, _FLOW_DESC, (600, 250, wide), (340, 520, tall),
+                   "Your application talks to your server, inside your network. The server masks the data (1), our "
+                   "GPUs compute on masked data (2), and the server checks each result and removes the mask (3). "
+                   "Prompts and answers are in plain text only on your side.")
+
+
+# ---- (b) what we can and cannot see ---------------------------------------------------------------------
+_YOURS = ("Prompts and conversation history", "Answers and token probabilities", "The model's intermediate values",
+          "Your one-time masks and their keys")
+_OURS = ("Masked data, random to us", "Which model you use", "How many tokens, and when",
+         "Timing and sizes on the network")
+_VIS_TITLE = "What we can and cannot see"
+_VIS_DESC = ("Readable only by you: " + "; ".join(_YOURS).lower() + ". Visible to PGW: "
+             + "; ".join(_OURS).lower() + ".")
+
+
+def _panel(x: float, y: float, w: float, h: float, label: str, sub: str, rows: tuple[str, ...], icon: str,
+           cls: str) -> str:
+    out = _box(x, y, w, h, cls, 6) + _text(x + 20, y + 28, label, "dgm-l") + _text(x + 20, y + 47, sub)
+    out += f'<path d="M{x + 20:g},{y + 60:g} H{x + w - 20:g}" class="dgm-rule"/>'
+    for i, row in enumerate(rows):
+        ry = y + 76 + i * 34
+        out += _icon(x + 20, ry, icon) + _text(x + 46, ry + 12.5, row, "dgm-t")
+    return out
+
+
+def visibility() -> str:
+    wide = (_panel(4, 4, 288, 216, "Stays with you", "Readable only inside your process", _YOURS, _LOCK, "dgm-zone")
+            + _panel(308, 4, 288, 216, "What we see", "Needed to run and bill the service", _OURS, _EYE,
+                     "dgm-zone-plain"))
+    tall = (_panel(4, 4, 332, 216, "Stays with you", "Readable only inside your process", _YOURS, _LOCK, "dgm-zone")
+            + _panel(4, 236, 332, 216, "What we see", "Needed to run and bill the service", _OURS, _EYE,
+                     "dgm-zone-plain"))
+    return _figure("see", _VIS_TITLE, _VIS_DESC, (600, 224, wide), (340, 456, tall),
+                   "We see that a request happened, for which model, how long it was and when. We do not see what "
+                   "it says.")
+
+
+# ---- (c) the two ways to start --------------------------------------------------------------------------
+_WAYS_TITLE = "Two ways to start"
+_WAYS_DESC = ("If you have a server: run one line on it, then use it from your code. If you need a server: start "
+              "one next to this service, in your own cloud account, then use it. Both end with a first private "
+              "answer.")
+
+
+def _lane(x: float, y: float, label: str, a: tuple[str, str], b: tuple[str, str, str], wa: float, wb: float,
+          gap: float) -> str:
+    bx = x + wa + gap
+    return (_text(x, y, label, "dgm-l")
+            + _box(x, y + 12, wa, 56) + _text(x + 16, y + 36, a[0], "dgm-t") + _text(x + 16, y + 54, a[1])
+            + _arrow(x + wa, y + 40, bx, y + 40)
+            + _box(bx, y + 12, wb, 56) + _text(bx + 16, y + 36, b[0], "dgm-t") + _text(bx + 16, y + 54, b[1], b[2]))
+
+
+def two_ways() -> str:
+    have = (("Run one line on it", "pip install, then pgw setup"), ("Use it", "from pgw import OpenAI", "dgm-m"))
+    need = (("Start one next to this service", "in your own cloud account"), ("Use it", "the OpenAI interface", "dgm-s"))
+    wide = (
+        _lane(4, 14, "I have a server", have[0], have[1], 204, 170, 36)
+        + _lane(4, 116, "I need a server", need[0], need[1], 204, 170, 36)
+        + '<path d="M414,54 H436 V92 H462" class="dgm-line"/><path d="M414,156 H436 V112 H462" class="dgm-line"/>'
+        + '<polygon points="470,92 462,87.5 462,96.5" class="dgm-head"/>'
+        + '<polygon points="470,112 462,107.5 462,116.5" class="dgm-head"/>'
+        + _box(470, 72, 126, 60, "dgm-box", 30) + _text(533, 98, "First private", "dgm-t", "middle")
+        + _text(533, 115, "answer", "dgm-t", "middle")
+    )
+
+    def stack(y: float, label: str, a: tuple[str, str], b: tuple[str, str, str]) -> str:
+        return (_text(4, y, label, "dgm-l")
+                + _box(4, y + 12, 332, 54) + _text(20, y + 35, a[0], "dgm-t") + _text(20, y + 53, a[1])
+                + _arrow(170, y + 66, 170, y + 96)
+                + _box(4, y + 96, 332, 54) + _text(20, y + 119, b[0], "dgm-t") + _text(20, y + 137, b[1], b[2]))
+
+    tall = stack(14, "I have a server", have[0], have[1]) + stack(196, "I need a server", need[0], need[1])
+    return _figure("ways", _WAYS_TITLE, _WAYS_DESC, (600, 190, wide), (340, 350, tall),
+                   "Either way, the machine that runs the PGW client library is yours, and it is in the same "
+                   "data center as our GPUs.")
