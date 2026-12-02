@@ -7,8 +7,11 @@ allow-list (:data:`TEXT_EXTENSIONS`, ``.pdf``, ``.docx``) and confirmed by the c
 
 **An uploaded file is hostile until proven otherwise.** :func:`extract` therefore does the parsing in a short-lived
 child process (:func:`_worker`) that first gives itself a CPU-time limit and an address-space limit, under a
-wall-clock timeout of the parent; the child
-gets the bytes on stdin and returns JSON on stdout, it opens no file and no socket. Inside it:
+wall-clock timeout of the parent; the child gets the bytes on stdin and returns JSON on stdout. Its environment
+holds no setting of the application (no key, no token). Before it parses a byte it seals itself
+(:func:`_seal`): its limit on open files is set to zero, so whatever the file makes a parser do, the child can
+open no file (the key and the token on the server are files) and make no socket (no network). On Linux a child
+that could not seal itself refuses the file. Inside it:
 
 * PDF: at most :data:`MAX_PDF_PAGES` pages are read (the rest are counted and reported, never parsed), encrypted
   files are refused, and ``pypdf``'s own decompression limits apply.
@@ -287,8 +290,81 @@ def _limits() -> None:  # pragma: no cover - runs in the child, before it reads 
             resource.setrlimit(what, (value, value))
 
 
+def _prepare(kind: str) -> None:  # pragma: no cover - runs in the child
+    """Import, before the file is looked at, everything its parser may ask for later: a sealed child cannot open
+    a file, so a module or a codec that Python would load on first use must be loaded now."""
+    import codecs
+    import contextlib
+    import importlib
+    import logging  # noqa: F401 - used by the PDF branch
+    import pkgutil
+    import socket  # noqa: F401 - the seal's own check
+
+    for name in ("utf-8", "utf-16", "utf-16-le", "utf-16-be", "utf-32", "cp1252", "latin-1", "ascii"):
+        codecs.lookup(name)
+    for name in ("base64", "binascii", "datetime", "decimal", "hashlib", "linecache", "math", "re", "struct",
+                 "tokenize", "traceback", "unicodedata", "warnings", "zlib"):  # what a parser may import on first use
+        with contextlib.suppress(ImportError):
+            importlib.import_module(name)
+    if kind in ("pdf", "docx"):
+        import encodings
+
+        # a PDF names the encodings of its own strings; a zip archive's member names are cp437
+        for mod in pkgutil.iter_modules(encodings.__path__):
+            with contextlib.suppress(Exception):
+                importlib.import_module("encodings." + mod.name)
+    if kind == "pdf":
+        with contextlib.suppress(ImportError):
+            import pypdf
+
+            for mod in pkgutil.walk_packages(pypdf.__path__, "pypdf."):
+                with contextlib.suppress(Exception):  # a part that needs a package which is not installed
+                    importlib.import_module(mod.name)
+    elif kind == "docx":
+        import zipfile  # noqa: F401
+        import zlib  # noqa: F401
+        from xml.parsers import expat  # noqa: F401
+
+
+def _seal() -> bool:  # pragma: no cover - runs in the child
+    """From here on this process can get no new file descriptor: it can open no file, make no socket or pipe and
+    start no program, and it cannot lift the limit again (it is the hard limit). Returns whether that is in force,
+    found out by trying; ``False`` where the platform has no such limit."""
+    import contextlib
+
+    try:
+        import resource
+    except ImportError:
+        return False
+    with contextlib.suppress(ValueError, OSError):
+        resource.setrlimit(resource.RLIMIT_NOFILE, (0, 0))
+    if hasattr(resource, "RLIMIT_NPROC"):
+        with contextlib.suppress(ValueError, OSError):
+            resource.setrlimit(resource.RLIMIT_NPROC, (0, 0))
+    for attempt in (_file_fd, _socket_fd):
+        try:
+            fd = attempt()
+        except OSError:
+            continue
+        os.close(fd)
+        return False
+    return True
+
+
+def _file_fd() -> int:  # pragma: no cover - runs in the child
+    return os.open(os.devnull, os.O_RDONLY)
+
+
+def _socket_fd() -> int:  # pragma: no cover - runs in the child
+    import socket
+
+    return socket.socket(socket.AF_INET, socket.SOCK_STREAM).detach()
+
+
 def extract(kind: str, data: bytes, *, timeout_s: float = WORKER_WALL_S) -> dict[str, Any]:
-    """Extract ``data`` (a file of kind ``kind``, see :func:`kind_of`) in a resource-limited child process.
+    """Extract ``data`` (a file of kind ``kind``, see :func:`kind_of`) in a resource-limited child process that
+    cannot open a file or a socket. The result's ``"sealed"`` says whether that confinement was in force (always
+    on Linux, where a child that is not sealed reads nothing).
 
     Raises:
         ExtractError: as :func:`extract_local`, or ``too_complex`` when the child ran out of time or memory.
@@ -316,15 +392,22 @@ def extract(kind: str, data: bytes, *, timeout_s: float = WORKER_WALL_S) -> dict
     if out.get("error"):
         err = out["error"]
         raise ExtractError(str(err.get("code") or "extract_failed"), str(err.get("message") or "unreadable file"))
+    if sys.platform.startswith("linux") and out.get("sealed") is not True:
+        raise ExtractError("extract_failed", "the file was not read: its reader could not be confined")
     return out
 
 
 def _worker(argv: list[str]) -> int:  # pragma: no cover - runs in the child
     _limits()
     kind = argv[1] if len(argv) > 1 else ""
+    _prepare(kind)
     data = sys.stdin.buffer.read()
+    sealed = _seal()
     try:
+        if not sealed and sys.platform.startswith("linux"):
+            raise ExtractError("extract_failed", "the file was not read: its reader could not be confined")
         out = extract_local(kind, data)
+        out["sealed"] = sealed
     except ExtractError as exc:
         out = {"error": {"code": exc.code, "message": exc.message}}
     except MemoryError:

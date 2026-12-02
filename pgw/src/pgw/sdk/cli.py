@@ -1049,9 +1049,10 @@ def serve_cmd(model: str | None, host: str, port: int, api_key_file: Path | None
     from pgw.sdk.client import OpenAI
     from pgw.sdk.keys import parse_key
     from pgw.sdk.options import SDKOptions, canonical_model
-    from pgw.sdk.serve import make_chat, make_server
+    from pgw.sdk.serve import keep_memory_private, make_chat, make_server
 
     apply_malloc_tuning()
+    keep_memory_private()  # the key and the token are in this process: no other process of this user may read it
     if api_key_file is not None:
         key_text = api_key_file.read_text(encoding="utf-8").strip()
     else:

@@ -186,6 +186,11 @@ RestartSec=15
 NoNewPrivileges=yes
 ProtectSystem=full
 PrivateTmp=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+LimitCORE=0
 [Install]
 WantedBy=multi-user.target
 UNIT

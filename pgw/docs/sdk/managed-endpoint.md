@@ -97,6 +97,47 @@ What that means, line by line, and where it is not met yet. "The service" is `pg
 | least privilege, no access for us | unchanged: the stack creates no role, user or key for us, and CloudFront is yours | met |
 | an allow-list of addresses | `AllowedCidr`, enforced at CloudFront | built |
 
+### Public access: what an outsider can and cannot do
+
+The public path was read once more as an attacker would read it, from the address on the internet to the process
+on your server. "Outsider" is anyone who has the address and not the access token. Every row is covered by a
+test that runs without a network; none has been tried against a launched stack yet.
+
+| an outsider tries to | what happens |
+|---|---|
+| read something without the token | Three things answer. `/healthz` says `{"status": "ok"}` and nothing else. `/chat/` gives the sign-in page and its script and style files, the same for everyone. `/chat/api/session` says "not signed in". Everything else is `401` or `404` with one fixed text each: no version, no model name, nothing of the request repeated |
+| guess the token | The token has 256 random bits. One address gets 10 free wrong tokens, then a lockout that doubles from 1 second to 15 minutes: at best about 1,500 guesses a day. All addresses together get 120 wrong tokens a minute, 172,800 a day, before only known callers are still listened to. A year of that finds the token with a chance below 1 in 10^69. The chat's sign-in and the API share the count |
+| lock your users out by guessing | An address is locked out only by its own wrong tokens. A flood of wrong tokens from many addresses keeps callers from *new* addresses out while it lasts (`429`); callers that used the right token in the last day are not affected. `AllowedCidr` or a WAF rate rule stops the flood at CloudFront |
+| pose as another address, or as an https caller | The caller's address and the scheme are taken from CloudFront's headers only on requests that carry the origin secret CloudFront adds; CloudFront replaces those headers when a caller sends them. A request that reaches the load balancer another way (an application in the client group) is counted under its connection's address |
+| go around CloudFront | The load balancer has no public address. Its security group admits CloudFront's origin-facing servers and the client group, the servers admit the load balancer only |
+| hold connections open with slow requests | Headers must arrive within 10 seconds, a body within 120, and a body is read only after the token (API) or the session (chat) was checked. At most 256 connections are open; one more gets `503` |
+| send something huge | Headers over 32 KiB: `431`. An API body over 8 MiB, a chat request over 1 MiB, an uploaded file over 20 MB: `413`, decided from the announced length before anything is read. A body without a length (chunked) is refused. Without the token or a session no body is read at all |
+| make the server and CloudFront disagree where a request ends | A request must state its length once, in digits, or it gets `400`. Whenever the server answers without having read a body, it closes the connection, so a left-over body is never taken for the next caller's request |
+| attack the document reader (needs a signed-in user to upload the file) | PDF and Word files are parsed in a child process with 30 seconds of CPU, 2 GB of memory and 60 seconds in all. Before it parses a byte the child gives up the ability to open any file or socket, so it cannot read the key or the token and has no network; its environment holds no setting of the service. The serving process does not let other processes of its user read its memory. At most 400 pages are read, a Word file's XML may not declare entities, and at most two files are read at once |
+| make a signed-in user's browser act for them (CSRF) | The session cookie is HttpOnly, `SameSite=Strict`, Secure and limited to `/chat`. Every changing call must come from the page's own origin over https and carry the session's CSRF token; other origins are refused, there is no CORS. The API takes the token from a header that a browser never adds by itself |
+| put the chat in a frame (clickjacking) | Every answer of the chat forbids framing (`frame-ancestors 'none'` and `X-Frame-Options: DENY`); CloudFront adds the same to the API's answers |
+| poison a cache, or read another caller's cached answer | CloudFront caches nothing, error answers included, and the API's answers say `no-store`. Only the chat's static files may be cached, by the browser; they are the same for everyone |
+| use a false Host header | CloudFront serves the distribution's own name only. The server compares the Host header with the page's origin and uses it for nothing else: redirects are relative, no address is built from it |
+| use an old TLS version | TLS 1.0 and 1.1 are refused at CloudFront, and again by the service when CloudFront reports one |
+| fill the server's disk with log lines | Each request is one line of metadata; the log is rotated every five minutes at 50 MB and five files are kept |
+
+What AWS sees, since the path runs through its services: CloudFront ends TLS, so requests and answers pass
+through CloudFront in clear, and travel from there to your load balancer as plain HTTP inside AWS's network. The
+access token, the origin secret and the API key are in AWS Secrets Manager in your account; the origin secret
+is also readable by whoever in your account may read the distribution's settings. The metadata log is in your
+CloudWatch. PGW is in none of these places.
+
+Not done yet:
+
+- Nothing in this table has run against a launched stack. In particular, that CloudFront replaces the origin
+  secret header and takes up a rotated secret is taken from AWS's documentation.
+- The document reader runs as the service's own user, not as a separate one, and without a system-call filter.
+  It can open nothing, but a reader that was taken over could still stop the service (which restarts).
+- Requests without a token are not rate limited per address by the service; they are refused cheaply, and a WAF
+  rule is the tool if someone sends millions.
+- The hop from CloudFront to your load balancer is plain HTTP inside AWS's network (the price of needing no
+  certificate; your own name and certificate, below, avoids CloudFront altogether).
+
 ### How this compares with a hosted AI API
 
 | | a hosted AI API | your endpoint with `Access=public` |

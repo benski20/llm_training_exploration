@@ -559,7 +559,7 @@ class ChatHandler(BaseHTTPRequestHandler):
             return None
         try:
             data = json.loads(self._raw.decode("utf-8")) if self._raw else {}
-        except (UnicodeDecodeError, ValueError):
+        except (UnicodeDecodeError, ValueError, RecursionError):  # the last: nested deeper than the parser goes
             self._error(400, "bad_request", "malformed JSON")
             return None
         if not isinstance(data, dict):

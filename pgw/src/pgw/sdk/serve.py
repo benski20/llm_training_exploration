@@ -30,7 +30,7 @@ from typing import Any
 from pgw.chat.server import ChatApp, ChatHandler
 from pgw.sdk.serve_guard import Arrival, FrontDoor, GuardedHandler, ServeGuard
 
-__all__ = ["CHAT_MOUNT", "MAX_BODY", "GatewayServer", "make_server"]
+__all__ = ["CHAT_MOUNT", "MAX_BODY", "GatewayServer", "keep_memory_private", "make_server"]
 
 log = logging.getLogger(__name__)
 MAX_BODY = 8 << 20
@@ -131,8 +131,9 @@ class _Handler(GuardedHandler, ChatHandler):
         return self._g_arrival
 
     def _is_chat(self) -> bool:
+        """Whether this request is the chat's (never when the chat is off: its paths are then the API's 404)."""
         path = self.path.split("?", 1)[0]
-        return path == CHAT_MOUNT or path.startswith(CHAT_MOUNT + "/")
+        return self.server.chat is not None and (path == CHAT_MOUNT or path.startswith(CHAT_MOUNT + "/"))
 
     def _chat_or_404(self) -> None:
         if self.server.chat is None or not self._is_chat():
@@ -187,6 +188,7 @@ class _Handler(GuardedHandler, ChatHandler):
             self._chat_or_404()
             return
         if self.path.split("?", 1)[0] != "/v1/chat/completions":
+            self.close_connection = True  # a body that was not read must not be taken for the next request
             self._oai_error(404, "not found", "not_found")
             return
         if not self._authorised():
@@ -203,7 +205,7 @@ class _Handler(GuardedHandler, ChatHandler):
             return
         try:
             body = json.loads(self.rfile.read(n))
-        except ValueError:
+        except (ValueError, RecursionError):  # not JSON, or nested deeper than the parser goes
             body = None
         if not isinstance(body, dict):
             self._oai_error(400, "the request body must be a JSON object")
@@ -250,6 +252,28 @@ class _Handler(GuardedHandler, ChatHandler):
             close = getattr(stream, "close", None)
             if close is not None:
                 close()
+
+
+def keep_memory_private() -> bool:
+    """Make this process unreadable for other processes of its own user (and keep it out of core dumps): the API
+    key and the access token are in its memory, and a file parser that was taken over (the chat reads PDF and Word
+    files in a child process of the same user) must not be able to read them from there. Linux: the "dumpable"
+    flag is cleared, after which only root may attach to the process or read its memory. Returns whether it is
+    in force; elsewhere nothing changes."""
+    import sys
+
+    if not sys.platform.startswith("linux"):
+        return False
+    try:
+        import ctypes
+        import resource
+
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+        libc = ctypes.CDLL(None, use_errno=True)
+        pr_set_dumpable, pr_get_dumpable = 4, 3
+        return bool(libc.prctl(pr_set_dumpable, 0, 0, 0, 0) == 0 and libc.prctl(pr_get_dumpable, 0, 0, 0, 0) == 0)
+    except (OSError, ValueError, AttributeError):
+        return False
 
 
 def make_chat(client: Any, *, token: str, model: str | None, state_dir: Any, history: bool = True,

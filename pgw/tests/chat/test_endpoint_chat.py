@@ -502,6 +502,40 @@ def test_answers_and_uploads_count_against_the_ports_limits(tmp_path: Path) -> N
         e.close()
 
 
+def test_what_an_outsider_can_reach_of_the_chat_without_the_token(ep: Endpoint) -> None:
+    """Before sign-in: the page and its files (the same for everyone), whether one is signed in, and the sign-in
+    itself. Nothing else, by any method; every answer forbids framing and names no software version."""
+    open_routes = {("GET", "/chat/"): 200, ("GET", "/chat/assets/app-abcdef12.js"): 200,
+                   ("GET", "/chat/api/session"): 200, ("HEAD", "/chat/"): 200, ("GET", "/chat"): 308}
+    closed = [("GET", "/chat/api/info"), ("GET", "/chat/api/status"), ("GET", "/chat/api/conversations"),
+              ("GET", "/chat/api/conversations/c_0123456789abcdef"), ("GET", "/chat/api/documents/d_" + "0" * 24),
+              ("POST", "/chat/api/chat"), ("POST", "/chat/api/documents"), ("POST", "/chat/api/warmup"),
+              ("POST", "/chat/api/linecheck"), ("POST", "/chat/api/logout"), ("DELETE", "/chat/api/conversations"),
+              ("POST", "/chat/api/chat/g_0123456789abcdef/stop"), ("PUT", "/chat/api/info"), ("PATCH", "/chat/api/info")]
+    for (method, path), status in open_routes.items():
+        r = ep.http.request(method, path)
+        assert r.status_code == status, (method, path)
+    for method, path in closed:
+        r = ep.http.request(method, path, headers={"Origin": ep.origin, "Content-Type": "application/json"},
+                            content=b"{}" if method != "GET" else None)
+        assert r.status_code == 401 and r.json()["error"]["code"] == "unauthenticated", (method, path, r.status_code)
+    assert ep.http.get("/chat/api/session").json() == {
+        "app": "PGW Chat", "auth": "cookie", "deployment": "endpoint", "signed_in": False}
+    assert ep.http.options("/chat/api/chat", headers={"Origin": "https://evil.example",
+                                                     "Access-Control-Request-Method": "POST"}).status_code == 403
+    for method, path in [*open_routes, *closed, ("GET", "/chat/nothing-here")]:
+        r = ep.http.request(method, path)
+        assert r.headers["x-frame-options"] == "DENY" and "frame-ancestors 'none'" in r.headers[
+            "content-security-policy"], (method, path)
+        assert r.headers["server"].strip() == "pgw" and "access-control-allow-origin" not in r.headers
+        assert "python" not in str(r.headers).lower()
+    assert ep.backend.requests == [] and len(ep.app.sessions) == 0
+    # JSON nested deeper than the parser goes is a plain 400 at the sign-in, not a dropped connection
+    r = ep.http.post("/chat/api/login", content=b"[" * 200000, headers={"Origin": ep.origin,
+                                                                        "Content-Type": "application/json"})
+    assert r.status_code == 400 and r.json()["error"]["code"] == "bad_request"
+
+
 def test_a_body_is_read_only_for_a_caller_who_is_signed_in(ep: Endpoint) -> None:
     """An upload may have 20 MB. Before sign-in (or from another origin, or without the CSRF token) the server
     answers from the headers alone and closes: it does not take the body in."""

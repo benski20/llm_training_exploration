@@ -533,6 +533,9 @@ def test_bootstrap_stub_run_as_the_template_starts_it(tmp_path: Path) -> None:
     assert calls[-1] == "cfn-signal -e 0 -r ready --stack s --resource EndpointGroup --region us-east-2"
     unit = (root / "etc/systemd/system/pgw-endpoint.service").read_text()
     assert "User=pgw\n" in unit and "Restart=always" in unit
+    for line in ("NoNewPrivileges=yes", "ProtectSystem=full", "PrivateTmp=yes", "ProtectKernelModules=yes",
+                 "ProtectControlGroups=yes", "RestrictSUIDSGID=yes", "LockPersonality=yes", "LimitCORE=0"):
+        assert f"\n{line}\n" in unit, line  # the service: an unprivileged user, no new privileges, no core dump
     assert unit.count("ExecStartPre=+") == 2 and "--token-file" in unit and "--host 0.0.0.0 --port 8000" in unit
     assert "PGW_SDK_PREVIEW_MODELS=qwen2.5-32b-instruct" in (root / "etc/pgw/endpoint.env").read_text()
     agent = json.loads((root / "etc/pgw/cloudwatch.json").read_text())
@@ -1083,6 +1086,8 @@ def test_public_access_is_https_only_passes_the_token_on_and_caches_and_logs_not
     headers = res["AnswerHeaders"]["Properties"]["ResponseHeadersPolicyConfig"]
     assert headers["SecurityHeadersConfig"]["StrictTransportSecurity"]["AccessControlMaxAgeSec"] == 31536000
     assert "CorsConfig" not in headers and behavior["ResponseHeadersPolicyId"] == {"Ref": "AnswerHeaders"}
+    # no framing of any answer: the chat sets it itself, CloudFront adds it to everything else
+    assert headers["SecurityHeadersConfig"]["FrameOptions"] == {"FrameOption": "DENY", "Override": False}
     assert conf["WebACLId"] == {"Fn::If": ["WithWebAcl", {"Ref": "WebAclArn"}, {"Ref": "AWS::NoValue"}]}
     # the outputs: an https address without a port; the service is told that TLS ends in front of it
     out = tpl["Outputs"]

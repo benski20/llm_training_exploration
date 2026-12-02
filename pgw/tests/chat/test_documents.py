@@ -119,6 +119,72 @@ def test_pdf_decompression_bomb_cannot_hurt() -> None:
     assert extract("text", b"still fine")["sections"][0]["text"] == "still fine"  # this process is unharmed
 
 
+def test_the_reader_is_sealed_on_the_real_path_and_gets_no_secret() -> None:
+    """The child that parses an uploaded file can open no file and no socket once it has the bytes (the key and the
+    token of an endpoint are files of the same user; the network is a socket away), and its environment holds no
+    setting of the application. Checked on the path the server takes, and by trying inside a sealed process."""
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+    from unittest import mock
+
+    if not sys.platform.startswith("linux"):
+        pytest.skip("the seal is required on Linux only")
+    # the real path: every kind comes back from a child that reported itself sealed
+    for kind, data in (("text", b"plain"), ("pdf", make_pdf(["one page"])), ("docx", make_docx(["a paragraph"]))):
+        assert extract(kind, data)["sealed"] is True, kind
+    # what the child is started with: no variable of the application, whatever this process holds
+    secret_env = {"PGW_API_KEY": "pgw_live_SECRETKEYVALUE", "PGW_SERVE_ORIGIN_SECRET_FILE": "/run/x", "AWS_SECRET_ACCESS_KEY":
+                  "aws-secret", "HTTPS_PROXY": "http://proxy.invalid"}
+    real_run = subprocess.run
+    seen: dict[str, object] = {}
+
+    def run(*args: object, **kwargs: object) -> object:
+        seen.update(kwargs)
+        return real_run(*args, **kwargs)  # type: ignore[call-overload]
+
+    with mock.patch.dict(os.environ, secret_env), mock.patch.object(ex.subprocess, "run", run):
+        assert extract("text", b"plain")["sealed"] is True
+    env = seen["env"]
+    assert isinstance(env, dict) and not set(env) & set(secret_env)
+    assert not [k for k in env if k.startswith(("PGW_", "AWS_")) or "PROXY" in k.upper() or "TOKEN" in k.upper()]
+    # a child that did not report itself sealed is not believed
+    fake = subprocess.CompletedProcess([], 0, stdout=b'{"sections": [{"label": null, "text": "x"}]}', stderr=b"")
+    with mock.patch.object(ex.subprocess, "run", lambda *a, **k: fake), pytest.raises(ExtractError) as e:
+        extract("text", b"plain")
+    assert e.value.code == "extract_failed" and "confined" in e.value.message
+    # inside a sealed process: nothing that needs a file descriptor works any more
+    secret = Path(os.environ.get("PYTEST_SEAL_FILE", "/etc/hostname"))
+    code = f"""
+import os, socket, subprocess, sys
+sys.path.insert(0, {str(Path(ex.__file__).parent)!r})
+import extract
+extract._prepare("pdf")
+print("sealed", extract._seal())
+def tried(name, fn):
+    try:
+        fn()
+        print(name, "WORKED")
+    except OSError as exc:
+        print(name, "refused", exc.errno)
+tried("file", lambda: open({str(secret)!r}).read())
+tried("socket", lambda: socket.create_connection(("127.0.0.1", 9), timeout=1))
+tried("udp", lambda: socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+tried("pipe", os.pipe)
+tried("program", lambda: subprocess.run(["true"]))
+tried("listdir", lambda: os.listdir("/"))
+import resource
+print("limit", resource.getrlimit(resource.RLIMIT_NOFILE))
+sys.stdout.write("stdout still works\\n")
+"""
+    r = subprocess.run([sys.executable, "-P", "-c", code], capture_output=True, text=True, check=False, timeout=120)  # noqa: S603
+    lines = r.stdout.splitlines()
+    assert lines[0] == "sealed True", r.stdout + r.stderr
+    assert [ln for ln in lines if "WORKED" in ln] == [] and len([ln for ln in lines if " refused " in ln]) == 6
+    assert "limit (0, 0)" in lines and lines[-1] == "stdout still works"
+
+
 def test_worker_limits_are_enforced_outside_this_process(monkeypatch: pytest.MonkeyPatch) -> None:
     """Whatever the parser does, the parent only waits ``timeout_s`` and then refuses the file."""
     with pytest.raises(ExtractError) as e:

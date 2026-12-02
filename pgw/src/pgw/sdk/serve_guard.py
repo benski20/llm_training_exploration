@@ -466,6 +466,9 @@ class Arrival:
     host: str = ""
     #: the request came through the front door, and the fields above are what the front door reported
     through_front_door: bool = False
+    #: the front door reports that the caller reached it with TLS 1.1 or older (Amazon CloudFront's own name and
+    #: certificate still admit those versions; the stack's CloudFront function refuses them, and so does the port)
+    old_tls: bool = False
 
 
 class FrontDoor:
@@ -544,10 +547,14 @@ class FrontDoor:
             return Arrival(peer, "", host)
         said = _values(headers, "CloudFront-Forwarded-Proto" if self.kind == "cloudfront" else "X-Forwarded-Proto")
         scheme = said[-1].lower() if said and said[-1].lower() in ("https", "http") else ""
+        old_tls = False
         if self.kind == "proxy":
             named = _values(headers, "X-Forwarded-Host")
             host = (_host_of(named[-1]) if named else "") or host
-        return Arrival(client_address(headers, peer, self.hops), scheme, host, True)
+        else:  # CloudFront-Viewer-TLS: "TLSv1.3:TLS_AES_128_GCM_SHA256:fullHandshake"
+            tls = _values(headers, "CloudFront-Viewer-TLS")
+            old_tls = bool(tls) and tls[-1].split(":", 1)[0] in ("SSLv3", "TLSv1", "TLSv1.1")
+        return Arrival(client_address(headers, peer, self.hops), scheme, host, True, old_tls)
 
     def describe(self) -> str:
         """One line for the start-up message (never the secret)."""
@@ -835,10 +842,21 @@ class GuardedHandler(_Base):
             if not self.parse_request():  # it has answered (400, 431, 505)
                 return
             rd.head_left = None
+            head = rd.count
+            # the body's length must be said once and plainly: a proxy in front and this server must never be able
+            # to disagree about where a request ends
+            lengths = self.headers.get_all("Content-Length") or []
+            if len(lengths) > 1 or (lengths and not (lengths[0].strip().isascii() and lengths[0].strip().isdigit())):
+                self.send_error(400)
+                return
+            declared = int(lengths[0]) if lengths else 0
             self._g_deadline.arm(lim.body_timeout_s)
             guard.tick()
             self._g_arrival = guard.front_door.arrival(self.headers, self._g_peer())
             self._g_client = self._g_arrival.client
+            if self._g_arrival.old_tls:  # the front door reports a caller on TLS 1.1 or older
+                self._g_refuse(403, "This endpoint needs TLS 1.2 or newer.", "forbidden")
+                return
             method = getattr(self, "do_" + self.command, None)
             if method is None:
                 self.send_error(501)
@@ -848,6 +866,17 @@ class GuardedHandler(_Base):
                 return
             method()
             self.wfile.flush()
+            # A route that answered without reading the body it was sent (404, 401, a GET with a body) must not
+            # leave that body on the connection: it would be read as the next request, and behind a proxy that
+            # shares connections between callers the answers would go to the wrong callers. So the connection
+            # ends here; a small rest is taken off first so that the caller still receives the answer.
+            unread = declared - (rd.count - head)
+            if unread != 0 or self.headers.get("Transfer-Encoding"):
+                self.close_connection = True
+                if 0 < unread <= 65536 and not self.headers.get("Transfer-Encoding"):
+                    self._g_deadline.arm(2.0)
+                    with contextlib.suppress(OSError):
+                        rd.read(unread)
         except TimeoutError:  # the head or the body did not arrive in time, or a write stalled
             self.close_connection = True
             self._g_status = self._g_status or 408

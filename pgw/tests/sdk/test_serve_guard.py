@@ -26,6 +26,7 @@ from click.testing import CliRunner
 from pgw.sdk.serve import MAX_BODY, GatewayServer
 from pgw.sdk.serve_guard import (
     FRONT_DOORS,
+    LOCKOUT_BASE_S,
     ORIGIN_SECRET_HEADER,
     AccessLog,
     Arrival,
@@ -725,6 +726,148 @@ def test_a_slow_sender_cannot_hold_a_connection(make: Any) -> None:
     assert s.get(TOKEN).status_code == 200  # and the server still answers
     statuses = [x["status"] for x in s.lines() if x["event"] == "access"]
     assert statuses == [408, 408, 200]
+
+
+def test_a_body_that_was_not_read_is_never_taken_for_the_next_request(make: Any) -> None:
+    """Behind a proxy that shares its connections to the server between callers (CloudFront does), a request whose
+    body the server leaves unread would be followed by that body read as a request of its own: its answer would
+    go to the next caller, and that caller's answer to the one after. Every route that answers from the headers
+    alone therefore ends the connection."""
+    s = make()
+    smuggled = b"GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n"
+    for line, status in ((b"POST /nothing HTTP/1.1", b"404"), (b"GET /healthz HTTP/1.1", b"200"),
+                         (b"POST /v1/chat/completions HTTP/1.1", b"401"), (b"GET /v1/models HTTP/1.1", b"401"),
+                         (b"DELETE /v1/models HTTP/1.1", b"404"), (b"POST /chat/api/login HTTP/1.1", b"404")):
+        got = _raw(s.port, line + b"\r\nHost: x\r\nContent-Length: %d\r\n\r\n" % len(smuggled) + smuggled)
+        assert got.startswith(b"HTTP/1.1 " + status), (line, got[:60])
+        assert got.count(b"HTTP/1.1 ") == 1, (line, got)  # one answer: the body was not answered as a request
+        if status != b"200":
+            assert b"Connection: close" in got, line
+    # with the right token the same holds for a route that reads no body
+    got = _raw(s.port, b"GET /v1/models HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer " + TOKEN.encode()
+               + b"\r\nContent-Length: %d\r\n\r\n" % len(smuggled) + smuggled)
+    assert got.startswith(b"HTTP/1.1 200") and got.count(b"HTTP/1.1 ") == 1
+    # two requests sent one after the other on one connection are still two requests (nothing was announced)
+    two = _raw(s.port, b"GET /healthz HTTP/1.1\r\nHost: x\r\n\r\nGET /healthz HTTP/1.1\r\nHost: x\r\n"
+                       b"Connection: close\r\n\r\n")
+    assert two.count(b"HTTP/1.1 200") == 2
+    # a length a proxy in front could read differently is refused outright
+    for bad in (b"Content-Length: 5\r\nContent-Length: 50", b"Content-Length: 5, 5", b"Content-Length: +5",
+                b"Content-Length: -1", b"Content-Length: 0x10", b"Content-Length: 5\r\nTransfer-Encoding: chunked"):
+        got = _raw(s.port, b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer "
+                   + TOKEN.encode() + b"\r\n" + bad + b"\r\n\r\n" + b"{}   " + smuggled)
+        assert got[:12] in (b"HTTP/1.1 400", b"HTTP/1.1 411") and got.count(b"HTTP/1.1 ") == 1, (bad, got[:80])
+        assert b"Connection: close" in got
+
+
+def test_what_an_outsider_without_the_token_can_learn(make: Any) -> None:
+    """Liveness and nothing else: no version, no model name, no hint whether a path or a token exists."""
+    s = make()
+    r = s.get(None, "/healthz")
+    assert r.json() == {"status": "ok"} and r.headers["server"].strip() == "pgw"
+    assert "python" not in str(r.headers).lower()
+    seen = set()
+    for method, path in (("GET", "/v1/models"), ("POST", "/v1/chat/completions"), ("GET", "/v1/anything"),
+                         ("GET", "/"), ("GET", "/metrics"), ("GET", "/docs"), ("PUT", "/v1/models"),
+                         ("GET", "/chat/"), ("OPTIONS", "/v1/models")):
+        r = s.http.request(method, path, headers={"Connection": "close"})
+        assert r.status_code in (401, 404), (method, path)
+        assert r.headers["server"].strip() == "pgw" and r.headers["cache-control"] == "no-store"
+        seen.add(r.text)
+    assert len(seen) == 2  # one text for "no token", one for "not found": nothing about the request comes back
+    # a body the JSON parser cannot go into is refused, not a crash (and only after the token was checked)
+    r = s.http.post("/v1/chat/completions", content=b"[" * 200000, headers={
+        "Authorization": f"Bearer {TOKEN}", "Content-Type": "application/json", "Connection": "close"})
+    assert r.status_code == 400 and s.get().status_code == 200
+
+
+def test_an_old_tls_version_reported_by_cloudfront_is_refused_at_the_port_too(make: Any, tmp_path: Path) -> None:
+    f = tmp_path / "origin-secret"
+    f.write_text(SECRET)
+    s = make(front_door="cloudfront", origin_secret_file=f)
+    via = {ORIGIN_SECRET_HEADER: SECRET, "X-Forwarded-For": "203.0.113.7"}
+    for version, ok in (("TLSv1.3:TLS_AES_128_GCM_SHA256:fullHandshake", True), ("TLSv1.2:ECDHE-RSA-AES128-GCM-SHA256:"
+                        "sessionResumed", True), ("TLSv1.1:AES128-SHA:fullHandshake", False), ("TLSv1:x:y", False),
+                        ("SSLv3:x:y", False)):
+        r = s.get(TOKEN, **{**via, "CloudFront-Viewer-TLS": version})
+        assert (r.status_code == 200) is ok, version
+        if not ok:
+            assert r.status_code == 403 and "TLS 1.2" in r.json()["error"]["message"]
+    # the header means something only from CloudFront: without the origin secret it is a caller's claim
+    assert s.get(TOKEN, **{"CloudFront-Viewer-TLS": "TLSv1:x:y"}).status_code == 200
+    assert not FrontDoor("tls").arrival({"CloudFront-Viewer-TLS": "TLSv1:x:y"}, PEER).old_tls
+
+
+def test_the_serving_process_keeps_its_memory_from_other_processes_of_its_user() -> None:
+    """The key and the token are in the memory of ``pgw sdk serve``. On Linux the command clears the process's
+    "dumpable" flag: no core dump, and no other process of the same user (a file parser that was taken over) may
+    attach to it or read its memory. Tried in a process of its own, as the command does it."""
+    import subprocess
+    import sys
+
+    if not sys.platform.startswith("linux"):
+        pytest.skip("Linux only")
+    code = ("import ctypes, resource\nfrom pgw.sdk.serve import keep_memory_private\n"
+            "before = ctypes.CDLL(None).prctl(3, 0, 0, 0, 0)\nok = keep_memory_private()\n"
+            "print(before, ok, ctypes.CDLL(None).prctl(3, 0, 0, 0, 0), resource.getrlimit(resource.RLIMIT_CORE))")
+    r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False, timeout=120,  # noqa: S603
+                       env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[2] / "src")})
+    assert r.returncode == 0, r.stderr[-400:]
+    assert r.stdout.split()[:3] == ["1", "True", "0"] and r.stdout.strip().endswith("(0, 0)")
+    from pgw.sdk import cli as sdk_cli
+
+    src = Path(sdk_cli.__file__).read_text(encoding="utf-8")
+    assert src.index("keep_memory_private()") < src.index("client = OpenAI(api_key=key_text")  # before the key is used
+
+
+def test_the_threat_model_table_quotes_the_limits_and_the_arithmetic_in_force() -> None:
+    """docs/sdk/managed-endpoint.md, "Public access: what an outsider can and cannot do": every number in it is a
+    constant of the code or follows from one."""
+    from pgw.chat import documents, extract
+    from pgw.chat import server as chat_server
+
+    doc = (Path(__file__).resolve().parents[2] / "docs/sdk/managed-endpoint.md").read_text(encoding="utf-8")
+    section = doc.split("### Public access: what an outsider can and cannot do")[1].split("\n### ")[0]
+    lim = ServeLimits()
+    facts = {
+        "10 free wrong tokens": lim.auth_failures == 10,
+        "doubles from 1 second to 15 minutes": (LOCKOUT_BASE_S, lim.auth_lockout_max_s) == (1.0, 900.0),
+        "120 wrong tokens a minute, 172,800 a day": lim.auth_failures_per_min == 120 and 120 * 60 * 24 == 172_800,
+        "within 10 seconds, a body within 120": (lim.header_timeout_s, lim.body_timeout_s) == (10.0, 120.0),
+        "At most 256 connections": lim.max_connections == 256,
+        "Headers over 32 KiB": lim.max_header_bytes == 32 << 10,
+        "An API body over 8 MiB": MAX_BODY == 8 << 20,
+        "a chat request over 1 MiB": chat_server.MAX_BODY == 1 << 20,
+        "an uploaded file over 20 MB": documents.MAX_UPLOAD_BYTES == 20 << 20,
+        "30 seconds of CPU, 2 GB of memory and 60 seconds in all": (
+            extract.WORKER_CPU_S, extract.WORKER_MEMORY_BYTES, extract.WORKER_WALL_S) == (30, 2 << 30, 60.0),
+        "At most 400 pages": extract.MAX_PDF_PAGES == 400,
+        "at most two files are read at once": chat_server.MAX_CONCURRENT_UPLOADS == 2,
+        "The token has 256 random bits": 62 ** 43 >= 2 ** 256,  # 43 letters and digits, as the stack makes it
+        "rotated every five minutes at 50 MB and five files are kept": True,  # tests/deploy: the bootstrap's rotation
+    }
+    for text, holds in facts.items():
+        assert text in section and holds, text
+    # "a chance below 1 in 10^69" for a year at the overall cap
+    assert "below 1 in 10^69" in section and lim.auth_failures_per_min * 60 * 24 * 365 / 2 ** 256 < 1e-69
+    # "at best about 1,500 guesses a day" from one address: the best an attacker can do is to stop after a few
+    # lockouts and wait until the count is forgotten; tried here against the real throttle, for every such plan
+    best = 0
+    for extra in range(0, 13):
+        clock = Clock()
+        t = AuthThrottle(free=lim.auth_failures, max_s=lim.auth_lockout_max_s, global_per_min=0, clock=clock)
+        start, guesses = clock.t, 0
+        while clock.t - start < 86400:
+            for _ in range(lim.auth_failures + extra):
+                wait, _why = t.blocked("203.0.113.7")
+                clock.advance(wait)
+                if clock.t - start >= 86400:
+                    break
+                t.fail("203.0.113.7")
+                guesses += 1
+            clock.advance(t.window_s + 1)  # no failure for that long: the address starts afresh
+        best = max(best, guesses)
+    assert "at best about 1,500 guesses a day" in section and 1400 <= best <= 1600, best
 
 
 def test_connections_beyond_the_cap_are_turned_away(make: Any) -> None:
