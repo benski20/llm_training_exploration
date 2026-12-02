@@ -138,7 +138,7 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 pgw = ["py.typed", "observability/static/*", "console/static/**/*", "design/*.css", "design/fonts/*", "chat/static/**/*", "platform/static/*", "platform/aws/*.yaml",
-       "sdk/draft_heads/*.pgwhead", "sdk/draft_heads/README.md", "modelpack/sigmas/*.json"]
+       "sdk/draft_heads/*.pgwhead", "sdk/draft_heads/README.md", "sdk/endpoint_bootstrap.sh", "modelpack/sigmas/*.json"]
 
 [tool.cibuildwheel]
 # One abi3 wheel per platform (CPython >= 3.11 stable ABI); .github/workflows/wheels.yml tests it on 3.11-3.13.

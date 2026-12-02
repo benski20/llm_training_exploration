@@ -161,8 +161,14 @@ What the stack creates for it (resource names in the template):
 - `Distribution`: HTTPS only (plain HTTP is refused with 403, not redirected), the AWS managed policy
   *CachingDisabled* (nothing is cached; error answers are not remembered either), no compression, every method,
   and every header, cookie and query string of the caller passed on, the Authorization header and the Host
-  the caller used among them. The server is told that TLS ends in front of it (`PGW_TLS_FRONT_DOOR` in
-  `bootstrap.sh`, which sets `PGW_SERVE_TRUSTED_PROXY=1` for the service).
+  the caller used among them. The server is told what stands in front of it (`PGW_FRONT_DOOR`, which becomes
+  `PGW_SERVE_FRONT_DOOR` for the service: `cloudfront` here, `tls` with `CertificateArn`, else `direct`).
+- `OriginSecret`: a secret the stack makes. CloudFront adds it to every request it passes on (the origin custom
+  header `X-PGW-Origin-Verify`; a header of that name sent by a caller is replaced), and the servers read it
+  through their role. To rotate it: put a new value into the secret (`aws secretsmanager put-secret-value`),
+  wait two minutes (the servers read it every minute and accept the old value for 60 minutes more), then update
+  the stack with `OriginSecretSerial` raised by one, which makes CloudFront send the new value. Anyone who may
+  read the distribution's configuration in your account can read the value.
 - `Gate`, a CloudFront Function that runs before a request is passed on. It refuses TLS 1.0 and 1.1 (with the
   `cloudfront.net` certificate AWS fixes the distribution's own minimum at TLS 1.0, so the function is what
   enforces 1.2) and, with `AllowedCidr`, every caller whose address is not on the list (IPv6 is then turned
@@ -199,11 +205,12 @@ Limits to know:
 - Flood protection: AWS Shield Standard covers CloudFront at no charge (from memory, to verify against AWS's
   Shield page). The service limits wrong tokens, request rate and requests in progress itself and rotates the
   token with an overlap (`pgw.sdk.serve_guard`; the customer page lists the numbers). Behind CloudFront it
-  takes the caller's address from the entry CloudFront adds to `X-Forwarded-For` (`PGW_PROXY_HOPS=1` in
-  `bootstrap.sh`, `PGW_SERVE_FORWARDED_HOPS` for the service); on every other path the network load balancer
-  passes the caller's own address through and no header is believed. An application in the client group that
-  calls the load balancer directly on a public stack could state another address in that header: it affects
-  only which address its own wrong tokens are counted against.
+  takes the caller's address from the entry CloudFront adds to `X-Forwarded-For`, and the scheme from
+  `CloudFront-Forwarded-Proto`, on requests that carry the origin secret. On every other path the network load
+  balancer passes the caller's own address through on the connection (`preserve_client_ip.enabled` on the
+  target group, whose targets are instances) and no header is believed. An application in the client group
+  that calls the load balancer directly on a public stack does not have the origin secret: whatever forwarded
+  headers it sends, it is counted under its own address and treated as a plain-HTTP caller.
 - Switching a stack between private and public changes `EndpointUrl`.
 
 What only a launch can confirm (nothing here could be created from the build machine):
@@ -492,6 +499,7 @@ applications' requests and answers, a few kilobytes per answer.
 | `WebAclArn` | empty | with `Access=public`: an AWS WAF web ACL of your own (scope CloudFront) to attach |
 | `AccessLogs` | no | with `Access=public`, `yes`: CloudFront's access log (no bodies, no tokens) in an S3 bucket of the stack |
 | `CloudFrontPrefixListId` | empty | with `Access=public` in a region the template has no value for |
+| `OriginSecretSerial` | 1 | with `Access=public`: raise it by one after you put a new value into the origin secret, so that CloudFront sends the new value |
 | `InternetFacing` | no | `yes`: a public address that admits exactly `AllowedCidr`, with TLS; needs `AllowedCidr`, `CertificateArn` and `RequireToken=yes` |
 | `AllowUnencryptedTest` | no | `yes`: lets `InternetFacing=yes` start without a certificate, for a functional test with made-up prompts only |
 | `PublicIp` | auto | `auto`, `no`, `yes`: a public address for outbound connections |
@@ -508,7 +516,7 @@ applications' requests and answers, a few kilobytes per answer.
 | `ImageId` | newest Amazon Linux 2023 at each server start | the machine image |
 
 Outputs: `EndpointUrl` (the `base_url`; with `Access=public` the https address at CloudFront), `ChatUrl` (the
-chat page, the same address with `/chat`), `Access` (who can reach the endpoint), `AccessLogBucket` (the bucket
+chat page, the same address with `/chat`), `Access` (who can reach the endpoint), `OriginSecret` (with `Access=public`, the ARN of the secret CloudFront adds to each request), `AccessLogBucket` (the bucket
 of `AccessLogs=yes`, or `none`), `Connect` (one shell line that sets `OPENAI_BASE_URL` and
 `OPENAI_API_KEY`), `TryIt` and `TryItPython` (a first request with `curl` and in Python), `AccessTokenSecret`
 (the secret's ARN, or `none`), `AccessTokenConsole` (a link to the secret's page in your console),
@@ -525,8 +533,8 @@ inside your VPC. Set `CertificateArn` to have TLS.
 | file | what |
 |---|---|
 | `pgw-customer.yaml` | the template |
-| `bootstrap.sh` | the server's start-up script. The template carries a verbatim copy; after editing it run `python deploy/aws/customer/embed_bootstrap.py` |
-| `runinstances_test.sh` | a test-kit job that runs `bootstrap.sh` on a server started with plain `RunInstances` and checks the result |
+| `bootstrap.sh` | stage 1 of the server's start-up: it fetches the release, checks it and installs it, then runs stage 2, which is inside the release (`python -m pgw.sdk.endpoint_bootstrap`, the file `src/pgw/sdk/endpoint_bootstrap.sh`) and does everything else. The template carries a verbatim copy of stage 1 only (about 8 KB of the 16 KB EC2 allows); after editing it run `python deploy/aws/customer/embed_bootstrap.py` |
+| `runinstances_test.sh` | a test-kit job that runs `bootstrap.sh`, and through it stage 2, on a server started with plain `RunInstances` and checks the result |
 | `launch-policy.json` | the extra permissions a user needs to launch the stack |
 | `endpoint.Dockerfile` | the same service as a container, for Kubernetes. Not built or run |
 
@@ -538,7 +546,7 @@ parts.
 
 **Part 1, possible now: the instance part, with plain `RunInstances`.** The test kit starts servers with
 `RunInstances` and runs job scripts on them; `runinstances_test.sh` runs the same `bootstrap.sh` the template
-carries. The key reaches the server through the kit's own channel (the onboarding flow's key file on the
+carries, which runs the same stage 2 from the installed package. The key reaches the server through the kit's own channel (the onboarding flow's key file on the
 server, or a peer object in the private bucket), never through user data or a `--var`.
 
 ```bash

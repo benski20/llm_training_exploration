@@ -2,7 +2,8 @@
 # Test-kit job (deploy/aws/awsrun.py job ROLE deploy/aws/customer/runinstances_test.sh --var ...): proves the
 # instance part of the managed endpoint on a server started with plain RunInstances, with the limited test
 # permissions (no CloudFormation, Auto Scaling, load balancer, IAM role or secret). It runs bootstrap.sh, the same
-# script the template's user data carries, and then checks what a customer's server must show.
+# script the template's user data carries (stage 1), which hands over to the bootstrap inside the installed
+# package (stage 2: python -m pgw.sdk.endpoint_bootstrap), and then checks what a customer's server must show.
 #
 # The API key reaches the server through the kit's own channel, never through user data or a --var:
 #   KEY_FILE=/var/lib/pgw-demo/key   a key the kit's onboarding flow put on this server (demo-up), or

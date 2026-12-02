@@ -59,7 +59,7 @@ def _wheel(tmp: Path, plat: str, so: bytes, *, drop: str = "", extra: dict[str, 
            licence: str = "LicenseRef-Proprietary", tag: str | None = None) -> Path:
     info = f"pgw_sdk-{VERSION}.dist-info"
     files: dict[str, bytes] = {
-        "pgw/__init__.py": b"", "pgw/py.typed": b"",
+        "pgw/__init__.py": b"", "pgw/py.typed": b"", **dict.fromkeys(cw.ENDPOINT_BOOTSTRAP, b""),
         f"{info}/METADATA": (f"Metadata-Version: 2.4\nName: pgw-sdk\nVersion: {VERSION}\nRequires-Python: >=3.11\n"
                              f"License-Expression: {licence}\n").encode(),
         f"{info}/WHEEL": (f"Wheel-Version: 1.0\nRoot-Is-Purelib: false\nTag: cp311-abi3-{tag or plat}\n").encode(),
@@ -114,6 +114,8 @@ def test_contents_and_metadata_are_checked(tmp_path: Path) -> None:
     plat = f"manylinux_{need[0]}_{need[1]}_{ARCH}"
     cases = {
         "ext": (dict(drop="pgw_ntt.abi3.so"), "pgw_ntt.abi3.so is not in the wheel"),
+        # the server bootstrap of a managed endpoint is a data file of the client package
+        "bootstrap": (dict(drop="pgw/sdk/endpoint_bootstrap.sh"), "endpoint_bootstrap.sh is not in the wheel"),
         "tests": (dict(extra={"tests/test_x.py": b""}), "not the package"),
         "research": (dict(extra={"pgw/research/notes.md": b""}), "not the package"),
         "pyc": (dict(extra={"pgw/__pycache__/x.cpython-312.pyc": b""}), "not the package"),
@@ -150,6 +152,7 @@ def test_built_wheel_passes_the_check() -> None:
     assert "STATUS.md" not in meta  # the customer page, not the repository's README
     assert not [n for n in names if n.startswith("pgw/") and n.endswith((".so", ".rs"))]
     assert any(n.startswith("pgw/sdk/draft_heads/") and n.endswith(".pgwhead") for n in names)
+    assert set(cw.ENDPOINT_BOOTSTRAP) <= set(names)
 
 
 @built

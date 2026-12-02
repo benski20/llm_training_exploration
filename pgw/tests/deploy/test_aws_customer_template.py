@@ -30,7 +30,10 @@ from click.testing import CliRunner
 PGW = Path(__file__).resolve().parents[2]
 DIR = PGW / "deploy" / "aws" / "customer"
 TEMPLATE = DIR / "pgw-customer.yaml"
-BOOTSTRAP = DIR / "bootstrap.sh"
+BOOTSTRAP = DIR / "bootstrap.sh"  # stage 1: what user data carries (fetch, check and install the release)
+STAGE2 = PGW / "src" / "pgw" / "sdk" / "endpoint_bootstrap.sh"  # stage 2: inside the release (everything else)
+#: EC2's limit on user data, before base64
+USER_DATA_LIMIT = 16384
 DOC = PGW / "docs" / "sdk" / "managed-endpoint.md"
 PSEUDO = {"AWS::Region", "AWS::StackName", "AWS::AccountId", "AWS::Partition", "AWS::StackId", "AWS::NoValue"}
 
@@ -114,7 +117,14 @@ def test_template_parses_and_every_reference_resolves(tpl: dict[str, Any]) -> No
                 assert n["Condition"] in conditions, n
     assert set(tpl["Outputs"]) == {"EndpointUrl", "ChatUrl", "Connect", "TryIt", "TryItPython", "AccessTokenSecret",
                                    "AccessTokenConsole", "ClientSecurityGroup", "Encryption", "Access", "AccessLogBucket",
-                                   "Logs", "Servers", "Model"}
+                                   "OriginSecret", "Logs", "Servers", "Model"}
+    assert set(tpl["Parameters"]) == {
+        "ApiKey", "ServiceZoneId", "Model", "ProviderCidr", "ProviderPortFrom", "ProviderPortTo", "PackageVersion",
+        "PackageUrl", "PackageSha256", "PackageSigner", "ProviderServiceName", "ProviderPrivateDns", "VpcId", "SubnetId",
+        "NewSubnetCidr", "NewVpcCidr", "PublicIp", "Access", "AllowedCidr", "CertificateArn", "DomainName",
+        "HostedZoneId", "InternetFacing", "AllowUnencryptedTest", "WebAclArn", "AccessLogs", "CloudFrontPrefixListId",
+        "OriginSecretSerial", "Servers", "MaxServers", "UpdatePolicy", "UpdateSchedule", "DrainSeconds", "RequireToken",
+        "AccessTokenSecretArn", "EnableSessionManager", "EndpointPort", "LogRetentionDays", "ImageId"}
     assert "PlacementGroup" not in TEMPLATE.read_text(encoding="utf-8")  # nothing may depend on one
 
 
@@ -199,8 +209,10 @@ def test_the_api_key_goes_into_the_secret_and_nowhere_else(tpl: dict[str, Any]) 
     assert "GenerateSecretString" in res["EndpointToken"]["Properties"] and res["EndpointToken"]["Condition"] == "MakeToken"
     assert tpl["Conditions"]["MakeToken"] == {"Fn::And": [{"Condition": "WithToken"},
                                                          {"Fn::Equals": [{"Ref": "AccessTokenSecretArn"}, ""]}]}
-    # the outputs name secrets, they never resolve one
-    assert "{{resolve:" not in text
+    # the outputs name secrets, they never resolve one; the one resolved secret of the template is the origin
+    # secret, in the header CloudFront adds (never the API key or the access token)
+    assert "{{resolve:" not in text.split("\nOutputs:")[1]
+    assert text.count("{{resolve:") == 1 and "{{resolve:secretsmanager:${OriginSecret}:SecretString}}" in text
     try_it = json.dumps(tpl["Outputs"]["TryIt"])
     assert "aws secretsmanager get-secret-value" in try_it and "ApiKeySecret" not in try_it
 
@@ -213,12 +225,46 @@ def test_user_data_is_settings_plus_the_bootstrap_script_verbatim(tpl: dict[str,
     assert r.returncode == 0
     conf = next(p for p in parts if isinstance(p, dict))["Fn::Sub"][0]
     names = re.findall(r"^(PGW_[A-Z0-9_]+)=", conf, re.M)
-    for name in names:  # every setting the template writes is one the script reads
-        assert f"{name}" in script, name
+    both = script + STAGE2.read_text(encoding="utf-8")
+    for name in names:  # every setting the template writes is one a stage of the bootstrap reads
+        assert f"{name}" in both, name
     assert "PGW_CFN_RESOURCE='EndpointGroup'" in conf and conf.rstrip().endswith("CONF")
-    # EC2 user data is limited to 16 KB before base64; the settings grow by the parameter values (two ARNs, a URL)
+    # EC2 user data is limited to 16 KB before base64. The settings grow by the parameter values (three ARNs, a
+    # URL: 2500 bytes is generous), and beyond that at least 4 KB must stay free: user data carries only stage 1,
+    # which fetches and checks the release; what a server does after that is in the release (stage 2) and does not
+    # count here. A line added to stage 1 must not be what breaks every launch.
     size = sum(len(p.encode()) if isinstance(p, str) else len(conf.encode()) for p in parts)
-    assert size + 2500 < 16384, size
+    assert size + 2500 + 4096 <= USER_DATA_LIMIT, f"user data is {size} bytes: under 4 KB of headroom"
+    # stage 1 ends by handing over to the bootstrap inside the release it has just checked, and does nothing after
+    assert script.rstrip().endswith("exec /opt/pgw/bin/python -m pgw.sdk.endpoint_bootstrap")
+    assert script.index("sha256sum -c") < script.index("/pip install") < script.index("\n/opt/pgw/bin/python -c")
+    code = "\n".join(ln for ln in script.splitlines() if not ln.lstrip().startswith("#"))
+    for stage2_only in ("pgw setup", "pgw sdk serve", "systemctl", "pgw-fetch-key", "cloudwatch", "hold-idle"):
+        assert stage2_only not in code, stage2_only
+
+
+def test_stage_2_is_the_script_inside_the_client_package(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``python -m pgw.sdk.endpoint_bootstrap`` runs the file that ships in the wheel (so the release's checksum and
+    signature cover it), with bash and nothing in between."""
+    import tomllib
+
+    from pgw.sdk import endpoint_bootstrap as eb
+
+    assert eb.SCRIPT == STAGE2 and STAGE2.is_file()
+    data = tomllib.loads((PGW / "pyproject.toml").read_text(encoding="utf-8"))["tool"]["setuptools"]["package-data"]
+    assert "sdk/endpoint_bootstrap.sh" in data["pgw"]
+    ran: list[Any] = []
+    monkeypatch.setattr(eb.os, "execv", lambda path, argv: ran.append((path, argv)))
+    eb.main([])
+    assert ran and ran[0][0].endswith("bash") and ran[0][1][1:] == [str(STAGE2)]
+    assert eb.main(["--unknown"]) == 2 and len(ran) == 1
+    if shutil.which("bash") is None or Path("/etc/pgw/endpoint.conf").exists():
+        return
+    # the real thing, as stage 1 starts it, stopped by its first line of work: no settings, nothing is touched
+    env = {k: v for k, v in os.environ.items() if not k.startswith("PGW_")}
+    r = subprocess.run([sys.executable, "-m", "pgw.sdk.endpoint_bootstrap"], capture_output=True, text=True,
+                       env={**env, "PYTHONPATH": str(PGW / "src")}, check=False, timeout=120)
+    assert r.returncode != 0 and "PGW_KEY_SOURCE is required" in r.stderr, r.stderr[-500:]
 
 
 def test_nothing_is_admitted_from_the_internet(tpl: dict[str, Any]) -> None:
@@ -344,7 +390,8 @@ def test_least_privilege_and_no_role_for_the_vendor(tpl: dict[str, Any]) -> None
     secrets = stmts["ReadOwnSecrets"]
     assert secrets["Action"] == "secretsmanager:GetSecretValue"
     assert secrets["Resource"] == [{"Ref": "ApiKeySecret"}, {"Fn::If": ["WithToken", {"Fn::If": [
-        "MakeToken", {"Ref": "EndpointToken"}, {"Fn::Sub": "${AccessTokenSecretArn}"}]}, {"Ref": "AWS::NoValue"}]}]
+        "MakeToken", {"Ref": "EndpointToken"}, {"Fn::Sub": "${AccessTokenSecretArn}"}]}, {"Ref": "AWS::NoValue"}]},
+        {"Fn::If": ["ViaCloudFront", {"Ref": "OriginSecret"}, {"Ref": "AWS::NoValue"}]}]
     assert stmts["WriteOwnLogs"]["Resource"] == {"Fn::GetAtt": "LogGroup.Arn"}
     assert all(a.startswith("logs:") and "Delete" not in a and "CreateLogGroup" not in a
                for a in stmts["WriteOwnLogs"]["Action"])
@@ -365,19 +412,21 @@ def test_bootstrap_is_valid_shell_and_uses_commands_that_exist() -> None:
     bash = shutil.which("bash")
     if bash is None:
         pytest.skip("bash is not installed")
-    script = BOOTSTRAP.read_text(encoding="utf-8")
-    assert script.startswith("#!/bin/bash\n") and "set -Euo pipefail" in script
-    assert "set -x" not in script and "xtrace" not in script  # nothing echoes commands
-    for name in (BOOTSTRAP, DIR / "runinstances_test.sh"):
+    stage1 = BOOTSTRAP.read_text(encoding="utf-8")
+    script = STAGE2.read_text(encoding="utf-8")
+    for text in (stage1, script):
+        assert text.startswith("#!/bin/bash\n") and "set -Euo pipefail" in text
+        assert "set -x" not in text and "xtrace" not in text  # nothing echoes commands
+    for name in (BOOTSTRAP, STAGE2, DIR / "runinstances_test.sh"):
         r = subprocess.run([bash, "-n", str(name)], capture_output=True, text=True, check=False)  # noqa: S603
         assert r.returncode == 0, r.stderr
     # the order matters: the root helper first (so the setup finds the idle states held), then setup, then the service
     assert script.index("pgw sdk hold-idle --install") < script.index("pgw setup $MODEL_ARG") < script.index("pgw sdk serve ")
     assert "ExecStartPre=+/usr/local/sbin/pgw-fetch-key" in script and "User=pgw" in script
-    assert "RELEASE SIGNATURE HOOK" in script and "sha256sum -c" in script
+    assert "RELEASE SIGNATURE HOOK" in stage1 and "sha256sum -c" in stage1
     used = {
         ("setup",): ["--model", "--api-key-file"],
-        ("sdk", "serve"): ["--host", "--port", "--model", "--api-key-file", "--token-file"],
+        ("sdk", "serve"): ["--host", "--port", "--model", "--api-key-file", "--token-file", "--origin-secret-file"],
         ("sdk", "hold-idle"): ["--install"],
     }
     runner = CliRunner()
@@ -401,7 +450,10 @@ _STUBS = {
     "runuser": 'shift 3; echo "runuser $*" >> "$CALLS"; exec "$@"',
     "systemctl": 'echo "systemctl $*" >> "$CALLS"',
     "aws": 'echo "aws $*" >> "$CALLS"; printf "pgw_live_STUBKEYVALUE"',
-    "python3.12": 'd="$3"; mkdir -p "$d/bin"; cp "$STUBDIR/pip" "$STUBDIR/pgw" "$d/bin/"',
+    "python3.12": 'd="$3"; mkdir -p "$d/bin"; cp "$STUBDIR/pip" "$STUBDIR/pgw" "$STUBDIR/python" "$d/bin/"',
+    # the venv's python: stage 1 asks it whether the release has stage 2 (-c), then runs stage 2 (-m)
+    "python": 'echo "python $1 ${2:0:28}" >> "$CALLS"; case "$1" in -c) exit "${NO_STAGE2:-0}";; esac; '
+              'exec bash "$STAGE2"',
     "pip": 'echo "pip $*" >> "$CALLS"; if [ "$1" = download ]; then touch "$7/pgw_sdk-0.1.0-py3-none-any.whl"; fi',
     "pgw": 'echo "pgw $*" >> "$CALLS"; if [ "$1" = setup ]; then echo "Ready. Expect about 18.2 tokens per second."; fi',
     "curl": 'echo "curl $*" >> "$CALLS"; case "$*" in *api/token*) echo tok;; *availability-zone-id*) echo use2-az1;; '
@@ -414,17 +466,19 @@ _STUBS = {
 
 
 def _stub_run(tmp_path: Path, env: dict[str, str], preinstalled: bool = False) -> tuple[int, str, list[str], Path]:
-    """Run bootstrap.sh with its absolute paths moved under ``tmp_path`` and every system command a stub."""
+    """Run bootstrap.sh (stage 1, which runs stage 2 as the release's python would) with the absolute paths of
+    both moved under ``tmp_path`` and every system command a stub."""
     root = tmp_path / "root"
     stubs = root / "bin"
     for d in ("bin", "etc/systemd/system", "var/log", "var/lib", "usr/local/sbin", "run", "opt/aws/bin",
               "opt/aws/amazon-cloudwatch-agent/bin"):
         (root / d).mkdir(parents=True)
-    script = BOOTSTRAP.read_text(encoding="utf-8")
-    for path in ("/etc/pgw", "/var/log/pgw", "/usr/local/sbin", "/opt/pgw", "/run/pgw-endpoint", "/etc/systemd/system",
-                 "/opt/aws", "/var/lib/pgw"):
-        script = script.replace(path, f"{root}{path}")
-    (root / "bootstrap.sh").write_text(script)
+    for src, name in ((BOOTSTRAP, "bootstrap.sh"), (STAGE2, "endpoint_bootstrap.sh")):
+        script = src.read_text(encoding="utf-8")
+        for path in ("/etc/pgw", "/var/log/pgw", "/usr/local/sbin", "/opt/pgw", "/run/pgw-endpoint",
+                     "/etc/systemd/system", "/opt/aws", "/var/lib/pgw", "/etc/logrotate.d"):
+            script = script.replace(path, f"{root}{path}")
+        (root / name).write_text(script)
     for name, body in _STUBS.items():
         where = {"cfn-signal": root / "opt/aws/bin",
                  "amazon-cloudwatch-agent-ctl": root / "opt/aws/amazon-cloudwatch-agent/bin"}.get(name, stubs)
@@ -433,11 +487,12 @@ def _stub_run(tmp_path: Path, env: dict[str, str], preinstalled: bool = False) -
         f.chmod(f.stat().st_mode | stat.S_IXUSR)
     if preinstalled:
         (root / "opt/pgw/bin").mkdir(parents=True)
-        for name in ("pip", "pgw"):
+        for name in ("pip", "pgw", "python"):
             shutil.copy(stubs / name, root / "opt/pgw/bin" / name)
     calls = root / "calls.txt"
     calls.touch()
-    full = {"PATH": f"{stubs}:{os.environ['PATH']}", "CALLS": str(calls), "STUBDIR": str(stubs), **env}
+    full = {"PATH": f"{stubs}:{os.environ['PATH']}", "CALLS": str(calls), "STUBDIR": str(stubs),
+            "STAGE2": str(root / "endpoint_bootstrap.sh"), **env}
     r = subprocess.run(["bash", str(root / "bootstrap.sh")], capture_output=True, text=True, env=full,  # noqa: S603, S607
                        check=False, timeout=120)
     return r.returncode, r.stdout + r.stderr, calls.read_text().splitlines(), root
@@ -464,11 +519,17 @@ def test_bootstrap_stub_run_as_the_template_starts_it(tmp_path: Path) -> None:
     assert rc == 0, out
     assert "READY: the endpoint answers on port 8000. Ready. Expect about 18.2 tokens per second." in out
     assert "WARNING: this server is in zone use2-az1, the PGW service is in use2-az2" in out
+    # stage 1: Python, the release fetched and checked, installed; then stage 2 from inside it: everything else
     order = [next(i for i, c in enumerate(calls) if c.startswith(p)) for p in (
-        "dnf install", "cwagent ", "curl -fsS --proto =https", "pip install", "aws secretsmanager get-secret-value",
+        "dnf install -y -q python3.12", "curl -fsS --proto =https", "pip install", "python -c ",
+        "python -m pgw.sdk.endpoint_bootstrap", "dnf install -y -q ethtool", "cwagent ",
+        "aws secretsmanager get-secret-value",
         "pgw sdk hold-idle --install", "pgw setup --model qwen2.5-32b-instruct", "systemctl restart pgw-endpoint",
         "cfn-signal -e 0")]
     assert order == sorted(order), calls
+    assert out.count("== PGW endpoint bootstrap, stage") == 2
+    log = (root / "var/log/pgw/bootstrap.log").read_text()
+    assert log.count("READY: the endpoint answers") == 1  # one log for both stages, each line once
     assert calls[-1] == "cfn-signal -e 0 -r ready --stack s --resource EndpointGroup --region us-east-2"
     unit = (root / "etc/systemd/system/pgw-endpoint.service").read_text()
     assert "User=pgw\n" in unit and "Restart=always" in unit
@@ -495,6 +556,12 @@ def test_bootstrap_stub_run_refuses_a_release_that_does_not_match(tmp_path: Path
     rc, out, calls, _ = _stub_run(tmp_path / "nohash", {"PGW_KEY_SOURCE": "secretsmanager:x",
                                                         "PGW_PACKAGE_URL": "https://example.invalid/a.whl"})
     assert rc == 1 and "PackageUrl needs PackageSha256" in out and not any(c.startswith("pip") for c in calls)
+    assert not any(c.startswith("python -m") for c in calls)  # stage 2 never runs from a release that failed a check
+    # a release from before the two stages: the stack fails with a reason that names the cause
+    rc, out, calls, _ = _stub_run(tmp_path / "old", {
+        "PGW_KEY_SOURCE": "secretsmanager:x", "NO_STAGE2": "1", "PGW_CFN_STACK": "s", "PGW_CFN_RESOURCE": "EndpointGroup"})
+    assert rc == 1 and "this PGW release has no endpoint bootstrap" in out
+    assert any(c.startswith("cfn-signal -e 1 ") for c in calls) and not any(c.startswith("python -m") for c in calls)
 
 
 @pytest.mark.skipif(shutil.which("bash") is None or not Path("/usr/bin/install").exists()
@@ -540,7 +607,7 @@ def test_bootstrap_stub_run_installs_a_signed_release_hash_locked(tmp_path: Path
     def refused(name: str, **env_or_files: str) -> str:
         rc, out, calls, _ = _stub_run(tmp_path / name, {**base, "PGW_PACKAGE_SIGNER": fprs[0], **env_or_files})
         assert rc == 1 and ("nothing was installed" in out or "PackageSigner" in out), out
-        assert not any(c.startswith(("pip install", "pgw ", "aws ", "systemctl")) for c in calls), calls
+        assert not any(c.startswith(("pip install", "pgw ", "aws ", "systemctl", "python")) for c in calls), calls
         return out
 
     # a valid signature by another key; a short key id; a signed link; no address at all
@@ -564,7 +631,8 @@ def test_bootstrap_stub_run_as_a_plain_launch(tmp_path: Path) -> None:
                                                 "PGW_PORT": "8001"}, preinstalled=True)
     assert rc == 0, out
     assert "READY: the endpoint answers on port 8001" in out
-    assert not any(c.startswith(("pip", "aws", "cfn-signal", "cwagent")) for c in calls), calls
+    assert not any(c.startswith(("pip", "aws", "cfn-signal", "cwagent", "dnf install -y -q python")) for c in calls), calls
+    assert any(c.startswith("python -m pgw.sdk.endpoint_bootstrap") for c in calls)  # the same stage 2 as a stack's
     assert any(c.startswith("pgw setup --api-key-file") for c in calls)  # no --model: the key's own model
     unit = (root / "etc/systemd/system/pgw-endpoint.service").read_text()
     assert "--token-file" not in unit and unit.count("ExecStartPre=+") == 1 and "--model" not in unit
@@ -936,7 +1004,8 @@ def test_public_access_is_https_only_passes_the_token_on_and_caches_and_logs_not
     conf = res["Distribution"]["Properties"]["DistributionConfig"]
     assert conf["Enabled"] is True and conf["ViewerCertificate"] == {"CloudFrontDefaultCertificate": True}
     assert "Aliases" not in conf  # the AWS name only: no name of the provider's, none the customer has to own
-    assert "pgw" not in json.dumps(conf["Origins"]).lower().replace("vpcorigin", "")
+    named = [{k: v for k, v in o.items() if k != "OriginCustomHeaders"} for o in conf["Origins"]]
+    assert "pgw" not in json.dumps(named).lower().replace("vpcorigin", "")
     behavior = conf["DefaultCacheBehavior"]
     assert behavior["ViewerProtocolPolicy"] == "https-only" and "CacheBehaviors" not in conf
     assert behavior["CachePolicyId"] == "4135ea2d-6df8-44a3-9df3-4b5a84be39ad"  # AWS managed: CachingDisabled
@@ -975,9 +1044,96 @@ def test_public_access_is_https_only_passes_the_token_on_and_caches_and_logs_not
         assert sub["Port"]["Fn::If"][:2] == ["Https", ""], name
     assert out["ChatUrl"]["Value"]["Fn::Sub"][0] == "${Scheme}://${Host}${Port}/chat"
     assert "plain HTTP" in out["Encryption"]["Value"]["Fn::If"][1]  # the hop inside the VPC is said plainly
+    # nothing is cached, on any path, for any method, error answers included (asserted above: the managed
+    # CachingDisabled policy on the only behaviour, and 0 seconds for every error code CloudFront would keep)
+    assert "CachePolicyId" in behavior and "ForwardedValues" not in behavior and "MinTTL" not in behavior
+    assert "DefaultTTL" not in behavior and "MaxTTL" not in behavior and "OriginShield" not in origin
+
+
+def test_the_stack_states_what_stands_in_front_and_the_service_derives_the_trust(
+        tpl: dict[str, Any], tmp_path: Path) -> None:
+    """Forwarded-header trust per configuration. The template passes ONE fact (cloudfront, tls or direct); stage 2
+    hands it to the service unchanged; ``pgw sdk serve`` derives the hops and the headers from it. The old settings
+    that said "TLS in front" and "N hops" separately are gone: with the customer's certificate on the load balancer
+    they made the chat believe headers the load balancer never sets."""
+    res = tpl["Resources"]
     conf_text, names = next(p for p in _user_data_parts(tpl) if isinstance(p, dict))["Fn::Sub"]
-    assert "PGW_TLS_FRONT_DOOR='${FrontDoor}'" in conf_text and names["FrontDoor"] == {"Fn::If": ["Https", "yes", "no"]}
-    assert 'echo "PGW_SERVE_TRUSTED_PROXY=1" >> /etc/pgw/endpoint.env' in BOOTSTRAP.read_text(encoding="utf-8")
+    assert "PGW_FRONT_DOOR='${FrontDoor}'" in conf_text
+    assert names["FrontDoor"] == {"Fn::If": ["ViaCloudFront", "cloudfront", {"Fn::If": ["WithTls", "tls", "direct"]}]}
+    assert "PGW_ORIGIN_SECRET_SOURCE='${OriginSecretSource}'" in conf_text
+    assert names["OriginSecretSource"] == {"Fn::If": ["ViaCloudFront", {"Fn::Sub": "secretsmanager:${OriginSecret}"}, ""]}
+    both = BOOTSTRAP.read_text(encoding="utf-8") + STAGE2.read_text(encoding="utf-8")
+    template_text = TEMPLATE.read_text(encoding="utf-8")
+    for gone in ("PGW_TLS_FRONT_DOOR", "PGW_PROXY_HOPS", "PGW_SERVE_TRUSTED_PROXY", "PGW_SERVE_FORWARDED_HOPS"):
+        assert gone not in both and gone not in template_text, gone
+    # the load balancer: a network load balancer in front of INSTANCE targets over TCP keeps the caller's address
+    # on the connection (the default for instance targets; the template states it), and adds no header: that is
+    # why 0 hops with the address from the socket is right for "tls" and "direct"
+    assert res["LoadBalancer"]["Properties"]["Type"] == "network"
+    group = res["TargetGroup"]["Properties"]
+    assert group["TargetType"] == "instance" and group["Protocol"] == "TCP"
+    assert {"Key": "preserve_client_ip.enabled", "Value": "true"} in group["TargetGroupAttributes"]
+    assert "proxy_protocol_v2.enabled" not in json.dumps(group)  # the service does not speak it
+    assert res["Listener"]["Properties"]["Protocol"] == {"Fn::If": ["WithTls", "TLS", "TCP"]}
+
+    # the origin secret: made by the stack, added by CloudFront to every request, readable by the servers' role
+    secret = res["OriginSecret"]
+    assert secret["Type"] == "AWS::SecretsManager::Secret" and secret["Condition"] == "ViaCloudFront"
+    assert secret["Properties"]["GenerateSecretString"] == {"PasswordLength": 43, "ExcludePunctuation": True}
+    dist = res["Distribution"]["Properties"]["DistributionConfig"]
+    assert dist["Origins"][0]["OriginCustomHeaders"] == [{
+        "HeaderName": "X-PGW-Origin-Verify",
+        "HeaderValue": {"Fn::Sub": "{{resolve:secretsmanager:${OriginSecret}:SecretString}}"}}]
+    from pgw.sdk.serve_guard import ORIGIN_SECRET_HEADER
+
+    assert ORIGIN_SECRET_HEADER == "X-PGW-Origin-Verify"  # noqa: S105 - a header name
+    # its value is in no output, no user data, no tag; only its ARN is named
+    assert tpl["Outputs"]["OriginSecret"]["Value"] == {"Fn::If": ["ViaCloudFront", {"Ref": "OriginSecret"}, "none"]}
+    assert template_text.count("{{resolve:") == 1
+    # rotation: the serial is in the distribution only, so that raising it makes CloudFront take the new value
+    assert tpl["Parameters"]["OriginSecretSerial"]["Default"] == 1
+    assert "${OriginSecretSerial}" in dist["Comment"]["Fn::Sub"]
+    used = [name for name, r in res.items() if "OriginSecretSerial" in _refs(r)]
+    assert used == ["Distribution"]  # raising it never replaces a server
+
+    if shutil.which("bash") is None or not Path("/usr/bin/install").exists():
+        return
+    from pgw.sdk.cli import _serve_guard
+
+    arn = "arn:aws:secretsmanager:us-east-2:111122223333:secret:s-origin-secret-ab12"
+    base = {"PGW_KEY_SOURCE": "secretsmanager:k", "PGW_PREINSTALLED": "1", "PGW_REGION": "us-east-2"}
+    want = {"cloudfront": ("cloudfront", 1), "tls": ("tls", 0), "direct": ("direct", 0)}
+    for kind, (door, hops) in want.items():
+        extra = {"PGW_ORIGIN_SECRET_SOURCE": f"secretsmanager:{arn}"} if kind == "cloudfront" else {}
+        rc, out, calls, root = _stub_run(tmp_path / kind, {**base, "PGW_FRONT_DOOR": kind, **extra}, preinstalled=True)
+        assert rc == 0, out
+        settings = dict(ln.split("=", 1) for ln in (root / "etc/pgw/endpoint.env").read_text().splitlines() if "=" in ln)
+        assert settings["PGW_SERVE_FRONT_DOOR"] == kind
+        assert not [k for k in settings if "PROXY" in k or "HOPS" in k]
+        unit = (root / "etc/systemd/system/pgw-endpoint.service").read_text()
+        start = next(ln for ln in unit.splitlines() if ln.startswith("ExecStart="))
+        assert ("--origin-secret-file /run/pgw-endpoint/origin-secret".replace("/run", f"{root}/run") in start) is (
+            kind == "cloudfront")
+        # what the service makes of exactly these settings
+        secret_file = None
+        if kind == "cloudfront":
+            fetch = f"ExecStartPre=+{root}/usr/local/sbin/pgw-fetch-key secretsmanager:{arn} origin-secret us-east-2"
+            assert fetch in unit
+            refresh = (root / "etc/systemd/system/pgw-token-refresh.service").read_text()
+            assert fetch.replace("ExecStartPre=+", "ExecStart=") in refresh  # read again every minute
+            assert "systemctl enable --now pgw-token-refresh.timer" in calls
+            secret_file = tmp_path / "secret"
+            secret_file.write_text("s" * 43)
+        guard = _serve_guard(None, {}, front_door=settings["PGW_SERVE_FRONT_DOOR"], origin_secret_file=secret_file)
+        assert (guard.front_door.kind, guard.front_door.hops) == (door, hops)
+        forged = {"X-Forwarded-For": "6.6.6.6", "X-Forwarded-Proto": "https", "CloudFront-Forwarded-Proto": "https"}
+        seen = guard.front_door.arrival(forged, "10.0.0.5")
+        assert seen.client == "10.0.0.5" and seen.scheme == ("https" if kind == "tls" else "")
+    # a public stack whose servers did not get the secret must not start as if CloudFront could be believed
+    rc, out, calls, _ = _stub_run(tmp_path / "nosecret", {**base, "PGW_FRONT_DOOR": "cloudfront"}, preinstalled=True)
+    assert rc == 1 and "needs PGW_ORIGIN_SECRET_SOURCE" in out and not any(c.startswith("systemctl") for c in calls)
+    rc, out, _, _ = _stub_run(tmp_path / "typo", {**base, "PGW_FRONT_DOOR": "alb"}, preinstalled=True)
+    assert rc == 1 and "PGW_FRONT_DOOR is direct, tls or cloudfront" in out
 
 
 def test_the_gate_function_refuses_old_tls_and_addresses_off_the_allow_list(tpl: dict[str, Any], tmp_path: Path) -> None:
@@ -1024,40 +1180,32 @@ def test_the_gate_function_refuses_old_tls_and_addresses_off_the_allow_list(tpl:
 
 
 @pytest.mark.skipif(shutil.which("bash") is None or not Path("/usr/bin/install").exists(), reason="needs bash")
-def test_the_access_token_is_read_again_every_minute_and_the_caller_address_is_believed_only_behind_cloudfront(
-        tpl: dict[str, Any], tmp_path: Path) -> None:
+def test_the_access_token_is_read_again_every_minute(tpl: dict[str, Any], tmp_path: Path) -> None:
     """Rotation without a restart: a timer runs the same fetch as the service's start; the service itself notices
-    the changed file (tests/sdk/test_serve_guard.py). The forwarded address: one proxy behind CloudFront, none
-    otherwise (the network load balancer passes the caller's own address through and adds no header)."""
-    conf_text, names = next(p for p in _user_data_parts(tpl) if isinstance(p, dict))["Fn::Sub"]
-    assert "PGW_PROXY_HOPS='${ProxyHops}'" in conf_text and names["ProxyHops"] == {"Fn::If": ["ViaCloudFront", "1", "0"]}
-    assert tpl["Resources"]["LoadBalancer"]["Properties"]["Type"] == "network"
+    the changed file (tests/sdk/test_serve_guard.py)."""
     source = "secretsmanager:arn:aws:secretsmanager:us-east-2:111122223333:secret:s-access-token-ab12"
     env = {"PGW_KEY_SOURCE": "secretsmanager:k", "PGW_TOKEN_SOURCE": source, "PGW_PREINSTALLED": "1",
            "PGW_REGION": "us-east-2"}
-    rc, out, calls, root = _stub_run(tmp_path / "a", {**env, "PGW_PROXY_HOPS": "1", "PGW_TLS_FRONT_DOOR": "yes"},
-                                     preinstalled=True)
+    rc, out, calls, root = _stub_run(tmp_path / "a", env, preinstalled=True)
     assert rc == 0, out
     units = root / "etc/systemd/system"
     service = (units / "pgw-token-refresh.service").read_text()
-    assert service == f"[Service]\nType=oneshot\nExecStart={root}/usr/local/sbin/pgw-fetch-key {source} token us-east-2\n"
+    assert service == (f"[Service]\nType=oneshot\nExecStart={root}/usr/local/sbin/pgw-fetch-key {source} token "
+                       "us-east-2\n\n")
     assert f"ExecStartPre=+{root}/usr/local/sbin/pgw-fetch-key {source} token us-east-2" in (
         units / "pgw-endpoint.service").read_text()  # the same command as at the service's start
     timer = (units / "pgw-token-refresh.timer").read_text()
     assert "OnUnitActiveSec=60\n" in timer and "OnBootSec=60\n" in timer and "WantedBy=timers.target" in timer
     assert calls.index("systemctl restart pgw-endpoint.service") < calls.index(
         "systemctl enable --now pgw-token-refresh.timer")
-    settings = (root / "etc/pgw/endpoint.env").read_text().splitlines()
-    assert "PGW_SERVE_FORWARDED_HOPS=1" in settings and "PGW_SERVE_TRUSTED_PROXY=1" in settings
-    # without a token there is nothing to refresh; without CloudFront no forwarded header is believed, even when
-    # TLS ends at the load balancer
+    assert "PGW_SERVE_FRONT_DOOR=direct" in (root / "etc/pgw/endpoint.env").read_text().splitlines()
+    # without a token (and without an origin secret) there is nothing to refresh
     rc, out, calls, root = _stub_run(tmp_path / "b", {"PGW_KEY_SOURCE": "secretsmanager:k", "PGW_PREINSTALLED": "1",
-                                                      "PGW_REGION": "us-east-2", "PGW_TLS_FRONT_DOOR": "yes"},
+                                                      "PGW_REGION": "us-east-2", "PGW_FRONT_DOOR": "tls"},
                                      preinstalled=True)
     assert rc == 0, out
     assert not (root / "etc/systemd/system/pgw-token-refresh.timer").exists()
     assert not any("pgw-token-refresh" in c for c in calls)
-    assert "PGW_SERVE_FORWARDED_HOPS=0" in (root / "etc/pgw/endpoint.env").read_text().splitlines()
     # the script that fetches a secret never replaces the file with an empty answer
     fetch = (root / "usr/local/sbin/pgw-fetch-key").read_text()
     assert fetch.index('test -s "$out.new"') < fetch.index('mv -f "$out.new" "$out"') and "set -euo pipefail" in fetch

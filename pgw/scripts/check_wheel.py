@@ -47,6 +47,10 @@ _SHT_DYNAMIC, _SHT_VERNEED, _DT_NEEDED = 6, 0x6FFFFFFE, 1
 PROVIDER_LIST = Path(__file__).resolve().parent.parent / "provider-modules.txt"
 
 
+#: the server bootstrap a managed endpoint runs from the installed client release (python -m pgw.sdk.endpoint_bootstrap)
+ENDPOINT_BOOTSTRAP = ("pgw/sdk/endpoint_bootstrap.py", "pgw/sdk/endpoint_bootstrap.sh")
+
+
 def provider_patterns(path: Path = PROVIDER_LIST) -> tuple[str, ...]:
     """The module patterns that must not be in a client wheel (the one list setup.py builds by)."""
     lines = path.read_text(encoding="utf-8").splitlines()
@@ -160,6 +164,10 @@ def check_wheel(path: Path, allow_linux_tag: bool = False, max_glibc: str | None
                 fails.append(f"licence file {lic} is not in the wheel")
         if "pgw/__init__.py" not in names or "pgw/py.typed" not in names:
             fails.append("pgw/__init__.py or pgw/py.typed is not in the wheel")
+        # stage 2 of a managed endpoint's server bootstrap runs from the installed release (deploy/aws/customer)
+        for part in ENDPOINT_BOOTSTRAP:
+            if part not in names:
+                fails.append(f"{part} is not in the wheel: a managed endpoint's servers could not start from it")
         top = {n.split("/")[0] for n in names}
         extra = sorted(t for t in top if t not in ("pgw", info.rstrip("/"), f"{DIST}.libs")
                        and not re.fullmatch(r"pgw_(fast|ntt|pks)\.abi3\.so", t))
