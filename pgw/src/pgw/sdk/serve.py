@@ -22,6 +22,7 @@ profile it also keeps itself on the decode CPUs, away from the mask factory's.
 
 from __future__ import annotations
 
+import itertools
 import json
 import logging
 from http.server import ThreadingHTTPServer
@@ -230,7 +231,20 @@ class _Handler(GuardedHandler, ChatHandler):
         self._oai_error(status or 500, message, str(getattr(exc, "code", None) or "error"))
 
     def _stream(self, body: dict[str, Any]) -> None:
-        stream = self.server.client.chat.completions.create(**body)  # errors before the first byte: a JSON error
+        stream = self.server.client.chat.completions.create(**body)
+        # The first chunk before the status line: a request that is refused (it does not fit the context window,
+        # the mask stock cannot hold it, the provider is away) or fails before its first token gets the error's
+        # HTTP status and the JSON error body, as without ``stream``; only a failure after that is an event.
+        it = iter(stream)
+        try:
+            first = [next(it)]
+        except StopIteration:
+            first = []
+        except BaseException:
+            close = getattr(stream, "close", None)
+            if close is not None:
+                close()
+            raise
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Cache-Control", "no-store")
@@ -238,7 +252,7 @@ class _Handler(GuardedHandler, ChatHandler):
         self.end_headers()
         self.close_connection = True
         try:
-            for chunk in stream:
+            for chunk in itertools.chain(first, it):
                 self.wfile.write(b"data: " + json.dumps(_plain(chunk)).encode() + b"\n\n")
                 self.wfile.flush()
             self.wfile.write(b"data: [DONE]\n\n")

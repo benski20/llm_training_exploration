@@ -146,7 +146,7 @@ What the library does by itself on each failure (reconnects, re-enrollment, fact
 | `deadline_exceeded` (504) | a request timed out | retry with back-off |
 | `mask_exhausted` (503) | masks not ready for `prompt + max_tokens`; the message says why (first-time setup still running, with its progress; factory failing; disk almost full; when the next masks are due) | retry shortly, or lower `max_tokens`; act on the reason given. For first use: `pgw sdk prepare` ahead of time |
 | `payload_too_large` (400) | `prompt + max_tokens` needs more masks than the stock ever holds | lower `max_tokens` or shorten the prompt, or raise `mask_store_gb` |
-| `bad_shape` (400) | prompt too long for the model context | shorten the prompt |
+| `context_length_exceeded` (400) | the messages fill the model's context window, or messages + `max_tokens` go beyond it; the message names the window and the request's sizes | shorten the messages, lower `max_tokens`, or send `max_completion_tokens` (an upper bound) |
 | `integrity_check_failed` (502) | a result from our GPU failed verification | **do not retry automatically**; report it. The model stays blocked, across restarts, until you clear it (below) |
 | `mask_reuse` (500) | the library stopped an attempted mask reuse | **do not retry**; report it at once |
 

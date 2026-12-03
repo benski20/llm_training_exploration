@@ -206,7 +206,7 @@ def test_dropped_and_cancelled_streams_stop_generating(chaos: Chaos, shared: dic
     from pgw import AsyncOpenAI
 
     c = shared["client"]
-    s = c.chat.completions.create(model=MODEL, messages=PROMPT, stream=True, max_tokens=200, temperature=0)
+    s = c.chat.completions.create(model=MODEL, messages=PROMPT, stream=True, max_completion_tokens=200, temperature=0)
     next(iter(s))
     del s
     gc.collect()
@@ -215,7 +215,7 @@ def test_dropped_and_cancelled_streams_stop_generating(chaos: Chaos, shared: dic
     async def run() -> None:
         async with AsyncOpenAI(api_key=shared["key"], cache_dir=shared["root"] / "cache",
                                state_dir=shared["root"] / "state") as ac:
-            st = await ac.chat.completions.create(model=MODEL, messages=PROMPT, stream=True, max_tokens=200,
+            st = await ac.chat.completions.create(model=MODEL, messages=PROMPT, stream=True, max_completion_tokens=200,
                                                   temperature=0)
 
             async def consume() -> None:
@@ -243,7 +243,7 @@ def test_key_revoked_mid_stream(chaos: Chaos, tmp_path: Path) -> None:
     c = _client(chaos, key, tmp_path)
     try:
         _text(c)
-        _, exc = _stream_with_fault(c, lambda: chaos.prov.revoke(key), at=2, max_tokens=200)
+        _, exc = _stream_with_fault(c, lambda: chaos.prov.revoke(key), at=2, max_completion_tokens=200)
         assert isinstance(exc, AuthenticationError) and not exc.retryable, exc
         with pytest.raises(AuthenticationError):
             _text(c)
@@ -339,7 +339,7 @@ def test_a_request_bigger_than_the_stock_refills_now(chaos: Chaos, tmp_path: Pat
         time.sleep(3)
         assert 100 < stock() <= 230, stock()
         t0 = time.monotonic()
-        _text(c, max_tokens=200)  # needs ~240 slots
+        _text(c, max_completion_tokens=200)  # needs ~240 slots
         assert time.monotonic() - t0 < 60
     finally:
         c.close()
@@ -356,7 +356,7 @@ def test_a_request_bigger_than_the_whole_stock_fails_fast(chaos: Chaos, tmp_path
         _text(c)
         t0 = time.monotonic()
         with pytest.raises(BadRequestError) as ei:
-            _text(c, max_tokens=230)
+            _text(c, max_completion_tokens=230)
         assert ei.value.code == "payload_too_large" and "mask_store_gb" in ei.value.message
         assert time.monotonic() - t0 < 10
         assert _text(c) == _text(c)  # smaller requests are still served
@@ -373,7 +373,7 @@ def test_a_stock_on_disk_with_overcommit_starts_with_what_is_there_and_takes_the
     from pgw.sdk import BadRequestError
     from pgw.sdk.engine import Engine
 
-    want = _text(shared["client"], max_tokens=200)  # the default admission over a 1200-slot stock
+    want = _text(shared["client"], max_completion_tokens=200)  # the default admission over a 1200-slot stock
     monkeypatch.setattr(Engine, "_cold_above", lambda self, rt, target: 0)
     slot = Engine._slot_bytes(shared["client"]._engine.models[MODEL].runtime)
     gb = 100.5 * slot / 1e9  # a budget of 100 of this model's slots
@@ -381,7 +381,7 @@ def test_a_stock_on_disk_with_overcommit_starts_with_what_is_there_and_takes_the
                 mask_segment_slots=32, mask_store_on_disk=True, mask_store_gb=gb, mask_admission="overcommit",
                 mask_wait_s=120)
     try:
-        assert _text(c, max_tokens=200) == want
+        assert _text(c, max_completion_tokens=200) == want
         st = c.status()["models"][MODEL]
         stock = st["mask_stock"]
         cap = int(stock["capacity_slots"])
@@ -402,7 +402,7 @@ def test_a_stock_on_disk_with_overcommit_starts_with_what_is_there_and_takes_the
             c.chat.completions.create(model=MODEL, messages=long, **GREEDY)
         assert time.monotonic() - t0 < 10 and ei.value.code == "payload_too_large"
         assert "prompt takes" in ei.value.message and ei.value.details["reason"] == "mask_stock_capacity"
-        assert _text(c, max_tokens=200) == want  # and the client serves on
+        assert _text(c, max_completion_tokens=200) == want  # and the client serves on
     finally:
         c.close()
 

@@ -15,6 +15,15 @@ major version is 0, minor versions may change interfaces, and such changes are l
   1 to 16 GiB; `PGW_PREFIX_CACHE_MB` sets it), and a conversation larger than the budget is now kept up to the
   tokens that fit instead of not at all (`truncated` in the counters). Answers are bit-identical with reuse on
   or off.
+* **Context through the API: clear limits, reuse reported.** A request whose messages fill the model's context
+  window, or whose messages plus `max_tokens` go beyond it, is refused before anything is sent with 400
+  `context_length_exceeded` (before: `bad_shape` for the first, and `max_tokens` was lowered silently for the
+  second). The message names the window and the request's sizes. `max_completion_tokens` stays an upper bound
+  that is clamped to the window; PGW Chat sends it. On an endpoint a streaming request that is refused or fails
+  before its first token now gets the error's HTTP status and JSON body instead of status 200 with an error
+  event. The endpoint's `/v1` API uses the same prefix reuse as its chat; `usage.prompt_tokens_details.cached_tokens`
+  reports the reused prompt tokens. See
+  [Long context and conversations](quickstart.md#long-context-and-conversations).
 * **Long prompts start sooner and run faster** (measured once, 7B, a prompt of 3,999 tokens, a c7i.8xlarge
   client beside an L40S provider, empty stock: first token after 126 s instead of 258 s).
   * The trips of a prompt of more than 1,024 tokens now travel on the provider's trip lane in blocks it takes

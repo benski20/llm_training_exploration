@@ -197,7 +197,7 @@ def test_provider_dies_in_steady_state(rig: Rig, want: str, tmp_path: Path) -> N
         while avail() > 250:
             _text(c)
         assert _wait(lambda: fac.health().get("phase") == "idle" and not fac.health().get("segment"), 120)
-        big = {"max_tokens": 280}
+        big = {"max_completion_tokens": 280}
         assert 150 <= avail() <= 250, avail()
         rig.provider_down()
         t0 = time.monotonic()

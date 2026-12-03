@@ -194,6 +194,70 @@ asyncio.run(main())
 Create one client per process and reuse it. Concurrent requests from one process share the in-process gateway,
 which batches them.
 
+## Long context and conversations
+
+Context goes in `messages`, as with any OpenAI-compatible API: a system message, the earlier turns, a document
+inside a message. The same holds for the `/v1/chat/completions` of a
+[managed endpoint](managed-endpoint.md). The chat template is applied to the whole list once per request; nothing
+is kept between requests unless prefix reuse is on, so every turn sends the whole conversation again.
+
+```python
+doc = open("report.txt").read()
+messages = [
+    {"role": "system", "content": "Answer from the document only."},
+    {"role": "user", "content": doc + "\n\nWhat is the delivery date?"},
+]
+first = client.chat.completions.create(model="qwen2.5-7b-instruct", messages=messages)
+messages += [
+    {"role": "assistant", "content": first.choices[0].message.content},
+    {"role": "user", "content": "And who signed it?"},
+]
+second = client.chat.completions.create(model="qwen2.5-7b-instruct", messages=messages)
+print(second.usage.prompt_tokens, second.usage.prompt_tokens_details.cached_tokens)
+```
+
+**What it costs.** Every prompt token takes one encryption mask (about 6.2 MB of stock at 7B) and one row of the
+prompt pass. For long prompts create the client with `mask_admission="overcommit"`: a prompt then starts when the
+masks of its first 256 tokens exist and takes the rest as the background process makes them, and it may be longer
+than the mask stock holds. Measured for `qwen2.5-7b-instruct`, one run each, on a 32-vCPU client (c7i.8xlarge)
+beside an L40S provider, mask stock started empty, 2026-12-03
+(`benchmarks/results/long-context-20261203/README.md`):
+
+| prompt tokens | first token after | answer tokens/s after the prompt |
+|---|---|---|
+| 3,999 | 124.5 s | 11.7 |
+| 7,993 | 241.7 s | 8.8 |
+| 15,833 | 652.0 s | 6.6 |
+
+While a streaming request waits, `stream.progress` says where it is (`phase`, `prompt_rows`, `prompt_rows_done`).
+
+**Follow-ups.** With prefix reuse, a request that starts with the exact tokens of an earlier request of the same
+`user` (the next turn of a conversation, a regenerated answer, a shared system prompt) runs only its new tokens;
+`usage.prompt_tokens_details.cached_tokens` says how many prompt tokens were reused, and answers are bit-identical
+with reuse on or off. The earlier turns' state is kept in your process's memory only (115 KB per token at 7B, up
+to `prefix_cache_mb`, wiped after `prefix_cache_ttl_s`). Reuse is off by default in the library; opt in per client
+with `OpenAI(prefix_cache=True)`. A managed endpoint that serves PGW Chat has it on for its chat and its API alike
+(one cache; `--prefix-cache off` turns it off). **What our service learns with reuse on:** that a request began
+with the same tokens as an earlier request of your process (a continued conversation, or a new one with the same
+beginning) and how many of its tokens were new; it can estimate the conversation's length from timing. Nothing
+about the content. Without reuse it sees one full-length prompt pass per request instead. Details:
+[Configuration](configuration.md).
+
+**Limits and their errors.** Prompt and answer together must fit the model's context window (32,768 tokens for
+`qwen2.5-7b-instruct`). A request is checked before anything of it is sent, and is never cut silently:
+
+| request | result |
+|---|---|
+| messages as long as the window or longer | 400 `context_length_exceeded`: the message names the window and the size of your messages |
+| messages + `max_tokens` beyond the window | 400 `context_length_exceeded`: names both sizes and the largest `max_tokens` that fits |
+| messages + `max_completion_tokens` beyond the window | accepted; `max_completion_tokens` is an upper bound, and the answer ends at the window with `finish_reason = "length"` |
+| more masks needed at once than the stock can ever hold (without `mask_admission="overcommit"`: prompt + `max_tokens`) | 400 `payload_too_large`: says what to change |
+| masks not made yet | the request waits (`mask_wait_s`), then 503 `mask_exhausted` with the expected time |
+
+The library raises these as `pgw.BadRequestError` (`.code`, `.status_code`, `.details`); an endpoint returns
+them as `{"error": {"message", "type", "code"}}` with the HTTP status, for streaming requests too when the
+request is refused before its first token.
+
 ## Next steps
 
 * [Onboarding](onboarding.md): `pgw setup` and `pgw status`, the same-region requirement, the automatic mask rule.

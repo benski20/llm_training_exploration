@@ -238,6 +238,35 @@ def fused_pack_path(prov: Any) -> Path:
     return Path(prov.pack_path)
 
 
+#: The OpenAI code of a request that does not fit the model's context window.
+CONTEXT_CODE = "context_length_exceeded"
+
+
+def _check_context(model: str, rt: Any, prompt_tokens: int, req: Any, rid: str | None) -> None:
+    """Refuse (400, ``context_length_exceeded``) a request that does not fit the model's context window, before
+    anything of it is reserved or sent: a prompt that leaves no room for one answer token, or a prompt plus the
+    legacy ``max_tokens`` beyond the window (as the OpenAI API does). ``max_completion_tokens`` is an upper bound:
+    the answer then simply ends at the window (``finish_reason = "length"``). The message names the window and the
+    request's sizes; the prompt is never cut."""
+    ctx = int(getattr(rt, "max_context", 0) or 0)
+    if ctx <= 0:
+        return
+    details: dict[str, Any] = {"prompt_tokens": int(prompt_tokens), "max_context": ctx, "reason": "context_length"}
+    if prompt_tokens >= ctx:
+        raise BadRequestError(
+            f"this model's maximum context length is {ctx} tokens; your messages are {prompt_tokens} tokens, which "
+            "leaves no room for an answer. Shorten the messages", code=CONTEXT_CODE, request_id=rid, details=details)
+    legacy = getattr(req, "max_tokens", None)
+    if getattr(req, "max_completion_tokens", None) is None and isinstance(legacy, int) and (
+            prompt_tokens + legacy > ctx):
+        details["max_tokens"] = int(legacy)
+        raise BadRequestError(
+            f"this model's maximum context length is {ctx} tokens; you requested {prompt_tokens + legacy} tokens "
+            f"({prompt_tokens} in the messages, {legacy} in max_tokens). Shorten the messages or lower max_tokens "
+            f"to at most {ctx - prompt_tokens} (max_completion_tokens is an upper bound instead: the answer then "
+            "ends at the context window)", code=CONTEXT_CODE, request_id=rid, details=details)
+
+
 @dataclass
 class ModelHandle:
     """One model of the engine (public status only)."""
@@ -2619,6 +2648,7 @@ class Engine:
         meta["system_fingerprint"] = rt.fingerprint[:12] if rt.fingerprint else None
         msgs = chat_messages(req)
         ids = await asyncio.to_thread(rt.encode_chat, msgs)
+        _check_context(h.name, rt, len(ids), req, rid)
         max_tokens = rt.clamp_max_tokens(len(ids), req.requested_max_tokens)
         lp = (req.top_logprobs or 0) if req.logprobs else None
         params = sampling_params(req, max_tokens, lp)
@@ -2733,6 +2763,7 @@ class Engine:
             ids = await asyncio.to_thread(rt.encode_chat, chat_messages(req))
             if len(ids) < 2:
                 raise BadRequestError("n > 1 needs a prompt of at least two tokens")
+            _check_context(h.name, rt, len(ids) + 1, req, rid)
             # one spare position: every branch's cache is forked with room for a full last pass
             max_tokens = rt.clamp_max_tokens(len(ids) + 1, req.requested_max_tokens)
             lp = (req.top_logprobs or 0) if req.logprobs else None

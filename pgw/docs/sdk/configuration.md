@@ -139,7 +139,7 @@ users and several worker processes, see [Scaling](scaling.md).
 |---|---|---|
 | `model` | `qwen2.5-0.5b-instruct`, `qwen2.5-1.5b-instruct`, `qwen2.5-3b-instruct`, `qwen2.5-7b-instruct` (the 7B: the exact original, the default in the quickstart and `pgw setup`), `qwen2.5-7b-instruct-fast` (opt-in variant: fewer round trips, slightly different answers, a long first-use setup) | see [Supported models](models.md) |
 | `messages` | roles `system`, `developer`, `user`, `assistant`; text content (a string or a list of text parts) | images and other part types are rejected |
-| `max_tokens` / `max_completion_tokens` | 1 to 8192 | clamped to the context left after the prompt |
+| `max_tokens` / `max_completion_tokens` | 1 to 8192 | `max_completion_tokens` is an upper bound, clamped to the context left after the prompt; a prompt plus `max_tokens` beyond the context window is refused with 400 `context_length_exceeded`, as is a prompt that fills the window ([Quickstart](quickstart.md#long-context-and-conversations)) |
 | `temperature` | 0 to 2 (default 1.0) | 0 is greedy decoding and is reproducible |
 | `top_p` | (0, 1] (default 1.0) | |
 | `stop` | a string or up to 16 strings | |

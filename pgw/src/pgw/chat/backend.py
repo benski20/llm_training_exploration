@@ -108,6 +108,15 @@ class Backend(Protocol):
     def close(self) -> None: ...
 
 
+def _bounded(params: dict[str, Any]) -> dict[str, Any]:
+    """The chat's answer budget as an upper bound (``max_completion_tokens``): near the end of the model's context
+    the answer ends at the window instead of the request being refused for ``prompt + max_tokens``."""
+    out = dict(params)
+    if "max_tokens" in out and "max_completion_tokens" not in out:
+        out["max_completion_tokens"] = out.pop("max_tokens")
+    return out
+
+
 class _SDKStream:
     def __init__(self, it: Any):
         self._it = it
@@ -339,7 +348,7 @@ class SDKBackend:
     def stream(self, model: str, messages: list[dict[str, str]], params: dict[str, Any],
                conversation_id: str | None) -> ChatStream:
         kw: dict[str, Any] = {"model": model, "messages": messages, "stream": True,
-                              "stream_options": {"include_usage": True}, **params}
+                              "stream_options": {"include_usage": True}, **_bounded(params)}
         extra = dict(self._overrides.get("extra_body") or {})
         if conversation_id:
             extra["conversation_id"] = conversation_id  # exact prefix reuse, when the prefix cache is on
@@ -355,7 +364,7 @@ class SDKBackend:
         """``n`` alternative answers decoded together (``n`` of the client library, :mod:`pgw.sdk.alternatives`).
         No conversation prefix reuse: the alternatives share the prompt among themselves instead."""
         kw: dict[str, Any] = {"model": model, "messages": messages, "stream": True, "n": int(n),
-                              "stream_options": {"include_usage": True}, **params}
+                              "stream_options": {"include_usage": True}, **_bounded(params)}
         extra = dict(self._overrides.get("extra_body") or {})
         kw.update({k: v for k, v in self._overrides.items() if k != "extra_body"})
         if extra:

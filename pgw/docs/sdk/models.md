@@ -92,7 +92,9 @@ perplexity only slightly (measured on Qwen2.5-0.5B: 10.93 against 10.92 with flo
 
 ## Context and limits
 
-* Prompt plus completion must fit the model context; `max_tokens` is clamped to the context left.
+* Prompt plus completion must fit the model context. A prompt that fills it, or a prompt plus `max_tokens`
+  beyond it, is refused with 400 `context_length_exceeded`; `max_completion_tokens` is an upper bound and is
+  clamped to the context left ([Long context and conversations](quickstart.md#long-context-and-conversations)).
 * `max_tokens` above 8192 is rejected.
 * One completion per request (`n = 1`).
 * Text only. No tool calling or structured output in this release.

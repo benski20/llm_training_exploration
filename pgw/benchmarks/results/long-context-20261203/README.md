@@ -529,3 +529,37 @@ Measured here only with the tiny model against the real provider process
 (`tests/sdk/test_long_context_followup.py`): turns 2 and 3 run their new tokens only, with a cache smaller than
 the conversation they run everything after the part that fits, and every answer equals the one without reuse bit
 for bit. Not measured at 7B: the 7B gain in the note above is still a projection.
+
+### Context through the API (2026-12-03, not yet on AWS)
+
+The same long-context path through the OpenAI-compatible API: `from pgw import OpenAI` and the
+`/v1/chat/completions` of `pgw sdk serve`.
+
+* **Limits.** A request whose messages fill the context window, or whose messages plus `max_tokens` go beyond it,
+  is refused before anything is reserved or sent, with 400 `context_length_exceeded` and a message that names the
+  window and the request's sizes (before: `bad_shape` for the first; for the second `max_tokens` was lowered
+  without a word). `max_completion_tokens` stays an upper bound. On the endpoint a streaming request that is
+  refused before its first token gets the HTTP status and JSON error, not status 200 with an error event.
+* **Stock.** With `mask_admission="overcommit"` the API path, like the chat, does not refuse a prompt for being
+  longer than the stock; without it the 400 `payload_too_large` message says to set it.
+* **Reuse.** The endpoint's API and chat are one client with one cache, so `--prefix-cache auto` covers both;
+  `usage.prompt_tokens_details.cached_tokens` reports the reused prompt tokens to the caller (local information;
+  the usage report to the provider carries the count of new prompt tokens only, as before).
+
+Tests, tiny model against the real provider process (`tests/sdk/test_api_context.py`): three turns with a system
+message and a document longer than the whole mask stock, streamed and not, reuse off and on: equal tokens and
+log-probabilities, and the prompt pass ran exactly `prompt_tokens - cached_tokens` rows each turn; the over-limit
+cases over HTTP and in the library; the live job's script end to end.
+
+**Live job**: `deploy/aws/jobs/apicontext.sh` (`deploy/aws/api_context_bench.py`). One conversation whose first
+message is a document of `PROMPT_TOKENS` tokens with planted facts, `TURNS` follow-ups that each ask for one of
+them, once with reuse off and once on (fresh clients, the same model cache), then three requests over the limit.
+Per turn in `results.json`: `ttft_s`, `prompt_pass_s`, `rows_run`, `rows_reused`, `decode_tokens_per_s`,
+`fact_in_answer`, digests; `identity.equal` compares the two runs.
+
+    python3 deploy/aws/awsrun.py job c1 deploy/aws/jobs/apicontext.sh --var PEER=<peer> \
+        --var MODEL=qwen2.5-7b-instruct --var NAME=api-4k --var PROMPT_TOKENS=4000 --var TURNS=3 --var TOKENS=128
+
+Optional: `TARGET_SLOTS` (5120), `REQ_TIMEOUT` (3600), `TIMEOUT`, `EXTRA` (`--opt NAME=VALUE`, `--preview`). It
+runs the document's prompt pass 1 + `TURNS` times without reuse and once with it: roughly 10 to 15 minutes at
+4,000 tokens by the tables above (a projection, not measured).
