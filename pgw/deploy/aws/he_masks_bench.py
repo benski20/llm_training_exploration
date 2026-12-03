@@ -497,7 +497,7 @@ def main(argv: list[str] | None = None) -> int:
     need = args.prompt_tokens + args.answer_tokens + 16
     if not args.target_slots:
         args.target_slots = -(-need // 1024) * 1024
-    if args.target_slots < need:
+    if args.target_slots < need and os.environ.get("PGW_PROMPT_STREAM", "") not in ("1", "true"):
         raise SystemExit(f"--target-slots {args.target_slots} cannot hold the long request ({need} slots)")
     if args.preview:
         from pgw.sdk.options import PREVIEW_ENV
