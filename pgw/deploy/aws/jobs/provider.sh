@@ -6,7 +6,7 @@ set -uo pipefail
 if [ -n "${AFTER:-}" ]; then python3 "$PGW_AGENT" wait "$AFTER" /tmp/after-marker 7200 || exit 1; fi
 cd /opt/pgw-src/current
 export PYTHONPATH=/opt/pgw-src/current/src:/opt/pgw-src/current
-/opt/pgw/bin/python deploy/aws/aws_job.py provider --model "$MODEL" --peer "$PEER" --service-env "${SERVICE_ENV:-}" --public-host "${PUBLIC_HOST:-}" --signup-peer "${SIGNUP:-}" --signup-url "${SIGNUP_URL:-}" --signup-uses "${SIGNUP_USES:-1}"
+/opt/pgw/bin/python deploy/aws/aws_job.py provider --model "$MODEL" --peer "$PEER" --service-env "${SERVICE_ENV:-}" --public-host "${PUBLIC_HOST:-}" --netprobe-port "${NETPROBE_PORT:-8445}" --signup-peer "${SIGNUP:-}" --signup-url "${SIGNUP_URL:-}" --signup-uses "${SIGNUP_USES:-1}"
 rc=$?
 for f in /workspace/run/provider-*.log; do tail -c 2000000 "$f" > "$PGW_JOB_RESULT_DIR/$(basename "$f")"; done
 # the machine settings of the latency profile: the service is uid 10001 and cannot set them, so aws_job.py installs
