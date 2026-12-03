@@ -423,8 +423,12 @@ client = OpenAI(
   `NotReadyError` (retryable). Waiting requests are served **in arrival order**: once one waits, later requests
   queue behind it, so a large request is never starved by a stream of small ones. Only running answers keep
   generating while the queue waits.
-* A request that could never fit (its prompt + `max_tokens` exceed what the stock can hold, `mask_store_gb`) fails
-  at once with `BadRequestError` naming `mask_store_gb`, instead of waiting.
+* A request that could never fit fails at once with `BadRequestError` naming `mask_store_gb`, instead of
+  waiting. With the default admission that is a prompt + `max_tokens` above what the stock can hold; with
+  `overcommit` only a prompt (plus two chunks) above it, and the message says how long a prompt the stock takes.
+* A request that fits the stock but would wait far longer for the factory than its time budget allows (the
+  stock is still filling after a start) fails at once with `NotReadyError` (retryable), which says how many
+  slots are in stock, how many it needs, about how long that takes and how long a prompt can start right now.
 * `mask_admission="overcommit"` (opt-in, `PGW_MASK_ADMISSION`): a request starts when the stock covers its prompt
   and one chunk (8 slots) for every running answer; an answer that finds the stock short waits for the factory
   (up to 30 s, then fails closed). Under a burst every answer slows to the factory's rate instead of new requests
@@ -437,6 +441,44 @@ client = OpenAI(
   the factory can make: a burst always gets the factory at full rate.
 * Single use of masks never depends on any of this: the store advances its durable cursor before any mask is
   used, so a crash or a failed request loses masks but never reuses them.
+
+### A stock on disk for long prompts (`mask_store_on_disk`)
+
+Every prompt token takes one mask slot, and a prompt's slots must be in stock together before the request
+starts. By default the stock is small: `pgw setup` sizes it for four typical requests or two minutes of the
+measured demand (2,475 slots at 16.5 tokens/s, 2,603 with the segment above the target), and keeps it within
+the memory left beside the model's files, because a stock that pushes those files out of the page cache slows
+every token. A 5,000-token document does not fit such a stock, however long the factory runs.
+
+`mask_store_on_disk=True` (`PGW_MASK_STORE_ON_DISK=1`; the [managed endpoint](managed-endpoint.md) sets it, with
+`mask_admission="overcommit"`) sizes the stock for long prompts instead:
+
+| | |
+|---|---|
+| target | one request of the model's whole context (32,768 slots at Qwen2.5), at most 320 GB: 202 GB at 7B, 303 GB at 14B, 320 GB = 16,648 slots at 32B (about half of its context) |
+| `mask_store_gb` set by you | wins in both directions: 640 gives the 32B its whole context, 64 holds 10,371 slots at 7B |
+| limits | 90 % of the free disk (not half), at most 131,072 slots; memory does not limit it |
+| page cache | segments written while the stock is above what memory leaves beside the model's files are dropped from the page cache once they are on disk (`posix_fadvise`; advice to the kernel, not a guarantee), and are read back from the disk when used |
+| the factory | fills the stock to the target whenever it is not yielding to a running answer, and tops it up after every request, as before |
+
+With `overcommit` a request starts as soon as its prompt and two chunks (16 slots) are in stock, and its answer
+takes masks as the factory makes them. So after a start the endpoint serves short prompts within seconds and
+longer ones as the stock grows; `pgw sdk status` shows the line, and the chat uses the same figures
+(`mask_stock` of each model in `client.status()`):
+
+```
+stock: holds up to 32896 slots (one request of the model's whole context (32768 tokens), kept on disk); a
+prompt of up to 32880 tokens can start, its answer takes masks as they are made (mask_admission=overcommit)
+```
+
+What it costs: disk (the table above), and volume throughput when a long prompt is read. The masks of a
+30,000-token prompt at 7B are 185 GB; a volume that carries 750 MB/s needs at least four minutes to read them,
+and with the zero-fill of consumed segments (`shred_zero_fill`, the default; see above) the same amount is
+written again. On an SSD-backed volume set `PGW_MASKSTORE_SHRED_ZERO_FILL=false` for such prompts. Filling 202 GB
+from empty takes the factory 32,768 slots: 27 minutes at 20 slots per second. **None of this has run on a real
+server yet**: the sizes are arithmetic, the admission, the early failures and the bit-identical answer are
+tested locally on a small model (`tests/sdk/test_reliability.py`, `tests/sdk/test_sizing.py`), and the effect
+of a stock larger than memory on tokens per second at 7B to 32B is not measured.
 
 ## Several worker processes (gunicorn, uvicorn workers, Celery)
 

@@ -538,7 +538,7 @@ DEPLOYMENT = Paper(
                 "releases are not signed and builds are not reproducible, so today the hash you approve pins the "
                 "exact file, and nothing more.</p>"),
         Section("cost", "What it costs to run",
-                "<p>You pay AWS, not us, for what the stack runs: the server, its disk (150 GiB), the load balancer, "
+                "<p>You pay AWS, not us, for what the stack runs: the server, its disk (270 GiB at 7B), the load balancer, "
                 "the two secrets, the logs and the network traffic. The server is the main item and runs all the "
                 "time. Public access adds nothing while idle.</p>"
                 + _table(("Server type", "Per hour"), (

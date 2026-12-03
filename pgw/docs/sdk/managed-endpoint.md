@@ -262,7 +262,8 @@ hundred small exchanges with them. You do not need to know which zone that is: t
 
 ## What it costs to run
 
-You pay AWS, not us, for what the stack runs: your cloud's price for the chosen server, its disk (150 GiB),
+You pay AWS, not us, for what the stack runs: your cloud's price for the chosen server, its disk (270 GiB
+at 7B, 370 GiB at 14B, 390 GiB at 32B; see [long prompts](#long-prompts-and-documents)),
 the load balancer, the two secrets, the logs and the network traffic. Public access adds nothing while idle.
 The server is the main item. On-demand
 Linux prices in us-east-2 on 2026-12-01, as recorded by our test tooling (`deploy/aws/awsrun.py`); check the
@@ -279,6 +280,34 @@ current AWS price list for your region:
 The server runs all the time. Network traffic between the server and our service can be a real item at
 volume, because the protocol moves several megabytes per token: the reference lists the AWS price pages to
 check and the paths we still have to measure. During an update two servers run for a while.
+
+## Long prompts and documents
+
+Every token of a prompt is protected by a one-time encryption mask that your server makes ahead of use and keeps
+on its disk. The stock of masks therefore sets the longest prompt one request can carry, and the server's disk
+is sized for it (`MaskStoreGB`, default `auto`):
+
+| model | mask stock (`auto`) | longest prompt | disk per server |
+|---|---|---|---|
+| Qwen2.5 7B (default) | 202 GB | the model's whole context, 32,768 tokens | 270 GiB |
+| Qwen2.5 14B (preview) | 303 GB | the whole context, 32,768 tokens | 370 GiB |
+| Qwen2.5 32B (preview) | 320 GB (the cap) | about 16,600 tokens; `MaskStoreGB=640` (720 GiB of disk) gives the whole context | 390 GiB |
+
+The disk is the stock divided by 0.9, plus 60 GB for the system and the model's public data. A smaller
+`MaskStoreGB` (16 to 256) costs less disk and takes shorter prompts: 64 GB hold about 10,300 tokens at 7B.
+
+* **A new server answers before the stock is full.** A request starts as soon as the masks of its prompt are in
+  stock, and its answer takes masks as they are made. Short prompts work within minutes of a start; the stock
+  then fills while the server is idle (32,768 masks: about half an hour at 20 masks a second, not yet measured
+  on this template). The chat shows how long a document it can take at each moment, and
+  `pgw sdk status` on the server shows the stock.
+* **A prompt that cannot fit is refused at once**, in words that say how long a prompt the server takes; it
+  is never cut silently and never fails halfway for this reason.
+* **Reading a very long prompt takes disk time**: 30,000 tokens at 7B are 185 GB of masks, four minutes at the
+  volume's 750 MB/s before any computing. Not yet measured.
+* Masks stay one-time: each is used for one token and then destroyed, whatever the size of the stock.
+
+These sizes are computed from the models' shapes. **No server has been launched with them yet.**
 
 ## What we can and cannot see
 

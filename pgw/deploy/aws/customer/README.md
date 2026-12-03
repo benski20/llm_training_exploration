@@ -289,25 +289,46 @@ One table in the template (`Mappings: Models`) sets the server and the disk from
 
 | model | servers tried, in this order | disk | where the numbers come from |
 |---|---|---|---|
-| `default`, `qwen2.5-7b-instruct` | c8i.8xlarge, c7i.8xlarge, m8i.8xlarge, m7i.8xlarge, r7i.8xlarge (all 32 vCPUs with AMX; 64 GB, m 128 GB, r 256 GB) | 150 GiB gp3, 750 MB/s, 6000 IOPS | measured 2026-12-01 on c8i.8xlarge with this disk: 19 to 21 tokens/s (`../TEST-IN-THE-MORNING.md`) |
-| `qwen2.5-14b-instruct` (preview) | the same | the same | an estimate between the other two; not measured |
-| `qwen2.5-32b-instruct` (preview) | the same | the same | measured 2026-12-01 on c8i.8xlarge with the kit's default disk, the same (`research/plans/overnight-2026-12-01/RULES-32B.md`: 5.17 tokens/s) |
+| `default`, `qwen2.5-7b-instruct` | c8i.8xlarge, c7i.8xlarge, m8i.8xlarge, m7i.8xlarge, r7i.8xlarge (all 32 vCPUs with AMX; 64 GB, m 128 GB, r 256 GB) | 270 GiB gp3, 750 MB/s, 6000 IOPS | server and disk speed measured 2026-12-01 on c8i.8xlarge with a 150 GiB disk: 19 to 21 tokens/s (`../TEST-IN-THE-MORNING.md`); the disk size is computed, not launched |
+| `qwen2.5-14b-instruct` (preview) | the same | 370 GiB, the same speed | an estimate between the other two; not measured |
+| `qwen2.5-32b-instruct` (preview) | the same | 390 GiB, the same speed | server and disk speed measured 2026-12-01 on c8i.8xlarge with a 150 GiB disk (`research/plans/overnight-2026-12-01/RULES-32B.md`: 5.17 tokens/s); the disk size is computed, not launched |
 
 The 14B and 32B are previews (`docs/sdk/models.md`, "Planned"): the server sets `PGW_SDK_PREVIEW_MODELS` for
 them. Single instance types ran out of capacity in a zone on 2026-12-01, which is why there is a list.
 
 What fills the disk:
 
-| | 7B | 32B | source |
-|---|---|---|---|
-| system and the Python environment | about 10 GB (1.3 GB of it the environment) | the same | `docs/sdk/quickstart.md` |
-| the model's public data | 11 GB download, 13 GB cache | 33 GB measured, 45 GB in the sizing table | `docs/sdk/models.md`, `docs/sdk/scaling.md` (column "cache GB"), `src/pgw/sdk/sizing.py` |
-| the mask stock | target 2048 slots x 6.2 MB = 13 GB | 2048 x 19.3 MB = 40 GB, held to about 16 GB by memory on a 64 GB server | `sizing.py`: four typical requests per stream, at most half of the free disk, and the stock, the model files and 4 GB of working memory together under 85 % of the memory (a 40 GB stock at 32B cost a third of the speed; 16 GB did not) |
-| total | about 36 GB | about 71 GB | |
+| | 7B | 14B | 32B | source |
+|---|---|---|---|---|
+| system and the Python environment | about 10 GB (1.3 GB of it the environment) | the same | the same | `docs/sdk/quickstart.md` |
+| the model's public data | 11 GB download, 13 GB cache | not measured (between the two) | 33 GB measured, 45 GB in the sizing table | `docs/sdk/models.md`, `docs/sdk/scaling.md` (column "cache GB"), `src/pgw/sdk/sizing.py` |
+| the mask stock | 32,768 slots x 6.17 MB = 202 GB | 32,768 x 9.26 MB = 303 GB | 16,648 x 19.22 MB = 320 GB (the cap) | `sizing.on_disk_target`: one request of the model's whole context (one slot per token), at most 320 GB |
+| disk | 270 GiB | 370 GiB | 390 GiB | (stock / 0.9 + 60 GB), in GiB, rounded up to 10: the stock may fill 90 % of the free disk |
 
-150 GiB is the volume the measurements used and leaves the stock rule ("at most half of the free disk") room.
-The 750 MB/s matter as much as the size: the mask factory writes every slot once and, by default, zero-fills it
-after use, so the volume carries up to three times the mask rate (`docs/sdk/scaling.md`, "Mask stock").
+**Why the stock is this large.** One slot protects one token, and the slots of a prompt must be in stock together
+before the request starts. Before this change `pgw setup` sized the stock for two minutes of demand (2,475
+slots at 16.5 tokens/s; 2,603 with one segment above the target), within the memory beside the model's files:
+a document of a few thousand tokens could not be sent at all. The server now runs with
+`PGW_MASK_STORE_ON_DISK=1` and `PGW_MASK_ADMISSION=overcommit` (stage 2 writes both into
+`/etc/pgw/endpoint.env`, which `pgw setup` and the service read): the stock is kept on disk, sized as above,
+filled whenever the server is idle, and a request starts as soon as its prompt's slots are in stock
+(`docs/sdk/scaling.md`, "A stock on disk for long prompts").
+
+**`MaskStoreGB`** overrides the size: `auto` (the table above) or 16, 32, 64, 128, 204, 256, 304, 320, 448, 640
+GB, with the disk by the same rule (100, 100, 130, 190, 270, 330, 380, 390, 520, 720 GiB). 640 GB hold the 32B's
+whole context (630 GB). The value reaches the server as `PGW_MASK_STORE_GB`.
+
+**Disk cost.** At gp3 list prices as we remember them on 2026-12-03 (storage 8 cents per GiB-month; the 3,000
+IOPS and 625 MB/s above the free allowance about $40 a month, unchanged), a 150 GiB disk was about $52 a month
+per server; 270 GiB are about $62, 370 GiB about $70, 390 GiB about $71, 720 GiB about $98. Check the current
+AWS price list for your region.
+
+**Disk speed.** The 750 MB/s matter as much as the size: the mask factory writes every slot once and, by
+default, zero-fills it after use, and a stock larger than memory is read back from the disk when used, so the
+volume carries up to three times the mask rate (`docs/sdk/scaling.md`, "Mask stock"). A 30,000-token prompt at
+7B reads 185 GB of masks: at least four minutes at 750 MB/s. Not measured; raising the volume's throughput (gp3
+goes to 1,000 MB/s) or turning the zero-fill off (`PGW_MASKSTORE_SHRED_ZERO_FILL=false`) are the two levers,
+and neither is set by the template.
 
 ### Placement
 
@@ -511,6 +532,7 @@ applications' requests and answers, a few kilobytes per answer.
 | `RequireToken` | yes | every request must carry the access token; `no`: network rules alone decide who may call |
 | `AccessTokenSecretArn` | empty | a secret of your own that holds the token; empty: the stack makes one |
 | `EnableSessionManager` | no | `yes`: your administrators can open a shell |
+| `MaskStoreGB` | auto | disk for the encryption masks, which sets the longest prompt; `auto`: one request of the model's whole context, at most 320 GB. The servers' disk follows it ([the server and its disk](#the-server-and-its-disk)) |
 | `EndpointPort` | 8000 | the servers' port (and the load balancer's, without a certificate) |
 | `LogRetentionDays` | 30 | how long logs are kept |
 | `ImageId` | newest Amazon Linux 2023 at each server start | the machine image |

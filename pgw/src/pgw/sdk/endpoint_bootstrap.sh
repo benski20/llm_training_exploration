@@ -11,6 +11,10 @@
 #   PGW_TOKEN_SOURCE    the same forms: a bearer token every request must carry (empty: none)
 #   PGW_MODEL           model name, or "default" (the model the key serves)
 #   PGW_PREVIEW_MODELS  comma list for PGW_SDK_PREVIEW_MODELS (models not yet supported, measurements only)
+#   PGW_MASK_STORE_GB   disk budget of the mask stock in GB, or "auto" (the default): one request of the model's
+#                       whole context, at most 320 GB (pgw.sdk.sizing.on_disk_target). The stock is kept on disk
+#                       (PGW_MASK_STORE_ON_DISK=1) and a request starts with the masks in stock and takes the rest
+#                       as they are made (PGW_MASK_ADMISSION=overcommit): docs/sdk/scaling.md, "Mask stock"
 #   PGW_PORT            the OpenAI-compatible port (8000)
 #   PGW_FRONT_DOOR      what stands in front of the service, a fact the stack states: direct (a load balancer that
 #                       passes TCP through), tls (the load balancer's own certificate ends TLS), cloudfront. The
@@ -28,7 +32,12 @@ umask 022
 [ -r /etc/pgw/endpoint.conf ] && . /etc/pgw/endpoint.conf
 : "${PGW_KEY_SOURCE:?PGW_KEY_SOURCE is required}" "${PGW_MODEL:=default}" "${PGW_PORT:=8000}" "${PGW_HOME:=/var/lib/pgw}"
 : "${PGW_TOKEN_SOURCE:=}" "${PGW_PREVIEW_MODELS:=}" "${PGW_SERVICE_ZONE_ID:=}" "${PGW_LOG_GROUP:=}"
-: "${PGW_FRONT_DOOR:=direct}" "${PGW_ORIGIN_SECRET_SOURCE:=}"
+: "${PGW_FRONT_DOOR:=direct}" "${PGW_ORIGIN_SECRET_SOURCE:=}" "${PGW_MASK_STORE_GB:=auto}"
+case "$PGW_MASK_STORE_GB" in
+  auto) STORE_GB="" ;;
+  *[!0-9.]*|"") echo "WARNING: PGW_MASK_STORE_GB='$PGW_MASK_STORE_GB' is not a number; using auto"; STORE_GB="" ;;
+  *) STORE_GB="$PGW_MASK_STORE_GB" ;;
+esac
 : "${PGW_METRIC_NAMESPACE:=}" "${PGW_CFN_STACK:=}" "${PGW_CFN_RESOURCE:=}" "${PGW_REGION:=}"
 install -d -m 0755 /etc/pgw /var/log/pgw
 [ -n "${PGW_BOOTSTRAP_LOGGED:-}" ] || exec > >(tee -a /var/log/pgw/bootstrap.log) 2>&1  # stage 1 opened the log
@@ -93,8 +102,14 @@ PGW_STATE_DIR=$PGW_HOME/state
 HOME=$PGW_HOME
 PYTHONUNBUFFERED=1
 PGW_SERVE_FRONT_DOOR=$PGW_FRONT_DOOR
+PGW_MASK_STORE_ON_DISK=1
+PGW_MASK_ADMISSION=overcommit
+${STORE_GB:+PGW_MASK_STORE_GB=$STORE_GB}
 ${PGW_PREVIEW_MODELS:+PGW_SDK_PREVIEW_MODELS=$PGW_PREVIEW_MODELS}
 ENV
+# MASK STOCK: sized to one request of the model's whole context and kept on disk (memory does not limit it), and a
+# request starts as soon as its prompt's masks are in stock. `pgw setup` below and the service both read this
+# file, so the plan setup prints is the one the service uses.
 # FRONT DOOR: the fact goes to the service as it is; which forwarded headers that makes believable (the caller's
 # address, the scheme, the host) is decided in the service alone (pgw.sdk.serve_guard.FrontDoor)
 cat > /usr/local/sbin/pgw-fetch-key <<'SCRIPT'
