@@ -162,7 +162,7 @@ def test_security_paper_says_what_has_not_been_reviewed_and_what_is_not_defended
     assert "no release has been signed with a real release key" in security_md
     endpoint_md = " ".join((PGW_ROOT / "docs/sdk/managed-endpoint.md").read_text().split())
     for s in ("releases are not signed", "proprietary licence", "That last hop is not encrypted",
-              "launched in a real account twice on 2026-12-01", "**not launched yet**", "prefer private",
+              "launched in a real AWS account three times", "**not been tested yet**", "prefer private",
               "limits on wrong tokens, request rate", "150 GiB", "every 30 seconds",
               "$1.50", "$1.43", "$1.69", "$1.61", "$2.12", "120 seconds", "8 MiB"):
         assert s in endpoint_md, s

@@ -1,22 +1,24 @@
-# PGW on AWS: a managed private endpoint in your own account
+# PGW on AWS: a managed endpoint in your own account
 
-One stack gives you an OpenAI-compatible endpoint inside your own AWS account and network. The stack chooses the
-server, puts it in the right zone, replaces it when it fails and updates it. Your prompts and answers stay on
-that server; our GPUs only ever see masked data, and we get no role, login or data access in your account.
+One stack gives you an OpenAI-compatible endpoint inside your own AWS account. The stack chooses the server, puts
+it in the right zone, replaces it when it fails and updates it. Your prompts and answers stay on that server. Our
+GPUs only see data encrypted with one-time masks, and we get no role, login or data access in your account.
 
-> This template (version 2) has not been launched for real yet. It passes `cfn-lint` and the offline tests in
-> `tests/deploy/test_aws_customer_template.py`; treat a first launch as a test. The customer page is
+> **Status.** The private path has been launched for real three times. The public path (CloudFront) has been
+> launched once. A launch in an AWS account other than the one our service runs in has not been tested yet: treat
+> the first one as a test. The table under Reference has the detail. The customer page is
 > [docs/sdk/managed-endpoint.md](../../../docs/sdk/managed-endpoint.md).
 
-1. **Open the link** from your PGW console (it fills in everything that is not secret):
+1. **Open the link** from your PGW platform (it fills in everything that is not secret):
 
    `https://console.aws.amazon.com/cloudformation/home?region=REGION#/stacks/quickcreate?templateURL=TEMPLATE_URL&stackName=pgw-ep-endpoint&param_ServiceZoneId=ZONE_ID`
 
 2. **Paste your API key** into the one empty field, tick the box that allows the stack to create its own roles,
-   and create the stack.
-3. **Use it.** When the stack is complete, run the line in its *Outputs* tab called `Connect` in a shell inside
-   your network (with `Access=public`: in any shell, anywhere). Your existing OpenAI code then uses the endpoint
-   unchanged. `TryIt` is a ready `curl` line.
+   and press *Create stack*. Wait for the status `CREATE_COMPLETE` (6 minutes in our launches). If the stack
+   fails, its *Events* tab names the reason: delete the stack and launch again.
+3. **Use it.** Run the line called `Connect` in the stack's *Outputs* tab, in a shell inside your network (with
+   `Access=public`: in any shell). Your existing OpenAI code then uses the endpoint unchanged. `TryIt` is a ready
+   `curl` line.
 
 That is all. Everything below is reference.
 
@@ -24,18 +26,21 @@ That is all. Everything below is reference.
 
 ### Status: what is tested and what is not
 
-| part | status on 2026-12-01 |
+Template version 2, as recorded in `STATUS.md` (2026-12-02 section) and the launches made since.
+
+| part | status |
 |---|---|
-| the template | `cfn-lint` 1.61.0 clean; never launched |
-| `bootstrap.sh` (the server's start-up script) | shell syntax and a run with every system command replaced by a stub (the tests); never run on a server |
-| the script path it copies (`pgw sdk hold-idle --install`, `pgw setup`, `pgw sdk serve` as a systemd service) | run live by the test kit (`../jobs/demo.sh`, `../TEST-IN-THE-MORNING.md`), as root, from a source bundle |
-| the `pgw-sdk` package on the public Python package index | **not there** when checked on 2026-12-01 (`pip index versions pgw-sdk`: no matching distribution). Until it is published, a launch needs `PackageUrl` and `PackageSha256` |
-| load balancer, Auto Scaling group, replacement, rolling update, scheduled refresh, CloudWatch agent | not launched |
-| TLS listener, `DomainName` and the Route 53 record, the list in `AllowedCidr`, `ClientSecurityGroup`, `AccessTokenSecretArn`, the outputs `Connect`, `TryItPython`, `AccessTokenConsole` | not launched; rules and outputs checked offline (the tests evaluate the form's rules) |
-| `pgw endpoint env`, `pgw.sdk.endpoint.from_stack` | tested with `boto3` replaced by a stub; not run against AWS |
+| private endpoint (the default) | **launched three times** in a real AWS account. The first attempt failed on a security-group rule description (fixed, with a test); the next launches reached `CREATE_COMPLETE` in 6 minutes |
+| `bootstrap.sh` on a fresh server | **passes**: `runinstances_test.sh` installs the release wheel on a server with nothing on it and checks the result (see the test plan) |
+| public endpoint (`Access=public`, CloudFront) | **launched once.** The items under "What only a launch can confirm" stay listed until each is recorded as confirmed |
+| a launch in another AWS account than the service's (cross-account) | **untested** |
+| your own name and certificate (`InternetFacing=yes`, `CertificateArn`, `DomainName`, `HostedZoneId`) | not launched; the form's rules and the outputs are checked offline by the tests |
+| token rotation, replacement of a failed server, rolling update, scheduled refresh | not rehearsed on a launched stack |
+| `pgw endpoint env`, `pgw.sdk.endpoint.from_stack` | tested with `boto3` replaced by a stub; no run against AWS is recorded |
+| the `pgw-sdk` package on the public Python package index | **not there** (checked 2026-12-01). A launch needs `PackageUrl` and `PackageSha256`. No release is signed |
 | PrivateLink (`ProviderServiceName`) | design only: our side does not exist |
-| `endpoint.Dockerfile` | not built, not run, not linted (no Docker daemon on the build machine) |
-| Terraform module | not written: Terraform is not installed here, so it could not be validated. `deploy/customer-cloud/aws` is an older Terraform template for a different topology |
+| `endpoint.Dockerfile` | not built, not run, not linted |
+| Terraform module | not written. `deploy/customer-cloud/aws` is an older Terraform template for a different topology |
 
 ### The launch link
 
@@ -94,8 +99,8 @@ aws cloudformation create-stack --stack-name pgw-ep-endpoint --template-url TEMP
 
 ### Reaching the endpoint
 
-Three ways, each one choice in the form. The private way has been launched; the other two have not, and
-their first launch has to confirm them.
+Three ways, each one choice in the form. The private way has been launched three times and the public way once.
+Your own name and certificate has not been launched: its first launch has to confirm it.
 
 | | set | who can connect | encryption |
 |---|---|---|---|
@@ -122,8 +127,8 @@ their first launch has to confirm them.
 
 ### Public access (`Access=public`): Amazon CloudFront in your account
 
-**Not launched yet.** Everything here is from the AWS documentation (links below) and offline checks; the list
-"What only a launch can confirm" at the end of this section is what remains to verify.
+**Launched once.** The design below is from the AWS documentation (links below) and offline checks. The list
+"What only a launch can confirm" at the end of this section stays until each item is recorded as confirmed.
 
 What it is: a CloudFront distribution in your account whose origin is the stack's load balancer, reached through
 a CloudFront *VPC origin*. The load balancer stays internal and the servers get no public address. The address is

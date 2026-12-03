@@ -1,11 +1,25 @@
 # PGW Chat: chat by encrypted inference, on your own computer
 
-`pgw chat` is a chat app built on the client library. It runs on your computer and talks directly to our GPU
-service: your prompts and answers exist in plaintext only on your computer; our GPUs compute on encrypted data
-(encrypted on your computer with one-time masks, the keys of which never reach us) and
-every result they return passes an integrity check on your computer before it is used. No server of ours receives your words.
+PGW Chat is a chat app with document upload, built on the client library. Your prompts and answers exist in
+plaintext only on the machine that runs it. That machine encrypts what it sends to our GPUs with one-time masks and
+keeps the keys. It checks every result with a cryptographic integrity check before it uses it. No server of ours
+receives your words.
 
-Design and the reasoning behind it: [research/reviews/encrypted-chat-app.md](../../research/reviews/encrypted-chat-app.md).
+There are two ways to run it:
+
+| | where it runs | how you open it |
+|---|---|---|
+| `pgw chat` | your own computer | the command opens it in your browser ([Start it](#start-it)) |
+| on your endpoint | your server (`pgw sdk serve`, or a [managed endpoint](managed-endpoint.md)) | `http://server.internal:8000/chat/`, or the stack's `ChatUrl` output ([On your endpoint](#on-your-endpoint)) |
+
+**Limits to know first**, for the chat on an endpoint:
+
+- **No user accounts.** The chat has one access token. Everyone who signs in sees the same conversations.
+- **One server only.** With more than one server behind the load balancer, a browser can lose its session and its
+  conversations.
+- **Plain HTTP without a certificate.** A private endpoint without a certificate sends the token and your text
+  unencrypted inside your network. The page then shows a red banner.
+- **No independent security review yet** of the protocol or its implementation ([Security model](security.md)).
 
 ## Start it
 
@@ -60,10 +74,9 @@ Planning figures from [Supported models](models.md); the disk includes the mask 
 
 Every token needs one masked round trip to our GPU per layer (97 to 145 trips, above). On a home connection the
 round-trip time dominates: at 20 ms, a 7B or 1.5B token takes at least 2.3 s (about 1.3 s with
-`--speculation draft_head`); at 5 ms, 0.6 s (0.3 s). So today PGW Chat is an encrypted, careful chat rather than an
-instant one; each answer shows its speed in tokens per second. We are working on both levers: fewer round trips per
-token, and GPUs placed close to you. While an answer is slow to start, the page says it is waiting for the GPU; you
-can stop an answer at any time, and finished answers are saved.
+`--speculation draft_head`); at 5 ms, 0.6 s (0.3 s). Each answer shows its speed in tokens per second. While an
+answer is slow to start, the page says it is waiting for the GPU. You can stop an answer at any time, and finished
+answers are saved.
 
 **Check my connection** (Settings, the gauge button at the bottom of the sidebar) measures the round-trip time to
 the GPU service idle and under load (with a bufferbloat grade), your download and upload speed, whether you are on
@@ -121,19 +134,6 @@ an earlier one and roughly how long the conversation is. It never sees text. We 
 | setup is slow | the one-time setup is CPU-bound; on AVX2-only CPUs it takes hours at 7B; pick a smaller model or prepare it ahead with `pgw sdk prepare --model ...` |
 
 `pgw sdk status` shows the same state from the terminal.
-
-## For developers
-
-The web app lives in `pgw/chat/` (React + TypeScript + Vite) and is built into `src/pgw/chat/static/`
-(`scripts/build-chat.sh`; `npm run dev:mock` runs it with canned data and no server, `?state=setup|stalled|slow|empty`
-selects a state). The server is `src/pgw/chat/server.py` (standard library only); its API is documented in the
-module. Tests: `tests/chat/` (server security, status mapping, the build, a Chromium smoke test, and an end-to-end
-test against the CPU test provider that checks the streamed answer is bit-identical to the library's with the same
-schedule). `tests/chat/test_chat_check_local.py` runs the real `pgw chat` command against the CPU test provider
-through `deploy/runpod/chat_check.py`, the browser check a live run uses on a client machine
-(`PGW_API_KEY=... python deploy/runpod/chat_check.py --model M --out DIR`: two streamed turns in headless Chromium,
-time to first token, phone and laptop layouts, console errors, the key nowhere in the page or logs, peak memory;
-`results.json` and screenshots in `DIR`).
 
 ## On your endpoint
 
