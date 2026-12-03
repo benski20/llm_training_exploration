@@ -53,18 +53,17 @@ Masks: enough for about 5 answers.
 Everything is healthy.
 ```
 
-**If you have no server, or for production on AWS,** use the launch template instead of installing by hand: one
-stack creates, in your own account, a server behind an OpenAI-compatible endpoint for your applications, and
-keeps it healthy and updated ([Managed private endpoint](managed-endpoint.md); not launched for real yet). On
-the Quickstart page it is the *I need a server* tab: where we have turned it on for your region, a *Launch in
-AWS* button opens the AWS form with everything filled in except your API key; otherwise the tab names the server
-to start and the template is a download under *Details*. The path above is the fastest way to a first answer on
-a server you already have.
+**No server, or production on AWS?** Use the *I need a server* tab of the Quickstart page. One stack creates, in
+your own AWS account, a server behind an OpenAI-compatible endpoint and keeps it healthy
+([Managed endpoint](managed-endpoint.md) has the steps and the status of what has been launched).
 
-**You choose** the region (the one your key belongs to) and, when you want another one than the default, the
-model (`pgw setup --model NAME`). **Everything else is automatic**: how the masks are made and how many, the
-machine settings for a fast connection, and scaling
-when demand grows.
+- Where we have turned it on for your region: *Launch in AWS* opens the AWS form with everything filled in except
+  your API key.
+- Otherwise: the tab names the server to start, and the template is a download under *Details*.
+
+**You choose** the region (the one your key belongs to) and, if you want one other than the default, the model
+(`pgw setup --model NAME`). **Everything else is automatic**: how the masks are made and how many, the machine
+settings for a fast connection, and scaling when demand grows.
 
 ---
 

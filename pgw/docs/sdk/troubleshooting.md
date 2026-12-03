@@ -49,7 +49,7 @@ An unrelated package called `pgw` exists on PyPI and uses the same import name. 
 ### The first request takes minutes
 
 Expected once per machine and model: enrollment and model preparation run before the first answer
-([Quickstart](quickstart.md#4-first-call)): at 7B a one-time download of about 6.5 GB of public weights. With the
+([Quickstart](quickstart.md#first-call)): at 7B a one-time download of about 6.5 GB of public weights. With the
 default plain masks (the standard schedule) the first 32 mask slots follow at once (seconds to a minute at 7B on 4
 cores); `pgw sdk status` shows for example `first-time setup in progress: making the first mask segment on this
 computer (32 slots, running for 0.3 min)`. With `pks-v3` (the fused schedule's default, or `mask_scheme="pks-v3"`
