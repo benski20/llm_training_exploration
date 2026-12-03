@@ -287,6 +287,26 @@ def supply(c: Any, model: str) -> dict[str, Any]:
     return {}
 
 
+def prompt_pass(c: Any, model: str) -> dict[str, Any]:
+    """Where the last prompt pass spent its time on this client (``PGW_PREFILL_PROFILE=1``, set by this script:
+    wall milliseconds of masking, checking, the float work and the waits for the provider; client-local timings,
+    nothing of it is sent) and which channel carried its trips (lane calls, multi calls, fallbacks by reason)."""
+    with contextlib.suppress(Exception):
+        rt = c._engine.models[model].runtime
+        out: dict[str, Any] = {"prompt_lane": int(getattr(rt.model, "pipeline_lane", 0) or 0),
+                               "prefill_chunk_rows": int(getattr(rt.model, "prefill_chunk_rows", 0) or 0),
+                               "pipeline_blocks": int(getattr(rt.model, "pipeline_blocks", 0) or 0)}
+        prof = getattr(rt.model, "prefill_profile", None)
+        if isinstance(prof, dict):
+            out["profile"] = {k: prof.get(k) for k in ("last", "last_open_ms", "last_timings_ms", "passes")}
+        ls = getattr(rt.client, "lane_stats", None)
+        if ls is not None:
+            out["lane"] = {"trips": ls.trips, "multi_trips": ls.multi_trips, "bytes_sent": ls.bytes_sent,
+                           "fallbacks": ls.fallbacks, "fallback_reasons": dict(ls.fallback_reasons)}
+        return out
+    return {}
+
+
 def run_scheme(args: argparse.Namespace) -> int:
     label = args.one_scheme
     scheme, workers, threads = parse_config(label)
@@ -325,6 +345,7 @@ def run_scheme(args: argparse.Namespace) -> int:
     key = os.environ["PGW_API_KEY"]
     loop = bool(args.fingerprint)
     c = None
+    os.environ.setdefault("PGW_PREFILL_PROFILE", "1")  # client-local timings of the prompt pass (prompt_pass)
     try:
         log(f"{label}: prepare (packs" + (", hint)" if scheme == "pks-v3" else ")"))
         m = Meter(loop)
@@ -343,7 +364,8 @@ def run_scheme(args: argparse.Namespace) -> int:
         cold_lp = r.pop("lp")
         used = int(r["usage"].get("prompt_tokens") or 0) + r["answer_tokens"]
         res["cold"] = {**r, **m.read(), "stock_before": s0, "stock_after": stock(c, args.model), "slots_used": used,
-                       "prompt_sized": how, "supply": supply(c, args.model)}
+                       "prompt_sized": how, "supply": supply(c, args.model),
+                       "prompt_pass": prompt_pass(c, args.model)}
         if r["ttft_s"]:
             # the prompt's slots were made (and the prompt pass run) before the first token
             res["cold"]["prompt_slots_per_s_until_first_token"] = round(

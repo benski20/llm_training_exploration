@@ -1,0 +1,77 @@
+"""A long prompt's trips on the native trip lane in blocks it takes (``PGW_PROMPT_LANE``; off by default).
+
+Against the real ``pgw service`` process of the SDK tests (TLS, TCP+TLS trip lane, masked LM head), tiny model,
+plain masks: the same long prompt with the setting off, on (blocks of the lane's capacity) and on with a row cap
+that forces many blocks per trip. Every answer (tokens and log-probabilities) is identical, the prompt's blocks
+travel in multi calls on the lane, none falls back for its row count, and no check fails.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from tests.sdk.conftest import MODEL, Provider
+from tests.sdk.test_lane_multi import _client, _lp, _stats
+
+pytestmark = pytest.mark.timeout(1500)
+
+LONG = ("Here is a list of words to keep in mind while answering: alpha, bravo, charlie, delta, echo, foxtrot, "
+        "golf, hotel, india, juliet. Now name a colour.")
+
+
+def _bench() -> Any:
+    import importlib.util
+
+    path = Path(__file__).resolve().parents[2] / "deploy" / "aws" / "he_masks_bench.py"
+    spec = importlib.util.spec_from_file_location("he_masks_bench_under_test", path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _ask(c: Any, **kw: Any) -> list[list[Any]]:
+    return _lp(c.chat.completions.create(model=MODEL, messages=[{"role": "user", "content": LONG}],
+                                         temperature=0.8, seed=5, max_tokens=12, logprobs=True,
+                                         extra_body={"ignore_eos": True}, **kw))
+
+
+def test_prompt_blocks_on_the_lane_are_exact(provider: Provider, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+                                             ) -> None:
+    key = provider.new_key("prompt-lane")
+    got: dict[str, list[list[Any]]] = {}
+    stats: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
+    monkeypatch.setenv("PGW_PREFILL_PROFILE", "1")  # client-local timings of the prompt pass
+    for name, value in (("off", "0"), ("capacity", "1"), ("rows16", "16")):
+        monkeypatch.setenv("PGW_PROMPT_LANE", value)
+        c = _client(provider, key, tmp_path / name)
+        try:
+            s0 = _stats(c)
+            got[name] = _ask(c)
+            assert _ask(c) == got[name]
+            stats[name] = (s0, _stats(c))
+            assert c.status()["models"][MODEL]["integrity_failures"] == 0
+            rt = c._engine.models[MODEL].runtime
+            assert int(rt.model.pipeline_lane) == int(value)
+            assert rt.backend.prompt_lane_blocks()[0] >= 64  # the lane takes prompt blocks (multi calls on)
+            pp = _bench().prompt_pass(c, MODEL)  # what the AWS job records per configuration
+            assert pp["prompt_lane"] == int(value) and pp["lane"]["trips"] > 0
+            assert pp["profile"]["last"]["rows"] > 100 and pp["profile"]["last"]["pipelined_trips"] >= 8
+            assert (pp["profile"]["last"]["blocks"] > 4 * pp["profile"]["last"]["pipelined_trips"]) == (name == "rows16")
+        finally:
+            c.close()
+    assert len(got["off"]) == 12
+    assert got["capacity"] == got["off"] and got["rows16"] == got["off"]
+
+    def multi(name: str) -> int:
+        return int(stats[name][1]["multi_trips"]) - int(stats[name][0]["multi_trips"])
+
+    for name in stats:
+        assert not stats[name][1]["reasons"].get("ineligible:rows", 0), name
+    # a prompt of this length fits the lane in the usual blocks: the capacity setting changes nothing for it
+    assert multi("capacity") == multi("off") > 0
+    # with a cap of 16 rows a trip of the ~170-row prompt takes ~11 multi calls instead of 4
+    assert multi("rows16") > 2 * multi("off"), stats

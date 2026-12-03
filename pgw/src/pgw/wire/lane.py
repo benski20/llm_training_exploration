@@ -742,6 +742,29 @@ class LaneComputeClient:
         t = lane.ticket
         return max(0, min(int(getattr(t, "max_items", 0) or 0), int(getattr(t, "max_multi_rows", 0) or 0)))
 
+    def multi_item_rows(self) -> int:
+        """Rows one item of a multi call may carry on the current lane (a prompt block: one item of many rows):
+        the ticket's ``max_multi_rows`` with :attr:`LaneConfig.multi` on and lane format 2 offered, else 0 (also
+        with no lane open, or a row split, whose channels take no multi call). A public capacity; an item of more
+        rows goes on the stream channel (:meth:`_plan_multi`)."""
+        lane = self._lane
+        if lane is None or self._closed or not self.lane_config.multi:
+            return 0
+        t = lane.ticket
+        if int(getattr(t, "max_items", 0) or 0) < 1:
+            return 0
+        if "_clients" in getattr(self._client, "__dict__", {}):  # a RowSplitClient: its channels take no multi call
+            return 0
+        return max(0, int(getattr(t, "max_multi_rows", 0) or 0))
+
+    def lane_connections(self) -> int:
+        """Calls the current lane carries at once: its connection pool (:attr:`LaneConfig.max_channels`, at most
+        the ticket's ``max_connections``); 0 with no lane open."""
+        lane = self._lane
+        if lane is None or self._closed:
+            return 0
+        return max(0, min(int(self.lane_config.max_channels), int(lane.ticket.max_connections)))
+
     def channel_stats(self) -> dict[str, Any]:
         """Sums of the idle native channels' counters (``TripChannel.stats()``: trips, spin hits, blocking
         waits, wait / trip / service queue / service compute microseconds) and their transports. With a row

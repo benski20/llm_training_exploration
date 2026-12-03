@@ -955,6 +955,21 @@ class GatewaySettings(PGWSettings):
         30.0, ge=0, le=3600,
         description="mask_admission='overcommit': how long an extension waits for the factory before failing closed",
     )
+    mask_prompt_stream: bool = Field(
+        False,
+        description="mask_admission='overcommit' with a chunked prompt pass (prefill_chunk_rows > 0, native float "
+        "ops, no strict speculation): a prompt longer than one chunk is admitted when the stock covers its first "
+        "chunk (plus the usual two mask chunks) instead of the whole prompt, and each later chunk of the prompt "
+        "pass reserves its masks when it starts, waiting for the mask factory if the stock is short (up to "
+        "mask_prompt_stream_wait_s per chunk, then the request fails closed: nothing of that chunk is sent, every "
+        "reserved mask is burned). The prompt pass then starts while its masks are still being made, and a prompt "
+        "may be longer than the mask stock can hold. Single use is unchanged. Provider-visible: nothing beyond the "
+        "chunked prompt pass (public sizes), whose chunks may now be spaced by the factory's rate",
+    )
+    mask_prompt_stream_wait_s: float = Field(
+        300.0, ge=0, le=3600,
+        description="mask_prompt_stream: how long a prompt chunk waits for the factory before failing closed",
+    )
     mask_burn_weight: float = Field(
         1.0,
         ge=0,
