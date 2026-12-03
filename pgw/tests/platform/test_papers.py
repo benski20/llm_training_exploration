@@ -56,7 +56,7 @@ def test_resources_index_lists_the_papers_and_needs_a_session(client: TestClient
     assert 'class="shell"' in page and 'aria-current="page" title="Resources"' in page
     for p in papers.PAPERS:
         assert f'href="/platform/resources/{p.slug}"' in page and p.title in page and p.date in page
-    assert page.count('<figure class="dgm') == 3
+    assert page.count('<figure class="dgm') == 5
 
 
 def test_papers_are_public_static_pages_with_the_security_headers() -> None:
@@ -140,7 +140,7 @@ def test_no_forbidden_claims_anywhere_on_the_platform(client: TestClient) -> Non
         text = _text(client.get(path).text.split("<body", 1)[1]).lower()
         for phrase in FORBIDDEN:
             assert phrase not in text, (path, phrase)
-    for name in ("request_flow", "visibility", "two_ways"):
+    for name in diagrams.__all__:
         text = _text(getattr(diagrams, name)()).lower()
         for phrase in FORBIDDEN:
             assert phrase not in text, (name, phrase)
@@ -154,7 +154,7 @@ def test_security_paper_says_what_has_not_been_reviewed_and_what_is_not_defended
               "pending external review", "A compromised machine on your side", "Traffic analysis of length and timing",
               "The client is proprietary software", "no release has been signed", "Builds are not reproducible",
               "its length in tokens and its timing", "at most 2 -20", "design property",
-              "that last hop is not encrypted", "has not been launched yet"):
+              "that last hop is not encrypted", "has not been tested yet"):
         assert s in " ".join(body.split()), s
     # still true in the documents the paper quotes
     security_md = (PGW_ROOT / "docs/sdk/security.md").read_text()
@@ -162,7 +162,7 @@ def test_security_paper_says_what_has_not_been_reviewed_and_what_is_not_defended
     assert "no release has been signed with a real release key" in security_md
     endpoint_md = " ".join((PGW_ROOT / "docs/sdk/managed-endpoint.md").read_text().split())
     for s in ("releases are not signed", "proprietary licence", "That last hop is not encrypted",
-              "launched in a real account twice on 2026-12-01", "**not launched yet**", "prefer private",
+              "launched in a real AWS account three times", "**not been tested yet**", "prefer private",
               "limits on wrong tokens, request rate", "270 GiB", "every 30 seconds",
               "$1.50", "$1.43", "$1.69", "$1.61", "$2.12", "120 seconds", "8 MiB"):
         assert s in endpoint_md, s
@@ -172,7 +172,7 @@ def test_deployment_paper_describes_access_as_the_document_does() -> None:
     body = " ".join(_text(_body(papers.DEPLOYMENT)).split())
     for s in ("Access=public", "cloudfront.net", "InternetFacing=yes", "AllowedCidr", "Private (the default)",
               "That last hop is not encrypted", "$1.50", "$2.12", "us-east-2 on 2026-12-01", "270 GiB",
-              "every 30 seconds", "120 seconds", "8 MiB", "has not been launched yet", "prefer private"):
+              "every 30 seconds", "120 seconds", "8 MiB", "has not been tested yet", "prefer private"):
         assert s in body, s
     quickstart_md = (PGW_ROOT / "docs/sdk/quickstart.md").read_text()
     assert "glibc 2.34 or newer" in quickstart_md and "3.11, 3.12 or 3.13" in quickstart_md
@@ -206,7 +206,7 @@ def test_performance_paper_has_no_number_outside_a_traced_figure() -> None:
 
 
 # ---- diagrams --------------------------------------------------------------------------------------------
-@pytest.mark.parametrize("name", ["request_flow", "visibility", "two_ways"])
+@pytest.mark.parametrize("name", diagrams.__all__)
 def test_diagrams_are_inline_accessible_and_policy_clean(name: str) -> None:
     svg = getattr(diagrams, name)()
     assert svg.count("<svg") == 2 and 'class="dgm-wide"' in svg and 'class="dgm-tall"' in svg  # wide and narrow

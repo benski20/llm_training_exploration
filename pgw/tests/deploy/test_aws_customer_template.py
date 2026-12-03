@@ -817,16 +817,16 @@ def test_launch_policy_is_scoped_to_the_name_prefix() -> None:
     assert "launch-policy.json" in readme and "start with `pgw-ep-`" in readme
 
 
-def test_readme_is_short_first_and_labels_what_was_not_launched(tpl: dict[str, Any]) -> None:
+def test_readme_is_short_first_and_labels_what_was_launched_and_what_was_not(tpl: dict[str, Any]) -> None:
     text = (DIR / "README.md").read_text(encoding="utf-8")
     head, sep, ref = text.partition("\n## Reference")
-    assert sep and "has not been launched" in head
+    assert sep and "launched for real three times" in head and "has not been tested yet" in head
     assert re.findall(r"^\d\. ", head, re.M) == ["1. ", "2. ", "3. "] and "quickcreate?templateURL=" in head
     assert len(head.splitlines()) <= 40
     for word in ("placement group", "PrivateLink", "peering", "Terraform"):
         assert word not in head  # advanced material stays in the reference
     assert "param_ApiKey" not in text and "Never pre-fill `ApiKey`" in ref
-    for word in ("never launched", "not launched", "design only", "Not built or run", "to verify", "PrivateLink",
+    for word in ("launched three times", "untested", "not launched", "design only", "Not built or run", "to verify", "PrivateLink",
                  "RunInstances", "runinstances_test.sh", "RELEASE SIGNATURE HOOK", "no release has been signed with a real release key yet",
                  "aws.amazon.com/privatelink/pricing", "No placement", "vendor lifecycle role", "DrainSeconds"):
         assert word in ref, word
@@ -840,9 +840,9 @@ def test_readme_is_short_first_and_labels_what_was_not_launched(tpl: dict[str, A
         assert (DIR / name).is_file() and name in ref
 
 
-def test_customer_page_says_what_it_is_and_that_it_was_not_launched(tpl: dict[str, Any]) -> None:
+def test_customer_page_says_what_it_is_and_what_was_launched(tpl: dict[str, Any]) -> None:
     text = DOC.read_text(encoding="utf-8")
-    assert text.startswith("# ") and "not launched yet" in text
+    assert text.startswith("# ") and "launched in a real AWS account three times" in text and "not been tested yet" in text
     for word in ("EndpointUrl", "AccessTokenSecret", "TryIt", "PackageVersion", "UpdatePolicy=approve",
                  "vendor lifecycle role", "releases are not signed", "Removing it", "2026-12-01", "We cannot see them",
                  "We have no access"):

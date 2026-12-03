@@ -1347,6 +1347,33 @@ strong {
   color: var(--fg);
   font-weight: 600;
 }
+.qs-facts {
+  margin: 0;
+  padding-left: 18px;
+  max-width: var(--measure);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  list-style: disc;
+  color: var(--fg-muted);
+  line-height: 1.6;
+}
+.qs-facts strong {
+  color: var(--fg);
+  font-weight: 600;
+}
+.qs-facts li::marker {
+  color: var(--fg-subtle);
+}
+.qs-step2 .dgm figcaption {
+  font-size: var(--text-sm);
+}
+.qs-outputs {
+  max-width: var(--measure);
+}
+.qs-outputs dd {
+  color: var(--fg-muted);
+}
 .qs-keyform,
 .qs-actions {
   display: flex;
@@ -2515,7 +2542,7 @@ strong {
 }
 @page paper-security {
   @bottom-left {
-    content: "PGW · Encryption and security · version 1.0 · 2026-12-02";
+    content: "PGW · Encryption and security · version 1.1 · 2026-12-03";
     font-family: "IBM Plex Sans", Arial, sans-serif;
     font-size: 8.5pt;
     color: #514d46;
@@ -2531,7 +2558,7 @@ strong {
 }
 @page paper-deployment {
   @bottom-left {
-    content: "PGW · Deployment and operations · version 1.0 · 2026-12-02";
+    content: "PGW · Deployment and operations · version 1.1 · 2026-12-03";
     font-family: "IBM Plex Sans", Arial, sans-serif;
     font-size: 8.5pt;
     color: #514d46;
@@ -2791,8 +2818,17 @@ strong {
   color: var(--fg-muted);
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 8px;
   max-width: 640px;
+  list-style: disc;
+  line-height: 1.55;
+}
+ol.chat-facts {
+  list-style: decimal;
+}
+.chat-facts strong {
+  color: var(--fg);
+  font-weight: 600;
 }
 @media (max-width: 560px) {
   .chat-open-row {

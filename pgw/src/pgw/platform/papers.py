@@ -78,6 +78,12 @@ def _figure(svg: str) -> str:
     return f'<div class="paper-fig">{svg}</div>'
 
 
+#: Where the managed endpoint stands (``STATUS.md``, 2026-12-02 section, and the launches made since).
+_ENDPOINT_STATUS = ("<strong>Status.</strong> The private endpoint has been launched in a real AWS account three "
+                    "times. The public option has been launched once. A launch in an AWS account other than the one "
+                    "our service runs in has not been tested yet. Not rehearsed on a launched stack: rotating the "
+                    "access token, replacing a failed server, a rolling update.")
+
 _NO_REVIEW = ("<strong>No independent security review yet.</strong> The protocol and its implementation have had "
               "internal reviews only. No external audit has been completed. Read every property in this paper as a "
               "design property with the assumptions stated next to it.")
@@ -90,8 +96,8 @@ SECURITY = Paper(
     title="Encryption and security",
     subtitle="How PGW encrypts your data, what that protects, what it does not, and what has not been reviewed",
     teaser="The encryption, the threat model, what we learn and what we do not, and the review status.",
-    date="2026-12-02",
-    version="1.0",
+    date="2026-12-03",
+    version="1.1",
     summary=("PGW is encrypted inference for open-weight language models: our GPUs compute on encrypted data. A "
              "client library in your process encrypts every value with a fresh one-time mask before it leaves, "
              "keeps the masks, which are the keys, and runs a cryptographic integrity check on every result before "
@@ -244,17 +250,15 @@ SECURITY = Paper(
                      "TLS 1.2 or newer on port 443, with your certificate"),
                 ))
                 + "<p>Every request must carry the access token, unless you turn the token off for a private endpoint. "
-                "The table is about transport encryption on the way to your server. The product's encryption is the "
-                "same in every case: the data your server sends on to our GPUs is encrypted with one-time masks, so "
-                "the access option changes who can reach your server, not what we can see. The access token is a "
+                "The access option changes who can reach your server, not what we can see: the data your server "
+                "sends on to our GPUs is encrypted with one-time masks in every case. The access token is a "
                 "credential that admits a caller. It is not a key of the encryption.</p>"
                 "<p>The service limits wrong tokens and the rate of requests itself, keeps the previous token valid "
                 "for a short overlap after a rotation, and writes one line of metadata for each request, never its "
                 "contents. An alarm for repeated wrong tokens is documented but not created by the stack. The "
                 "documentation advises banks and similar organisations to prefer private access.</p>"
-                + _note("<strong>Status.</strong> The private endpoint was launched in a real account twice on "
-                        "2026-12-01 and answered. The public option was added on 2026-12-02 and has not been "
-                        "launched yet.")),
+                + _figure(diagrams.public_path())
+                + _note(_ENDPOINT_STATUS)),
         Section("software", "Software and releases",
                 "<p>The client is proprietary software. Its source is not published. The package you install "
                 "contains the client only: the code of our compute service and of this platform is not in it.</p>"
@@ -436,15 +440,13 @@ DEPLOYMENT = Paper(
     title="Deployment and operations",
     subtitle="The two ways to start, the managed endpoint in your account, and how to run it",
     teaser="The two ways to start, the endpoint in your account, cost, updates.",
-    date="2026-12-02",
-    version="1.0",
+    date="2026-12-03",
+    version="1.1",
     summary=("PGW is encrypted inference, and it needs one machine on your side: a server that runs the client library, encrypts what it sends to our GPUs and keeps the keys, close to our GPUs. You "
              "can use a server you already have, or let a launch template create one in your own AWS account. This "
              "paper describes both ways, what the template creates, who can reach the endpoint, what we can and "
              "cannot access, what you pay AWS for, and how the endpoint is updated and removed."),
-    notice=("<strong>Status.</strong> The private endpoint was launched in a real account twice on 2026-12-01 and "
-            "answered. The public access option was added on 2026-12-02 and has not been launched yet: treat its "
-            "first launch as a test."),
+    notice=_ENDPOINT_STATUS,
     sections=(
         Section("ways", "Two ways to start",
                 _figure(diagrams.two_ways())
@@ -453,9 +455,16 @@ DEPLOYMENT = Paper(
                 "our service, downloads and verifies the model and starts making one-time masks, the keys of the encryption. Then call the model from "
                 "your code with the OpenAI interface.</p>"
                 "<p><strong>You need a server.</strong> In the quickstart, choose <em>I need a server</em>. Where we "
-                "have turned it on for your region, <em>Launch in AWS</em> opens AWS CloudFormation in your account "
-                "with everything filled in except one field, your API key. Otherwise, start one Linux server in the "
-                "same cloud region as our service and run the one line on it.</p>"),
+                "have turned it on for your region:</p>"
+                "<ol><li>Create an API key. It is shown once.</li>"
+                "<li>Press <em>Launch in AWS</em>. AWS CloudFormation opens in your account with everything filled "
+                "in except one field. Paste the key into it, tick the box that lets the stack create its own "
+                "roles, and press <em>Create stack</em>.</li>"
+                "<li>When the stack's status is CREATE_COMPLETE, open its Outputs tab and run the line called "
+                "<code>Connect</code>. Your existing OpenAI code then uses the endpoint.</li></ol>"
+                + _figure(diagrams.launch_flow())
+                + "<p>Otherwise, start one Linux server in the same cloud region as our service and run the one "
+                "line on it.</p>"),
         Section("placement", "Placement",
                 "<p>Every generated token needs about a hundred small exchanges between your server and our GPUs. "
                 "The server must therefore be in the same data centre as our GPUs. Your users can be anywhere: only "
@@ -507,7 +516,8 @@ DEPLOYMENT = Paper(
                 "<li>A request ends if the server sends nothing for 120 seconds, so ask for streaming for long "
                 "answers. A request may be up to 8 MiB.</li>"
                 "<li><code>AllowedCidr</code> limits the public addresses that may call.</li></ul>"
-                "<p>For public access the service limits wrong tokens and the rate of requests, keeps the previous "
+                                + _figure(diagrams.public_path())
+                + "<p>For public access the service limits wrong tokens and the rate of requests, keeps the previous "
                 "token valid for a short overlap after a rotation, and logs metadata only. The stack does not create "
                 "an alarm for repeated wrong tokens; the documentation gives the pattern for one.</p>"
                 "<h3>Your own name and certificate</h3>"
@@ -582,7 +592,7 @@ DEPLOYMENT = Paper(
         ("API key", "The key that lets the client library use our service. You create it on this platform."),
     ),
     not_claimed=(
-        "That the public access option has been launched. It has not.",
+        "That a launch in an AWS account other than the one our service runs in works. It has not been tested yet.",
         "Current prices. The prices are those recorded on the stated date for one region.",
         "That we can operate, repair or inspect the server for you. We have no access to it.",
         "That releases are signed or reproducibly built. They are not yet.",
@@ -653,8 +663,8 @@ def render(paper: Paper, *, prefix: str, signed_in: bool) -> str:
 
 
 def index_page(prefix: str) -> str:
-    """Resources, inside the shell: the three papers, then the three drawings."""
-    from pgw.platform.ui import page_head
+    """Resources, inside the shell: the three papers, then the five drawings."""
+    from pgw.platform.ui import REVIEW_STATUS, page_head
 
     cards = "".join(
         f'<a class="res-card" href="{e(prefix)}/resources/{p.slug}"><span class="res-kicker">Paper</span>'
@@ -662,11 +672,14 @@ def index_page(prefix: str) -> str:
         f'<span class="res-meta"><span>Version {e(p.version)} · {e(p.date)}</span>'
         f'<span class="card-link">Read {icon("arrow-right", 12)}</span></span></a>' for p in PAPERS)
     return (
-        page_head("Resources", "Three short papers for the people who review, size and run PGW. Each one prints as a "
-                  "clean document.")
+        page_head("Resources", "Three papers: for the people who review, size and run PGW. Each prints as a document.")
         + f'<div class="res-list">{cards}</div>'
         '<h2 class="section-title">At a glance</h2>'
-        '<p class="section-desc">The same three ideas as drawings.</p>'
+        '<p class="section-desc">Five drawings: the data path, what we see, how to start, the launch in AWS, and a '
+        'public endpoint.</p>'
         f'<div class="dgm-grid"><div class="dgm-panel span-2">{diagrams.request_flow()}</div>'
-        f'<div class="dgm-panel">{diagrams.visibility()}</div><div class="dgm-panel">{diagrams.two_ways()}</div></div>'
+        f'<div class="dgm-panel">{diagrams.visibility()}</div><div class="dgm-panel">{diagrams.two_ways()}</div>'
+        f'<div class="dgm-panel">{diagrams.launch_flow()}</div><div class="dgm-panel">{diagrams.public_path()}</div>'
+        f'</div><p class="review-status">{icon("info", 14)}<span>{e(REVIEW_STATUS)} <a href="{e(prefix)}/resources/security#review">Review status and limits'
+        '</a></span></p>'
     )

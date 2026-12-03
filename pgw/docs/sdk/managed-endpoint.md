@@ -1,29 +1,37 @@
 # A managed endpoint in your own AWS account
 
-You do not need to own a server, or to know how to set one up. One click creates, inside **your** AWS account
-and network, an endpoint that speaks the OpenAI API. Your applications point their existing OpenAI client at
-it. The server behind it is chosen, placed, kept healthy and updated for you.
+One click creates, inside **your** AWS account, an endpoint that speaks the OpenAI API. Your applications point
+their existing OpenAI client at it. You do not need to own or set up a server.
 
-The server is the one machine that sees your prompts and answers in plain text. It encrypts what it sends on to
-our GPUs with one-time masks and keeps the keys ([Concepts](concepts.md#the-words-on-these-pages)). That is why it
-runs in your account, under your control, and not in ours: we never host it, and we have no login, no role and no
+The server behind the endpoint is the one machine that sees your prompts and answers in plain text. It encrypts
+what it sends on to our GPUs with one-time masks and keeps the keys
+([Concepts](concepts.md#the-words-on-these-pages)). It runs in your account: we have no login, no role and no
 access to its data.
 
-> **Status.** The private endpoint was launched in a real account twice on 2026-12-01 and answered. The
-> **public option** (below) was added on 2026-12-02 and is **not launched yet**: it passes its offline checks,
-> and what only AWS can confirm is listed in the technical reference,
-> [deploy/aws/customer](../../deploy/aws/customer/README.md). Treat its first launch as a test.
+> **Status.** The private endpoint has been launched in a real AWS account three times. The public option
+> (CloudFront) has been launched once. A launch in an AWS account other than the one our service runs in has
+> **not been tested yet**. Not rehearsed on a launched stack: rotating the access token, replacing a failed
+> server, a rolling update. The technical reference is
+> [deploy/aws/customer](../../deploy/aws/customer/README.md). The protocol and its implementation have not had
+> an independent security review yet ([Security model](security.md)).
 
 ## Three steps
 
-1. In your PGW console, open *Quickstart*, choose **I need a server** and press **Launch in AWS** (the button
-   is there once we have turned it on for your region). It opens AWS CloudFormation in your account, in the right
-   region, with everything filled in except one field.
-2. Paste your **API key** into that field, tick the box that lets the stack create its own roles, and press
-   *Create stack*.
-3. When the stack is complete, run one line in a shell that is signed in to your AWS account: on a machine
-   inside your network, or, if you chose public access, anywhere. It sets the two values every OpenAI client
-   reads, the endpoint's address and its access token, and your existing code then runs unchanged:
+```mermaid
+flowchart LR
+    K["1. Create API key<br/>PGW platform, shown once"] --> L["2. Launch in AWS<br/>paste the key, tick the box,<br/>Create stack"]
+    L -- "wait for CREATE_COMPLETE" --> O["3. Outputs tab<br/>Connect, EndpointUrl, ChatUrl"]
+```
+
+1. **Create an API key.** In the PGW platform, open *Quickstart*, choose **I need a server** and press *Create
+   API key*. Copy the key: it is shown once.
+2. **Launch.** Press **Launch in AWS** (the button is there once we have turned it on for your region). AWS
+   CloudFormation opens in your account, in the right region, with everything filled in except one field. Paste
+   the key into that field, tick the box that lets the stack create its own roles, and press *Create stack*.
+   Wait until the stack's status is `CREATE_COMPLETE`: 6 minutes in our launches. If it fails, the stack's
+   *Events* tab names the reason; delete the stack and launch again.
+3. **Use it.** Run one line in a shell that is signed in to your AWS account: on a machine inside your network,
+   or, with public access, anywhere. It sets the endpoint's address and its access token for your OpenAI client:
 
    ```bash
    eval "$(aws cloudformation describe-stacks --stack-name pgw-ep-endpoint \
@@ -37,36 +45,46 @@ access to its data.
          messages=[{"role": "user", "content": "Hello"}]).choices[0].message.content)
    ```
 
-   The same line is in the stack's **Outputs** as `Connect`, next to `EndpointUrl` and `TryIt`, a ready `curl`
-   request.
+   The same line is in the stack's **Outputs** as `Connect`, next to `EndpointUrl`, `ChatUrl` (the chat page)
+   and `TryIt`, a ready `curl` request.
 
 ## Reaching your endpoint
 
-One choice in the form, `Access`:
+One choice in the form, `Access`. Every request must carry the [access token](#the-access-token) in each case.
 
-- **private** (the default): the endpoint is reachable only inside your network.
-- **public**: the endpoint is reachable from the internet over HTTPS, at an address AWS gives it, protected by
-  the access token. You need no domain and no certificate. Choose private to keep it inside your network.
+| `Access` | who can reach it | encryption in transit |
+|---|---|---|
+| **private** (the default) | only your network: the same VPC, or one with a route to it | TLS if you give a certificate. Without one, requests inside your network are plain HTTP |
+| **public** | the internet, at an https address AWS assigns (Amazon CloudFront in your account). No domain, no certificate | HTTPS to CloudFront. From CloudFront to your server: plain HTTP inside your VPC |
+| **your own name** (`InternetFacing=yes`) | the public addresses you list in `AllowedCidr` | TLS 1.2 or newer on port 443, with your certificate |
+
+The choice changes who can reach your server. It does not change what we see: the data your server sends on to
+our GPUs is encrypted with one-time masks in every case.
 
 ### Public: an https address that works from anywhere
 
-With `Access=public` the stack adds Amazon CloudFront, in your account, in front of the endpoint. The output
-`EndpointUrl` is then an https address under `cloudfront.net` with a name AWS assigns, and `Connect` works from a laptop
-at home the same way it works inside your network. The chat page is at `ChatUrl`.
+```mermaid
+flowchart LR
+    A["Your application<br/>anywhere"] -- "1. HTTPS, TLS 1.2+<br/>access token" --> C["CloudFront<br/>your AWS account"]
+    C -. "2. plain HTTP<br/>inside your VPC" .-> S["Your server<br/>keeps the keys"]
+    S -- "3. encrypted with<br/>one-time masks" --> G["Our GPUs"]
+```
+
+With `Access=public` the stack adds Amazon CloudFront, in your account, in front of the endpoint. `EndpointUrl` is
+then an https address under `cloudfront.net` with a name AWS assigns, and `Connect` works from anywhere.
 
 - **Everything is still in your account.** The address and its certificate are AWS's, assigned to a resource
-  you own. We are not in the path of your requests, we hold no certificate key and we own no name. We
-  deliberately do not offer an address under a domain of ours: whoever controls a name can point it somewhere
-  else and impersonate your endpoint, and that must not be us.
+  you own. We are not in the path of your requests, we hold no certificate key and we own no name. We do not
+  offer an address under a domain of ours: whoever controls a name can point it elsewhere and impersonate your
+  endpoint.
 - **The server stays private.** It still has no public address. The load balancer in front of it stays internal
   and admits CloudFront (and the client group) only, so there is no way in from the internet that goes around
   CloudFront.
-- **Where transport encryption ends.** Your request is encrypted (HTTPS only, TLS 1.2 or newer) from your application to
-  CloudFront, an AWS service running in your account. From there it travels to your server inside your VPC as
-  plain HTTP, over AWS's network and never over the internet. That last hop is not encrypted: CloudFront can
-  only encrypt it towards a certificate for a name, which is the thing this option spares you. The data sent on to
-  our GPUs is encrypted by the product either way: our GPUs still receive only data encrypted with one-time masks,
-  and nothing about what we can see changes. The access token is a credential, not a key of that encryption.
+- **Where transport encryption ends.** Your request is encrypted (HTTPS only, TLS 1.2 or newer) from your
+  application to CloudFront. From there it travels to your server inside your VPC as plain HTTP, over AWS's
+  network and never over the internet. That last hop is not encrypted: CloudFront can only encrypt it towards a
+  certificate for a name, which is what this option spares you. The access token is a credential, not a key of
+  the product's encryption.
 - **Banks and similar:** prefer private. If you need access from outside, use your own name and certificate
   (next section) when your rules require that you hold the certificate, that TLS reaches your own load
   balancer, that only named addresses may connect at the network level, or that no content-delivery service
@@ -332,14 +350,9 @@ read what it handles. This is how that is contained, and what is still open:
   reproducible, so today you cannot verify independently what a release was built from. Until then, the hash
   you approve pins the exact file, and nothing more.
 
-**A later option, not in this version: a vendor lifecycle role.** Some customers will want us to operate the
-server for them. That would be a role in your account that we may assume, created only if you ask for it, and
-limited to three things on this one group of servers: start a server, replace a server, change the server
-size. It would have no access to the secrets, the logs, the network settings or a shell, and you could delete
-it at any time; every use would be in your CloudTrail. Its caveat is the one above: a party that can replace
-the server decides which software version starts. What would have to be true before we offer it: the client's source is open, releases
-are signed and reproducibly built, the role may only start such releases, and with `approve` only versions you
-have approved.
+**Not offered: a role for us.** We cannot operate, repair or inspect the server for you. A narrow vendor lifecycle role that lets
+us start and replace servers is a possible later option, only at your request, and only once releases are signed
+and reproducibly built.
 
 ## Keeping it healthy
 

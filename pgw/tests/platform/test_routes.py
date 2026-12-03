@@ -251,6 +251,12 @@ def test_quickstart_need_a_server_launches_the_aws_template() -> None:
               "\"Stacks[0].Outputs[?OutputKey=='Connect'].OutputValue\" --output text)\""):
         assert s in need.replace("&quot;", '"').replace("&#x27;", "'"), s
     assert "ACCESS_TOKEN" not in need and "this conversation" not in html  # nothing to paste by hand; no test narrative
+    # the launch as a drawing (key, AWS form, Outputs), the key before the button, and what to do when it fails
+    assert need.count('<figure class="dgm dgm-launch">') == 1 and "CREATE_COMPLETE" in need
+    assert need.index("Create API key") < need.index('id="qs-launch"') < need.index("Events tab")
+    assert "Requests inside your network are plain HTTP unless you add a certificate." in need
+    assert html.count("not had an independent security review") == 1  # once, below the card, always visible
+    assert html.index('id="review-status"') > html.index("</details>")
     assert "on a machine inside your network (the endpoint has a private address)" in need
     # the operator presets the public choice: the link carries it, and the first call is "from anywhere"
     public = _aws("us-east-2", **LAUNCH, launch_params="Access=public").get("/platform/quickstart").text
@@ -260,6 +266,8 @@ def test_quickstart_need_a_server_launches_the_aws_template() -> None:
     assert "an https address that works from anywhere (at Amazon CloudFront in your account" in need2
     assert "from anywhere (the endpoint has an https address; the access token protects it)" in need2
     assert "inside your network (the endpoint has a private address)" not in need2 and "internal address" not in need2
+    assert "From CloudFront to your server the request is plain HTTP inside your VPC." in need2
+    assert public.count('<figure class="dgm dgm-public">') == 1  # the three hops, under Details
     assert "not launched" not in html.lower() and "never been launched" not in html.lower()
     # every parameter the link fills in exists in the template, none of them is secret, and the name is allowed
     import yaml

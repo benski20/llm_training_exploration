@@ -711,9 +711,19 @@ def _step(n: int, title: str, body: str) -> str:
             f'{e(title)}</h2>{body}</section>')
 
 
+def _review_line(ctx: Ctx) -> str:
+    """The review status, once per page, where a reader sees it without opening anything."""
+    return (f'<p class="review-status" id="review-status">{icon("info", 14)}<span>{e(REVIEW_STATUS)} '
+            f'<a href="{e(ctx.url("/resources/security"))}#review">Review status and limits</a></span></p>')
+
+
+def _facts(items: Sequence[str], cls: str = "qs-facts") -> str:
+    return f'<ul class="{cls}">' + "".join(f"<li>{i}</li>" for i in items) + "</ul>"
+
+
 def _details(ctx: Ctx, *, model: str, default: str, models: Sequence[ModelInfo], region: str, aws: bool,
              opened: bool, config: QuickstartConfig) -> str:
-    """Everything that is not needed for the two steps, in one closed disclosure."""
+    """Everything that is not needed for the two steps, in one closed disclosure: each fact once."""
     ids = [m.id for m in models if m.status != "unavailable"] or [model]
     options = "".join(f'<option value="{e(i)}"{" selected" if i == model else ""}>{e(i)}</option>' for i in ids)
     picker = (f'<form class="qs-pick" method="get" action="{e(ctx.url("/quickstart"))}">'
@@ -745,16 +755,14 @@ def _details(ctx: Ctx, *, model: str, default: str, models: Sequence[ModelInfo],
     )
     how = (
         '<ul class="how">'
-        f'<li>{icon("lock", 14)}<span><strong>Encrypted before it leaves.</strong> Every value your server sends is '
-        'encrypted in your process with a fresh one-time mask (a one-time key). Our GPUs compute on encrypted data '
-        'that is random to them, and never hold the keys.</span></li>'
-        f'<li>{icon("shield", 14)}<span><strong>Every result checked.</strong> Your process runs a cryptographic '
-        'integrity check on each result before it decrypts and uses it, so a wrong answer from the server is caught, '
-        'not returned.</span></li>'
-        f'<li>{icon("check", 14)}<span><strong>Nothing stored.</strong> The platform logs metadata only: time, key, '
-        'model, token counts and timing.</span></li></ul>'
-        f'<p class="qs-note" id="qs-review">{e(REVIEW_STATUS)} '
-        f'<a href="{e(ctx.url("/resources/security"))}#review">Review status and limits</a>.</p>'
+        f'<li>{icon("lock", 14)}<span><strong>Encrypted before it leaves.</strong> Your server encrypts every value '
+        'it sends with a fresh one-time mask (a one-time key). Our GPUs compute on encrypted data and never hold '
+        'the keys.</span></li>'
+        f'<li>{icon("shield", 14)}<span><strong>Every result checked.</strong> Your server runs a cryptographic '
+        'integrity check on each result before it decrypts it. A wrong answer from our side is caught, not '
+        'returned.</span></li>'
+        f'<li>{icon("check", 14)}<span><strong>Nothing stored.</strong> We log metadata only: time, key, model, '
+        'token counts and timing.</span></li></ul>'
     )
     itype, vcpus, price, price_region, price_date = AWS_SERVER
     template = e(ctx.url("/customer-template.yaml"))
@@ -768,42 +776,38 @@ def _details(ctx: Ctx, *, model: str, default: str, models: Sequence[ModelInfo],
         tag = wheel[:-4].split("-")[-1] if wheel.count("-") >= 4 else ""
         source = ("<p>The package is installed from the release file this service names"
                   + (f" (the build for <code>{e(tag)}</code>)" if tag else "")
-                  + (f". Its SHA-256 is <code class=\"qs-hash\" id=\"qs-sha256\">{e(config.package_sha256)}</code>: "
-                     "<code>pip download --no-deps</code> the same address and compare with <code>sha256sum</code> "
-                     "when you want to check it before installing" if config.package_sha256 else "") + ".</p>")
+                  + (f". Its SHA-256 is <code class=\"qs-hash\" id=\"qs-sha256\">{e(config.package_sha256)}</code>. "
+                     "To check it first: <code>pip download --no-deps</code> the same address and compare with "
+                     "<code>sha256sum</code>" if config.package_sha256 else "") + ".</p>")
     sections: list[tuple[str, str]] = [
-        ("The server",
-         "<p>Linux x86_64 with glibc 2.34 or newer (Amazon Linux 2023, Ubuntu 22.04 and later, Debian 12, RHEL 9), "
-         "Python 3.11 to 3.13, outbound HTTPS. No GPU. Linux aarch64, Linux with an older glibc and macOS are "
-         "planned and not yet released. For a 7B model plan 16 vCPUs, 32 GB of memory and 30 GB of free disk.</p>"),
-        ("Where to run it",
-         f"<p>In {region}, the same data center as our GPU service: every generated token needs about a hundred "
-         "round trips to it, so a machine in another region is many times slower. Your users can be anywhere; only "
-         "the process that imports <code>pgw</code> must be close. <code>pgw setup</code> measures the connection "
-         "and prints the speed to expect; <code>pgw sdk netcheck</code> measures it on its own.</p>"),
+        ("Requirements", _facts((
+            "Linux x86_64 with glibc 2.34 or newer (Amazon Linux 2023, Ubuntu 22.04 and later, Debian 12, RHEL 9). "
+            "Linux aarch64, Linux with an older glibc and macOS are planned and not yet released.",
+            "Python 3.11 to 3.13. Outbound HTTPS. No GPU.",
+            "For a 7B model: 16 vCPUs, 32 GB of memory and 30 GB of free disk.",
+            f"In {region}, the same data center as our GPU service. Every generated token needs about a hundred "
+            "round trips to it, so a server in another region is many times slower. Your users can be anywhere. "
+            "<code>pgw sdk netcheck</code> measures the connection."))),
+        ("What pgw setup does, and how long it takes",
+         "<p>It checks the machine, measures the connection, downloads and verifies the model, sizes and starts the "
+         "mask supply, and prints the code for the first call.</p><p>" + _setup_expectation(model)
+         + "</p><p>Later starts take seconds. Run it before real traffic: without it, the first request waits for "
+         "the setup. <code>pgw status</code> shows the mask supply.</p>"),
         ("Model",
          picker + (f"<p>{variant_note}</p>" if variant_note else "")
-         + f"<p><code>pgw setup</code> without <code>--model</code> sets up <code>{e(default)}</code>, the default "
-         "for your key; <code>pgw setup --model NAME</code> sets up another.</p>"),
-        ("What pgw setup does, and how long it takes",
-         "<p>It checks the machine, measures the connection to this service, downloads and verifies the model, sizes "
-         "and starts the mask supply, and prints the code for the first call. " + _setup_expectation(model)
-         + " Everything is cached: later starts take seconds. Run it before real traffic (for example while you "
-         "deploy); without it the first request waits for the setup. Run it again at any time; <code>pgw status"
-         "</code> shows the mask supply afterwards.</p>"),
+         + f"<p><code>pgw setup</code> sets up <code>{e(default)}</code>, the default for your key. "
+         "<code>pgw setup --model NAME</code> sets up another.</p>"),
         ("Your API key",
-         "<p><code>pgw setup</code> asks for the key once (the input is hidden), checks it with this service and "
-         "saves it for your user in <code>~/.local/state/pgw/api-key</code>, readable by you only; <code>pgw logout"
-         "</code> removes it. With a secret manager, set the environment variable <code>PGW_API_KEY</code> instead: "
-         "it takes precedence and nothing is written to disk. Keep the key out of code, URLs, logs and version "
-         "control. The key also tells the client where this service is and pins its certificate: there is no "
+         "<p><code>pgw setup</code> asks for the key once (hidden input) and saves it in "
+         "<code>~/.local/state/pgw/api-key</code>, readable by your user only. <code>pgw logout</code> removes it. "
+         "With a secret manager, set <code>PGW_API_KEY</code> instead: it takes precedence and nothing is written "
+         "to disk. The key carries this service's address and pins its certificate: there is no "
          "<code>base_url</code> to set.</p>"),
-        ("A smaller install, step by step",
-         "<p>In a virtual environment, with the CPU build of PyTorch: about 1.3 GB instead of the several GB that "
-         "plain <code>pip</code> installs on Linux (PGW uses no GPU on your side). The package is <code>pgw-sdk</code> (the <code>pgw</code> project "
-         "on PyPI is unrelated).</p>" + source
+        ("Step by step",
+         "<p>A smaller install: the CPU build of PyTorch in a virtual environment, about 1.3 GB instead of several "
+         "GB. The package is <code>pgw-sdk</code>; the <code>pgw</code> project on PyPI is unrelated.</p>" + source
          + code_block(install, lang="shell", block_id="qs-install", title="Terminal")
-         + "<p>The same path one command at a time, when you want to see each step:</p>"
+         + "<p>One command at a time:</p>"
          + code_block("pgw doctor                          # the installation: must report no FAIL\n"
                       "export PGW_API_KEY='pgw_live_…'     # or let pgw setup ask for it\n"
                       "pgw sdk doctor --online             # checks the key and reaches this service\n"
@@ -811,52 +815,62 @@ def _details(ctx: Ctx, *, model: str, default: str, models: Sequence[ModelInfo],
                       f"pgw sdk prepare --model {model}  # downloads and verifies the model, first masks\n"
                       "pgw sdk status                      # progress of a running setup",
                       lang="shell", block_id="qs-manual", title="Terminal")),
-        ("Keep your code: the OpenAI-compatible port",
-         "<p><code>pgw sdk serve</code> serves the model on this machine at <code>" + e(SERVE_URL) + "</code> "
-         "(<code>--host</code> and <code>--port</code> change the address; it prints the one it uses). Prompts and "
-         "answers are plaintext on that port: keep it inside your own network, and add <code>--token-file</code> "
-         "to require a bearer token.</p>"),
-        ("Streaming and async",
-         "<p>As with the OpenAI SDK; so do async clients (<code>from pgw import AsyncOpenAI</code>). Requests from "
-         "one process share its client and are batched together.</p>"
+        ("Other ways to call it",
+         "<p><strong>Keep your OpenAI code.</strong> <code>pgw sdk serve</code> serves the OpenAI API on this "
+         "machine at <code>" + e(SERVE_URL) + "</code> (<code>--host</code> and <code>--port</code> change the "
+         "address). Prompts and answers are plain text on that port: keep it inside your own network, and require "
+         "a bearer token with <code>--token-file</code>.</p>"
+         "<p><strong>Streaming and async.</strong> As with the OpenAI SDK (<code>from pgw import AsyncOpenAI"
+         "</code>). Create one client per process and reuse it.</p>"
          + code_block(stream, lang="python", block_id="qs-full", title="example.py")),
     ]
     if aws:
+        outputs = "".join(f'<div class="desc-row"><dt><code>{k}</code></dt><dd>{v}</dd></div>' for k, v in (
+            ("Connect", "One line for your shell. It sets <code>OPENAI_BASE_URL</code> and <code>OPENAI_API_KEY"
+                        "</code>, reading the token with your own AWS sign-in."),
+            ("EndpointUrl", "The <code>base_url</code> for your OpenAI client."),
+            ("ChatUrl", "The chat page."),
+            ("AccessTokenConsole", "A link to the access token in your AWS console."),
+            ("AccessTokenSecret", "The secret itself, for applications that read it."),
+            ("TryIt", "A ready <code>curl</code> line.")))
         sections.append((
-            "A server in your own AWS account",
-            f"<p>Our <a href=\"{template}\">launch template</a> (AWS CloudFormation) creates, in your account: your "
-            "API key and an access token for the endpoint as secrets in your Secrets Manager; one server "
-            f"({vcpus} CPUs; {itype} first, with four fallback types when AWS has none free) that runs the "
-            "OpenAI-compatible service, in the availability zone of our GPUs; a group that replaces the server when "
-            "it stops answering; an internal load balancer whose address stays the same; firewall rules that admit "
-            "your private network only, with no SSH; a role for the server that may read those two secrets and "
-            "write its own logs, nothing else; a log group in your CloudWatch; and a small network when you name "
-            "none.</p>"
-            "<p>We get no role, login or data access in your account: your prompts and answers are in plain text "
-            "only on that server. You pay AWS for what the stack runs: the server (on-demand "
-            f"{itype} in {price_region} on {price_date}: {price} an hour; check the current price for your "
-            "region), its disk, the load balancer, the two secrets, the logs and the network traffic between the "
-            "server and our service, which can be a real item at volume. Updates wait for your approval by "
-            "default. Deleting the stack removes all of it.</p>"
-            "<p>By default the endpoint has a private address: your applications reach it from the same VPC, or "
-            "over peering, a transit gateway or your VPN. With <code>Access</code> set to public in the form it "
-            "gets an https address that works from anywhere, at Amazon CloudFront in your own account, protected "
-            "by the access token: no domain or certificate needed, and we are not in its path. With a domain of "
-            "your own, the form takes a certificate (<code>CertificateArn</code>) and the list of addresses that "
-            "may call (<code>AllowedCidr</code>). It is never plain HTTP on a public address.</p>"
-            "<p>Every request carries an access token that the stack made and keeps in your Secrets Manager; we "
-            "never see it. When the stack is complete, its Outputs tab shows <code>Connect</code> (one line that "
-            "sets <code>OPENAI_BASE_URL</code> and <code>OPENAI_API_KEY</code>, reading the token with your own "
-            "AWS sign-in), <code>EndpointUrl</code> (your OpenAI client's <code>base_url</code>), "
-            "<code>AccessTokenConsole</code> (a link to the token's page in your AWS console), "
-            "<code>AccessTokenSecret</code> (the secret, for applications that read it themselves) and "
-            "<code>TryIt</code>, a ready <code>curl</code> line.</p>"))
+            "The server in your AWS account",
+            f"<p>Our <a href=\"{template}\">launch template</a> (AWS CloudFormation) creates everything in your "
+            "account. We get no role, login or data access there. Updates wait for your approval by default. "
+            "Deleting the stack removes all of it.</p>"
+            "<p><strong>It creates</strong></p>"
+            + _facts((
+                f"One server ({vcpus} CPUs; {itype} first, four fallback types) in the zone of our GPUs. It is "
+                "replaced automatically when it stops answering.",
+                "An internal load balancer: one address that stays the same.",
+                "Two secrets in your Secrets Manager: your API key and the endpoint's access token. We never see "
+                "the token.",
+                "Firewall rules that admit your private network only. No SSH.",
+                "A role for the server: it may read those two secrets and write its own logs, nothing else.",
+                "A log group in your CloudWatch, and a small network when you name none."))
+            + f"<p><strong>Cost.</strong> You pay AWS: the server (on-demand {itype} in {price_region} on "
+            f"{price_date}: {price} an hour; check the price for your region), its disk, the load balancer, the "
+            "two secrets, the logs, and the traffic between the server and our service, which can be a real item "
+            "at volume.</p>"
+            "<p><strong>Who can reach it.</strong> One field in the AWS form, <code>Access</code>. Every request "
+            "must carry the access token.</p>"
+            + _facts((
+                "<strong>Private</strong> (the default): reachable from the same VPC, or over peering, a transit "
+                "gateway or your VPN. Requests inside your network are plain HTTP unless you add a certificate "
+                "(<code>CertificateArn</code>).",
+                "<strong>Public</strong> (<code>Access=public</code>): an https address at Amazon CloudFront in "
+                "your own account. No domain or certificate needed, and we are not in its path. From CloudFront "
+                "to your server the request is plain HTTP inside your VPC.",
+                "<strong>Your own name</strong>: a certificate (<code>CertificateArn</code>) and the addresses "
+                "that may call (<code>AllowedCidr</code>). A public address is never plain HTTP."))
+            + diagrams.public_path()
+            + f'<p><strong>The stack\'s Outputs tab</strong></p><dl class="desc qs-outputs">{outputs}</dl>'))
     sections += [
         ("How it works", how + diagrams.request_flow()),
-        ("Read more", papers.links(ctx.prefix)),
-        ("If something is off",
-         "<p><code>pgw setup</code> and <code>pgw status</code> say what to fix in one sentence each; <code>pgw "
-         "doctor</code> checks the installation, and <code>--verbose</code> on either shows every detail.</p>"),
+        ("Help",
+         "<p><code>pgw setup</code> and <code>pgw status</code> say what to fix in one sentence each. <code>pgw "
+         "doctor</code> checks the installation. <code>--verbose</code> shows every detail.</p>"
+         + papers.links(ctx.prefix)),
     ]
     body = "".join(f'<section class="qs-d"><h3 class="qs-d-title">{e(t)}</h3>{b}</section>' for t, b in sections)
     return (f'<details class="qs-details" id="qs-details"{" open" if opened else ""}><summary class="qs-summary">'
@@ -877,7 +891,7 @@ def quickstart_page(ctx: Ctx, *, models: Sequence[ModelInfo], has_keys: bool, mo
     region_name = ctx.org.region or config.region or ""
     region = f"<strong>{e(region_name)}</strong>" if region_name else "the region of this service"
     aws = bool(_AWS_REGION.match(region_name))
-    head = page_head("Quickstart", "Two steps to encrypted inference: your first answer, computed on encrypted data.")
+    head = page_head("Quickstart", "Two steps to your first answer, computed on encrypted data.")
     picked = model if chosen else None
     one_line = setup_command(model, default, config.package)
 
@@ -889,14 +903,18 @@ def quickstart_page(ctx: Ctx, *, models: Sequence[ModelInfo], has_keys: bool, mo
         + _key_box(ctx, created=created, model=picked, path="have", suffix="",
                    ask="<code>pgw setup</code> asks for your API key.",
                    paste="Paste it when <code>pgw setup</code> asks.")
+        + '<p class="qs-note" id="qs-ready">It ends with <code>Ready.</code> and the speed to expect. If it '
+        'stops earlier, it says what to fix.</p>'
     )
+    also = ['Keep your OpenAI code instead: run <code>pgw sdk serve</code> and set '
+            f'<code id="qs-base-url">base_url="{e(SERVE_URL)}"</code> in your OpenAI client.']
+    if config.chat:
+        also.append('<span id="qs-chat">Or talk to it: <code>pgw sdk serve</code> also serves a chat with document '
+                    f'upload, by the same encrypted inference. <a href="{e(ctx.url("/chat"))}">Open Chat</a>.</span>')
     have2 = (
         code_block(first_call(model), lang="python", block_id="qs-first", title="Python")
-        + '<p class="qs-note">The same interface as the OpenAI SDK: change one import. Or keep your code: run '
-        f'<code>pgw sdk serve</code> and set <code id="qs-base-url">base_url="{e(SERVE_URL)}"</code> in your OpenAI '
-        'client.</p>'
-        + (f'<p class="qs-note" id="qs-chat">Or just talk to it: <code>pgw sdk serve</code> also serves a chat '
-           f'with document upload, on your server and by the same encrypted inference. <a href="{e(ctx.url("/chat"))}">Chat</a> opens it.</p>' if config.chat else "")
+        + '<p class="qs-note">The same interface as the OpenAI SDK: change one import.</p>'
+        + _facts(also)
     )
     have = _step(1, "Run this on your server", have1) + _step(2, "Use it", have2)
 
@@ -909,16 +927,32 @@ def quickstart_page(ctx: Ctx, *, models: Sequence[ModelInfo], has_keys: bool, mo
                    "an access token)" if public else "an internal address")
         where = ("from anywhere (the endpoint has an https address; the access token protects it)" if public
                  else "on a machine inside your network (the endpoint has a private address)")
+        transport = ("From CloudFront to your server the request is plain HTTP inside your VPC."
+                     if public else "Requests inside your network are plain HTTP unless you add a certificate.")
         need1 = (
-            f'<div class="qs-actions"><a class="btn btn-primary qs-launch" id="qs-launch" href="{e(launch)}" '
-            f'target="_blank" rel="noopener noreferrer">Launch in AWS{icon("arrow-right", 14)}</a></div>'
-            f'<p class="qs-note" id="qs-creates">Creates, in your own AWS account: one {vcpus}-CPU server next to '
-            f'our GPUs, {address} for it, and your API key as a secret in your Secrets Manager. We get no '
-            f'access. AWS bills you for it: about {price} an hour for the server (on-demand {itype} in '
-            f'{price_region} on {price_date}; check your region), plus disk, load balancer and data transfer.</p>'
+            diagrams.launch_flow()
             + _key_box(ctx, created=created, model=picked, path="need", suffix="-aws",
-                       ask="The AWS form has one empty field: your API key.",
-                       paste="Paste it into the one empty field of the AWS form."))
+                       ask="First: the AWS form has one empty field, your API key.",
+                       paste="Paste it into the one empty field of the AWS form.")
+            + f'<div class="qs-actions"><a class="btn btn-primary qs-launch" id="qs-launch" href="{e(launch)}" '
+            f'target="_blank" rel="noopener noreferrer">Launch in AWS{icon("arrow-right", 14)}</a></div>'
+            + '<div id="qs-creates">' + _facts((
+                f'Creates, in your own AWS account: one {vcpus}-CPU server next to our GPUs, {address} for it, '
+                'and your API key as a secret in your Secrets Manager. We get no access.',
+                f'AWS bills you for it: about {price} an hour for the server (on-demand {itype} in '
+                f'{price_region} on {price_date}; check your region), plus disk, load balancer and data transfer.',
+                "If the stack fails, its Events tab in AWS names the reason. Delete the stack and launch "
+                "again.")) + '</div>')
+        notes = [
+            f'Run the line once the stack is complete, in a shell signed in to your AWS account, {where}.',
+            'It sets <code>OPENAI_BASE_URL</code> and <code>OPENAI_API_KEY</code> from your own Secrets Manager. '
+            'Your existing OpenAI code then runs unchanged.',
+            "No AWS command line? Copy <code>EndpointUrl</code> and open <code>AccessTokenConsole</code> in the "
+            "stack's Outputs tab.",
+            transport]
+        if config.chat:
+            notes.append('To chat with documents, open the <code>ChatUrl</code> output in a browser, or use '
+                         f'<a href="{e(ctx.url("/chat"))}">Chat</a>.')
         need2 = (
             _command(endpoint_connect(region_name), "qs-aws-connect", "Command")
             + code_block("from openai import OpenAI\n\n"
@@ -929,12 +963,7 @@ def quickstart_page(ctx: Ctx, *, models: Sequence[ModelInfo], has_keys: bool, mo
                          ")\n"
                          "print(reply.choices[0].message.content)\n",
                          lang="python", block_id="qs-aws-call", title="Python")
-            + '<p class="qs-note" id="qs-aws-note">Run the line once the stack is complete, in a shell signed in to '
-            f'your AWS account, {where}. It sets '
-            '<code>OPENAI_BASE_URL</code> and <code>OPENAI_API_KEY</code>: the address, and the access token, read '
-            'from your own Secrets Manager. Your existing OpenAI code then runs unchanged. Both are also in the '
-            "stack's Outputs tab: <code>EndpointUrl</code>, and <code>AccessTokenConsole</code>, a link to the "
-            'token in your AWS console.</p>')
+            + f'<div id="qs-aws-note">{_facts(notes)}</div>')
         need = _step(1, "Launch one in your AWS account", need1) + _step(2, "Use it", need2)
     else:
         need = _step(1, "Start a server next to this service",
@@ -942,8 +971,7 @@ def quickstart_page(ctx: Ctx, *, models: Sequence[ModelInfo], has_keys: bool, mo
                      + (f'in {region}, ' if region_name else 'in ')
                      + 'the same cloud region as this service: '
                      '16 vCPUs, 32 GB of memory, 30 GB of free disk, Python 3.11 to 3.13. No GPU.</p>'
-                     '<p class="qs-note">It has to be in the same data center as this service: ask us which provider '
-                     'and zone that is when you are not sure.</p>') \
+                     '<p class="qs-note">Not sure which provider and zone that is? Ask us.</p>') \
             + _step(2, "Then run the one line", _command(one_line, "qs-command-need", "Command"))
 
     def tab(key: str, label: str) -> str:
@@ -958,7 +986,7 @@ def quickstart_page(ctx: Ctx, *, models: Sequence[ModelInfo], has_keys: bool, mo
     return (head + '<div class="qs-page">' + main
             + _details(ctx, model=model, default=default, models=models, region=region, aws=aws,
                        opened=chosen and created is None, config=config)
-            + "</div>")
+            + "</div>" + _review_line(ctx))
 
 
 # =====================================================================================================
@@ -1041,15 +1069,25 @@ def chat_page(ctx: Ctx, *, keys: Sequence[SdkKey]) -> str:
         '<code>ChatUrl</code> directly in a new tab.</p></noscript>'
         '</div>'
         f'<script src="{e(ctx.prefix)}/assets/chat-link.js" defer></script>')
-    how = ('<ul class="chat-facts">'
-           '<li>It opens in a new tab, on your server. Sign in there with your endpoint\'s access token (in AWS: '
-           'the <code>AccessTokenConsole</code> output shows it).</li>'
-           '<li>Conversations and uploaded documents are kept on your server and can be deleted there.</li>'
-           '<li>The chat encrypts what it sends to our GPUs on your server, and checks every result there '
-           'before it shows an answer.</li>'
-           '<li>Bookmark the chat once it is open: you do not need this page to reach it.</li>'
-           '</ul>')
-    return head + card(body) + card(how, title="How it works")
+    steps = ('<ol class="chat-facts">'
+             '<li>Paste the address above and press <strong>Open chat</strong>. It opens in a new tab, on your '
+             'server.</li>'
+             '<li>Sign in with your endpoint\'s access token. In AWS, the <code>AccessTokenConsole</code> output '
+             'of your stack shows it.</li>'
+             '<li>Bookmark the chat. You do not need this page to reach it again.</li></ol>')
+    limits = ('<ul class="chat-facts">'
+              '<li><strong>No user accounts.</strong> The chat has one access token. Everyone who signs in sees '
+              'the same conversations.</li>'
+              '<li><strong>One server only.</strong> Conversations, documents and sessions are kept by the server '
+              'that received them. With more than one server behind the load balancer, a browser can lose its '
+              'session and its conversations.</li>'
+              '<li><strong>Plain HTTP without a certificate.</strong> A private endpoint without a certificate '
+              'sends the token and your text unencrypted inside your network. The chat then shows a red '
+              'banner.</li>'
+              '<li>Conversations and the text of uploaded documents stay on your server. You delete them '
+              'there.</li></ul>')
+    return (head + card(body) + f'<div class="grid-2">{card(steps, title="Open it")}'
+            f'{card(limits, title="Limits")}</div>' + _review_line(ctx))
 
 
 # =====================================================================================================
