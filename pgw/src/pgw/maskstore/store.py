@@ -2006,6 +2006,7 @@ class SegmentWriter:
                 _zero(secrets)
                 size = self._raw.publish()
                 self._store._register_segment(self.header, self._seed_hash, self._raw.final_path, size)
+                self._store._maybe_cold(self.header, self._raw.final_path)
             except BaseException:
                 self._state = "aborted"
                 self._raw.abort()
@@ -2852,6 +2853,24 @@ class MaskStore:
                 details={"free_bytes": free, "segment_bytes": int(segment_bytes),
                          "min_free_bytes": int(self.settings.min_free_bytes)},
             )
+
+    def _maybe_cold(self, header: SegmentHeader, path: Path) -> bool:
+        """``cold_above_slots``: drop a segment just committed from the page cache when the stock before it already
+        held that many slots (the part of a large stock that memory cannot keep beside the model's files). Advice
+        to the kernel only; any failure leaves the segment cached."""
+        limit = self.settings.cold_above_slots
+        if limit is None or not self.settings.fsync:  # without the fsync the pages may still be dirty
+            return False
+        try:
+            before = int(self.available_slots(header.fingerprint, header.ring)) - int(header.slots)
+            if before < int(limit):
+                return False
+            from pgw.maskstore.segment_io import drop_page_cache
+
+            return drop_page_cache(path)
+        except Exception:  # pragma: no cover - advice only
+            log.debug("could not drop a committed segment from the page cache", exc_info=True)
+            return False
 
     def _register_segment(self, header: SegmentHeader, shash: str, path: Path, size: int) -> None:
         rel = str(path.relative_to(self.root))

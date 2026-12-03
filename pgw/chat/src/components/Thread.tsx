@@ -1,6 +1,6 @@
 import { useState } from "react";
 import type { ErrorView, Message } from "../api/types";
-import { documentFigures, duration, tokensPerSecond } from "../lib/format";
+import { count, documentFigures, duration, tokensPerSecond } from "../lib/format";
 import { Markdown } from "../lib/markdown";
 import { here } from "../lib/place";
 import { slowHint } from "../lib/privacy";
@@ -16,6 +16,14 @@ export interface Live {
   /** Alternatives being written (one text per variant) and the one on screen. */
   variants?: string[];
   view?: number;
+  /** The request waits for one-time encryption masks: how many of those it needs are ready. */
+  wait?: { have: number; need: number } | null;
+}
+
+/** What the answer is doing before its first token. */
+export function waitingLine(live: Live, waitingFor: number): string {
+  if (live.wait) return `Preparing encryption masks: ${count(live.wait.have)} of ${count(live.wait.need)}`;
+  return waitingFor > 3 ? "Waiting for the GPU" : "Computing on encrypted data";
 }
 
 interface Props {
@@ -197,7 +205,7 @@ export function Thread({ messages, live, now, tripsPerToken, onRetry, failure, a
                 <i />
                 <i />
               </span>
-              <span>{waitingFor > 3 ? "Waiting for the GPU" : "Computing on encrypted data"}</span>
+              <span data-testid="waiting-line">{waitingLine(live, waitingFor)}</span>
             </div>
           )}
           <div className="msg-meta">
@@ -210,7 +218,14 @@ export function Thread({ messages, live, now, tripsPerToken, onRetry, failure, a
             </span>
             {live.rate ? <span className="meta-item">{tokensPerSecond(live.rate)}</span> : null}
           </div>
-          {waitingFor > 4 ? <p className="slow-hint">{slowHint(tripsPerToken)}</p> : null}
+          {live.wait ? (
+            <p className="slow-hint">
+              Every word sent to the model is protected by a one-time encryption mask. The masks for this message
+              are being made on this server; the answer starts when they are ready.
+            </p>
+          ) : waitingFor > 4 ? (
+            <p className="slow-hint">{slowHint(tripsPerToken)}</p>
+          ) : null}
         </div>
       ) : null}
       {failure && !live ? <ErrorNotice error={failure} onRetry={failure.retryable ? onRetry : undefined} /> : null}

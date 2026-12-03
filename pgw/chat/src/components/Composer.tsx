@@ -13,6 +13,8 @@ export interface Pending {
   /** false: larger than the document budget, so only the passages closest to the question will be used. */
   fits?: boolean;
   budget?: number;
+  /** The server's own words when the stock of encryption masks is what cuts the document. */
+  note?: string;
   error?: string;
 }
 
@@ -50,7 +52,9 @@ export function FileChip({ f, onRemove }: { f: Pending; onRemove?(): void }) {
           {f.state === "reading" ? `Reading ${onHere()}…` : f.state === "error" ? f.error : d ? documentFigures(d) : ""}
         </span>
         {f.state === "ready" && d?.note ? <span className="file-chip-note">{d.note}</span> : null}
-        {f.state === "ready" && f.fits === false ? (
+        {f.state === "ready" && f.note ? (
+          <span className="file-chip-note" data-testid="file-chip-masks">{f.note}</span>
+        ) : f.state === "ready" && f.fits === false ? (
           <span className="file-chip-note">
             Larger than the {count(f.budget ?? 0)} tokens a message can bring: the passages closest to your question
             will be used.

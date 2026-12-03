@@ -112,6 +112,33 @@ def _age(t: Any) -> str:
     return f"{d:.0f} s ago"
 
 
+def stock_line(m: dict[str, Any]) -> str | None:
+    """One line on what the model's mask stock can hold and admit (``mask_stock`` of ``status()``), e.g. ``"stock:
+    holds up to 32896 slots (203.0 GB on disk: one request of the model's whole context (32768 tokens), kept on
+    disk); a prompt of up to 32880 tokens can start, its answer takes masks as they are made
+    (mask_admission=overcommit)"``; plus what a waiting request waits for. ``None`` without the figures."""
+    st = m.get("mask_stock")
+    if not isinstance(st, dict) or not st.get("capacity_slots"):
+        return None
+    cap = int(st["capacity_slots"])
+    why = f" ({st['target_reason']})" if st.get("target_reason") else ""
+    if st.get("admission") == "overcommit":
+        how = (f"a prompt of up to {int(st.get('prompt_tokens_max') or 0)} tokens can start, its answer takes masks "
+               "as they are made (mask_admission=overcommit)")
+    else:
+        how = ("a request starts when its prompt + max_tokens are in stock, so both together must stay under that "
+               "(mask_admission=entitled)")
+    out = f"stock: holds up to {cap} slots{why}; {how}"
+    if st.get("cold_above_slots") is not None:
+        out += (f"; segments written above {int(st['cold_above_slots'])} slots in stock are kept on disk only "
+                "(read back when used)")
+    w = st.get("waiting")
+    if isinstance(w, dict):
+        out += (f"; a request waits for masks: {int(w.get('available') or 0)} of {int(w.get('needed') or 0)} slots "
+                "in stock")
+    return out
+
+
 def supply_lines(name: str, m: dict[str, Any], plan: dict[str, Any] | None = None, *, fresh_s: float = 120.0
                  ) -> list[str]:
     """The mask supply of one model for the status view: stock, production rate, recent demand, method, workers,
@@ -131,6 +158,9 @@ def supply_lines(name: str, m: dict[str, Any], plan: dict[str, Any] | None = Non
                f"no client running (last seen {_age(sup.get('updated_at'))})")
             + (f"; a full segment runs at {float(sup['segment_slots_per_s']):.1f} slots/s"
                if sup.get("segment_slots_per_s") else ""))
+        sl = stock_line(m)
+        if sl is not None:
+            out.append(sl)
         from pgw.sdk.maskyield import yield_line
 
         yl = yield_line(sup.get("yield"))

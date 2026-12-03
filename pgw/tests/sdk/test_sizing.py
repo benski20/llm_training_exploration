@@ -250,3 +250,118 @@ def test_a_smaller_budget_asked_for_later_wins_over_the_size_setup_saved(
     assert levels(SDKOptions(mask_store_gb=64.0), None, mem_gb=61)[0] == 829
     assert z.budget_set(SDKOptions(mask_store_gb=16.0), {}) and not z.budget_set(SDKOptions(), {})
     assert z.budget_set(SDKOptions(), {"PGW_MASK_STORE_GB": "8"})  # asked for, even at the default's value
+
+
+# ---- the stock on disk (mask_store_on_disk: the managed endpoint) --------------------------------------------
+S14 = ModelShape.from_arch("qwen2.5-14b", 48, 5120, 13824, 40, 8, 128, 152064)
+CTX = 32768  # Qwen2.5's context
+
+
+def test_on_disk_stock_holds_one_request_of_the_whole_context_up_to_its_cap() -> None:
+    """The numbers of docs/sdk/scaling.md and deploy/aws/customer/README.md: slot bytes x context."""
+    assert [round(x.slot_bytes() / 1e6, 2) for x in (S7, S14, S32)] == [6.17, 9.26, 19.22]
+    assert [round(CTX * x.slot_bytes() / 1e9) for x in (S7, S14, S32)] == [202, 303, 630]
+    t7, why7 = z.on_disk_target(S7.slot_bytes(), CTX)
+    t14, _ = z.on_disk_target(S14.slot_bytes(), CTX)
+    t32, why32 = z.on_disk_target(S32.slot_bytes(), CTX)
+    assert (t7, t14) == (CTX, CTX) and "whole context (32768 tokens)" in why7
+    # 32B: the cap, about half the context, and the limit is said
+    assert t32 == int(z.ON_DISK_MAX_GB * 1e9 // S32.slot_bytes()) == 16648
+    assert "16648 of the 32768 tokens" in why32 and "mask_store_gb" in why32
+    # a budget asked for wins in both directions
+    assert z.on_disk_target(S32.slot_bytes(), CTX, budget_gb=640.0)[0] == CTX + 529  # 640 GB: the whole context
+    small, why = z.on_disk_target(S7.slot_bytes(), CTX, budget_gb=32.0)
+    assert small == int(32e9 // S7.slot_bytes()) == 5185 and "budget of 32 GB" in why
+    # the disk limits it (90 % of what is free without the stock), never under one typical request
+    disk = z.stock_fit(S7.slot_bytes(), disk_free_bytes=100 * GB, disk_share=z.ON_DISK_DISK_SHARE)
+    got, why = z.on_disk_target(S7.slot_bytes(), CTX, disk=disk)
+    assert got == int(100 * GB * 0.9 // S7.slot_bytes()) == 15660 and why.startswith("limited by the disk: 100 GB")
+    full = z.stock_fit(S7.slot_bytes(), disk_free_bytes=0, disk_share=z.ON_DISK_DISK_SHARE)
+    assert z.on_disk_target(S7.slot_bytes(), CTX, disk=full, floor=528)[0] == 528
+    # what pgw setup sized for the demand is never undercut; an unknown context gets the cap
+    assert z.on_disk_target(S32.slot_bytes(), 1024, at_least=2112) == (2112, "sized by pgw setup")
+    assert z.on_disk_target(S7.slot_bytes(), None)[0] == int(320e9 // S7.slot_bytes())
+    assert z.on_disk_target(1, CTX, budget_gb=1000.0)[0] == z.ON_DISK_MAX_SLOTS
+
+
+def test_prompt_room_of_a_stock() -> None:
+    # overcommit: the prompt and two chunks; the default admission: also max_tokens (in whole chunks) and a chunk
+    assert z.prompt_room(2603, "overcommit") == 2587 and z.prompt_room(2603, "overcommit", 1024) == 2587
+    assert z.prompt_room(2603, "entitled", 1024) == 2603 - 1024 - 24
+    assert z.prompt_room(2603, "entitled", 1021) == 2603 - 1024 - 24
+    assert z.prompt_room(10, "overcommit") == 0 and z.prompt_room(100, "entitled", 512) == 0
+
+
+def test_the_engine_sizes_an_on_disk_stock_by_the_context_and_the_disk_not_by_memory(
+        caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("PGW_MASK_STORE_GB", raising=False)
+    import logging
+    from types import SimpleNamespace
+
+    from pgw.sdk.engine import Engine
+    from pgw.sdk.options import SDKOptions
+
+    slot = S7.slot_bytes()
+    mem = z.stock_fit(slot, mem_bytes=61 * GB, model_bytes=8 * GB)  # what memory holds beside the model
+    assert mem.slots == 6934
+
+    def engine(opts: SDKOptions, disk_gb: float = 400) -> Any:
+        both = z.stock_fit(slot, mem_bytes=61 * GB, model_bytes=8 * GB, disk_free_bytes=int(disk_gb * GB))
+        disk = z.stock_fit(slot, disk_free_bytes=int(disk_gb * GB), disk_share=z.ON_DISK_DISK_SHARE)
+        eng = SimpleNamespace(options=opts, _slot_bytes=lambda rt: slot)
+        eng._stock_fit = lambda rt, s, on_disk=False: (disk, mem) if on_disk else both
+        return eng
+
+    rt = SimpleNamespace(max_context=CTX)
+    off = engine(SDKOptions())
+    assert Engine._mask_levels(off, rt, "plain", saved_target=2475)[0] == 2475  # as before: what setup sized
+    assert Engine._cold_above(off, rt, 2475) is None
+    on = engine(SDKOptions(mask_store_on_disk=True))
+    with caplog.at_level(logging.INFO, logger="pgw.sdk.engine"):
+        target, low = Engine._mask_levels(on, rt, "plain", saved_target=2475)
+    assert target == CTX and low == CTX - 128  # the factory tops it up whenever a segment fits
+    assert any("mask stock target: 32768 slots (202.2 GB): one request of the model's whole context" in
+               r.getMessage() for r in caplog.records)
+    # more than memory holds beside the model: the segments above that level are kept on disk only
+    assert Engine._cold_above(on, rt, target) == 6934
+    assert Engine._cold_above(on, rt, 5000) is None
+    # a budget asked for (the template's MaskStoreGB) wins over setup's size, upward too
+    asked = engine(SDKOptions(mask_store_on_disk=True, mask_store_gb=64.0))
+    assert Engine._mask_levels(asked, rt, "plain", saved_target=2475)[0] == int(64e9 // slot) == 10371
+    # a small disk limits it, and says so
+    tight = engine(SDKOptions(mask_store_on_disk=True), disk_gb=100)
+    assert Engine._mask_levels(tight, rt, "plain", saved_target=2475)[0] == 15660
+    assert tight._stock_note[1].startswith("limited by the disk")
+    # explicit slots stay the user's, and are never made cold
+    explicit = engine(SDKOptions(mask_store_on_disk=True, mask_target_slots=3000))
+    assert Engine._mask_levels(explicit, rt, "plain")[0] == 3000 and Engine._cold_above(explicit, rt, 3000) is None
+
+
+def test_on_disk_option_from_the_environment_and_the_factory_gets_the_cold_level(
+        monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    import dataclasses
+
+    from pgw.sdk.factory import FactoryPlan, factory_env
+    from pgw.sdk.options import SDKOptions
+
+    assert SDKOptions().mask_store_on_disk is False
+    monkeypatch.setenv("PGW_MASK_STORE_ON_DISK", "1")
+    monkeypatch.setenv("PGW_MASK_ADMISSION", "overcommit")
+    o = SDKOptions.from_env()
+    assert o.mask_store_on_disk is True and o.mask_admission == "overcommit"
+    monkeypatch.setenv("PGW_MASK_STORE_ON_DISK", "0")
+    assert SDKOptions.from_env().mask_store_on_disk is False
+    plan = FactoryPlan(model="m", pack_path=tmp_path, ring="K32A8", state_dir=tmp_path, store_root=tmp_path,
+                       kek_file=tmp_path / "k", counter_file=tmp_path / "c", scheme="plain", check_field="ring",
+                       masked_head=True, workers=1, threads=1, nice=19, target_slots=32768, low_water_slots=32640,
+                       segment_slots=128, first_segment_slots=32)
+    assert "PGW_MASKSTORE_COLD_ABOVE_SLOTS" not in factory_env(plan)
+    cold = dataclasses.replace(plan, cold_above_slots=6935)
+    env = factory_env(cold)
+    assert env["PGW_MASKSTORE_COLD_ABOVE_SLOTS"] == "6935" and env["PGW_FACTORY_TARGET_SLOTS"] == "32768"
+    from pgw.maskstore.config import MaskStoreSettings
+
+    for k, v in env.items():
+        if k.startswith("PGW_MASKSTORE_"):
+            monkeypatch.setenv(k, v)
+    assert MaskStoreSettings().cold_above_slots == 6935  # the factory child's store reads it

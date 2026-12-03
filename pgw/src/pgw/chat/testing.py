@@ -121,6 +121,17 @@ class FakeBackend:
         self.last_messages: list[dict[str, str]] = []
         #: the context length this pretend model has (tests of the document budget change it)
         self.context = 32768
+        #: the pretend library's ``mask_stock`` (``None``: no figures, as before the model is loaded)
+        self.mask_stock: dict[str, Any] | None = None
+        self.reuse = False
+
+    def mask_room(self, model: str, max_tokens: int) -> dict[str, Any] | None:
+        from pgw.chat.status import mask_room
+
+        return mask_room(self.mask_stock, max_tokens)
+
+    def prefix_reuse(self, model: str) -> bool:
+        return self.reuse
 
     def context_tokens(self, model: str) -> int | None:
         return self.context

@@ -28,7 +28,7 @@ from pgw.maskstore.format import (
     encode_header,
 )
 
-__all__ = ["RawSegmentWriter", "crypto_erase", "partial_in_use", "shred_file", "wipe_and_unlink"]
+__all__ = ["RawSegmentWriter", "crypto_erase", "drop_page_cache", "partial_in_use", "shred_file", "wipe_and_unlink"]
 
 log = logging.getLogger(__name__)
 
@@ -72,6 +72,25 @@ def _start_writeback(fd: int) -> bool:
     if _sync_file_range is False:
         return False
     return bool(_sync_file_range(fd, 0, 0, _SYNC_FILE_RANGE_WRITE) == 0)
+
+
+def drop_page_cache(path: Path) -> bool:
+    """Ask the kernel to drop ``path``'s clean pages from its page cache (``posix_fadvise(DONTNEED)``; the file
+    must be durable already, dirty pages are not dropped). The file is untouched: a later read fetches it from the
+    volume. False where the call does not exist or fails (advice only: nothing depends on it)."""
+    if not hasattr(os, "posix_fadvise"):
+        return False
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        return False
+    try:
+        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
 
 
 class RawSegmentWriter:

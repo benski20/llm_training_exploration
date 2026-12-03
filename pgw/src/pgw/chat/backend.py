@@ -14,7 +14,7 @@ import time
 from collections.abc import Iterator
 from typing import Any, Protocol
 
-from pgw.chat.status import error_view, summarize
+from pgw.chat.status import error_view, mask_room, summarize
 from pgw.core.cpus import available_cpus
 
 __all__ = ["MODEL_INFO", "Backend", "ChatStream", "SDKBackend", "device_profile", "recommended_model"]
@@ -245,6 +245,25 @@ class SDKBackend:
         """The loaded model's context length in tokens, or ``None`` before it is loaded."""
         n = getattr(self._runtime(model), "max_context", None)
         return int(n) if isinstance(n, int) and n > 0 else None
+
+    def mask_room(self, model: str, max_tokens: int) -> dict[str, Any] | None:
+        """How long a prompt the library can protect now and at most (:func:`pgw.chat.status.mask_room`), from the
+        loaded model's mask stock; ``None`` before the model is loaded or without a local mask factory."""
+        try:
+            models = self._raw_status().get("models")
+            h = models.get(model) if isinstance(models, dict) else None
+            return mask_room(h.get("mask_stock"), max_tokens) if isinstance(h, dict) else None
+        except Exception:  # a budget must not fail the page: the chat then budgets by the context alone
+            return None
+
+    def prefix_reuse(self, model: str) -> bool:
+        """Whether earlier turns of a conversation are reused (they then take no encryption masks again)."""
+        try:
+            models = self._raw_status().get("models")
+            h = models.get(model) if isinstance(models, dict) else None
+            return isinstance(h, dict) and isinstance(h.get("prefix_cache"), dict)
+        except Exception:
+            return False
 
     def _served_variants(self) -> set[str]:
         """Model variants the provider serves to this key (asked once; the picker lists only these)."""

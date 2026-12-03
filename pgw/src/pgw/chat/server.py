@@ -116,6 +116,11 @@ MAX_TOKENS_LIMIT = 8192
 #: tokens of attached documents one message may bring by default (``pgw sdk serve --chat-document-tokens``): every
 #: prompt token costs masked compute, so the default is well below the model's context
 DEFAULT_DOC_TOKENS = 4000
+#: prompt tokens kept free of documents when the mask stock sets the budget: the chat template's own tokens and a
+#: short question
+PROMPT_RESERVE_TOKENS = 96
+#: a document budget under this reads nothing useful (one passage and the lines that name the document)
+MIN_DOC_TOKENS = 260
 #: the most alternative answers one request of the app may ask for (the client library allows up to 8)
 MAX_ALTERNATIVES = 4
 #: uploads being read at once (each is a child process with its own CPU and memory limit)
@@ -299,8 +304,84 @@ class ChatApp:
                 return int(v) if v else None
         return None
 
-    def doc_budget(self, model: str) -> int:
-        return docs.document_budget(self.context_tokens(model), self.max_tokens, self.doc_tokens)
+    def mask_room(self, model: str, max_tokens: int | None = None) -> dict[str, Any] | None:
+        """How long a prompt the client library can protect with the encryption masks it has and makes
+        (:func:`pgw.chat.status.mask_room`); ``None`` when the backend does not say (the budget is then the
+        context's alone)."""
+        fn = getattr(self.backend, "mask_room", None)
+        if callable(fn):
+            with contextlib.suppress(Exception):
+                room = fn(model, int(max_tokens or self.max_tokens))
+                return room if isinstance(room, dict) else None
+        return None
+
+    def doc_limits(self, model: str, *, used: int = 0, max_tokens: int | None = None) -> dict[str, Any]:
+        """The document budget of one message and what sets it.
+
+        ``configured``: the setting, capped by the model's context (:func:`pgw.chat.documents.document_budget`).
+        ``most``: that, capped by what the mask stock can ever hold. ``now``: that, capped by the encryption masks
+        that are ready or will be within the library's wait (``used``: prompt tokens of this message that are not
+        documents). ``by``: ``"masks"`` while the stock is what limits ``now``, ``"store"`` when its capacity
+        limits ``most``, else ``"context"``. ``ready_in_s``: until ``now`` reaches ``most``."""
+        base = docs.document_budget(self.context_tokens(model), max_tokens or self.max_tokens, self.doc_tokens)
+        room = self.mask_room(model, max_tokens)
+        out: dict[str, Any] = {"configured": base, "most": base, "now": base, "by": "context", "ready_in_s": None,
+                               "masks_ready": None, "masks_capacity": None}
+        if room is None:
+            return out
+        spare = PROMPT_RESERVE_TOKENS + max(0, int(used))
+        most = max(0, min(base, int(room["prompt_tokens_max"]) - spare))
+        now = max(0, min(most, int(room["prompt_tokens_now"]) - spare))
+        out.update(most=most, now=now, masks_ready=room.get("stock_slots"),
+                   masks_capacity=room.get("capacity_slots"))
+        if now < most:
+            out.update(by="masks", ready_in_s=room.get("ready_in_s"))
+        elif most < base:
+            out["by"] = "store"
+        return out
+
+    def doc_budget(self, model: str, *, used: int = 0, max_tokens: int | None = None) -> int:
+        """Tokens of documents one message may bring right now (:meth:`doc_limits`)."""
+        return int(self.doc_limits(model, used=used, max_tokens=max_tokens)["now"])
+
+    def mask_wait(self, model: str) -> dict[str, int] | None:
+        """``{"have", "need"}`` while a request of ``model`` waits for encryption masks, else ``None``."""
+        room = self.mask_room(model)
+        w = room.get("waiting") if room else None
+        if not isinstance(w, dict) or int(w.get("needed") or 0) <= 0:
+            return None
+        need = int(w["needed"])
+        return {"have": max(0, min(need, int(w.get("available") or 0))), "need": need}
+
+
+def _tokens_words(n: int) -> str:
+    """``"about 1,200 tokens (roughly 900 words)"``."""
+    return f"about {int(n):,} tokens (roughly {max(1, round(int(n) * 0.75 / 50) * 50):,} words)"
+
+
+def document_note(tokens: int, lim: dict[str, Any]) -> str | None:
+    """One or two plain sentences for a document that does not fit a message as a whole because of the stock of
+    encryption masks (``lim``: :meth:`ChatApp.doc_limits`); ``None`` when it fits or the limit is the usual one."""
+    from pgw.chat.status import wait_words
+
+    now, most = int(lim["now"]), int(lim["most"])
+    if tokens <= now or lim["by"] == "context":
+        return None
+    if lim["by"] == "masks":
+        ready = (f" {int(lim['masks_ready']):,} of {int(lim['masks_capacity']):,} are ready."
+                 if lim.get("masks_ready") is not None and lim.get("masks_capacity") else "")
+        later = (f" In {wait_words(lim.get('ready_in_s'))} it can take {_tokens_words(most)}."
+                 if most > now else "")
+        if now < MIN_DOC_TOKENS:
+            return ("This server cannot read a document right now: the one-time encryption masks that protect "
+                    f"every word sent to the model are still being prepared.{ready}{later} The document is saved; "
+                    "send your message then.")
+        return (f"Right now a message can bring {_tokens_words(now)} of documents, because the one-time encryption "
+                f"masks that protect every word sent to the model are still being prepared.{ready}{later} Until "
+                "then the passages closest to your question are used.")
+    return (f"A message on this server can bring {_tokens_words(most)} of documents: every token needs a one-time "
+            f"encryption mask, and the server keeps {int(lim['masks_capacity'] or 0):,} of them ready at most. The "
+            "passages closest to your question are used.")
 
 
 class ChatServer(ChatApp):
@@ -857,7 +938,8 @@ class ChatHandler(BaseHTTPRequestHandler):
                            "max_tokens_limit": MAX_TOKENS_LIMIT, "max_alternatives": MAX_ALTERNATIVES,
                            "max_instructions_chars": MAX_INSTRUCTIONS_CHARS,
                            "max_upload_bytes": docs.MAX_UPLOAD_BYTES, "max_attachments": docs.MAX_ATTACHMENTS,
-                           "document_tokens": app.doc_budget(default), "context_tokens": app.context_tokens(default)},
+                           "document_tokens": app.doc_budget(default), "context_tokens": app.context_tokens(default),
+                           "document_limit": app.doc_limits(default)},
                 "documents": {"extensions": sorted({*TEXT_EXTENSIONS, "docx", *(["pdf"] if pdf else [])}), "pdf": pdf},
                 "features": {"line_check": callable(getattr(app.backend, "line_check", None)),
                              "alternatives": self._alternatives_ok(), "documents": True}}
@@ -909,10 +991,13 @@ class ChatHandler(BaseHTTPRequestHandler):
             status = {"too_large": 413, "unsupported_type": 415, "too_many": 507}.get(exc.code, 422)
             self._error(status, exc.code, exc.message)
             return
-        budget = app.doc_budget(model)
+        lim = app.doc_limits(model)
+        budget = int(lim["now"])
         # "fits" is a forecast for the chip: the lines that name a document in the prompt take a little too
         frame = counter(f'[Document: {doc["name"]}]\n[End of document]\n\n') + 4
-        self._json(201, {"document": docs.public(doc), "budget": budget, "fits": doc["tokens"] + frame <= budget})
+        # what the stock of encryption masks allows right now, in plain words, when that is what cuts the document
+        self._json(201, {"document": docs.public(doc), "budget": budget, "fits": doc["tokens"] + frame <= budget,
+                         "limit": lim, "note": document_note(doc["tokens"] + frame, lim)})
 
     def _select(self, cid: str) -> None:
         body = self._body()
@@ -1027,9 +1112,7 @@ class ChatHandler(BaseHTTPRequestHandler):
         try:
             if instructions is not None:
                 app.store.update(cid, instructions=instructions)
-            if edit:
-                app.store.drop_last_turn(cid)
-            self._run_chat(gen, cid, str(model), None if regenerate else text, params, n, attached)
+            self._run_chat(gen, cid, str(model), None if regenerate else text, params, n, attached, edit=edit)
         finally:
             app._end(gen)
 
@@ -1049,16 +1132,46 @@ class ChatHandler(BaseHTTPRequestHandler):
         return out
 
     def _run_chat(self, gen: _Generation, cid: str, model: str, text: str | None, params: dict[str, Any],
-                  n: int = 1, attached: list[dict[str, Any]] | None = None) -> None:
+                  n: int = 1, attached: list[dict[str, Any]] | None = None, edit: bool = False) -> None:
         app = self.app
         if text is None:
             app.store.truncate_to_last_user(cid)
             user_msg = None
         else:
             record: dict[str, Any] = {"role": "user", "content": text}
+            lim: dict[str, Any] | None = None
             if attached:
-                context, atts = docs.build_context(attached, text, app.doc_budget(model),
-                                                   app.token_counter(model)[0])
+                counter = app.token_counter(model)[0]
+                # what of the prompt is not documents: the message, and the conversation before it unless its
+                # turns are reused (they then take no encryption masks again)
+                used = counter(text)
+                reuse = getattr(app.backend, "prefix_reuse", None)
+                if not (callable(reuse) and reuse(model)):
+                    used += sum(counter(m["content"]) + 4 for m in self._history(cid))
+                lim = app.doc_limits(model, used=used, max_tokens=params.get("max_tokens"))
+                if lim["by"] != "context" and lim["now"] < MIN_DOC_TOKENS:
+                    # nothing of a document could be read: say so now, before anything is stored or sent
+                    note = document_note(MIN_DOC_TOKENS, lim) or "The documents cannot be read right now."
+                    if lim["by"] == "store":
+                        note = ("This conversation leaves no room for a document: every token needs a one-time "
+                                "encryption mask, and this server keeps "
+                                f"{int(lim['masks_capacity'] or 0):,} of them ready at most. Start a new "
+                                "conversation for the document.")
+                    self._error(503 if lim["by"] == "masks" else 413,
+                                "masks_preparing" if lim["by"] == "masks" else "too_long", note)
+                    return
+            if edit:  # only now: a refused message leaves the conversation as it was
+                app.store.drop_last_turn(cid)
+            if attached and lim is not None:
+                context, atts = docs.build_context(attached, text, int(lim["now"]), counter)
+                if lim["by"] != "context":  # say what cut the documents, next to what was used of them
+                    for a in atts:
+                        if a.get("mode") != "whole":
+                            said = str(a.get("notice") or "").replace(
+                                "it did not fit the model's context", "it did not fit one encrypted message").replace(
+                                ": the whole document does not fit the model's context", "")
+                            a["notice"] = ". ".join(x for x in (said, document_note(
+                                int(a.get("tokens") or 0) + 1 + int(lim["now"]), lim)) if x) or None
                 record.update(attachments=atts, context=context)
                 for d in attached:
                     app.documents.attach(d["id"], cid)
@@ -1089,6 +1202,7 @@ class ChatHandler(BaseHTTPRequestHandler):
         q: queue.Queue[tuple[str, Any]] = queue.Queue()
         pump: threading.Thread | None = None
         gone = False
+        waiting: dict[str, int] | None = None
         try:
             start: dict[str, Any] = {"type": "start", "conversation_id": cid, "generation_id": gen.id, "model": model,
                                      "title": conv.get("title") or "", "user_message": user_msg}
@@ -1126,6 +1240,12 @@ class ChatHandler(BaseHTTPRequestHandler):
                         except OSError as exc:
                             raise _ClientGoneError from exc
                         last_beat = time.monotonic()
+                        if ttft is None:
+                            # admitted or queued, but no token yet: say so while it waits for encryption masks
+                            wait = app.mask_wait(model)
+                            if wait != waiting and (wait is not None or waiting is not None):
+                                send({"type": "waiting", "for": "masks" if wait else None, **(wait or {})})
+                            waiting = wait
                     continue
                 if kind == "delta":
                     if ttft is None:

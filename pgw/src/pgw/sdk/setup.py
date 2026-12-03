@@ -372,6 +372,16 @@ def run_setup(model: str, *, api_key: str | None = None, options: Any = None, sa
     slot_b = plan.target_bytes // max(1, plan.target_slots)
     if opts.mask_target_slots is not None:
         target, target_why = int(opts.mask_target_slots), "mask_target_slots was set explicitly"
+    elif opts.mask_store_on_disk:
+        # a stock for long prompts, kept on disk (the managed endpoint): one request of the model's whole context
+        # unless a budget was asked for; the disk limits it, memory does not (the client drops what memory cannot
+        # hold from the page cache as it is written)
+        target, target_why = sizing.on_disk_target(
+            slot_b, sizing.context_of_pack(first["factory_pack"] or first["pack"]),
+            budget_gb=float(opts.mask_store_gb) if sizing.budget_set(opts) else None,
+            disk=sizing.stock_fit(slot_b, disk_free_bytes=mach2.disk_free_bytes,
+                                  disk_share=sizing.ON_DISK_DISK_SHARE),
+            at_least=target, floor=256 + 256 * rows + 16)
     elif sizing.budget_set(opts) and int(opts.mask_store_gb * 1e9 // max(1, slot_b)) < target:
         # a smaller budget the user asked for wins over the size computed here
         target = max(64, int(opts.mask_store_gb * 1e9 // max(1, slot_b)))

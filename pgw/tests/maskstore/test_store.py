@@ -412,3 +412,41 @@ def test_take_checked_and_compact_checks(store: MaskStore, model: ToyModel, ring
         b.take_checked(q, 1, True)
     with pytest.raises(MaskReuseError):
         b.checks_compact(q)
+
+
+def test_cold_segments_leave_the_page_cache_and_read_back_exactly(
+        open_store: Any, model: ToyModel, monkeypatch: pytest.MonkeyPatch) -> None:
+    """``cold_above_slots``: a segment committed while the stock already holds that many slots is dropped from the
+    page cache (advice to the kernel); what the store hands out is the same, in the same order, used once."""
+    from pgw.maskstore import segment_io
+
+    dropped: list[str] = []
+    real = segment_io.drop_page_cache
+
+    def spy(path: Path) -> bool:
+        dropped.append(Path(path).name)
+        return real(path)
+
+    monkeypatch.setattr(segment_io, "drop_page_cache", spy)
+    store = open_store(cold_above_slots=6)
+    s1 = write_segment(store, model, 5)  # 0 slots before it
+    s2 = write_segment(store, model, 7)  # 5 before it: still under the limit
+    s3 = write_segment(store, model, 3)  # 12 before it: cold
+    assert len(dropped) == 1 and s1 not in dropped[0] and s2 not in dropped[0]
+    assert store.available_slots(FP, RING_K40_A12) == 15
+    q = lid("1.down")
+    with store.reserve(FP, RING_K40_A12, 15) as res:
+        assert [(e.segment_id, e.count) for e in res.extents] == [(s1, 5), (s2, 7), (s3, 3)]
+        for n in (5, 7, 3):  # the cold segment's rows and check vectors are exact
+            u, uw = res.checks(q)
+            r, wr = res.take(q, n)
+            _verify_rows(model, RING_K40_A12, q.key, r, wr, u, uw)
+    assert store.available_slots(FP, RING_K40_A12) == 0
+    with pytest.raises(MaskExhaustedError):
+        store.reserve(FP, RING_K40_A12, 1)
+    # unset (the default): nothing is ever dropped
+    dropped.clear()
+    plain = open_store(root=store.root.parent / "plain")
+    write_segment(plain, model, 5)
+    write_segment(plain, model, 5)
+    assert dropped == [] and segment_io.drop_page_cache(Path("/nonexistent/segment")) is False

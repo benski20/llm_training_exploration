@@ -364,6 +364,49 @@ def test_a_request_bigger_than_the_whole_stock_fails_fast(chaos: Chaos, tmp_path
         c.close()
 
 
+def test_a_stock_on_disk_with_overcommit_starts_with_what_is_there_and_takes_the_rest_as_it_is_made(
+        chaos: Chaos, shared: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The managed endpoint's settings (``mask_store_on_disk``, a ``mask_store_gb`` budget, ``overcommit``), with
+    every segment kept on disk only: a request that may use more masks than the stock can ever hold starts once
+    its prompt is covered and takes its answer's masks as the factory makes them, and its answer is the one the
+    default settings give. A prompt that can never fit fails at once, in words about the prompt."""
+    from pgw.sdk import BadRequestError
+    from pgw.sdk.engine import Engine
+
+    want = _text(shared["client"], max_tokens=200)  # the default admission over a 1200-slot stock
+    monkeypatch.setattr(Engine, "_cold_above", lambda self, rt, target: 0)
+    slot = Engine._slot_bytes(shared["client"]._engine.models[MODEL].runtime)
+    gb = 100.5 * slot / 1e9  # a budget of 100 of this model's slots
+    c = _client(chaos, chaos.prov.new_key("on-disk"), tmp_path, mask_target_slots=None, mask_low_water_slots=None,
+                mask_segment_slots=32, mask_store_on_disk=True, mask_store_gb=gb, mask_admission="overcommit",
+                mask_wait_s=120)
+    try:
+        assert _text(c, max_tokens=200) == want
+        st = c.status()["models"][MODEL]
+        stock = st["mask_stock"]
+        cap = int(stock["capacity_slots"])
+        assert cap == 100 + 32  # the budget plus one segment: less than the request may use (prompt + 200 + 16)
+        assert stock["admission"] == "overcommit" and stock["on_disk"] is True and stock["cold_above_slots"] == 0
+        assert stock["prompt_tokens_max"] == cap - 16 and "kept on disk" in stock["target_reason"]
+        assert st["integrity_failures"] == 0 and st["requests_waiting_for_masks"] == 0 and st["mask_wait"] is None
+        # idle: the factory fills the stock to its target again
+        assert _wait(lambda: int(c.status()["models"][MODEL]["masks_available"]) >= cap - 2 * 32, 120)
+        t0 = time.monotonic()
+        rt = c._engine.models[MODEL].runtime
+        assert rt.max_context > cap + 40, rt.max_context  # longer than the stock, shorter than the model's context
+        words, n = "one two three four five six seven eight nine ten ", 1
+        while len(rt.tokenizer.hf.encode(words * n, add_special_tokens=False)) < cap:
+            n += 1
+        long = [{"role": "user", "content": words * n}]
+        with pytest.raises(BadRequestError) as ei:
+            c.chat.completions.create(model=MODEL, messages=long, **GREEDY)
+        assert time.monotonic() - t0 < 10 and ei.value.code == "payload_too_large"
+        assert "prompt takes" in ei.value.message and ei.value.details["reason"] == "mask_stock_capacity"
+        assert _text(c, max_tokens=200) == want  # and the client serves on
+    finally:
+        c.close()
+
+
 def _alive(pid: int) -> bool:
     try:
         os.kill(pid, 0)

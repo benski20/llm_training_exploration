@@ -429,6 +429,104 @@ def test_large_document_is_searched_and_the_notice_is_stored(running: Running) -
     assert r.json()["budget"] == (1200 - 1024) // 2
 
 
+# ---- the document budget and the stock of encryption masks -------------------------------------------------------
+_STOCK = {"stock_slots": 2603, "target_slots": 2475, "capacity_slots": 2603, "admission": "entitled",
+          "chunk_slots": 8, "slots_per_s": 18.0, "wait_s": 120.0, "prompt_tokens_max": 2587, "waiting": None}
+_PAGES = [f"Routine paragraph {i} about ordinary operations of the quarter. " * 8 for i in range(80)]
+
+
+def test_the_budget_follows_what_the_mask_stock_can_hold(running: Running) -> None:
+    """The owner's case: a 2603-slot stock, 1024 tokens kept for the answer. The chat used to attach 4000 tokens of
+    a document and the request was refused with the library's raw sentence; now the budget is what the stock
+    admits, and the document's chip says so in plain words."""
+    running.backend.mask_stock = dict(_STOCK)
+    most = 2603 - 1024 - 24 - 96  # the stock, less the answer, three chunks and the room kept for the question
+    info = running.http.get("/api/info", headers=running.h()).json()
+    assert info["limits"]["document_tokens"] == most
+    assert info["limits"]["document_limit"]["by"] == "store" and info["limits"]["document_limit"]["configured"] == 4000
+    pages = list(_PAGES)
+    pages[57] = "The zeppelin maintenance contract was awarded to Nordwind."
+    d = _upload(running, "handbook.pdf", make_pdf(pages)).json()
+    assert d["budget"] == most and d["fits"] is False and d["limit"]["by"] == "store"
+    assert d["note"].startswith("A message on this server can bring about 1,459 tokens (roughly 1,100 words)")
+    assert "one-time encryption mask" in d["note"] and "2,603" in d["note"] and "mask slots" not in d["note"]
+    ev = running.chat(message="Who got the zeppelin contract?", attachments=[d["document"]["id"]])
+    assert ev[-1]["type"] == "done"
+    att = ev[0]["user_message"]["attachments"][0]
+    assert att["mode"] == "passages" and att["used_tokens"] <= most
+    assert "closest to your question" in att["notice"] and "one-time encryption mask" in att["notice"]
+    assert "the model's context" not in att["notice"]
+    sent = running.backend.last_messages[-1]["content"]
+    assert "Nordwind" in sent and docs.estimate_tokens(sent) <= 2603 - 1024 - 24  # the whole prompt is admitted
+    # a document that fits gets no note; overcommit leaves the answer out of the sum
+    small = _upload(running, "small.txt", b"The liquidity coverage ratio was 142 percent.").json()
+    assert small["fits"] is True and small["note"] is None
+    running.backend.mask_stock = {**_STOCK, "admission": "overcommit"}
+    assert _upload(running, "again.pdf", make_pdf(pages)).json()["budget"] == 2587 - 96
+    running.backend.mask_stock = None  # no figures (the model is not loaded yet): the context's budget, as before
+    r = _upload(running, "third.pdf", make_pdf(pages)).json()
+    assert r["budget"] == 4000 and r["note"] is None and r["limit"]["by"] == "context"
+
+
+def test_while_the_stock_fills_the_chat_says_how_long_a_document_it_takes_right_now(running: Running) -> None:
+    running.backend.mask_stock = {**_STOCK, "admission": "overcommit", "capacity_slots": 32896, "stock_slots": 300,
+                                  "slots_per_s": 2.0}
+    d = _upload(running, "handbook.pdf", make_pdf(_PAGES)).json()
+    now = 300 + int(2.0 * 120 * 0.8) - 16 - 96
+    assert d["budget"] == now == 380 and d["limit"]["by"] == "masks" and d["limit"]["most"] == 4000
+    assert d["note"].startswith("Right now a message can bring about 380 tokens (roughly 300 words) of documents")
+    assert "300 of 32,896 are ready." in d["note"] and "it can take about 4,000 tokens" in d["note"]
+    assert "In about " in d["note"] and "minutes" in d["note"]
+    ev = running.chat(message="Summarise this", attachments=[d["document"]["id"]])
+    att = ev[0]["user_message"]["attachments"][0]
+    assert ev[-1]["type"] == "done" and att["used_tokens"] <= now and "Right now a message can bring" in att["notice"]
+    # the conversation so far takes masks too (no reuse of earlier turns here): less room for the next document
+    cid = ev[0]["conversation_id"]
+    r = running.http.post("/api/chat", headers=running.h(), json={
+        "model": MODEL, "conversation_id": cid, "message": "And this one?", "attachments": [d["document"]["id"]]})
+    assert r.status_code == 503 and r.json()["error"]["code"] == "masks_preparing"
+    running.backend.reuse = True  # earlier turns are reused: they take no masks again
+    ev = running.chat(conversation_id=cid, message="And this one?", attachments=[d["document"]["id"]])
+    assert ev[-1]["type"] == "done"
+
+
+def test_no_masks_yet_refuses_a_document_before_anything_is_stored_or_sent(running: Running) -> None:
+    running.backend.mask_stock = {**_STOCK, "admission": "overcommit", "capacity_slots": 32896, "stock_slots": 40,
+                                  "slots_per_s": None}
+    d = _upload(running, "handbook.pdf", make_pdf(_PAGES))
+    assert d.status_code == 201  # the document is read and kept
+    note = d.json()["note"]
+    assert d.json()["budget"] == 0 and note.startswith("This server cannot read a document right now: the one-time "
+                                                         "encryption masks")
+    assert "The document is saved; send your message then." in note
+    ev = running.chat(message="first")  # a message without a document is not held back by this
+    cid = ev[0]["conversation_id"]
+    before = running.http.get(f"/api/conversations/{cid}", headers=running.h()).json()["messages"]
+    sent = len(running.backend.requests)
+    for body in ({"message": "What does it say?"}, {"message": "What does it say?", "edit": True}):
+        r = running.http.post("/api/chat", headers=running.h(), json={
+            "model": MODEL, "conversation_id": cid, "attachments": [d.json()["document"]["id"]], **body})
+        assert r.status_code == 503 and r.json()["error"]["code"] == "masks_preparing"
+        assert "cannot read a document right now" in r.json()["error"]["message"]
+    after = running.http.get(f"/api/conversations/{cid}", headers=running.h()).json()["messages"]
+    assert after == before and len(running.backend.requests) == sent  # nothing stored, dropped or sent
+
+
+def test_a_request_waiting_for_masks_says_so_with_the_counts(running: Running) -> None:
+    running.backend.mask_stock = {**_STOCK, "admission": "overcommit", "capacity_slots": 32896, "stock_slots": 1200,
+                                  "waiting": {"needed": 5557, "available": 1200, "since": 1.0}}
+    ev = running.chat(message="/slow hello")
+    kinds = [e["type"] for e in ev]
+    assert kinds[0] == "start" and "waiting" in kinds and kinds.index("waiting") < kinds.index("delta")
+    w = next(e for e in ev if e["type"] == "waiting")
+    assert w == {"type": "waiting", "for": "masks", "have": 1200, "need": 5557}
+    assert ev[-1]["type"] == "done"
+    running.backend.mask_stock = dict(_STOCK)  # nothing waits: no such event
+    assert "waiting" not in [e["type"] for e in running.chat(message="/slow hello")]
+    st = running.http.get(f"/api/status?model={MODEL}", headers=running.h()).json()
+    assert "mask_stock" not in st or st["mask_stock"] is None  # the fake backend's status carries none
+
+
 def test_upload_limits_and_refusals(running: Running, tmp_path: Path) -> None:
     for name, data, status, code in (
             ("tool.exe", b"MZ\x90", 415, "unsupported_type"), ("empty.txt", b"", 422, "no_text"),

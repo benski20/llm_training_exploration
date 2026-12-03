@@ -292,6 +292,15 @@ class SDKOptions:
             measured by ``pgw setup`` is fast enough for at least 1.5 times the local supply. The provider never
             receives masks either way.
         mask_store_gb: Disk budget of the mask stock per model; sets the factory target [``PGW_MASK_STORE_GB``].
+        mask_store_on_disk: [``PGW_MASK_STORE_ON_DISK``] ``False`` (default): the stock is kept within what memory
+            leaves beside the model's files (a stock larger than that pushes them out of the page cache). ``True``
+            (the managed endpoint): the stock is sized for long prompts and kept on disk. Without a
+            ``mask_store_gb`` asked for it holds one request of the model's whole context (one slot per prompt or
+            answer token; at most 320 GB, which is about half the context at 32B); with one, that budget, also
+            when it is larger than what ``pgw setup`` sized. The disk limits it (90 % of what is free), memory does
+            not: segments written beyond what memory holds are dropped from the page cache and read back from the
+            volume when used (one more read of each such segment). Masks are made, stored, used once and erased
+            as without it.
         mask_target_slots / mask_low_water_slots: Explicit stock target / refill threshold (slots; default low water:
             plain the target minus one segment, so the factory tops the stock up whenever a segment fits, idle or
             during an answer; encrypted half the target).
@@ -321,8 +330,9 @@ class SDKOptions:
         mask_admission: [``PGW_MASK_ADMISSION``] ``"entitled"`` (default): a request starts only when the mask
             stock covers the whole remaining prompt + ``max_tokens`` of every running request (a running answer
             never waits for masks; N concurrent requests need a stock of about N x (prompt + max_tokens) slots).
-            ``"overcommit"`` (opt-in): a request starts when the stock covers its prompt and one chunk for every
-            running request; an answer that finds
+            ``"overcommit"`` (opt-in; the managed endpoint runs with it): a request starts when the stock covers
+            its prompt and one chunk for every running request, and takes the masks of its answer as the factory
+            makes them; an answer that finds
             the stock short waits for the factory (up to 30 s, then fails closed), so a burst slows every answer to
             the factory's rate instead of queueing new requests. Single use of masks is the same in both.
         factory: Run the background mask factory (``False``: consume existing stock only).
@@ -508,6 +518,7 @@ class SDKOptions:
     mask_yield_reserve_slots: int | None = None
     mask_assist: Literal["off", "auto"] = "off"
     mask_store_gb: float = 8.0
+    mask_store_on_disk: bool = False
     mask_target_slots: int | None = None
     mask_low_water_slots: int | None = None
     mask_segment_slots: int | None = None
@@ -574,6 +585,9 @@ class SDKOptions:
         if t is not None:
             base["mask_threads"] = t
         base["mask_store_gb"] = _env_float("PGW_MASK_STORE_GB", cls.mask_store_gb)
+        on_disk = os.environ.get("PGW_MASK_STORE_ON_DISK", "").strip().lower()
+        if on_disk:
+            base["mask_store_on_disk"] = on_disk in ("1", "true", "yes", "on")
         hint = os.environ.get("PGW_HINT", "").strip()
         if hint:
             base["hint"] = hint
