@@ -22,6 +22,7 @@ import asyncio
 import concurrent.futures
 import contextlib
 import dataclasses
+import functools
 import json
 import logging
 import os
@@ -116,6 +117,10 @@ NATIVE_ENV: dict[str, str] = {
     # driver_cpu_32b_split_2026-11-27.json). Read by the fused2 driver only: the standard schedule is unaffected
     "PGW_FUSED2_SPLIT": "4" if (available_cpus() or 1) >= 4 else "2",
 }
+
+#: Rows per chunk of a streamed prompt pass (``PGW_PROMPT_STREAM=1``) unless ``PGW_PREFILL_CHUNK_ROWS`` says
+#: otherwise: the trip lane's rows per call, so every chunk travels there in the usual blocks.
+PROMPT_STREAM_CHUNK_ROWS = 256
 
 #: The ring of the proven stack (K32: p31 checks and pks-v3 need it).
 PREFERRED_RING = "K32A12C27"
@@ -631,6 +636,9 @@ class Engine:
             # process's promised masks, so a running answer's extensions never find its stock taken by another
             mask_ledger_dir=self.layout.session_dir(self.key.key_id_hex) / "mask-ledger",
             mask_admission=self.options.mask_admission,
+            # PGW_PROMPT_STREAM=1 (off by default; needs mask_admission="overcommit"): a long prompt starts when the
+            # masks of its first chunk exist and takes the rest as the factory makes them (_prompt_stream)
+            mask_prompt_stream=self._prompt_stream(),
             drain_timeout_s=2.0,  # close() cancels the requests still running first
             default_max_tokens=512, max_tokens_limit=32768, maskstore_gc_interval_s=0,
             dashboard_enabled=False, console_enabled=False, setup_mode=False,
@@ -1083,6 +1091,7 @@ class Engine:
         for attempt in (0, 1, 2):
             rt = ModelRuntime(cfg, self._settings, mask_store=self.store, metrics=GatewayMetrics(enabled=False))
             rt.prefix_cache_factory = self._prefix_cache_factory
+            rt.mask_wait_hook = functools.partial(self._prompt_mask_wait, h, asyncio.get_running_loop())
             self._bind_halt(h, rt)
             try:
                 await rt.start()
@@ -1307,7 +1316,37 @@ class Engine:
                 {"service_url": s.service_url, "service_token_file": s.token_file, "service_ca_file": s.ca_file,
                  "client_cert_file": s.client_cert_file, "client_key_file": s.client_key_file} for s in rows]
         kw.update(self._spec_config(h.name))
+        if self._prompt_stream() and h.schedule != "fused" and kw.get("spec_rows") is None:
+            # the streamed prompt pass runs in chunks (read here: the engine reads the variable once, at import)
+            raw = os.environ.get("PGW_PREFILL_CHUNK_ROWS", "").strip()
+            kw["prefill_chunk_rows"] = int(raw) if raw.isdigit() and int(raw) > 0 else PROMPT_STREAM_CHUNK_ROWS
         return GatewayModelConfig(**kw)
+
+    def _prompt_stream(self) -> bool:
+        """``PGW_PROMPT_STREAM=1`` with ``mask_admission="overcommit"``: a prompt longer than one chunk of the
+        prompt pass (``PGW_PREFILL_CHUNK_ROWS``, default here 256 rows) starts when the stock covers its first
+        chunk and reserves each later chunk's masks when that chunk starts, waiting for the factory when the
+        stock is short. Off by default: the chunked prompt pass changes the pattern of the prompt's trips (public
+        sizes: SPEC 9.4d)."""
+        on = os.environ.get("PGW_PROMPT_STREAM", "").strip().lower() in ("1", "true", "yes", "on")
+        if on and self.options.mask_admission != "overcommit":
+            if not self.__dict__.get("_prompt_stream_warned"):
+                self.__dict__["_prompt_stream_warned"] = True
+                log.warning("PGW_PROMPT_STREAM=1 needs mask_admission='overcommit'; prompts are not streamed")
+            return False
+        return on
+
+    def _prompt_mask_wait(self, h: ModelHandle, loop: asyncio.AbstractEventLoop, slots: int) -> None:
+        """A streamed prompt pass waits for ``slots`` more masks (called from the event loop or from a worker
+        thread): the factory refills now whatever its low-water mark, at full rate."""
+        fac = h.factory
+        demand = getattr(fac.plan, "demand_file", None) if fac is not None else None
+        if demand is not None and self.options.factory:
+            write_demand(demand, int(slots))
+        my = h.mask_yield
+        if my is not None:
+            with contextlib.suppress(RuntimeError):  # the loop is closing
+                loop.call_soon_threadsafe(my.kick)
 
     def _spec_mode(self, model: str | None) -> str:
         """The speculation mode of ``model``: the option, except when the mask box turned it on by default

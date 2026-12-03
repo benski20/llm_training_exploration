@@ -807,6 +807,32 @@ tiered store) per request. Incremental mode keeps single use and burn-on-close e
   about 6 slots at 7B K32, 26 at 0.5B), so chunks of at least that many slots keep the decrypt overhead small.
   Measured: STATUS 2026-11-23.
 
+### 9.4d Long prompts: lane-sized prompt blocks and streamed prompt masks (both opt-in, default off)
+Neither changes a row's bytes, its mask, its checks or its result; each answer is bit-identical to the default
+path (`tests/engine/test_prompt_lane_blocks.py`, `tests/sdk/test_prompt_lane.py`, `tests/sdk/test_prompt_stream.py`).
+- **Lane-sized prompt blocks** (`PGW_PROMPT_LANE=1`, or a row count; `TransformerModel.pipeline_lane`). The trip
+  lane takes at most `max_multi_rows` (256) rows per call. A prompt trip is sent in `pipeline_blocks` (4) blocks,
+  so a prompt of more than 1,024 rows sends blocks the lane refuses and they travel on the stream channel. With
+  the setting, such a trip is split in the fewest blocks that each fit one lane call, and at most as many blocks
+  as the lane has connections are in flight (the next block is masked and sent when the oldest is checked). Masks
+  are taken in row order. *Provider-visible:* the same rows and bytes per linear, in `ceil(rows / 256)` calls on
+  the lane instead of 4 on the stream channel, a function of the public prompt length and public settings; the
+  provider's GPU serves a lane call of more than 8 rows either as one kernel call or (with CUDA graphs) as calls
+  of 8 rows. Off by default until measured against a GPU provider.
+- **Streamed prompt masks** (`mask_prompt_stream`; the client library: `PGW_PROMPT_STREAM=1` with
+  `mask_admission="overcommit"`, which also sets `prefill_chunk_rows` to 256 unless `PGW_PREFILL_CHUNK_ROWS` is
+  set). With a chunked prompt pass (9.2, `prefill_chunk_rows = c`) on the standard schedule and no fixed-row
+  speculation, the first reservation of a prompt of more than `c` rows is `c + chunk` slots instead of
+  `prompt rows + chunk`, and admission needs `c + 2 chunk` slots in stock. Each later sub-pass extends the
+  reservation by the rows it lacks before any of its rows is taken (the existing extension path), waiting for the
+  mask factory up to `mask_prompt_stream_wait_s` (300 s); after that the request fails closed as any extension
+  does: no row of that sub-pass is sent and every reserved mask is burned. So the prompt pass starts while its
+  masks are still being made, and a prompt may be longer than the mask stock can hold at once. Single use (7.5)
+  is unchanged: every row takes a fresh slot from a durable reservation. *Provider-visible:* the chunked prompt
+  pass (sub-passes of `c` rows: public sizes, already an opt-in), whose sub-passes may now be spaced by the
+  client's mask production (with provider-assisted masks the provider already sees that production); a request
+  that fails for lack of masks stops after a whole number of sub-passes. No token, activation or mask information.
+
 ### 9.5 Failure handling
 - Service unavailable: retry with backoff (wire client), then fail the request (`unavailable`). KV
   state is per session, so nothing else is affected.
