@@ -205,6 +205,10 @@ together with conversation prefix reuse (the choices share the prompt among them
 | `PGW_PROMPT_STREAM_WAIT_S` | `300` | how long a part of such a prompt waits for the mask factory before the request fails with a message that says so |
 | `PGW_PROMPT_LANE` | unset (on) | the trips of a prompt of more than 1,024 tokens travel on the provider's fast trip lane in blocks it takes; `0` sends them on the stream channel as before |
 | `PGW_MASK_READ_THREADS` | unset (a quarter of the CPUs, 2 to 6) | threads that read and decrypt a prompt block's masks from the stock side by side; `0`: one by one |
+| `PGW_ATTN_PROMPT_THREADS` | unset (half the CPUs, at least what a short pass uses, at most 16) | threads of the client's attention during a prompt pass. Speed only: the answer does not depend on it |
+| `PGW_ATTN_ROWBLOCK` | unset (on) | the client's attention during a prompt pass reads the keys and values once per eight prompt rows instead of once per row (the same bits, less memory traffic; AVX-512 CPUs); `0`: once per row, as before |
+| `PGW_FLOAT_ROW_PAR` | unset (on) | the norms, the SiLU gate and the residual adds of a prompt pass run on the native thread pool in row ranges (the same bits); `0`: on one thread, as before |
+| `PGW_MASK_YIELD_PROMPT_FOLLOW` | unset (on with plain masks, off with provider-assisted masks) | with request-aware mask production: during a long prompt that takes its masks as they are made, the mask factory runs on only the threads that keep the stock ahead of the prompt pass once it is ahead, and leaves the other cores to the pass; `0`: the factory is not held back for the whole pass, as before. `1` also turns it on with provider-assisted masks, where the provider then sees mask requests at the prompt's pace instead of the factory's full pace |
 | `PGW_PREFIX_CACHE_MB` | `1024` | `prefix_cache_mb` (memory of the prefix cache; whether it is on is `prefix_cache`, which has no environment default) |
 | `PGW_PREFIX_CACHE_TTL_S` | `600` | `prefix_cache_ttl_s` |
 | `PGW_FACTORY_STALL_S` | `120` | `factory_stall_s` |

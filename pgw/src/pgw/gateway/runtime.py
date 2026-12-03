@@ -1937,6 +1937,7 @@ class ModelRuntime:
                     give_up = time.monotonic() + (prompt_wait_s if in_prompt else wait_s)
                     delay = 0.01
                     told = 0.0
+                    t_wait: float | None = None  # when this extension first found the stock short
                     try:
                         while True:
                             try:
@@ -1954,6 +1955,8 @@ class ModelRuntime:
                             except MaskExhaustedError as exc:
                                 # overcommit: wait for the factory (bounded), then fail closed as without it
                                 now = time.monotonic()
+                                if t_wait is None:
+                                    t_wait = now
                                 if now + delay > give_up:
                                     if not in_prompt:
                                         raise
@@ -1981,6 +1984,9 @@ class ModelRuntime:
                                 delay = min(0.2, delay * 1.5)
                     finally:
                         st[2] = False
+                        if in_prompt and t_wait is not None:  # a counter of seconds: the bench's and status's
+                            self.prompt_stream_wait_s += time.monotonic() - t_wait
+                            self.prompt_stream_waits += 1
 
                 w = WindowedReservation(res, extend, cap=entitled, window=chunk, ahead=True, public=public,
                                         chunked=True)
@@ -2000,6 +2006,11 @@ class ModelRuntime:
     #: Mask slots reserved for later chunks of streamed prompt passes so far (a counter; the factory's pacing
     #: subtracts them from the answers' consumption: a prompt's chunks are steps, not a rate).
     prompt_stream_taken = 0
+    #: Seconds the chunk reservations of streamed prompt passes waited for the mask factory, and how many of them
+    #: had to wait (counters; client-local). A reservation made ahead on the background thread waits there while
+    #: the pass still computes, so this is an upper bound of what the pass itself lost.
+    prompt_stream_wait_s = 0.0
+    prompt_stream_waits = 0
 
     @property
     def _prompt_streams(self) -> dict[Any, list[Any]]:
@@ -2178,6 +2189,8 @@ class ModelRuntime:
             "sync_decode": bool(getattr(self.model, "sync_decode", False)),
             "pipeline_blocks": getattr(self.model, "pipeline_blocks", None),
             "prefill_chunk_rows": getattr(self.model, "prefill_chunk_rows", 0),
+            "prompt_stream_wait_s": round(float(self.prompt_stream_wait_s), 2),
+            "prompt_stream_waits": int(self.prompt_stream_waits),
             "float_threads": getattr(self.model, "float_threads", None),
             "float_ops": getattr(getattr(self.model, "float_ops", None), "name", "torch"),
             "spec_rows": c.spec_rows, "spec_strict_passes": c.spec_strict_passes, "spec_mask_rows": c.spec_mask_rows,

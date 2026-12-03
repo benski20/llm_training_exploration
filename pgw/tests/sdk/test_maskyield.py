@@ -61,10 +61,28 @@ def test_decide_with_a_streamed_prompt_pass() -> None:
     # a chunk that waits for masks counts as a waiting request: the whole factory
     assert decide(active=1, waiting=1, stock=0, need=10, rate=1.0, prompt_left=600, decode_threads=6,
                   **kw) == ("full", None)
+    # the pass's rate is known and the stock is ahead of the pass by its lead: the factory follows the pass
+    # (never paused: these masks are needed), and is unheld again when the stock falls below the lead
+    big: dict[str, Any] = {**kw, "prompt_left": 9000}
+    assert decide(active=1, waiting=0, stock=700, need=10, rate=1.0, prompt_lead=700, **big) == ("slow", 5)
+    assert decide(active=1, waiting=0, stock=5000, need=10, rate=1.0, prompt_lead=700, **big) == ("slow", 5)
+    assert decide(active=1, waiting=0, stock=5000, need=10, rate=1.0, prompt_lead=700, decode_threads=3,
+                  **big) == ("slow", 3)
+    assert decide(active=1, waiting=0, stock=699, need=10, rate=1.0, prompt_lead=700, **big) == ("full", None)
+    assert decide(active=1, waiting=1, stock=5000, need=10, rate=1.0, prompt_lead=700, **big) == ("full", None)
+    # the lead only matters while the stock does not cover the prompt
+    assert decide(active=1, waiting=0, stock=500, need=10, rate=1.0, prompt_left=484, prompt_lead=100,
+                  **kw) == ("pause", 0)
 
 
-def test_a_streamed_prompt_pass_keeps_the_factory_running_until_its_masks_exist(tmp_path: Path) -> None:
+@pytest.mark.parametrize("follow", [True, False], ids=["follow", "unheld"])
+def test_a_streamed_prompt_pass_keeps_the_factory_running_until_its_masks_exist(tmp_path: Path,
+                                                                                follow: bool) -> None:
     sim = Sim(tmp_path, stock=300, target=5120, full_rate=60.0)
+    sim.ctl.prompt_follow = follow  # False: PGW_MASK_YIELD_PROMPT_FOLLOW=0
+    sim.h.runtime.model = SimpleNamespace(prefill_chunk_rows=256)
+    waits: list[int] = []
+    thread_s = [0.0]
     state = {"wait": 0, "left": 3744, "taken": 0}
     sim.h.runtime.prompt_stream_state = lambda: (state["wait"], state["left"], state["taken"])
     seen: list[tuple[str, int | None, int, int]] = []
@@ -74,6 +92,8 @@ def test_a_streamed_prompt_pass_keeps_the_factory_running_until_its_masks_exist(
         for n in range(400):
             await sim.ctl.tick()
             seen.append((sim.ctl.mode, sim.ctl.threads, int(sim.stock), state["left"]))
+            if state["left"] > 0:
+                thread_s[0] += 0.5 * (12 if sim.ctl.threads is None else sim.ctl.threads)
             sim._factory(0.5)
             sim.t += 0.5
             state["wait"] = 0
@@ -85,13 +105,26 @@ def test_a_streamed_prompt_pass_keeps_the_factory_running_until_its_masks_exist(
                     state["taken"] += 256
                 else:
                     state["wait"] = 1
+                    waits.append(n)
         sim.sessions.clear()
         sim.h.active = 0
         sim.ctl.leave()
 
     asyncio.run(go())
     short = [x for x in seen if x[3] > 0 and x[2] < x[3] + 16]
-    assert len(short) > 20 and all(m == "full" for m, _, _, _ in short)  # never held back while short
+    assert not waits  # the pass never waited for masks
+    assert len(short) > 20 and all(m in ("full", "slow") for m, _, _, _ in short)  # never paused while short
+    lead = sim.ctl.last.get("prompt_lead_slots") or 0
+    if follow:
+        # unheld while the pass could catch up with the stock; once the stock is ahead by the pass's lead the
+        # factory follows the pass on fewer threads, and the stock stays ahead
+        slowed = [x for x in short if x[0] == "slow"]
+        assert len(slowed) > 20 and all(t is not None and 1 <= t < 12 for _, t, _, _ in slowed)
+        assert all(stock >= 700 for _, _, stock, _ in slowed)
+        assert any(m == "full" for m, _, _, _ in short[:20])
+        assert thread_s[0] < 0.9 * 12 * 0.5 * len([x for x in seen if x[3] > 0])
+    else:
+        assert all(m == "full" for m, _, _, _ in short) and not lead  # as before: never held back while short
     assert all(t is None or t <= 12 for _, t, _, _ in seen)  # the thread budget is a thread count
     covered = [x for x in seen if x[3] == 0 or x[2] >= x[3] + 16]
     assert covered and any(m in ("pause", "slow") for m, _, _, _ in covered)  # and yields once they exist
@@ -165,6 +198,33 @@ def test_option_env_and_plan(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
 
 
 # ---- the controller against a simulated factory and simulated streams -----------------------------------------
+def test_the_rate_of_a_streamed_prompt_pass(tmp_path: Path) -> None:
+    sim = Sim(tmp_path, stock=300, target=5120)
+    ctl = sim.ctl
+    assert ctl.prompt_follow is None and ctl._follows_prompt()  # unset: a factory of plain masks is followed
+    assert ctl._prompt_rate(0.0, True, 0) is None  # nothing seen yet
+    assert ctl._prompt_rate(3.0, True, 256) is None  # too short a history
+    assert ctl._prompt_rate(8.0, True, 256) == pytest.approx(32.0)
+    assert ctl._prompt_rate(16.0, True, 512) == pytest.approx(32.0)
+    for i in range(3, 12):  # a steady 32 slots/s for long: the window slides, the rate stays
+        r = ctl._prompt_rate(8.0 * i, True, 256 * i)
+    assert r == pytest.approx(32.0, rel=0.2) and len(ctl._p_hist) <= 8
+    assert ctl._prompt_rate(100.0, False, 256 * 11) is None and not ctl._p_hist  # the pass ended
+    ctl.prompt_follow = False
+    assert ctl._prompt_rate(0.0, True, 0) is None and ctl._prompt_rate(10.0, True, 512) is None
+    # a factory whose masks the provider helps to make sends its requests at the rate it works: not followed
+    # unless asked for (what the provider sees does not change by default)
+    ctl.prompt_follow = None
+    sim.h.factory.plan.scheme = "pks-v3"
+    assert not ctl._follows_prompt() and ctl._prompt_rate(20.0, True, 1024) is None
+    assert ctl.snapshot()["prompt_follow"] is False
+    ctl.prompt_follow = True
+    assert ctl._follows_prompt()
+    sim.h.factory.plan.scheme = "plain"
+    ctl.prompt_follow = None
+    assert ctl._follows_prompt()
+
+
 class Sim:
     """Streams that take mask slots from a stock in chunks, and a factory that makes segments at a rate
     proportional to the threads the directive leaves it (as :class:`pgw.factory.pacing.YieldGate` would), in

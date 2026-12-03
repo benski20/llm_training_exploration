@@ -30,12 +30,25 @@ every ``tick_s`` while a request is in flight, from
     stops falling without the factory running at full blast beside the decode.
 
 **A streamed prompt pass** (``mask_prompt_stream``: a long prompt that takes its masks chunk by chunk because the
-stock did not hold them). While the stock is smaller than the prompt rows still to reserve
-(``ModelRuntime.prompt_stream_state``) the factory is not held back: those masks are needed whatever happens. A
-chunk that actually waits for masks counts as a waiting request (the whole factory). Once the stock covers the
-rest of the prompt the policy above applies. The prompt's chunk reservations are steps, not the answers' rate:
-they are left out of the consumption estimate (live, 2026-12-03: counted, they kept the factory at 11 to 12
-threads for most of a 4,000-row prompt pass whose masks were already in stock).
+stock did not hold them). The masks of the prompt rows still to reserve (``ModelRuntime.prompt_stream_state``)
+are needed whatever happens, so the factory is never paused for them, and a chunk that actually waits for masks
+counts as a waiting request (the whole factory). What decides between the factory's cores and the pass's is which
+of the two is ahead: while the stock is below the pass's **lead** (what the pass takes before a segment can land,
+plus two chunks and the margin; unknown until the pass's own rate was seen for a few seconds) the factory is not
+held back; once the stock is ahead by that much the factory **follows the pass** (``slow``: the threads that make
+1.25 times what the pass and the answers take, then following the measured production), and the cores it leaves
+are the pass's (its attention and its masking run on up to 16 threads). Live, 2026-12-03, 7B on 32 vCPUs: a pass
+took 25 to 34 rows a second and the factory made 55 beside it on 12 threads until the stock was full, i.e. about
+five threads more than the pass needed. ``PGW_MASK_YIELD_PROMPT_FOLLOW=0`` keeps the factory unheld for the whole
+streamed pass, as before. By default the factory follows the pass only when it makes **plain** masks, whose
+production the provider does not see; a factory whose masks the provider helps to make (``pks-v3``, ``mlwe``)
+sends its requests at the rate it works, so there following is off unless ``PGW_MASK_YIELD_PROMPT_FOLLOW=1`` asks
+for it (the provider would then see mask requests at the prompt pass's rate, which it sees anyway from the trips,
+instead of the factory's full rate). Once the stock covers the rest of the prompt the policy above applies. The
+prompt's chunk reservations are steps, not the answers' rate: they are left out of the answers' consumption
+estimate (live,
+2026-12-03: counted, they kept the factory at 11 to 12 threads for most of a 4,000-row prompt pass whose masks
+were already in stock); the pass's rate is measured apart, over :data:`PROMPT_RATE_WINDOW_S`.
 
 **The decoding regime of a factory with several processes.** While the machine is idle a plain factory runs one
 process on every core it was given (:func:`pgw.sdk.sizing.plain_layout`); while a request decodes it keeps to the
@@ -68,6 +81,7 @@ import contextlib
 import json
 import logging
 import math
+import os
 import time
 from collections import deque
 from collections.abc import Callable
@@ -96,12 +110,18 @@ RESERVE_MEMORY_S = 600.0
 #: How often the automatic setting looks at the idle-state hold again.
 HOLD_CHECK_S = 5.0
 OFF_NO_HOLD = "CPU idle states are not held on this machine"
+#: The rate of a streamed prompt pass is its chunk reservations over this window (they come in steps of a chunk
+#: every few seconds); below :data:`PROMPT_RATE_MIN_S` of history the rate is unknown.
+PROMPT_RATE_WINDOW_S = 40.0
+PROMPT_RATE_MIN_S = 6.0
+#: Chunks of a streamed prompt pass kept in stock beyond what it takes before a segment lands (its lead).
+PROMPT_LEAD_CHUNKS = 2
 
 
 def decide(*, active: int, waiting: int, stock: int, need: int, rate: float | None, lead_s: float, reserve: int,
            slow_threads: int, margin: int = MARGIN_SLOTS, full_rate: float = 0.0,
            headroom: float = HEADROOM, decode_threads: int | None = None,
-           prompt_left: int = 0) -> tuple[str, int | None]:
+           prompt_left: int = 0, prompt_lead: int = 0) -> tuple[str, int | None]:
     """``(mode, threads)`` for the factory: ``("idle", None)`` no request; ``("full", None)``, or ``("full", n)``
     with the decoding regime's cap; ``("pause", 0)``; ``("slow", n)`` (see the module docstring).
 
@@ -118,8 +138,11 @@ def decide(*, active: int, waiting: int, stock: int, need: int, rate: float | No
         decode_threads: The factory's thread budget while a request decodes (``None``: all of its threads): the
             cap of ``full`` and ``slow`` unless a request waits for masks.
         prompt_left: Prompt rows of running streamed prompt passes whose masks are not reserved yet
-            (``mask_prompt_stream``). While the stock does not cover them the factory is not held back (these
+            (``mask_prompt_stream``). While the stock does not cover them the factory is never paused (these
             masks are needed whatever happens); a chunk that actually waits counts in ``waiting``.
+        prompt_lead: The stock from which the factory follows such a pass instead of running unheld (``slow`` on
+            ``slow_threads``, which the caller sizes for the pass's and the answers' rate); ``0``: the pass's rate
+            is not known yet, or following is off: unheld while the stock does not cover the prompt.
     """
     cap = None if decode_threads is None else max(1, int(decode_threads))
     if active <= 0:
@@ -127,7 +150,12 @@ def decide(*, active: int, waiting: int, stock: int, need: int, rate: float | No
     if waiting > 0:
         return "full", None  # a request that cannot start: the whole factory, the decode cores included
     if prompt_left > 0 and stock < prompt_left + margin:
-        return "full", cap  # a running prompt pass will take more masks than the stock holds
+        # a running prompt pass will take more masks than the stock holds: never paused. Unheld while the pass
+        # could catch up with the stock; once the stock is ahead by the pass's lead the factory follows the pass
+        if prompt_lead <= 0 or stock < prompt_lead:
+            return "full", cap
+        slow = max(1, int(slow_threads))
+        return "slow", slow if cap is None else min(slow, cap)
     if rate is not None and full_rate > 0 and headroom * rate >= full_rate:
         return "full", cap  # the answers take what the factory can make: it has no time to give away
     soon = need if rate is None else min(need, math.ceil(rate * lead_s) + margin)
@@ -204,6 +232,15 @@ class YieldController:
         self._wake: asyncio.Event | None = None
         self._held_at = -1e18
         self._p_taken = 0
+        #: a streamed prompt pass's reservations ``(monotonic, slots reserved for prompt chunks so far)``
+        self._p_hist: deque[tuple[float, int]] = deque()
+        #: its rate in slots/s (``None``: no such pass, or not seen for long enough)
+        self.prompt_rate: float | None = None
+        #: the factory follows a streamed prompt pass whose stock is ahead: ``PGW_MASK_YIELD_PROMPT_FOLLOW`` ``1``
+        #: yes, ``0`` no, unset (``None``): only a factory of plain masks (nothing the provider sees depends on it)
+        raw = os.environ.get("PGW_MASK_YIELD_PROMPT_FOLLOW", "").strip().lower()
+        self.prompt_follow: bool | None = (True if raw in ("1", "true", "on", "yes") else
+                                           False if raw in ("0", "false", "off", "no") else None)
         #: counters of this process (the factory's own are read from its ``stats-*.json``)
         self.stock_low: int | None = None
         self.stock_low_at: float | None = None
@@ -264,6 +301,8 @@ class YieldController:
         self.mode, self.threads = "idle", None
         self._reserved = {}
         self._made, self._made_ok = None, False
+        self._p_hist.clear()
+        self.prompt_rate = None
 
     def close(self, directory: Path | None = None) -> None:
         """The client closes, or the model's factory was replaced: nothing of this process holds a factory back."""
@@ -362,6 +401,7 @@ class YieldController:
         p_wait, p_left, p_taken = self._prompt_stream(rt)
         took = max(0, took - max(0, p_taken - self._p_taken))
         self._p_taken = p_taken
+        p_rate = self._prompt_rate(now, p_left + p_wait > 0, p_taken)
         if self._reserved and 0.05 < dt < 10.0:
             a = 1.0 - math.exp(-dt / RATE_TAU_S)
             inst = max(0.0, took / dt)
@@ -379,14 +419,23 @@ class YieldController:
         need = sum(o for _, _, o, _ in sessions) + opening * reserve
         lead_s, full_rate = self._lead(now, plan)
         full_threads = max(1, int(plan.workers) * int(plan.threads))
-        if self._slow is None or self.mode != "slow":
-            self._slow = slow_threads_for(self.rate, full_rate, full_threads)
+        # a streamed prompt pass whose stock is ahead: the factory makes what the pass and the answers take
+        following = p_rate is not None and p_left > 0 and stock < p_left + self.margin
+        demand = (self.rate or 0.0) + p_rate if following and p_rate is not None else self.rate
+        p_lead = 0
+        if following and p_rate is not None:
+            chunk = int(getattr(getattr(rt, "model", None), "prefill_chunk_rows", 0) or 0) or 256
+            p_lead = math.ceil((demand or 0.0) * lead_s) + PROMPT_LEAD_CHUNKS * chunk + self.margin
+        if self._slow is None or self.mode != "slow" or following != self._slow_prompt:
+            self._slow = slow_threads_for(demand, full_rate, full_threads)
             self._slow_at, self._made, self._made_ok = now, None, False
+            self._slow_prompt = following
         mode, threads = decide(active=int(h.active), waiting=len(h.mask_waiters) + p_wait, stock=stock, need=need,
                                rate=self.rate, lead_s=lead_s, reserve=reserve, slow_threads=self._slow,
-                               margin=self.margin, full_rate=full_rate, decode_threads=cap, prompt_left=p_left)
+                               margin=self.margin, full_rate=full_rate, decode_threads=cap, prompt_left=p_left,
+                               prompt_lead=p_lead)
         if mode == "slow":
-            threads = self._follow(now, d, full_threads)
+            threads = self._follow(now, d, full_threads, demand)
             if cap is not None:
                 threads = min(threads, cap)
         if mode == "full" and self.mode in ("pause", "slow"):
@@ -397,13 +446,44 @@ class YieldController:
         if self.stock_low is None or stock < self.stock_low:
             self.stock_low, self.stock_low_at = stock, time.time()
         self.last = {"stock": stock, "need": need, "reserve": reserve, "lead_s": round(lead_s, 1),
-                     "full_slots_per_s": round(full_rate, 2) or None}
+                     "full_slots_per_s": round(full_rate, 2) or None,
+                     "prompt_slots_per_s": None if p_rate is None else round(p_rate, 2),
+                     "prompt_lead_slots": p_lead or None}
         await asyncio.to_thread(
             write_directive, d, threads, ttl_s=max(DIRECTIVE_TTL_S, 4 * self.tick_s), mode=mode,
             active=int(h.active), rate=None if self.rate is None else round(self.rate, 2), stock=stock, need=need)
         if h.active <= 0:  # the last request left while the file was written: nothing holds the factory back
             clear_directive(d)
             self._idle()
+
+    _slow_prompt = False
+
+    def _follows_prompt(self) -> bool:
+        """Whether the factory follows a streamed prompt pass (see the module docstring)."""
+        if self.prompt_follow is not None:
+            return self.prompt_follow
+        fac = self.h.factory
+        return fac is not None and str(getattr(fac.plan, "scheme", "plain") or "plain") == "plain"
+
+    def _prompt_rate(self, now: float, running: bool, taken: int) -> float | None:
+        """The rate of the running streamed prompt pass(es) in slots/s: their chunk reservations over the last
+        :data:`PROMPT_RATE_WINDOW_S` (``None`` without such a pass, with ``prompt_follow`` off, or before
+        :data:`PROMPT_RATE_MIN_S` of it and one more chunk were seen)."""
+        hist = self._p_hist
+        if not running or not self._follows_prompt():
+            hist.clear()
+            self.prompt_rate = None
+            return None
+        if not hist or taken != hist[-1][1]:
+            hist.append((now, taken))
+        while len(hist) > 2 and now - hist[1][0] >= PROMPT_RATE_WINDOW_S:
+            hist.popleft()
+        t0, n0 = hist[0]
+        if now - t0 < PROMPT_RATE_MIN_S or taken <= n0:
+            self.prompt_rate = None
+        else:
+            self.prompt_rate = (taken - n0) / (now - t0)
+        return self.prompt_rate
 
     @staticmethod
     def _prompt_stream(rt: Any) -> tuple[int, int, int]:
@@ -429,7 +509,7 @@ class YieldController:
             return None
         return cap if 0 < cap < total else None
 
-    def _follow(self, now: float, d: Path, full_threads: int) -> int:
+    def _follow(self, now: float, d: Path, full_threads: int, rate: float | None = None) -> int:
         """``slow`` mode's thread budget, following the factory's measured production: one thread more while it makes
         less than the consumption, one fewer while it makes over 1.5 times it (looked at every two seconds, only
         while the factory is producing)."""
@@ -443,12 +523,13 @@ class YieldController:
             self._made_ok = False  # not producing (the stock is at its target, or a segment is being committed)
             return slow
         ok, self._made_ok = self._made_ok, True
-        if not ok or not self.rate:
+        rate = self.rate if rate is None else rate
+        if not ok or not rate:
             return slow  # the first window may have begun before production did
         p = (made - prev[1]) / (now - prev[0])
-        if p < 1.05 * self.rate and slow < full_threads:
+        if p < 1.05 * rate and slow < full_threads:
             slow += 1
-        elif p > 1.5 * self.rate and slow > 1:
+        elif p > 1.5 * rate and slow > 1:
             slow -= 1
         self._slow = slow
         return slow
@@ -473,6 +554,7 @@ class YieldController:
             "slots_made": round(float(st.get("slots_total") or 0.0), 1),
             "stock_low_slots": self.stock_low, "stock_low_at": self.stock_low_at,
             "consumption_slots_per_s": None if self.rate is None else round(self.rate, 2),
+            "prompt_follow": self._follows_prompt(),
             "full_overrides": self.full_overrides, "requests": self.requests, **self.last,
         }
 

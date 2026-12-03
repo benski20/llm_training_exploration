@@ -16,6 +16,16 @@ major version is 0, minor versions may change interfaces, and such changes are l
     reused. `PGW_PROMPT_STREAM=0` turns it off. `client.status()` shows `mask_stock.prompt_stream`.
   * A prompt block's masks are read and decrypted from the stock on several threads, and its check runs on the
     native pool (not yet measured on a server).
+  * The client's own work inside a long prompt (its attention grows with the square of the length: 88 s of a
+    243 s prompt pass at 8,000 tokens) is cheaper: the attention reads the keys and values once per eight prompt
+    rows instead of once per row and may use up to 16 threads, and the norms, the SiLU gate and the residual adds
+    run on the thread pool. Measured on a 4-vCPU machine at 7B shapes: that part of a 256-token step over 8,000
+    tokens of context takes 475 ms instead of 673 ms (two layers). Not yet measured on a server.
+    `PGW_ATTN_ROWBLOCK=0`, `PGW_ATTN_PROMPT_THREADS=8` and `PGW_FLOAT_ROW_PAR=0` give the old behaviour.
+  * During a prompt that takes its masks as they are made, the mask factory no longer runs on all its threads
+    for the whole pass: once the stock is ahead of the pass it makes what the pass takes and leaves the other
+    cores to the pass (`PGW_MASK_YIELD_PROMPT_FOLLOW=0`: as before; with provider-assisted masks it is off
+    unless set to `1`). Not yet measured on a server.
   * Answers are bit-identical with every one of these on or off; every check is as before.
 
 * **Long prompts and documents: a mask stock on disk, and requests that start with what is in stock**

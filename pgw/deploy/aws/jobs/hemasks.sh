@@ -25,6 +25,10 @@
 # prompt pass even when its masks are in stock). With the streamed prompt pass the stock need not hold the
 # request: set TARGET_SLOTS (e.g. 5120) for PROMPT_TOKENS above it. --var PGW_MASK_READ_THREADS=0 and --var
 # PGW_PROMPT_CHECK_SPLIT=0 turn the side-by-side mask reads and the split check of prompt blocks off (A/B).
+# The client's float work of a prompt pass and the factory's pacing beside it (all on by default; for an A/B:
+# --var PGW_ATTN_ROWBLOCK=0 --var PGW_ATTN_PROMPT_THREADS=8 --var PGW_FLOAT_ROW_PAR=0
+# --var PGW_MASK_YIELD_PROMPT_FOLLOW=0). Each long request records io (storage reads of the client process,
+# seconds and bytes of its mask reads, lowest MemAvailable) and prompt_pass.prompt_stream_wait_s.
 # The provider must serve maskgen wire v3 (PGW_SERVICE_MASKGEN_V3=true: the provider job's default here).
 # Disk: every configuration provisions the model into its own cache (7B: about 45 GB with its stock; removed after
 # the configuration unless EXTRA has --keep-stores). Memory: the stock lives in the page cache beside the model's

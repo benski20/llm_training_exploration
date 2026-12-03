@@ -155,6 +155,43 @@ def long_prompt(tokens: int, tokenizer_json: Path | None) -> tuple[str, str]:
     return text + QUESTION, how
 
 
+#: Parts of a request's result left out of the log line (they are in the result file).
+QUIET = ("supply", "timeline", "mem_timeline")
+
+
+def meminfo() -> dict[str, int]:
+    """MiB of ``MemAvailable``, ``Cached``, ``Dirty`` and ``Writeback`` (``/proc/meminfo``; ``{}`` elsewhere): the
+    mask stock lives in the page cache, so a prompt pass that reads masks the cache no longer holds reads the disk."""
+    out: dict[str, int] = {}
+    with contextlib.suppress(Exception):
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            k, _, v = line.partition(":")
+            if k in ("MemAvailable", "Cached", "Dirty", "Writeback"):
+                out[k] = int(v.split()[0]) // 1024
+    return out
+
+
+def proc_io() -> dict[str, int]:
+    """Bytes this process (the client: the prompt pass and its mask reads) fetched from and sent to storage
+    (``/proc/self/io`` ``read_bytes`` / ``write_bytes``: page-cache hits do not count; ``{}`` elsewhere)."""
+    out: dict[str, int] = {}
+    with contextlib.suppress(Exception):
+        for line in Path("/proc/self/io").read_text().splitlines():
+            k, _, v = line.partition(":")
+            if k in ("read_bytes", "write_bytes"):
+                out[k] = int(v)
+    return out
+
+
+def mask_reads() -> list[float]:
+    """``[seconds, bytes, calls]`` of this process's ``W r`` reads so far (``pgw.maskstore.store.READ_STATS``)."""
+    with contextlib.suppress(Exception):
+        from pgw.maskstore import store as _store
+
+        return [float(x) for x in _store.READ_STATS]
+    return [0.0, 0.0, 0.0]
+
+
 class Timeline:
     """``status()`` of the model sampled every ``period`` seconds in a thread while a request runs: rows of
     ``[seconds, state, requests waiting for masks, stock, production mode, its thread budget, factory workers,
@@ -163,6 +200,8 @@ class Timeline:
     def __init__(self, c: Any, model: str, period: float = 0.5):
         self.c, self.model, self.period = c, model, period
         self.rows: list[list[Any]] = []
+        #: ``[seconds, MemAvailable, Cached, Dirty, Writeback]`` in MiB, every tenth sample
+        self.mem: list[list[Any]] = []
         self._stop = threading.Event()
         self._th = threading.Thread(target=self._run, daemon=True)
 
@@ -176,8 +215,15 @@ class Timeline:
         self._th.join(timeout=10)
 
     def _run(self) -> None:
+        n = 0
         while not self._stop.is_set():
             t = time.monotonic() - self.t0
+            if n % 10 == 0:
+                m = meminfo()
+                if m:
+                    self.mem.append([round(t, 1), m.get("MemAvailable"), m.get("Cached"), m.get("Dirty"),
+                                     m.get("Writeback")])
+            n += 1
             with contextlib.suppress(Exception):
                 st = self.c.status()["models"].get(self.model) or {}
                 y = st.get("mask_yield") if isinstance(st.get("mask_yield"), dict) else {}
@@ -234,8 +280,19 @@ def phases(rows: list[list[Any]], r: dict[str, Any], wait: dict[str, Any] | None
 
 def timed(c: Any, model: str, content: str, tokens: int, timeout: float) -> dict[str, Any]:
     """:func:`stream` with its timeline and phases."""
+    io0, rd0 = proc_io(), mask_reads()
     with Timeline(c, model) as tl:
         r = stream(c, model, content, tokens, timeout)
+    io1, rd1 = proc_io(), mask_reads()
+    # where the request's masks came from: storage reads of this process (page-cache hits are not counted), the
+    # wall time and bytes of its W r reads, and the machine's memory while it ran (MiB, every 5 s)
+    r["io"] = {"storage_read_mb": round((io1.get("read_bytes", 0) - io0.get("read_bytes", 0)) / 2**20, 1),
+               "storage_write_mb": round((io1.get("write_bytes", 0) - io0.get("write_bytes", 0)) / 2**20, 1),
+               "mask_read_s": round(rd1[0] - rd0[0], 2), "mask_read_mb": round((rd1[1] - rd0[1]) / 2**20, 1),
+               "mask_read_calls": int(rd1[2] - rd0[2]),
+               "mem_available_min_mb": min((m[1] for m in tl.mem if m[1] is not None), default=None),
+               "dirty_max_mb": max((m[3] for m in tl.mem if m[3] is not None), default=None)}
+    r["mem_timeline"] = tl.mem
     wait = None
     with contextlib.suppress(Exception):
         wait = c.status()["models"][model].get("last_mask_wait")
@@ -316,7 +373,23 @@ def prompt_pass(c: Any, model: str) -> dict[str, Any]:
                                "prompt_stream": bool(getattr(rt.settings, "mask_prompt_stream", False)),
                                "chunk_on_demand": bool(getattr(rt.model, "prefill_chunk_demand", False)),
                                "prompt_stream_slots": int(getattr(rt, "prompt_stream_taken", 0) or 0),
-                               "check_split": int(getattr(rt.backend, "prompt_check_split", 0) or 0)}
+                               "check_split": int(getattr(rt.backend, "prompt_check_split", 0) or 0),
+                               # seconds chunk reservations waited for the mask factory (cumulative; ahead
+                               # reservations wait in the background, so an upper bound of what the pass lost)
+                               "prompt_stream_wait_s": round(float(getattr(rt, "prompt_stream_wait_s", 0.0)), 2),
+                               "prompt_stream_waits": int(getattr(rt, "prompt_stream_waits", 0) or 0)}
+        with contextlib.suppress(Exception):
+            from pgw.core import native as _native
+
+            m = rt.model
+            kvh = int(m.num_kv_heads)
+            out["attn_prompt_threads"] = int(_native.fast.attn_prompt_threads(
+                int(out["prefill_chunk_rows"]) or 256, 4096, int(m.num_heads), kvh, int(m.head_dim)))
+            out["attn_rowblock"] = os.environ.get("PGW_ATTN_ROWBLOCK", "") != "0"
+            out["pool_workers_env"] = os.environ.get("PGW_POOL_WORKERS")
+        with contextlib.suppress(Exception):
+            y = c.status()["models"][model].get("mask_yield") or {}
+            out["prompt_follow"] = y.get("prompt_follow")
         with contextlib.suppress(Exception):
             from pgw.maskstore import store as _store
 
@@ -395,7 +468,7 @@ def run_scheme(args: argparse.Namespace) -> int:
             # the prompt's slots were made (and the prompt pass run) before the first token
             res["cold"]["prompt_slots_per_s_until_first_token"] = round(
                 int(r["usage"].get("prompt_tokens") or 0) / r["ttft_s"], 2)
-        log(f"{label}: cold {json.dumps({k: v for k, v in res['cold'].items() if k not in ('supply', 'timeline')})}")
+        log(f"{label}: cold {json.dumps({k: v for k, v in res['cold'].items() if k not in QUIET})}")
         save()
 
         log(f"{label}: idle supply for {args.rate_seconds:.0f} s")
@@ -441,7 +514,7 @@ def run_scheme(args: argparse.Namespace) -> int:
                                 "digest": digest(content, warm_lp, r["usage"])}
             if warm_lp != cold_lp:
                 res["errors"].append("the long request's second answer differs from its first")
-            log(f"{label}: long_warm {json.dumps({k: v for k, v in res['long_warm'].items() if k != 'timeline'})}")
+            log(f"{label}: long_warm {json.dumps({k: v for k, v in res['long_warm'].items() if k not in QUIET})}")
             save()
             # a short answer while the factory refills what the long request took
             s0 = stock(c, args.model)
@@ -449,7 +522,7 @@ def run_scheme(args: argparse.Namespace) -> int:
             busy_lp = r.pop("lp")
             res["busy"] = {**r, "stock_before": s0, "stock_after": stock(c, args.model),
                            "target_slots": args.target_slots}
-            log(f"{label}: busy {json.dumps({k: v for k, v in res['busy'].items() if k != 'timeline'})}")
+            log(f"{label}: busy {json.dumps({k: v for k, v in res['busy'].items() if k not in QUIET})}")
             save()
             # idle until the stock is full again: the fill rate over a long window
             m = Meter(loop)

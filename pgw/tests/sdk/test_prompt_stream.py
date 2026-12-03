@@ -80,6 +80,9 @@ def test_prompt_longer_than_the_stock_streams_its_masks(provider: Provider, tmp_
         assert rt.model.prefill_chunk_rows == 32 and rt.settings.mask_prompt_stream
         assert rt.model.prefill_chunk_demand and _trips(c) > 3 * whole  # ran in chunks
         assert rt.prompt_stream_state()[:2] == (0, 0) and rt.prompt_stream_taken > 2 * 100
+        # seconds chunk reservations waited for the factory: a counter, in the runtime's status
+        assert rt.prompt_stream_wait_s >= 0.0 and (rt.prompt_stream_waits > 0) == (rt.prompt_stream_wait_s > 0.0)
+        assert st["mask_yield"]["prompt_follow"] is True  # plain masks: the factory follows a streamed pass
     finally:
         c.close()
     assert got == [ref, ref]

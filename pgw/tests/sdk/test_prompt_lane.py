@@ -64,6 +64,10 @@ def test_prompt_blocks_on_the_lane_are_exact(provider: Provider, tmp_path: Path,
             assert rt.backend.prompt_lane_blocks()[0] >= 64  # the lane takes prompt blocks (multi calls on)
             pp = _bench().prompt_pass(c, MODEL)  # what the AWS job records per configuration
             assert pp["prompt_lane"] == int(value) and pp["lane"]["trips"] > 0
+            # counters of the streamed prompt pass and of the client's float work (client-local)
+            assert pp["prompt_stream_wait_s"] >= 0.0 and pp["prompt_stream_waits"] >= 0
+            assert pp["attn_prompt_threads"] >= 1 and pp["attn_rowblock"] is True
+            assert _bench().mask_reads()[2] > 0 and set(_bench().proc_io()) <= {"read_bytes", "write_bytes"}
             assert pp["profile"]["last"]["rows"] > 100 and pp["profile"]["last"]["pipelined_trips"] >= 8
             assert (pp["profile"]["last"]["blocks"] > 4 * pp["profile"]["last"]["pipelined_trips"]) == (name == "rows16")
             # what separate jobs compare: digests of the prompt and of the answer (tokens, log-probabilities)

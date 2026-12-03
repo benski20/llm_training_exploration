@@ -854,6 +854,26 @@ first token after 258 s without them, 178 s with lane-sized blocks, 126 s with b
   tag is verified before any of its rows is used and a failure discards the whole read. The prime-field check of
   a block of at least 2^20 values runs over output-column ranges on the native pool (`PGW_PROMPT_CHECK_SPLIT`,
   default 4): exact sums mod p, the same verdict. Both were single-threaded parts of a prompt block.
+- **The client's float work of a prompt pass** (client-local; nothing sent changes; the same bits). The
+  attention of a prompt-sized pass in the v1 formulation runs in units of (eight consecutive rows, KV head)
+  that read that head's keys and values once, tile by tile, for all eight rows (`attend_rowblock`; it was one
+  unit per row, and each streamed the whole prefix from memory): every score is computed alone and every
+  `(row, head, column)` sum adds `e_j v_j` in position order from 0, as before
+  (`tests/engine/test_native_attention_rowblock.py` and the kernel's own tests compare with the original kernel
+  bit for bit; `PGW_ATTN_ROWBLOCK=0`: the per-row units). Such a pass uses half the CPUs, at most 16 threads
+  (`PGW_ATTN_PROMPT_THREADS`; it was at most 8). The norms, the SiLU gate and the residual adds of a multi-row
+  pass run in row ranges on the native pool (`PGW_FLOAT_ROW_PAR=0`: one thread). Measured locally only
+  (`benchmarks/results/long-context-20261203/`, fourth round).
+- **The mask factory follows a streamed prompt pass** (`pgw.sdk.maskyield`; client-local pacing of the client's
+  own mask production). While the stock does not cover the rest of the prompt the factory is never paused; it
+  runs unheld until the stock is ahead of the pass by its lead (what the pass and the answers take before a
+  segment can land, two chunks and the margin), then on the threads that make 1.25 times what they take, and the
+  whole factory again when a chunk waits (`PGW_MASK_YIELD_PROMPT_FOLLOW=0`: unheld for the whole pass). On by
+  default only for a factory of plain masks, where nothing the provider sees depends on it. With
+  provider-assisted masks the provider sees mask production (9.4c (3)), so there it is off unless
+  `PGW_MASK_YIELD_PROMPT_FOLLOW=1` asks for it; *provider-visible* then: mask requests at the prompt pass's rate
+  (a rate the provider sees from the trips anyway) instead of the factory's full rate during such a pass.
+  `tests/sdk/test_maskyield.py`.
 - **Limits and progress with the streamed prompt pass.** With it the client library reports the model's context, not the stock, as the longest prompt
   (`mask_stock.prompt_tokens_max`, `prompt_stream`), and PGW Chat's document budget follows the context when no
   budget is configured. A prompt pass reports its progress to the caller only (`SequenceInput.progress`: row-layers

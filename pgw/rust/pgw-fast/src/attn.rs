@@ -1164,7 +1164,15 @@ pub(crate) fn prompt_threads(rows: usize, start: usize, dm: Dims, threads: usize
     let min = attn_min_work();
     let work = rows.saturating_mul(start + rows).saturating_mul(dm.nh * dm.hd);
     if t > 1 && min > 0 && work >= 32 * min {
-        return t.max((cpus() / 2).min(16));
+        let mut wide = (cpus() / 2).min(16);
+        // PGW_POOL_CPUS pins the workers of every pool to its list: more threads than it has CPUs would share them
+        if let Ok(v) = std::env::var("PGW_POOL_CPUS") {
+            let pinned = crate::prepare::pool::parse_cpu_list(&v).len();
+            if pinned > 0 {
+                wide = wide.min(pinned + 1);
+            }
+        }
+        return t.max(wide);
     }
     t
 }

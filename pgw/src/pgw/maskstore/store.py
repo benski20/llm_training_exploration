@@ -1175,6 +1175,18 @@ class MaskReservation:
     def _read_wr(
         self, ei: int, ex: _Extent, li: int, lin: SegmentLinear, slot0: int, rows: int, compact: bool = False
     ) -> torch.Tensor:
+        """:meth:`_read_wr_rows` with its wall time and bytes added to :data:`READ_STATS`."""
+        t = time.perf_counter()
+        try:
+            return self._read_wr_rows(ei, ex, li, lin, slot0, rows, compact)
+        finally:
+            READ_STATS[0] += time.perf_counter() - t
+            READ_STATS[1] += rows * lin.out_features * (self.ring.k // 8)
+            READ_STATS[2] += 1
+
+    def _read_wr_rows(
+        self, ei: int, ex: _Extent, li: int, lin: SegmentLinear, slot0: int, rows: int, compact: bool = False
+    ) -> torch.Tensor:
         """``W r`` rows as int64, or (``compact``, K <= 32, native) uint32: same values, half the bytes."""
         direct = getattr(ex.seg, "read_wr_rows", None)
         if direct is not None:
@@ -1830,6 +1842,11 @@ def _decrypt_buf(seg: Any, ref: Any, reuse: bytearray | None = None) -> bytearra
     out = bytearray(plain)
     del plain
     return out
+
+
+#: ``[seconds, bytes, calls]`` of the ``W r`` reads of this process (file or RAM segment: read, authenticate,
+#: decode), all reservations together: counters for profiles and benches (not exact under concurrent reads).
+READ_STATS: list[float] = [0.0, 0, 0]
 
 
 def _read_threads() -> int:

@@ -309,3 +309,113 @@ Same jobs as above; every `PGW_*` variable given with `--var` reaches the client
 3. Chat with a 16,000-token document: `pgw sdk serve` with `PGW_PROMPT_STREAM=1`, `PGW_PROMPT_LANE=1`,
    `PGW_MASK_ADMISSION=overcommit`; check the progress line, the minutes to first token, and a follow-up with
    `PGW_SERVE_PREFIX_CACHE=on`, `PGW_PREFIX_CACHE_MB=4096`.
+
+## Fourth round: the client's float work in the prompt pass, masks beside a streamed pass
+
+Nothing here was measured on AWS. Nothing here changes what the provider sees by default: the float work is the
+client's own, its results are bit-identical (same answer tokens in every run below), every check stays where it
+was, no mask is used twice, and the 8 ms `spec_pass_gap_ms` floor is untouched. **One switch does change what a
+provider could observe and is therefore off unless asked for**: with provider-assisted masks (`pks-v3`) the timing
+of mask-generation traffic would follow the prompt pass if the factory followed it, so the factory follows a
+streamed pass by default only when it makes plain masks (no traffic); `PGW_MASK_YIELD_PROMPT_FOLLOW=1` opts a
+provider-assisted factory in, `=0` turns it off everywhere.
+
+### What the third-round runs say (read again from `aws/lc2-*.json`)
+
+* `step` fits `3 n + n^2` seconds (n = prompt in thousands of tokens): 28 / 88 / 296 s at 4,000 / 8,000 / 16,000.
+  The linear part (3 ms a row over 28 layers) is SiLU, norms and adds: `float_silu_mul` ran on one thread for
+  several rows. The quadratic part (16 / 64 / 256 s) is attention over the earlier rows, on 8 threads
+  (`min(cpus, 8)`), and it is bound by memory, not arithmetic: each row streamed every KV head's whole prefix.
+* The streamed pass was **not** mask-bound after its first 10 seconds. At 16,000 tokens cold, reservations waited
+  only in the first 10 s and the stock rose from then on. The factory made 3,320-3,456 slots a minute (55-58/s on
+  its 12 threads) beside the pass, against 62-75/s alone: it does not halve. The 32-38 slots/s reported earlier
+  are averages over a window in which the stock sat at its cap (from 221 s) or the factory was slowed for the
+  answer. The pass's own rate (2,040, then 1,536, then 1,024 rows a minute as the context grows) is the client's
+  work per row: `prepare` 11 ms, `finish` 2.5 ms, `step` 3 + 2 n ms, waits about 5 ms.
+* So the bound of a long prompt is the client's serial work per row, and after this round its largest part is
+  `prepare` (88 s at 8,000), not masks.
+* The second 16,000-token request (778 s, `prepare` 406 s) did not wait for masks either: the stock never fell
+  below about 3,992 slots and no reservation waited. About 55 s of the 144 s it lost fell in the first 4,100 rows,
+  whose masks were made before the request, 78 s by row 8,200. Unconfirmed reading: those masks were read from the
+  disk and not from memory (31.7 GB of stock, about 11 GB of model files and the processes on 64 GB). The 8,000
+  second request shows no such loss. The new `io` record (below) settles it in one run.
+* Factory at full rate against one thread beside the pass (the `prefill` modes of the timelines): `step` about
+  11% slower, `prepare` about 3%, at 8,000. The operating system already gives the factory the cores the pass
+  leaves idle during a hop, so a fixed core split has little left to win; the factory now gets told when the
+  pass does not need it at full rate instead.
+* What a slot does between production and use: written encrypted to the stock, read back, decrypted and
+  unpacked. When the file is in memory that is about 1.35 GB/s a thread, about 1 ms a row on 6 read threads, a
+  tenth of `prepare`. A direct path from the factory to the pass was not built: it would save at most that.
+
+### What was built
+
+1. **Attention of a prompt block in row blocks** (`pgw_fast`, native float path, AVX-512): 8 rows at a time per
+   KV head, keys in tiles of 16 and values in tiles of 256, so a tile of the context is read once for 8 rows.
+   Summation order per row unchanged, bit-identical to the old kernel (tested against it).
+   `PGW_ATTN_ROWBLOCK=0` turns it off.
+2. **Threads for it**: half the CPUs, at most 16, when the block's work is at least 32 times the smallest unit
+   (16 on the 32-vCPU client; it was 8). `PGW_ATTN_PROMPT_THREADS` sets it; a `PGW_POOL_CPUS` list caps it.
+3. **SiLU, norm and add of several rows** run in row ranges on the pool (`PGW_FLOAT_ROW_PAR=0` turns it off).
+4. **The factory follows a streamed pass** (plain masks only by default, see above): it runs at full rate until
+   the stock leads the pass by two chunks plus the pass's measured demand, then on fewer threads, and at full rate
+   again when the lead shrinks. `prompt_stream_wait_s` reports any second the pass waited for it.
+5. **Records for the next run**: `cold.io` and `long_warm.io` (bytes the client process read from storage,
+   seconds and bytes of its mask reads, lowest `MemAvailable`, highest `Dirty`), `prompt_pass.prompt_stream_wait_s`
+   and `prompt_stream_waits`, the thread count and the switches in force.
+
+### Measured locally (4 vCPUs, 7B shapes, CPU only)
+
+Attention kernel alone, 256 rows after a context, median ms, old -> new (all bit-identical):
+
+| context | 1 thread | 4 threads |
+|---|---|---|
+| 4,000 | 590 -> 432 (x1.37) | 171 -> 111 (x1.55) |
+| 8,000 | 1,282 -> 781 (x1.64) | 274 -> 200 (x1.37) |
+| 16,000 | 3,059 -> 1,731 (x1.77) | 602 -> 482 (x1.25) |
+
+One prompt block of 256 rows through 2 layers with a stub provider (`step` per block, median of 5; same first
+tokens old and new in every pair):
+
+| context | `step` old | `step` new | whole block old -> new |
+|---|---|---|---|
+| 0 | 79 ms | 35 ms | 432 -> 379 ms |
+| 4,000 | 389 ms | 225 ms | 797 -> 536 ms |
+| 8,000 | 704 ms | 533 ms | 1,142 -> 930 ms |
+| 16,000 | 1,270 ms | 1,112 ms | 1,616 -> 1,477 ms |
+
+The gain shrinks with the context on this machine: 4 threads already fill its memory bandwidth at 16,000.
+
+### Projected for the 32-vCPU client (not measured)
+
+From the fit above, with the local ratios (linear part x2 to x2.5; attention x1.25 to x1.55 from row blocks, and
+up to x2 more from 16 threads if the cores are free and memory bandwidth allows):
+
+| prompt tokens | `step` measured (round 3) | `step` projected | prompt pass measured | prompt pass projected |
+|---|---|---|---|---|
+| 4,000 | 28 s | 9-18 s | 106 s | 87-96 s |
+| 8,000 | 88 s | 31-61 s | 243 s | 186-216 s |
+| 16,000 | 296 s | 102-229 s | 634 s | 440-567 s |
+
+The low ends need the 16 threads to scale; the local machine cannot show that. The follow rule should move
+`step` a few percent more (less factory beside the pass) and is not in the table.
+
+### Not built
+
+Preparing several blocks side by side (`prepare`, serial on the plaintext thread: locally, per 256 rows and 2
+layers, quantize, mask and pack 120 ms, mask read 77, wipes 25, mask derivation 14, joins and copies 24). It
+is the largest remaining part; it touches the order in which masks are taken and noise is drawn, so it was left
+for a round with an AWS run behind it.
+
+### The AWS run to make (8,000 tokens)
+
+    python3 deploy/aws/awsrun.py job c1 deploy/aws/jobs/hemasks.sh --var PEER=<peer> \
+        --var MODEL=qwen2.5-7b-instruct --var SCHEMES=plain --var EXTRA="--opt mask_admission=overcommit" \
+        --var PROMPT_TOKENS=8000 --var TARGET_SLOTS=5120 --var NAME=lc3-8k
+
+Compare with `aws/lc2-8k.json`: `identity.digests` must be equal; `cold.prompt_pass.profile.last` (`step_ms` was
+88 s, `prepare_ms` 88 s); first token (260.1 s); `cold.prompt_pass.prompt_stream_wait_s`; `cold.io` and
+`long_warm.io` (`storage_read_mb` near zero means the masks came from memory). If a second run is affordable, the
+same line with the old behaviour, for an A/B on the same day:
+
+    ... --var NAME=lc3-8k-old --var PGW_ATTN_ROWBLOCK=0 --var PGW_ATTN_PROMPT_THREADS=8 \
+        --var PGW_FLOAT_ROW_PAR=0 --var PGW_MASK_YIELD_PROMPT_FOLLOW=0
