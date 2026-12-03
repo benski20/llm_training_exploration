@@ -1,0 +1,138 @@
+{
+ "what": "deploy/aws/he_masks_bench.py --local-pack <Qwen2.5-0.5B pack> --schemes plain,pks-v3 --prompt-tokens 300 --answer-tokens 16 --short-tokens 12 --rate-seconds 45 --target-slots 1024 --opt masked_head=off --opt mask_segment_slots=256: the SDK end to end against a local CPU provider over TLS on loopback, 4 shared vCPUs. The provider computes on CPU kernels here, so the pks-v3 times say nothing about a GPU provider; loopback bytes are counted once per direction and include the request's own traffic. Answers and log-probabilities are compared but not stored.",
+ "model": "qwen2.5-0.5b-instruct",
+ "host_cpus": 4,
+ "identity": {
+  "schemes": [
+   "plain",
+   "pks-v3"
+  ],
+  "cold:plain=pks-v3": true,
+  "cold_tokens": 16,
+  "short:plain=pks-v3": true,
+  "short_tokens": 12,
+  "bit_identical": true
+ },
+ "errors": [],
+ "schemes": {
+  "plain": {
+   "prepare": {
+    "seconds": 4.1,
+    "cpu_s": 8.73,
+    "net_down_mb": 645.5,
+    "net_up_mb": 645.5,
+    "masked_head": false,
+    "source": "provider",
+    "mask_scheme": "plain",
+    "stock_slots": 0,
+    "pack_bytes": 285367081,
+    "factory_pack_bytes": 643203329
+   },
+   "cold": {
+    "answer_tokens": 16,
+    "usage": {
+     "prompt_tokens": 299,
+     "completion_tokens": 16,
+     "total_tokens": 315,
+     "prompt_tokens_details": null
+    },
+    "seconds": 14.93,
+    "ttft_s": 11.65,
+    "tokens_per_s_whole_request": 1.072,
+    "decode_tokens_per_s": 4.58,
+    "cpu_s": 39.2,
+    "net_down_mb": 784.0,
+    "net_up_mb": 784.0,
+    "stock_before": 0,
+    "stock_after": 445,
+    "slots_used": 315,
+    "prompt_sized": "cut with the pack's tokenizer",
+    "prompt_slots_per_s_until_first_token": 25.67
+   },
+   "rate": {
+    "seconds": 2.0,
+    "cpu_s": 2.21,
+    "net_down_mb": 0.0,
+    "net_up_mb": 0.0,
+    "stock_start": 445,
+    "stock_end": 1213,
+    "slots_per_s": 256.0,
+    "cpu_s_per_slot": 0.0029,
+    "net_up_mb_per_slot": 0.0,
+    "net_down_mb_per_slot": 0.0
+   },
+   "short": {
+    "answer_tokens": 12,
+    "usage": {
+     "prompt_tokens": 40,
+     "completion_tokens": 12,
+     "total_tokens": 52,
+     "prompt_tokens_details": null
+    },
+    "seconds": 3.35,
+    "ttft_s": 1.02,
+    "tokens_per_s_whole_request": 3.579,
+    "decode_tokens_per_s": 4.72
+   },
+   "errors": []
+  },
+  "pks-v3": {
+   "prepare": {
+    "seconds": 83.8,
+    "cpu_s": 300.21,
+    "net_down_mb": 1068.2,
+    "net_up_mb": 1068.2,
+    "masked_head": false,
+    "source": "provider",
+    "mask_scheme": "pks-v3",
+    "stock_slots": 0,
+    "pack_bytes": 285367081,
+    "factory_pack_bytes": 643203329,
+    "hint_dir_bytes": 467164139
+   },
+   "cold": {
+    "answer_tokens": 16,
+    "usage": {
+     "prompt_tokens": 299,
+     "completion_tokens": 16,
+     "total_tokens": 315,
+     "prompt_tokens_details": null
+    },
+    "seconds": 183.82,
+    "ttft_s": 177.73,
+    "tokens_per_s_whole_request": 0.087,
+    "decode_tokens_per_s": 2.47,
+    "cpu_s": 583.13,
+    "net_down_mb": 5275.9,
+    "net_up_mb": 5275.9,
+    "stock_before": 0,
+    "stock_after": 125,
+    "slots_used": 315,
+    "prompt_sized": "cut with the pack's tokenizer",
+    "prompt_slots_per_s_until_first_token": 1.68
+   },
+   "rate": {
+    "seconds": 45.06,
+    "cpu_s": 103.42,
+    "net_down_mb": 784.1,
+    "net_up_mb": 784.1,
+    "stock_start": 125,
+    "stock_end": 125
+   },
+   "short": {
+    "answer_tokens": 12,
+    "usage": {
+     "prompt_tokens": 40,
+     "completion_tokens": 12,
+     "total_tokens": 52,
+     "prompt_tokens_details": null
+    },
+    "seconds": 6.03,
+    "ttft_s": 2.24,
+    "tokens_per_s_whole_request": 1.99,
+    "decode_tokens_per_s": 2.9
+   },
+   "errors": []
+  }
+ }
+}

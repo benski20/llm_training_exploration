@@ -1,0 +1,9 @@
+{
+ "what": "benchmarks/he_masks_scale_bench.py --models qwen2.5-0.5b --threads 3, 4-vCPU AMX box (CPU only), one synthetic decoder layer x 24; figures copied from the run's console output (the run's own JSON was not kept)",
+ "plain": {"cpu_ms_per_slot_threads_1": 4.7, "cpu_ms_per_slot_threads_3": 5.6, "slots_per_s_range": [266, 310]},
+ "hint": {"model_gb": 0.467, "model_cpu_s": 79},
+ "pks": {"client_cpu_ms_per_slot": 7.3, "up_mb_per_slot": 1.93, "down_mb_per_slot": 1.37,
+         "provider_cpu_ms_per_slot_hint_cached": 74, "provider_cpu_ms_per_slot_hint_recomputed": 155,
+         "provider_device": "cpu"},
+ "identity": {"values_compared": 3251584, "bit_identical": true}
+}

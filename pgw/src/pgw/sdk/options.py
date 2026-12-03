@@ -261,7 +261,7 @@ class SDKOptions:
             provider involvement, no network, no hint build; CPU only, on idle cores). ``"pks-v3"`` (opt-in; the
             compact encrypted scheme, pending external review, used with the library's explicit acknowledgement:
             the provider computes ``W8 r`` on encrypted ``r``; about 13 MB of network per mask slot at 7B and a
-            one-time hint) or ``"mlwe"`` (the reviewed encrypted scheme; large hint). With a mask box none runs
+            one-time hint) or ``"mlwe"`` (module-LWE; internal review only; large hint). With a mask box none runs
             (the box makes the masks) unless ``mask_box_fallback="local"`` starts the local factory.
         mask_workers: Factory worker processes per model [``PGW_MASK_WORKERS``] (default: plain 1; encrypted CPUs / 4,
             1..8).

@@ -431,22 +431,25 @@ def test_backend_in_real_factory_matches_local(tmp_path: Path) -> None:
     from pgw.factory import MaskGenerator
     from pgw.hemask.pks_backend import PKSHintStore, PKSMaskBackend, RemotePKS
 
-    pytest.importorskip("pgw.factory")
-    pack = _Pack({"blk.0.q": (64, 48)})
+    # real linear ids (MaskGenerator needs them; with the minimal pack this test skipped itself and never ran)
+    pack = _LayerPack()
     ring = RingParams.from_name("K32A12C27")
     store = PKSHintStore.open_or_build(tmp_path, pack)
-    remote = RemotePKS(_LocalProvider(pack), pack.fingerprint, {"blk.0.q": 64}, store.a_seed)
+    out = {k: w.shape[0] for k, w in pack.w.items()}
+    remote = RemotePKS(_LocalProvider(pack), pack.fingerprint, out, store.a_seed)
     be = PKSMaskBackend(pack, ring, store, remote, groups_per_call=1)
-    try:
-        local = MaskGenerator(pack, ring, device="cpu")
-        he = MaskGenerator(pack, ring, device="cpu", remote=be)
-    except Exception as exc:  # pragma: no cover - the minimal pack lacks what MaskGenerator needs
-        pytest.skip(f"minimal pack not accepted by MaskGenerator: {exc}")
+    local = MaskGenerator(pack, ring, device="cpu")
+    he = MaskGenerator(pack, ring, device="cpu", remote=be)
     seed = bytes(range(1, 33))
-    a = {(g.id.key, g.slot_start): g.wr.clone() for g in local.generate(seed, 300, checks=2, chunk_slots=300)}
-    b = {(g.id.key, g.slot_start): _canon(g.wr) for g in he.generate(seed, 300, checks=2, chunk_slots=300)}
-    assert a.keys() == b.keys() and all(torch.equal(a[k], b[k]) for k in a)
-    assert he.last_stats.self_checked_rows == 300
+    a = {(g.id.key, g.slot_start): (_canon(g.wr), None if g.uw is None else g.uw.clone())
+         for g in local.generate(seed, 300, checks=2, chunk_slots=300)}
+    b = {(g.id.key, g.slot_start): (_canon(g.wr), None if g.uw is None else g.uw.clone())
+         for g in he.generate(seed, 300, checks=2, chunk_slots=300)}
+    assert len(a) == 4 and a.keys() == b.keys()
+    for k in a:
+        assert torch.equal(a[k][0], b[k][0]), k  # W8 r mod 2^32, bit for bit
+        assert (a[k][1] is None) == (b[k][1] is None) and (a[k][1] is None or torch.equal(a[k][1], b[k][1])), k
+    assert he.last_stats.self_checked_rows == 300 * 4
 
 
 # ---- adversarial review (research/reviews/pks-v3-adversarial-review.md): provider-chosen mask errors -------

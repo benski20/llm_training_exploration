@@ -1,0 +1,53 @@
+{
+ "what": "plain masks, Qwen2.5-7B decoder-layer shapes (one synthetic layer x 28), N single-thread generator processes at once on a 4-vCPU AMX box, store in /dev/shm; benchmarks/he_masks_scale_bench.py --plain-only --threads 1 --segments 6",
+ "workers": {
+  "1": {
+   "sum_slots_per_s": 26.9,
+   "each_slots_per_s": [
+    26.86
+   ],
+   "cpu_ms_per_slot": [
+    47.79
+   ]
+  },
+  "2": {
+   "sum_slots_per_s": 52.0,
+   "each_slots_per_s": [
+    25.57,
+    26.48
+   ],
+   "cpu_ms_per_slot": [
+    46.78,
+    45.06
+   ]
+  },
+  "3": {
+   "sum_slots_per_s": 81.6,
+   "each_slots_per_s": [
+    27.92,
+    29.4,
+    24.24
+   ],
+   "cpu_ms_per_slot": [
+    40.49,
+    37.48,
+    46.01
+   ]
+  },
+  "4": {
+   "sum_slots_per_s": 92.8,
+   "each_slots_per_s": [
+    24.51,
+    21.76,
+    23.17,
+    23.35
+   ],
+   "cpu_ms_per_slot": [
+    39.77,
+    43.98,
+    41.54,
+    42.87
+   ]
+  }
+ }
+}
