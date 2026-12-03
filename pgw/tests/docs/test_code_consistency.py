@@ -260,8 +260,7 @@ _NON_FIELD_ENV = {
     "PGW_SERVE_FRONT_DOOR", "PGW_SERVE_ORIGIN_SECRET_FILE",
     "PGW_SERVE_PREFIX_CACHE",  # pgw sdk serve --prefix-cache (a click option's envvar, pgw.sdk.cli)
     "PGW_PREFIX_CACHE_MB", "PGW_PREFIX_CACHE_TTL_S",  # SDKOptions.prefix_cache_mb / prefix_cache_ttl_s (from_env)
-    # long prompts (SPEC 9.4d): streamed prompt masks (pgw.sdk.engine) and lane prompt blocks (pgw.gateway.runtime)
-    "PGW_PREFILL_CHUNK_ROWS",
+    "PGW_PREFILL_CHUNK_ROWS",  # read by pgw.engine.model (the chunk of a chunked prompt pass: SPEC 9.4d)
 }
 
 

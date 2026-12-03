@@ -71,6 +71,17 @@ def stack(provider: Provider, tmp_path_factory: pytest.TempPathFactory) -> Itera
     srv = GatewayServer(("127.0.0.1", 0), client, model=MODEL, token=TOKEN, chat=app)
     threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
     client.warmup(MODEL)
+    # the first masks are made after the model is ready, and the chat budgets a document by what is in stock (no
+    # production rate is known yet): a document uploaded in that moment is rightly told to wait. The test is about
+    # the flow with masks ready, so it starts when the stock holds a few hundred
+    deadline = time.monotonic() + 300
+    while time.monotonic() < deadline:
+        stock = (client.status()["models"].get(MODEL) or {}).get("mask_stock") or {}
+        if int(stock.get("stock_slots") or 0) >= 400:
+            break
+        time.sleep(0.1)
+    else:
+        pytest.fail("the mask stock did not fill")
 
     web = FastAPI()
     mount_platform(web, FixtureAccounts(), PlatformSettings())
