@@ -90,3 +90,30 @@ def test_prompt_blocks_on_the_lane_are_exact(provider: Provider, tmp_path: Path,
     assert multi("capacity") == multi("off") == multi("default") > 0
     # with a cap of 16 rows a trip of the ~170-row prompt takes ~11 multi calls instead of 4
     assert multi("rows16") > 2 * multi("off"), stats
+
+
+def test_prompt_blocks_side_by_side_are_exact(provider: Provider, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+                                              ) -> None:
+    """The blocks of a prompt trip prepared and finished side by side (``PGW_PROMPT_BLOCK_THREADS``) against one
+    after the other: the same tokens and log-probabilities, no failed check."""
+    from pgw.engine.model import TransformerModel
+
+    key = provider.new_key("prompt-side-by-side")
+    monkeypatch.setenv("PGW_PREFILL_PROFILE", "1")
+    monkeypatch.setenv("PGW_PROMPT_LANE", "16")  # ~11 blocks per trip of the ~170-row prompt
+    got: dict[int, list[list[Any]]] = {}
+    for threads in (0, 3):
+        monkeypatch.setattr(TransformerModel, "prompt_block_threads", threads)
+        c = _client(provider, key, tmp_path / f"t{threads}")
+        try:
+            got[threads] = _ask(c)
+            assert _ask(c) == got[threads]
+            assert c.status()["models"][MODEL]["integrity_failures"] == 0
+            pp = _bench().prompt_pass(c, MODEL)
+            assert pp["prompt_block_threads"] == threads
+            last = pp["profile"]["last"]
+            assert last["pipelined_trips"] >= 8
+            assert (last.get("side_by_side_trips", 0) == last["pipelined_trips"]) == (threads > 0)
+        finally:
+            c.close()
+    assert len(got[0]) == 12 and got[3] == got[0]

@@ -135,3 +135,97 @@ def test_follow_ups_on_a_long_prompt_pay_for_new_tokens_only(provider: Provider,
             (x["phase"] for x in p), key=("queued", "prompt", "answer").index)
     assert any(0 < x.get("prompt_rows_done", 0) < off[2]["prompt_tokens"] for x in off[2]["progress"])
     print("follow-up seconds (off, on):", [round(t["s"], 2) for t in off], [round(t["s"], 2) for t in on])
+
+
+def _serve_opts(mode: str, root: Path, chat: bool = True, model: str | None = MODEL) -> tuple[Any, str]:
+    from pgw.sdk.cli import _serve_options
+
+    return _serve_options(mode, chat, model, cache_dir=root / "cache", state_dir=root / "state")
+
+
+def test_serve_reuses_conversations_by_default_with_the_chat(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """``pgw sdk serve --prefix-cache auto``: on when PGW Chat is served and the configuration can have it, with
+    a memory budget from the machine and the model; the explicit settings win; the library's default is as it
+    was."""
+    from pgw.sdk.cli import serve_cmd
+    from pgw.sdk.options import MODEL_VARIANTS, SDKOptions
+
+    for v in ("PGW_SCHEDULE", "PGW_PREFIX_CACHE_MB", "PGW_SERVE_PREFIX_CACHE"):
+        monkeypatch.delenv(v, raising=False)
+    lib = SDKOptions.from_env(cache_dir=tmp_path / "cache", state_dir=tmp_path / "state")
+    assert lib.prefix_cache == "auto" and lib.prefix_cache_mb == 1024.0  # the library: unchanged
+    opt = next(p for p in serve_cmd.params if p.name == "prefix_cache")
+    assert opt.envvar == "PGW_SERVE_PREFIX_CACHE" and opt.default == "auto"
+    o, note = _serve_opts("auto", tmp_path)
+    assert o.prefix_cache is True and o.prefix_cache_mb == "auto" and "conversation reuse: on" in note
+    assert "continued an earlier one" in note and "--prefix-cache off" in note
+    o, note = _serve_opts("off", tmp_path)
+    assert o.prefix_cache is False and note == ""
+    o, note = _serve_opts("on", tmp_path)
+    assert o.prefix_cache is True and note == ""
+    o, note = _serve_opts("auto", tmp_path, chat=False)  # the API alone: the library's default
+    assert o.prefix_cache == "auto" and note == ""
+    variant = next(iter(MODEL_VARIANTS))
+    o, note = _serve_opts("auto", tmp_path, model=variant)  # a fused model variant cannot have it
+    assert o.prefix_cache == "auto" and variant in note and "not reused" in note
+    monkeypatch.setenv("PGW_SCHEDULE", "fused")
+    o, note = _serve_opts("auto", tmp_path)
+    assert o.prefix_cache == "auto" and "not reused" in note
+    with pytest.raises(ValueError, match="prefix_cache"):
+        _serve_opts("on", tmp_path)
+    monkeypatch.delenv("PGW_SCHEDULE")
+    monkeypatch.setenv("PGW_PREFIX_CACHE_MB", "2048")
+    o, _ = _serve_opts("auto", tmp_path)
+    assert o.prefix_cache is True and o.prefix_cache_mb == 2048.0
+    monkeypatch.setenv("PGW_PREFIX_CACHE_MB", "auto")
+    assert SDKOptions.from_env(cache_dir=tmp_path / "cache", state_dir=tmp_path / "state").prefix_cache_mb == "auto"
+
+
+def test_the_endpoints_default_reuse_is_exact_and_can_be_turned_off(provider: Provider, tmp_path: Path,
+                                                                    monkeypatch: pytest.MonkeyPatch) -> None:
+    """Three chat turns with the options ``pgw sdk serve`` uses by default, with ``--prefix-cache off``, and with a
+    cache smaller than the conversation: the second and third turn pay for their new tokens only (with the small
+    cache: for everything after the part that fits), and every answer is bit-identical to the one without
+    reuse."""
+    from pgw.sdk.prefix_cache import auto_budget_bytes, kv_token_bytes
+
+    key = provider.new_key("serve-reuse")
+    for v in ("PGW_SCHEDULE", "PGW_PREFIX_CACHE_MB"):
+        monkeypatch.delenv(v, raising=False)
+    monkeypatch.setenv("PGW_PREFILL_PROFILE", "1")
+    keep = 100  # tokens the small cache holds: less than the first prompt
+    got: dict[str, list[dict[str, Any]]] = {}
+    for name, mode in (("off", "off"), ("auto", "auto"), ("small", "auto")):
+        o, _ = _serve_opts(mode, tmp_path / name)
+        c = _client(provider, key, tmp_path / name, prefix_cache=o.prefix_cache, prefix_cache_mb=o.prefix_cache_mb)
+        try:
+            c.warmup(MODEL)
+            rt = c._engine.models[MODEL].runtime
+            assert (rt.prefix_cache is not None) is (mode == "auto")
+            if mode == "auto":
+                arch = rt.model.arch
+                assert rt.prefix_cache.max_bytes == auto_budget_bytes(kv_token_bytes(arch), rt.max_context)
+                assert rt.prefix_cache.max_bytes >= 1 << 30
+            if name == "small":
+                rt.prefix_cache.max_bytes = keep * kv_token_bytes(rt.model.arch) + 1
+            got[name] = _turns(c, "conv-s")
+            st = c.status()["models"][MODEL]
+            assert st["integrity_failures"] == 0
+            if name == "small":
+                pc = st["prefix_cache"]
+                assert pc["truncated"] >= 2 and pc["refused"] == 0 and pc["bytes"] <= pc["max_bytes"]
+            elif name == "auto":
+                assert st["prefix_cache"]["truncated"] == 0
+        finally:
+            c.close()
+    off, auto, small = got["off"], got["auto"], got["small"]
+    for on in (auto, small):
+        assert [t["lp"] for t in on] == [t["lp"] for t in off] and all(len(t["lp"]) == N for t in on)
+        assert [t["prompt_tokens"] for t in on] == [t["prompt_tokens"] for t in off]
+        assert on[0]["cached"] == 0 and on[0]["rows"] == on[0]["prompt_tokens"]
+        assert all(t["rows"] == t["prompt_tokens"] - t["cached"] for t in on)
+    assert [t["cached"] for t in off] == [0, 0, 0] and [t["rows"] for t in off] == [t["prompt_tokens"] for t in off]
+    assert off[0]["prompt_tokens"] > keep
+    for prev, t in itertools.pairwise(auto):  # everything the turn before left behind
+        assert t["cached"] >= prev["prompt_tokens"]
+    assert [t["cached"] for t in small[1:]] == [keep, keep]  # what fits, every turn

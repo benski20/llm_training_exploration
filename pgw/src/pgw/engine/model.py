@@ -569,6 +569,19 @@ def _env_int(name: str) -> int | None:
         return None
 
 
+def _prompt_block_threads() -> int:
+    """``PGW_PROMPT_BLOCK_THREADS``, else a quarter of the CPUs this process may use, between 2 and 8 (0 on a
+    machine of fewer than 4: the blocks of a prompt trip are then worked on one after the other)."""
+    raw = os.environ.get("PGW_PROMPT_BLOCK_THREADS", "").strip()
+    if raw.isdigit():
+        return min(32, int(raw))
+    try:
+        cpus = len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):  # not Linux
+        cpus = os.cpu_count() or 1
+    return 0 if cpus < 4 else max(2, min(8, cpus // 4))
+
+
 def _env_bool(name: str, default: bool) -> bool:
     raw = os.environ.get(name, "").strip().lower()
     if not raw:
@@ -1878,12 +1891,36 @@ class TransformerModel:
     def _plain_done(self, _fut: Any) -> None:
         self._plain_pending -= 1
 
+    #: Threads that work on the blocks of one pipelined prompt trip side by side (``PGW_PROMPT_BLOCK_THREADS``;
+    #: default: a quarter of the CPUs, between 2 and 8, and 0 on a machine of fewer than 4; 0 or 1: block after
+    #: block on the plaintext thread, as it always was). With it, a block's masks are still claimed on the
+    #: plaintext thread, block after block in row order (``backend.plan_calls``: the same draws, the same rows
+    #: of the same reservation for the same block), and its noise checks still run there in block order
+    #: (``commit_plan``) before it is sent; what moves to these threads is the work that depends on nothing
+    #: but the block: reading, authenticating and deriving the claimed masks, quantize + mask + pack
+    #: (``run_plan``), and after the reply the block's checks, unmasking and rescaling (``finish_prepared``).
+    #: Client-local: the same requests with the same bytes in the same order, the same checks, the same bits.
+    prompt_block_threads = _prompt_block_threads()
+
+    def _block_executor(self, threads: int) -> ThreadPoolExecutor:
+        with self._plain_lock:
+            pool = self.__dict__.get("_block_pool")
+            if pool is None or pool._max_workers != threads:
+                if pool is not None:
+                    pool.shutdown(wait=False)
+                pool = self.__dict__["_block_pool"] = ThreadPoolExecutor(
+                    max_workers=max(1, int(threads)), thread_name_prefix="pgw-engine-block")
+            return cast(ThreadPoolExecutor, pool)
+
     def close(self) -> None:
         """Stop the plaintext worker thread (idempotent; it is recreated on next use)."""
         with self._plain_lock:
             pool, self._plain_pool = self._plain_pool, None
+            blocks = self.__dict__.pop("_block_pool", None)
         if pool is not None:
             pool.shutdown(wait=True)
+        if blocks is not None:
+            blocks.shutdown(wait=True)
 
     @staticmethod
     def _advance(gen: _Steps, value: list[torch.Tensor] | None) -> tuple[bool, Any]:
@@ -2176,13 +2213,18 @@ class TransformerModel:
         owned: list[Any] = []  # prepared requests owned by this coroutine (wiped on failure)
         big = self.pipeline_min_rows
         nblocks = max(2, int(self.pipeline_blocks))
+        par = int(self.prompt_block_threads or 0)
+        plan_fn = getattr(backend, "plan_calls", None) if par >= 2 else None
+        acc_lock = threading.Lock()  # side-by-side blocks add their times from several threads
 
         def rows(calls: Sequence[LinearCall]) -> int:
             return sum(int(c.x.shape[0]) for c in calls)
 
         def acc(key: str, t: float) -> None:
             if prof is not None:
-                prof[key] = prof.get(key, 0.0) + 1e3 * (time.perf_counter() - t)
+                dt = 1e3 * (time.perf_counter() - t)
+                with acc_lock:
+                    prof[key] = prof.get(key, 0.0) + dt
 
         def finish(prev: Any, response: Any, remote_s: float) -> list[torch.Tensor]:
             t = time.perf_counter()
@@ -2198,18 +2240,7 @@ class TransformerModel:
             acc("prepare_ms", t)
             return prep
 
-        def hop(prev: Any, response: Any, remote_s: float,
-                extra: tuple[list[list[torch.Tensor]], list[int]] | None) -> tuple[bool, Any]:
-            res = None
-            if prev is not None:
-                res = finish(prev, response, remote_s)
-                if extra is not None:  # last block of a pipelined round trip: rejoin by call position
-                    got, last = extra
-                    if len(res) != len(last):  # pragma: no cover - finish() checked the block's calls
-                        raise ShapeError(f"last block returned {len(res)} results for {len(last)} calls")
-                    for j, i in enumerate(last):
-                        got[i].append(res[j])
-                    res = [g[0] if len(g) == 1 else torch.cat(g, dim=0) for g in got]
+        def advance(res: list[torch.Tensor] | None) -> tuple[bool, Any]:
             t = time.perf_counter()
             finished, out = self._advance_local(gen, res, pass_rows, prof)
             acc("step_ms", t)
@@ -2222,6 +2253,148 @@ class TransformerModel:
             prep = prepare(out)
             self._prompt_prefetch_kick(backend, plan, out)  # prompt passes only (plan is None otherwise)
             return False, prep
+
+        def hop(prev: Any, response: Any, remote_s: float,
+                extra: tuple[list[list[torch.Tensor]], list[int]] | None) -> tuple[bool, Any]:
+            res = None
+            if prev is not None:
+                res = finish(prev, response, remote_s)
+                if extra is not None:  # last block of a pipelined round trip: rejoin by call position
+                    got, last = extra
+                    if len(res) != len(last):  # pragma: no cover - finish() checked the block's calls
+                        raise ShapeError(f"last block returned {len(res)} results for {len(last)} calls")
+                    for j, i in enumerate(last):
+                        got[i].append(res[j])
+                    res = [g[0] if len(g) == 1 else torch.cat(g, dim=0) for g in got]
+            return advance(res)
+
+        # ---- the blocks of one prompt trip side by side (prompt_block_threads) --------------------------------
+        own_lock = threading.Lock()  # `owned` is touched by the plaintext thread and the event loop here
+
+        def own(x: Any) -> None:
+            with own_lock:
+                owned.append(x)
+
+        def disown(x: Any) -> None:
+            with own_lock:
+                for i, o in enumerate(owned):
+                    if o is x:  # by identity (a prepared request compares its tensors)
+                        del owned[i]
+                        return
+
+        def plan_block(calls: Sequence[LinearCall]) -> Any:  # the plaintext thread, block after block
+            t = time.perf_counter()
+            p = cast(Any, plan_fn)(calls)
+            if p is not None:
+                own(p)
+            acc("prepare_ms", t)
+            return p
+
+        def run_block(p: Any) -> None:  # a block thread
+            t = time.perf_counter()
+            backend.run_plan(p)
+            acc("prepare_ms", t)
+
+        def commit_block(p: Any) -> Any:  # the plaintext thread, in block order
+            t = time.perf_counter()
+            disown(p)  # commit_plan wipes the plan if it fails; the prepared request is owned from here
+            prep = backend.commit_plan(p)
+            own(prep)
+            acc("prepare_ms", t)
+            return prep
+
+        def finish_block(prev: Any, response: Any, remote_s: float) -> list[torch.Tensor]:  # a block thread
+            t = time.perf_counter()
+            out = self._check_results(list(prev.calls), backend.finish_prepared(prev, response, remote_s))
+            acc("finish_ms", t)
+            return out
+
+        async def off_thread(fn: Callable[..., Any], *args: Any) -> Any:
+            """``fn(*args)`` on a block thread; a cancelled caller still waits for it (it reads buffers the
+            canceller wipes next)."""
+            fut = asyncio.get_running_loop().run_in_executor(self._block_executor(par), functools.partial(fn, *args))
+            try:
+                return await asyncio.shield(fut)
+            except asyncio.CancelledError:
+                if not fut.done():
+                    try:
+                        await asyncio.wait({fut})
+                    finally:
+                        if fut.done() and not fut.cancelled():
+                            fut.exception()  # mark retrieved
+                raise
+
+        async def blocks_side_by_side(parts: list[list[LinearCall]], where: list[list[int]],
+                                      got: list[list[torch.Tensor]], flight: int, first: Any) -> None:
+            """A pipelined trip whose blocks are planned in row order on the plaintext thread (every draw, every
+            mask claim: the rows each block gets are fixed there, in the order they always were), worked on side
+            by side on the block threads (reading and deriving the claimed masks, masking; later the checks and
+            unmasking of the reply), committed and sent in block order. No block's result is used before its
+            checks ran (``finish_block``), and the trip's results are joined in block order."""
+            nbk = len(parts)
+            # blocks planned and not finished: what is in flight plus what the block threads work on
+            window = asyncio.Semaphore((flight or nbk) + par)
+            in_flight = asyncio.Semaphore(flight or nbk)
+            turn = [asyncio.Event() for _ in range(nbk + 1)]  # turn[j]: every block before j is committed
+            turn[0].set()
+            ys: list[Any] = [None] * nbk
+            dead = [False]
+            tasks: list[asyncio.Task[None]] = []
+
+            async def block(j: int, p: Any, prep: Any) -> None:
+                try:
+                    if p is not None:
+                        await off_thread(run_block, p)
+                    if prep is None:
+                        await turn[j].wait()
+                        if dead[0]:
+                            raise asyncio.CancelledError
+                        prep = await self.run_plain(commit_block, p)
+                    turn[j + 1].set()
+                    async with in_flight:
+                        if dead[0]:
+                            raise asyncio.CancelledError
+                        ts = time.perf_counter()
+                        r, s = await backend.send_prepared(prep)
+                        acc("block_wait_ms", ts)
+                    disown(prep)  # finish_prepared always wipes it
+                    ys[j] = await off_thread(finish_block, prep, r, s)
+                except BaseException:
+                    dead[0] = True
+                    raise
+                finally:
+                    turn[j + 1].set()
+                    window.release()
+
+            try:
+                await window.acquire()
+                tasks.append(asyncio.ensure_future(block(0, first, None)))
+                for j in range(1, nbk):
+                    await window.acquire()
+                    if dead[0]:
+                        window.release()
+                        break
+                    p = await self.run_plain(plan_block, parts[j])
+                    prep = None
+                    if p is None:
+                        # not served by the plan path: prepared whole, here, before any later block is planned
+                        # (its masks are taken in row order), after the earlier blocks' commits
+                        await turn[j].wait()
+                        if dead[0]:
+                            window.release()
+                            break
+                        prep = await self.run_plain(prepare, parts[j])
+                    tasks.append(asyncio.ensure_future(block(j, p, prep)))
+                await asyncio.gather(*tasks)
+            except BaseException:
+                dead[0] = True
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                raise
+            for j in range(nbk):  # rejoin by call position, in block order
+                for pos, part in zip(where[j], ys[j], strict=True):
+                    got[pos].append(part)
 
         last_rt, has_local = self._trip_plan()  # the hop after `last_rt` round trips runs the LM head
         # local linears are computed inside a hop: never on the event loop
@@ -2240,6 +2413,25 @@ class TransformerModel:
                     preps: list[Any] = []
                     tasks: list[asyncio.Future[Any]] = []
                     got: list[list[torch.Tensor]] = [[] for _ in calls]
+                    if plan_fn is not None and len(parts) >= 2:
+                        ts = time.perf_counter()
+                        first = await self.run_plain(plan_block, parts[0])
+                        if first is not None:  # else nothing was taken or drawn: block after block, below
+                            await blocks_side_by_side(parts, where, got, flight, first)
+                            self._prompt_prefetch_kick(backend, plan, calls)  # after this linear's last take
+                            rt += 1
+                            if prof is not None:
+                                prof["trips"] = prof.get("trips", 0.0) + 1
+                                prof["pipelined_trips"] = prof.get("pipelined_trips", 0.0) + 1
+                                prof["blocks"] = prof.get("blocks", 0.0) + len(parts)
+                                prof["side_by_side_trips"] = prof.get("side_by_side_trips", 0.0) + 1
+                                prof["block_threads"] = float(par)
+                            acc("blocks_ms", ts)
+                            ts = time.perf_counter()
+                            joined = [g[0] if len(g) == 1 else torch.cat(g, dim=0) for g in got]
+                            finished, out = await self.run_plain(advance, joined)
+                            acc("hop_ms", ts)
+                            continue
 
                     async def check_block(j: int, preps: list[Any] = preps, tasks: list[asyncio.Future[Any]] = tasks,
                                           got: list[list[torch.Tensor]] = got,

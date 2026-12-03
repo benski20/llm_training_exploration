@@ -25,6 +25,8 @@
 # prompt pass even when its masks are in stock). With the streamed prompt pass the stock need not hold the
 # request: set TARGET_SLOTS (e.g. 5120) for PROMPT_TOKENS above it. --var PGW_MASK_READ_THREADS=0 and --var
 # PGW_PROMPT_CHECK_SPLIT=0 turn the side-by-side mask reads and the split check of prompt blocks off (A/B).
+# --var PGW_PROMPT_BLOCK_THREADS=0 works on the blocks of a prompt trip one after the other, as before (A/B; with
+# it on, prompt_pass.profile's prepare_ms and finish_ms are sums over the block threads: compare pass_ms).
 # The client's float work of a prompt pass and the factory's pacing beside it (all on by default; for an A/B:
 # --var PGW_ATTN_ROWBLOCK=0 --var PGW_ATTN_PROMPT_THREADS=8 --var PGW_FLOAT_ROW_PAR=0
 # --var PGW_MASK_YIELD_PROMPT_FOLLOW=0). Each long request records io (storage reads of the client process,

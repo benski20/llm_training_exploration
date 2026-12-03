@@ -437,3 +437,95 @@ same line with the old behaviour, for an A/B on the same day:
 The answer-token and log-probability digests equal those of `lc2-8k`. The gain is smaller than projected (186-216 s
 for the pass): `step` fell by a quarter, not by half or more, and `prepare` (serial, 91 s, of which 41 s reading
 42 GB of masks back from the stock) is now the largest part of the pass.
+
+## Fifth round: the blocks of a prompt trip side by side, follow-ups on an endpoint (2026-12-03, not yet on AWS)
+
+### `prepare` and `finish` (SPEC 9.4d, "The blocks of a prompt trip side by side")
+
+What `lc3-8k` showed: `prepare` 90.8 s on one thread, block after block (41.5 s of it reading 42.4 GB of masks
+back in 28,336 calls), `finish` 20.6 s on the same thread, of a 223.4 s pass.
+
+What was built, in the order the task named the options:
+
+| option | result |
+|---|---|
+| prepare block k+1 while block k is in its hop | built: plan (one thread, row order: draws, the reservation's cursor) / run (block threads: derive `r`, read `W r`, mask) / commit (one thread, block order: noise checks, the request) |
+| one read per chunk instead of per-block calls | built for the claimed rows: one native call per claim reads its span and decrypts every chunk in place in the result, the interpreter lock released |
+| no decrypt-copy-copy | built: whole chunks are decrypted straight into the rows the kernel reads (K = 32); only a partly used chunk goes through a scratch buffer that is zeroed |
+| keep just-produced masks in memory for a streamed chunk | not built: they would exist in the clear outside the stock's encryption at rest and its burn-after-use record |
+| `finish` on other threads | built: a block's checks and unmasking run on a block thread; no result exists before its check |
+| lift the native pool's one-caller limit | not needed, left: a second caller runs its work on its own thread, which is one worker per block thread here; the pool stays with the float step |
+
+The mask of every row: the cursor of the reservation moves in `plan`, on the same thread in the same order as
+before, so each row gets the slot it always got; a claim is derived once or discarded, never twice. With identical
+stores the requests are byte-identical and in the same order with the blocks side by side or one after the other
+(`tests/engine/test_prompt_block_plan.py`), and a tiny-model run against the real provider process gives the same
+tokens and log-probabilities (`tests/sdk/test_prompt_lane.py`). With the incremental reservation the slots a
+part gets already depended on background timing before this change (two serial runs differ), so there the test
+compares the answers and that no mask row served two rows.
+
+A dead end on the way: with Python's `cryptography` cipher, two threads decrypting 86 KB chunks ran at 2.4 GB/s
+together against 8.3 GB/s for one (the interpreter lock is taken and released per small call), so two block
+threads were slower than none. Hence the native span read.
+
+### Measured locally (4 vCPUs, 7B shapes, 2 layers, stub provider, `benchmarks/prompt_pass_bench.py`)
+
+Another build was using the machine at times; each cell is the range of the medians of 3 to 4 runs of 5 to 9
+passes. `PGW_PROMPT_BLOCK_THREADS=0` is the old path. The answer digest is the same in every run.
+
+| pass | block threads 0 | 2 (the default here) | 4 |
+|---|---|---|---|
+| 512 rows, chunks of 256 (the streamed pass) | 577-753 ms (before the change: 615-629) | 448-514 ms | 435-533 ms |
+| 1,024 rows in one pass | 1,137-1,158 ms (before: 1,129) | 925-980 ms | 860-967 ms |
+
+Reading and deriving the masks of 4 x 64 rows x 4 linears (102 MB of `W r`): old take 131-173 ms; claims on one
+thread 70-83 ms, on two threads 59-66 ms (once warm).
+
+`prepare_ms` and `finish_ms` in the profile are now sums over the block threads (they grow); `pass_ms` is the
+wall time to compare.
+
+### Projected for the 32-vCPU client (not measured)
+
+At 8 block threads (the default there). Of `prepare`'s 90.8 s about 15 % stays on the one thread (plan and
+commit, from the local split); the reads cost about half per byte; the rest and `finish` spread over the block
+threads if the cores are free beside the mask factory and memory bandwidth allows.
+
+| | measured (`lc3-8k`) | projected |
+|---|---|---|
+| `prepare` + `finish`, wall | 111.4 s | 25-60 s |
+| prompt pass, 7,993 tokens, cold | 223.4 s | 140-175 s |
+| first token, cold | 241.7 s | 160-195 s |
+
+The fourth round's projection was too optimistic by about 20 %; this one may be as well.
+
+### The AWS run to make (8,000 tokens)
+
+    python3 deploy/aws/awsrun.py job c1 deploy/aws/jobs/hemasks.sh --var PEER=<peer> \
+        --var MODEL=qwen2.5-7b-instruct --var SCHEMES=plain --var EXTRA="--opt mask_admission=overcommit" \
+        --var PROMPT_TOKENS=8000 --var TARGET_SLOTS=5120 --var NAME=lc4-8k
+
+Compare with `aws/lc3-8k.json`: `identity.digests` must be equal; `cold.prompt_pass.profile.last.pass_ms`
+(223,414), `side_by_side_trips` (must equal `pipelined_trips`), `cold.prompt_pass.prompt_block_threads` (8),
+`cold.io.mask_read_s` (41.5), first token (241.7 s). For an A/B on the same day, the same line with
+
+    ... --var NAME=lc4-8k-old --var PGW_PROMPT_BLOCK_THREADS=0
+
+### Follow-ups on an endpoint: prefix reuse on by default where `pgw sdk serve` serves PGW Chat
+
+Owner decision of 2026-12-03 (the note in "3. Prefix reuse for follow-ups" above recommended it). `pgw sdk serve
+--prefix-cache auto` now means on when the chat is served (the library's default is unchanged; `--prefix-cache
+off` / `PGW_SERVE_PREFIX_CACHE=off`). The cache's memory is sized from the machine and the model (an eighth of
+the memory, at most four full contexts, 1 to 16 GiB: 8 GiB on a 64 GB client, about 74,000 tokens at 7B; the
+fixed 1 GiB held 9,300), and a conversation larger than the whole budget is kept up to the tokens that fit
+instead of not at all.
+
+What the provider learns with it on: that a request began with the same tokens as an earlier request of that
+client within ten minutes, and how many of its tokens were new; from timing, roughly the context length (which it
+sees exactly without reuse). Not the number of reused tokens, nothing about content. A hit does not say whether
+it was the next turn of a conversation or a new conversation that starts with the same instructions and document:
+the cache matches the longest equal token prefix within one OpenAI `user`, as it always did.
+
+Measured here only with the tiny model against the real provider process
+(`tests/sdk/test_long_context_followup.py`): turns 2 and 3 run their new tokens only, with a cache smaller than
+the conversation they run everything after the part that fits, and every answer equals the one without reuse bit
+for bit. Not measured at 7B: the 7B gain in the note above is still a projection.

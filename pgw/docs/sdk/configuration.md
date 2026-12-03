@@ -38,7 +38,7 @@ behaviour of the OpenAI client it replaces.
 | `maskgen_stall_s` | `PGW_SDK_MASKGEN_STALL_S`, else 30 s; `0` turns it off | the maskgen watchdog: while the factory makes masks, how long one of its items may run on our service without finishing (at least 4x the slowest recent item; 300 s for the first item of a shape after the service starts) before the service's mask generation counts as stalled and requests waiting for masks fail with `ProviderStalledError` ([Reliability](reliability.md#the-background-mask-factory)). Your own CPU work (encryption, the one-time setup) never counts |
 | `masked_head` | `"auto"` | the model's output layer as one more masked step on our GPU when we serve it (`"on"`, `"off"`) |
 | `prefix_cache` | `"auto"` | exact reuse of prompt prefixes your process has already computed: the earlier turns of a conversation, a system prompt shared by several conversations, a regenerated answer. Cached tokens take no round-trip rows and no masks; answers and logprobs are bit-identical. `True`: on (with or without the masked output layer; opt-in, see [below](#prefix-cache)); `"auto"`: on only when the output layer runs in your process (`masked_head="off"` or not served); `False`: off |
-| `prefix_cache_mb` | 1024 | memory budget of the cached KV states per model and process (MiB, RAM only; least recently used are wiped first) |
+| `prefix_cache_mb` | 1024 | memory budget of the cached KV states per model and process (MiB, RAM only; least recently used are wiped first). `"auto"` (what `pgw sdk serve` uses unless `PGW_PREFIX_CACHE_MB` is set): an eighth of the machine's memory, at most four conversations that fill the model's context, between 1 GiB and 16 GiB |
 | `prefix_cache_ttl_s` | 600 | a cached KV state unused this long is wiped |
 | `prefix_cache_scope` | `"user"` | which requests may reuse each other's prefixes: the same OpenAI `user` (`"user"`), or every request of this client (`"client"`, opt-in: a system prompt shared by all users is computed once) |
 | `lane` | `"auto"` | our fast connection for the per-token round trips when the service offers it (`"stream"`, `"off"`) |
@@ -101,17 +101,27 @@ many prompt tokens came from the cache, and `client.status()["models"][model]["p
 * **Exact.** Answers and logprobs are bit-identical to recomputing the prompt (greedy, seeded sampling,
   speculation), with the masked output layer and without.
 * **What it costs in privacy.** Our service then sees a short first round of trips for a request that continued
-  an earlier one (only the new tokens' rows), so it can tell *that* a request reused a cached prefix and roughly
-  how long its context is, and link a conversation's turns more surely than from token counts alone. It never
-  sees more content: every row it gets is still masked with a fresh single-use mask. This is why the cache is
+  an earlier one (only the new tokens' rows), so it can tell *that* a request began with the same tokens as an
+  earlier request of its `user` on your client within the cache's lifetime (the next turn of a conversation, a
+  regenerated or edited turn, another conversation that starts with the same system prompt or document), how
+  many of its tokens were new, and from timing roughly how long its context is; it can link a conversation's
+  turns more surely than from token counts alone. It does not see how many tokens were reused (the usage report
+  carries the new tokens only), and it never sees more content: every row it gets is still masked with a fresh
+  single-use mask. This is why the cache is
   opt-in with the masked output layer (the default where served). The analysis:
   `research/reviews/prefix-cache.md`. With `prefix_cache_scope="client"` an application user can also tell from
   the response time whether another user's prompt started with the same tokens: keep `"user"` if your users are
   untrusted.
 * **Memory.** About 25 KB per cached token at 0.5B and 115 KB at 7B (1 GiB holds about 43,000 / 9,300 tokens).
-  A request whose KV state is larger than `prefix_cache_mb` is not kept at all (`refused` in the counters): for
-  follow-ups on a 16,000-token document at 7B set `prefix_cache_mb` to 2048 or more per conversation you expect
-  at once.
+  A request whose KV state is larger than `prefix_cache_mb` is kept up to the tokens that fit (`truncated` in
+  the counters; the KV state of a token depends only on the tokens before it, so the kept part is exact) and its
+  next turn runs the rest again: for follow-ups on a 16,000-token document at 7B set `prefix_cache_mb` to 2048
+  or more per conversation you expect at once, or `"auto"`. Our service then sees a follow-up whose new part
+  starts where the budget ended, which is a fact about your machine's setting, not about the content.
+* **On by default in one place.** `pgw sdk serve` turns the cache on when it serves PGW Chat
+  (`--prefix-cache auto`; `--prefix-cache off` or `PGW_SERVE_PREFIX_CACHE=off` turns it off) and sizes it with
+  `prefix_cache_mb="auto"`. It then applies to every request of that port. The library's default (`"auto"`: on
+  only when the output layer runs in your process) is unchanged.
 * **Long prompts.** Works with streamed prompt masks (`PGW_PROMPT_STREAM=1`) and lane prompt blocks
   (`PGW_PROMPT_LANE=1`): a follow-up's prompt pass covers its new tokens only, in chunks when they are many
   (`tests/sdk/test_long_context_followup.py`).
@@ -205,11 +215,13 @@ together with conversation prefix reuse (the choices share the prompt among them
 | `PGW_PROMPT_STREAM_WAIT_S` | `300` | how long a part of such a prompt waits for the mask factory before the request fails with a message that says so |
 | `PGW_PROMPT_LANE` | unset (on) | the trips of a prompt of more than 1,024 tokens travel on the provider's fast trip lane in blocks it takes; `0` sends them on the stream channel as before |
 | `PGW_MASK_READ_THREADS` | unset (a quarter of the CPUs, 2 to 6) | threads that read and decrypt a prompt block's masks from the stock side by side; `0`: one by one |
+| `PGW_PROMPT_BLOCK_THREADS` | unset (a quarter of the CPUs, 2 to 8; `0` on a machine of fewer than 4) | threads that prepare and check the blocks of a long prompt's round trips side by side (reading the masks from the stock, masking, and after the reply the checks and unmasking). Speed only: every row takes the same mask as with `0`, the requests are the same bytes in the same order, and every check runs before its result is used. `0`: one block after the other, as before |
 | `PGW_ATTN_PROMPT_THREADS` | unset (half the CPUs, at least what a short pass uses, at most 16) | threads of the client's attention during a prompt pass. Speed only: the answer does not depend on it |
 | `PGW_ATTN_ROWBLOCK` | unset (on) | the client's attention during a prompt pass reads the keys and values once per eight prompt rows instead of once per row (the same bits, less memory traffic; AVX-512 CPUs); `0`: once per row, as before |
 | `PGW_FLOAT_ROW_PAR` | unset (on) | the norms, the SiLU gate and the residual adds of a prompt pass run on the native thread pool in row ranges (the same bits); `0`: on one thread, as before |
 | `PGW_MASK_YIELD_PROMPT_FOLLOW` | unset (on with plain masks, off with provider-assisted masks) | with request-aware mask production: during a long prompt that takes its masks as they are made, the mask factory runs on only the threads that keep the stock ahead of the prompt pass once it is ahead, and leaves the other cores to the pass; `0`: the factory is not held back for the whole pass, as before. `1` also turns it on with provider-assisted masks, where the provider then sees mask requests at the prompt's pace instead of the factory's full pace |
-| `PGW_PREFIX_CACHE_MB` | `1024` | `prefix_cache_mb` (memory of the prefix cache; whether it is on is `prefix_cache`, which has no environment default) |
+| `PGW_PREFIX_CACHE_MB` | `1024` (`pgw sdk serve`: `auto`) | `prefix_cache_mb` (memory of the prefix cache, or `auto`; whether it is on is `prefix_cache`, which has no environment default in the library) |
+| `PGW_SERVE_PREFIX_CACHE` | `auto` | `pgw sdk serve --prefix-cache`: `auto` (reuse of a conversation's earlier turns is on when PGW Chat is served), `on`, `off` |
 | `PGW_PREFIX_CACHE_TTL_S` | `600` | `prefix_cache_ttl_s` |
 | `PGW_FACTORY_STALL_S` | `120` | `factory_stall_s` |
 | `PGW_SDK_MASKGEN_STALL_S` | `30` | `maskgen_stall_s` (`0`: the maskgen watchdog is off) |

@@ -327,6 +327,13 @@ The disk is the stock divided by 0.9, plus 60 GB for the system and the model's 
 
 These sizes are computed from the models' shapes. **No server has been launched with them yet.**
 
+**Follow-up questions.** The endpoint reuses the earlier turns of a conversation: a follow-up on a long document
+runs only its new tokens and takes masks only for them (bit-identical answers). The earlier turns stay in the
+server's memory for ten minutes after their last use, within a budget sized from the server's memory and the
+model. `PGW_SERVE_PREFIX_CACHE=off` in the server's `/etc/pgw/endpoint.env` (then restart the service) turns it
+off; the stack has no parameter for it yet. What we learn with it on is in the table below; the details are in
+[PGW Chat: documents](chat.md#documents).
+
 ## What we can and cannot see
 
 | | |
@@ -336,6 +343,7 @@ These sizes are computed from the models' shapes. **No server has been launched 
 | the server | **We have no access.** The stack creates no role, user or key for us. Nobody can log in over SSH. A shell through AWS Session Manager exists only if you turn it on, and then only for your own administrators |
 | logs and metrics | They go to your CloudWatch, not to us. The service does not log the content of requests |
 | what we do see | the encrypted traffic your server sends to our service, when and how much, from which address, and which model your key uses |
+| with conversation reuse (on by default; `PGW_SERVE_PREFIX_CACHE=off`) | also that a request began with the same tokens as an earlier request of your server in the last ten minutes (the usual case: the next turn of a conversation; also a regenerated or edited turn, or a new conversation that starts with the same instructions and document), and how many of its tokens were new; from timing, roughly how long the whole conversation is. Nothing about what the tokens are. With reuse off we see every turn's full length instead |
 
 **The software is the remaining trust.** Whoever can change the software on the server could, in principle,
 read what it handles. This is how that is contained, and what is still open:

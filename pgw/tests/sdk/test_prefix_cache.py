@@ -7,7 +7,7 @@ from __future__ import annotations
 import torch
 
 from pgw.engine.kv_cache import KVCache
-from pgw.sdk.prefix_cache import ClientPrefixCache, copy_prefix, scope_key
+from pgw.sdk.prefix_cache import ClientPrefixCache, auto_budget_bytes, copy_prefix, kv_token_bytes, scope_key
 
 
 def _cache(tokens: list[int]) -> KVCache:
@@ -228,3 +228,48 @@ def test_new_conversation_waits_briefly_for_a_finishing_one_of_its_scope() -> No
     waited, n, bounded = asyncio.run(run())
     assert 0.03 <= waited < 0.25 and n == len(SYS)
     assert 0.2 <= bounded < 1.0 and store.stats["scope_waits"] == 2
+
+
+def test_a_request_larger_than_the_budget_is_kept_up_to_what_fits() -> None:
+    per_token = 2 * 2 * 2 * 4 * 4 + 8  # one position: 2 layers x (k + v) x 2 heads x 4 dims x float32, its token id
+    store = _store(max_bytes=10 * per_token + 3)
+    tokens = list(range(1, 41))
+    big = _cache(tokens)
+    assert store.sink(K).commit(tokens, big) is True
+    st = store.status()
+    assert st["truncated"] == 1 and st["refused"] == 0 and st["entries"] == 1 and st["bytes"] <= st["max_bytes"]
+    assert big.length == 10 and big.capacity == 10  # the dropped positions' storage is gone (zeroed, then freed)
+    # the next turn reuses exactly those ten positions, with their own values
+    hit = store.take(K, [*tokens, 99])
+    assert hit is not None and hit.length == 10 and hit.cache is big
+    k, v = hit.cache.layer_storage(1)
+    assert torch.equal(k[:10, 0, 0], torch.tensor(tokens[:10], dtype=torch.float32) + 1)
+    assert torch.equal(v[:10, 1, 3], -torch.tensor(tokens[:10], dtype=torch.float32) - 1)
+    hit.claimed = True
+    hit.wipe()
+    # a prompt that differs inside the kept part reuses only up to the difference
+    assert store.sink(K).commit(tokens, _cache(tokens)) is True
+    hit = store.take(K, [*tokens[:6], 77, 78])
+    assert hit is not None and hit.length == 6
+    hit.wipe()
+    # a kept part never pushes the cache over its budget, and smaller entries still evict by use
+    assert store.sink(scope_key("user:u", "other")).commit([500, 501], _cache([500, 501])) is True
+    assert store.status()["bytes"] <= store.max_bytes and store.status()["evicted"] == 1
+    # a budget below min_tokens positions keeps nothing
+    tiny = _store(max_bytes=3 * per_token, min_tokens=4)
+    c = _cache(tokens)
+    assert tiny.sink(K).commit(tokens, c) is False and tiny.status()["refused"] == 1 and not c._k.any()
+
+
+def test_auto_budget_follows_the_machine_and_the_model() -> None:
+    class Arch:  # Qwen2.5-7B's KV shape
+        num_layers, num_kv_heads, head_dim = 28, 4, 128
+
+    per = kv_token_bytes(Arch)
+    assert per == 2 * 28 * 4 * 128 * 4 + 8  # about 115 KB per token
+    gib = 1 << 30
+    assert auto_budget_bytes(per, 32768, 64 * gib) == 8 * gib  # an eighth of the memory
+    assert auto_budget_bytes(per, 32768, 512 * gib) == 4 * 32768 * per  # four full contexts (under the cap)
+    assert auto_budget_bytes(8 * per, 131072, 512 * gib) == 16 * gib  # the cap
+    assert auto_budget_bytes(per, 32768, 4 * gib) == gib  # never below the fixed default
+    assert auto_budget_bytes(per, 32768, 0) == gib and auto_budget_bytes(per, 32768) >= gib

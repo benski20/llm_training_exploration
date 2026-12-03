@@ -763,6 +763,27 @@ prompt pass (`pgw.engine.prefix_cache`, `Generator.generate/astream(..., prefix=
   (3) less is shown elsewhere: the full prompt length of a continued turn is no longer sent as a row count. No
   token, activation or mask information changes: every row is still masked with a fresh single-use mask.
   Because of (1) and (2) the setting stays opt-in; deployments that must hide conversation structure keep it off.
+- **The client library and its endpoint** (`pgw.sdk.prefix_cache.ClientPrefixCache`,
+  `research/reviews/prefix-cache.md`). The library's cache keeps several entries per scope (the OpenAI `user`) and
+  the longest exact token prefix wins, so a hit means: the request begins with the same tokens as an earlier
+  request of that scope within the TTL (the next turn of a conversation, a regenerated or edited turn, another
+  conversation that starts with the same system prompt or document). The library's default is unchanged
+  (`prefix_cache = "auto"`: on only without the masked LM head). **`pgw sdk serve` turns it on when it serves
+  PGW Chat** (`--prefix-cache auto`, owner decision 2026-12-03; `--prefix-cache off` /
+  `PGW_SERVE_PREFIX_CACHE=off`: off; not with a schedule other than `standard` or a fused model variant, where
+  the library's default applies and a start-up line says so). *Provider-visible with it on, in full:* per request
+  the hit bit of (1) and the rows of the new tokens (`prompt - reused`; the usage report carries the same
+  difference, never `reused`), the context length only as an estimate from timing, and, when a conversation is
+  larger than the cache, a new part that starts where the budget ended (a function of the client's memory
+  setting). Nothing about any token, activation or mask.
+  *Budget:* `prefix_cache_mb = "auto"` (the endpoint's default unless `PGW_PREFIX_CACHE_MB` is set): an eighth
+  of the machine's memory, at most four conversations that fill the context, between 1 GiB and 16 GiB.
+  *Larger than the budget:* a finished request whose KV state exceeds the whole budget is truncated to the
+  positions that fit before it is stored (`KVCache.truncate` then `compact`, which zeroes the dropped storage).
+  Exact for the same reason reuse is: a position's K/V depends only on the tokens up to it, so the kept
+  positions are what a request of exactly those tokens would hold. TTL, eviction, the wipe on any integrity
+  failure or noise alarm and the store-only-after-joined-checks rule are unchanged
+  (`tests/sdk/test_prefix_cache.py`, `tests/sdk/test_long_context_followup.py`).
 
 ### 9.4c Incremental mask reservations (`mask_reservation = "incremental"`; opt-in, default off)
 Mask demand per generated token is prompt-pass rows + one row per decode pass (R with strict speculation, or the
@@ -810,7 +831,8 @@ tiered store) per request. Incremental mode keeps single use and burn-on-close e
 ### 9.4d Long prompts: lane-sized prompt blocks, streamed prompt masks, side-by-side mask reads
 None of these changes a row's bytes, its mask, its checks or its result; each answer is bit-identical to the path
 without them (`tests/engine/test_prompt_lane_blocks.py`, `tests/sdk/test_prompt_lane.py`,
-`tests/sdk/test_prompt_stream.py`, `tests/maskstore/test_read_wr_many.py`, `tests/engine/test_prime_check.py`).
+`tests/sdk/test_prompt_stream.py`, `tests/maskstore/test_read_wr_many.py`, `tests/engine/test_prime_check.py`,
+`tests/engine/test_prompt_block_plan.py`).
 Live (7B, 3,999 prompt rows + 256 answer tokens, c7i.8xlarge client beside an L40S, one run each, 2026-12-03):
 first token after 258 s without them, 178 s with lane-sized blocks, 126 s with both
 (`benchmarks/results/long-context-20261203/`).
@@ -854,6 +876,37 @@ first token after 258 s without them, 178 s with lane-sized blocks, 126 s with b
   tag is verified before any of its rows is used and a failure discards the whole read. The prime-field check of
   a block of at least 2^20 values runs over output-column ranges on the native pool (`PGW_PROMPT_CHECK_SPLIT`,
   default 4): exact sums mod p, the same verdict. Both were single-threaded parts of a prompt block.
+- **The blocks of a prompt trip side by side** (client-local; nothing sent changes; `PGW_PROMPT_BLOCK_THREADS`,
+  default a quarter of the CPUs, between 2 and 8, and 0 = one block after the other on a machine of fewer than 4;
+  `PGW_PROMPT_BLOCK_PLAN=0` also gives the old path). Preparing a block was one thread's work, block after block:
+  take the masks, read `W r` from the stock, quantize, mask, pack. It is now three steps
+  (`MaskedBackend.plan_calls`, `run_plan`, `commit_plan`):
+  1. *Plan*, on the one preparing thread, block after block in row order: everything that depends on that order.
+     The deferred checks are joined, shapes and finite values checked, the reservation extended, and for every
+     item the Freivalds draw, the noise-sampling draw and the take are made. The take is
+     `MaskReservation.take_claim`: the reservation's cursor moves past the rows there, under its lock, with the
+     same lease settling, limits and errors as `take_checked`. A claim names its slots; it holds its own copy of
+     the extent's `r` stream key and no mask data. So the slot every row gets is fixed by the same sequence of
+     calls on the same thread as before.
+  2. *Run*, on a block thread, several blocks at once: `MaskClaim.derive()` derives `r` and reads `W r` of exactly
+     the claimed slots (one native call per claim with the interpreter lock released: every chunk is authenticated
+     with the same key, nonce and tag as any other read, whole chunks are decrypted in place in the result, and a
+     failed tag zeroes the entire result and raises), then the same masking kernel with the same arguments. A
+     claim is derived once or discarded (its key copy zeroed, the rows stay consumed); a second use raises;
+     closing the reservation waits for a derivation in progress and burns the rest.
+  3. *Commit*, on the preparing thread again, in block order: the outbound-noise monitor's checks in the order
+     they always ran, then the request. Requests are sent in block order, at most as many in flight as before.
+  After the reply, the block's checks (prime-field or Freivalds, soundness), unmasking and rescaling run on a
+  block thread; a block's result exists only after its checks passed, and the trip's results are joined in block
+  order. A failure in any block fails the pass: every other block is cancelled and what it holds is wiped
+  (claims discarded). With identical stores the provider receives byte-identical requests in the same order as
+  with the blocks one after the other (`tests/engine/test_prompt_block_plan.py`,
+  `tests/maskstore/test_take_claim.py`, `tests/sdk/test_prompt_lane.py`).
+  Not done, and why: (a) the masks a streamed prompt chunk's factory just produced are not kept in memory for the
+  pass: they would exist in the clear outside the stock's encryption at rest and outside its burn-after-use
+  bookkeeping, so they are written and read back as before; (b) the native thread pool still serves one caller at
+  a time (a second caller runs its work on its own thread), which is what a block thread wants here: each block
+  thread is one worker, and the pool stays with the float step.
 - **The client's float work of a prompt pass** (client-local; nothing sent changes; the same bits). The
   attention of a prompt-sized pass in the v1 formulation runs in units of (eight consecutive rows, KV head)
   that read that head's keys and values once, tile by tile, for all eight rows (`attend_rowblock`; it was one

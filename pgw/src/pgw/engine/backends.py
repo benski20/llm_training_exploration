@@ -862,6 +862,143 @@ class _Prepared:
                 ch.rhs = None
 
 
+@dataclass
+class _PlanItem:
+    """One wire item of a planned block (:meth:`MaskedBackend.plan_calls`): contiguous rows of one call in one
+    mask extent, with the draws made and the rows claimed (or taken) at plan time."""
+
+    ci: int
+    row0: int
+    rows: int
+    lid: LinearId
+    check: bool
+    sampled: bool
+    defer: bool
+    claim: Any  # a ``MaskClaim`` (rows fixed, not derived yet), or None when ``r`` / ``wr`` were taken at plan time
+    r: Any
+    wr: Any
+    token: Any = None
+    u: Any = None
+    uw: Any = None
+    payload: bytes | None = None
+    sx: Any = None
+    rhs: Any = None
+    xh: Any = None
+    xq: Any = None
+
+    def wipe_noise(self) -> None:
+        for a in (self.xh, self.xq):
+            if a is not None:
+                a.fill(0)
+        self.xh = self.xq = None
+
+    def wipe(self) -> None:
+        claim, self.claim = self.claim, None
+        if claim is not None:
+            claim.discard()  # never derived: the rows stay burned
+        for t in (self.r, self.wr):
+            if t is not None:
+                _wipe(t)
+        self.r = self.wr = None
+        if self.rhs is not None:
+            self.rhs.fill(0)
+            self.rhs = None
+        self.wipe_noise()
+
+
+class _BlockPlan:
+    """A block of calls between :meth:`MaskedBackend.plan_calls` and :meth:`MaskedBackend.commit_plan`."""
+
+    def __init__(self, backend: MaskedBackend, calls: tuple[LinearCall, ...], reservations: tuple[Any, ...],
+                 metas: list[_MaskedMeta], xs: list[np.ndarray], one: bool, t0: float):
+        self.backend = backend
+        self.calls = calls
+        self.reservations = reservations
+        self.metas = metas
+        self.xs = xs
+        self.one = one
+        self.items: list[_PlanItem] = []
+        self.state = 0  # 0: planned, 1: ran, 2: committed, 3: wiped
+        self.t_plan = 0.0
+        self.t_run = 0.0
+        self._lock = threading.Lock()
+
+    def wipe(self) -> None:
+        """Zero everything the plan holds (idempotent; a committed plan holds nothing any more)."""
+        with self._lock:
+            if self.state in (2, 3):
+                return
+            self.state = 3
+        for it in self.items:
+            it.wipe()
+
+    def run(self) -> None:
+        with self._lock:
+            if self.state != 0:
+                raise ConfigError("a planned block runs once")
+            self.state = 1
+        t0 = time.perf_counter()
+        b = self.backend
+        ring = b.ring
+        kbits, abits, cap = ring.k, ring.a, int(ring.cap or 0)
+        nb = kbits // 8
+        prep_into = native.fast.trip_prepare_into
+        pool_min = int(b.trip_pool_min_elems)
+        try:
+            for it in self.items:
+                meta = self.metas[it.ci]
+                n, m, rows = meta.in_features, meta.out_features, it.rows
+                xn = self.xs[it.ci]
+                claim, it.claim = it.claim, None
+                if claim is not None:
+                    it.r, it.wr = claim.derive()
+                r, wr = it.r, it.wr
+                r64 = r_np = None
+                try:
+                    if tuple(r.shape) != (rows, n) or tuple(wr.shape) != (rows, m):
+                        raise ShapeError(
+                            f"{it.lid}: mask shapes {tuple(r.shape)}/{tuple(wr.shape)} do not match the linear")
+                    r_np = r.numpy()
+                    r64 = r_np if r_np.dtype == np.int64 and r_np.flags.c_contiguous else \
+                        np.ascontiguousarray(r_np, dtype=np.int64)
+                    buf = np.empty(rows * n * nb, dtype=np.uint8)
+                    sx = np.empty(rows, dtype=np.float64)
+                    xh = np.empty((rows, n), dtype=np.int64) if it.sampled else None
+                    uw_in = None
+                    prime = it.u is not None and is_prime_token(it.token)
+                    if (prime or it.defer) and it.u is not None and it.uw is not None and int(it.u.shape[0]) > 0:
+                        uw_in = it.uw
+                        it.rhs = np.empty((rows, int(it.u.shape[0])), dtype=np.uint64)
+                    x_part = xn if rows == int(xn.shape[0]) else xn[it.row0 : it.row0 + rows]
+                    threads = 0 if rows * n >= pool_min else 1
+                    wn = float(meta.wnorm or 0.0)
+                    try:
+                        if prime:  # prime input half uw . xq mod p (synchronous output half at finish)
+                            prep_into(x_part, r64, kbits, abits, cap, wn, buf, sx, xh, uw_in, it.rhs, threads,
+                                      field=P31)
+                        else:
+                            prep_into(x_part, r64, kbits, abits, cap, wn, buf, sx, xh, uw_in, it.rhs, threads)
+                    except ValueError as exc:
+                        if str(exc).startswith("ring_overflow"):
+                            raise RingOverflowError(str(exc).split(":", 1)[-1].strip()) from exc
+                        raise ShapeError(str(exc)) from exc
+                    it.payload = buf.tobytes()
+                    it.sx = sx
+                    if xh is not None:  # a sampled chunk: xq = centered(x_hat - r) for the monitor's statistics
+                        it.xh = xh
+                        xq = center(torch.from_numpy(xh) - r.to(torch.int64), ring)
+                        it.xq = xq.numpy()
+                finally:
+                    _wipe(r)  # one-time pad: never keep it around
+                    if r64 is not None and r64 is not r_np:
+                        r64.fill(0)
+                    it.r = None
+        except BaseException:
+            self.wipe()
+            raise
+        self.t_run = time.perf_counter() - t0
+
+
 class MaskedBackend(LinearBackend):
     """One-time-masked remote compute.
 
@@ -4939,10 +5076,169 @@ class MaskedBackend(LinearBackend):
         return self._finish(prep, response, remote_s)
 
     @staticmethod
-    def discard(prep: _Prepared | None) -> None:
-        """Wipe a prepared request that will not be sent or finished."""
+    def discard(prep: _Prepared | _BlockPlan | None) -> None:
+        """Wipe a prepared request (or a planned block) that will not be sent or finished."""
         if prep is not None:
             prep.wipe()
+
+    # ---- prompt blocks side by side (plan in order, work on any thread, commit in order) --------------------
+    #: :meth:`plan_calls` is offered (``PGW_PROMPT_BLOCK_PLAN=0``: never; the engine then prepares block after
+    #: block with :meth:`prepare_calls`, as it always did).
+    block_plan = _env_flag("PGW_PROMPT_BLOCK_PLAN", True)
+
+    def plan_calls(self, calls: Sequence[LinearCall]) -> _BlockPlan | None:
+        """:meth:`prepare_calls` in three steps, so that the blocks of a prompt trip can be prepared side by side
+        while every row keeps the mask it would have had: ``plan_calls`` (this call), :meth:`run_plan`,
+        :meth:`commit_plan`. Returns ``None`` (nothing taken, nothing drawn) for calls this path does not serve
+        (padding rows, no TripEngine): the caller then uses :meth:`prepare_calls`.
+
+        ``plan_calls`` runs on the caller's one preparing thread, block after block in row order, and does
+        everything that depends on that order: the deferred checks of these sessions are joined (as in
+        :meth:`prepare_calls`: before any row is taken), shapes and finite activations of every call are checked
+        and the reservations extended before any row is taken, then chunk by chunk the Freivalds draw, the
+        noise-sampling draw and the take. The take is :meth:`MaskReservation.take_claim` where the reservation
+        offers it: the cursor moves past the rows here, in this order, so the rows (slots) of every block are
+        the ones :meth:`prepare_calls` would have taken; only reading and deriving them is left for
+        :meth:`run_plan`. Without ``take_claim`` the rows are taken here in full.
+
+        :meth:`run_plan` (any thread, several plans at once) derives the claimed rows, quantizes, masks and packs
+        with the same kernel and arguments, and holds the result. :meth:`commit_plan` (the preparing thread
+        again, in plan order) runs the outbound-noise monitor's checks in the order :meth:`prepare_calls` would
+        have and builds the request; only then can anything be sent. A plan that fails or is discarded wipes
+        what it holds; its rows stay consumed and are never used again.
+        """
+        if not self.block_plan or not calls or not self.trip_engine:
+            return None
+        for c in calls:
+            if c.meta or c.x.ndim != 2 or int(c.x.shape[0]) < 1:
+                return None
+        if not self._use_trip(calls):
+            return None
+        t0 = time.perf_counter()
+        _note_activity()
+        if self._noise_pending is not None:
+            self._join_noise()
+        if self._pending or self._failed:
+            self._join_pending(calls)
+        reservations, metas = self._precheck(calls)
+        xs: list[np.ndarray] = []
+        for call in calls:
+            x = call.x
+            if x.dtype != torch.float32 or x.device.type != "cpu":
+                x = x.to("cpu", torch.float32)
+            xn = x.detach().numpy()
+            if not xn.flags.c_contiguous:
+                xn = np.ascontiguousarray(xn)
+            if xn.size and not np.isfinite(xn).all():
+                raise RingOverflowError("non-finite activation values cannot be quantized")
+            xs.append(xn)
+        noise = self.noise_monitor
+        plan_call: Any = None
+        if noise is not None:
+            plan_call = getattr(noise, "plan_call", None)
+            if plan_call is None or getattr(noise, "guard_packed", None) is None:
+                plan_call = None
+        want_soundness = self.min_soundness_bits > 0
+        max_item = self.max_rows_per_item
+        one = (self.trip_fast and len(calls) == 1 and int(calls[0].x.shape[0]) <= max_item)
+        plan = _BlockPlan(self, tuple(calls), tuple(reservations), metas, xs, one, t0)
+        items = plan.items
+        try:
+            for ci, (call, res, meta, xn) in enumerate(zip(calls, reservations, metas, xs, strict=True)):
+                t = int(xn.shape[0])
+                lid = call.id
+                n = meta.in_features
+                verify_ok = getattr(res, "take_checked_verify", False) is True
+                verify = self._sound_verifier(lid, n) if want_soundness and verify_ok else None
+                claim_fn = getattr(res, "take_claim", None)
+                defer_lid = self._defer_ok(lid)
+                row = 0
+                while row < t:
+                    check = self._should_check()
+                    sampled = bool(plan_call()) if plan_call is not None else noise is not None
+                    want = check or want_soundness
+                    got = claim_fn(lid, min(t - row, max_item), want, verify) if claim_fn is not None else None
+                    claim = r = wr = None
+                    if got is not None:
+                        rows, claim, chk = got
+                    elif verify is not None:
+                        rows, r, wr, chk = res.take_checked(lid, min(t - row, max_item), want, verify)
+                    else:
+                        rows, r, wr, chk = self._take(res, lid, min(t - row, max_item), want, prime_ok=True)
+                    it = _PlanItem(ci, row, rows, lid, check, sampled, defer_lid, claim, r, wr)
+                    items.append(it)
+                    if chk is not None:
+                        token, u, uw = chk
+                        if verify is None:
+                            self._check_soundness(lid, n, u, token)
+                        if check:
+                            it.token, it.u, it.uw = token, u, uw
+                    row += rows
+        except BaseException:
+            plan.wipe()
+            raise
+        plan.t_plan = time.perf_counter() - t0
+        return plan
+
+    @staticmethod
+    def run_plan(plan: _BlockPlan) -> None:
+        """Second step of :meth:`plan_calls` (any thread): derive, quantize, mask and pack every chunk of the
+        plan. Nothing here depends on other plans or on the order in which plans run."""
+        plan.run()
+
+    def commit_plan(self, plan: _BlockPlan) -> _Prepared:
+        """Third step of :meth:`plan_calls` (the preparing thread, plans in the order they were planned): the
+        outbound-noise monitor sees every chunk in order (its every-call checks, or the statistics of a sampled
+        one) before the request exists, as in :meth:`prepare_calls`. Returns the prepared request."""
+        t0 = time.perf_counter()
+        if plan.state != 1:
+            plan.wipe()
+            raise ConfigError("commit_plan needs a plan that ran and was not committed or discarded")
+        noise = self.noise_monitor
+        try:
+            if noise is not None:
+                plan_call = getattr(noise, "plan_call", None)
+                guard_packed = getattr(noise, "guard_packed", None)
+                if plan_call is None or guard_packed is None:
+                    plan_call = guard_packed = None
+                for it in plan.items:
+                    meta: _MaskedMeta = plan.metas[it.ci]
+                    if guard_packed is not None and not it.sampled:
+                        guard_packed(it.payload, it.rows, meta.in_features)
+                    elif it.xh is not None and it.xq is not None:
+                        x_hat, xq = torch.from_numpy(it.xh), torch.from_numpy(it.xq)
+                        if plan_call is not None:
+                            noise.guard(x_hat, xq, planned=True)  # type: ignore[attr-defined]
+                        else:
+                            noise.guard(x_hat, xq)  # type: ignore[attr-defined]
+                    it.wipe_noise()
+        except BaseException:
+            plan.wipe()
+            raise
+        chunks = [_Chunk(it.ci, it.row0, it.rows, it.lid, None, it.wr, it.u, it.uw, it.payload, it.token,
+                         rhs=it.rhs) for it in plan.items]
+        sx_parts: list[list[np.ndarray]] = [[] for _ in plan.calls]
+        for it in plan.items:
+            sx_parts[it.ci].append(it.sx)
+            it.wr = it.rhs = None  # the chunks own them now
+        plan.state = 2
+        from pgw.wire.messages import ComputeItem, ComputeRequest
+
+        sxs = [np.concatenate(p) if len(p) > 1 else (p[0] if p else np.zeros(0, dtype=np.float64))
+               for p in sx_parts]
+        request = ComputeRequest(
+            request_id=_uuid4_hex(),  # uuid4 format, as on every path
+            fingerprint=self.fingerprint,
+            ring=self.ring.name,
+            items=tuple(ComputeItem(ch.lid.key, ch.rows, ch.payload) for ch in chunks),  # type: ignore[arg-type]
+            deadline_ms=self.deadline_ms,
+        )
+        prep = _Prepared(plan.calls, chunks, sxs, plan.metas, request,
+                         plan.t_plan + plan.t_run + time.perf_counter() - t0)
+        prep.trip = True
+        prep.one = plan.one
+        prep.reservations = plan.reservations
+        return prep
 
 
 class _LocalView:

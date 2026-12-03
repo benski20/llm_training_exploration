@@ -1097,7 +1097,7 @@ class Engine:
         repaired = False
         for attempt in (0, 1, 2):
             rt = ModelRuntime(cfg, self._settings, mask_store=self.store, metrics=GatewayMetrics(enabled=False))
-            rt.prefix_cache_factory = self._prefix_cache_factory
+            rt.prefix_cache_factory = functools.partial(self._prefix_cache_factory, rt)
             rt.mask_wait_hook = functools.partial(self._prompt_mask_wait, h, asyncio.get_running_loop())
             self._bind_halt(h, rt)
             try:
@@ -1499,13 +1499,19 @@ class Engine:
             return False
         return p is True or (p == "auto" and not h.masked_head)
 
-    def _prefix_cache_factory(self, cfg: Any) -> Any:
+    def _prefix_cache_factory(self, rt: Any, cfg: Any) -> Any:
         """The runtime's prefix cache: the multi-entry, longest-prefix client cache (RAM only)."""
-        from pgw.sdk.prefix_cache import ClientPrefixCache
+        from pgw.sdk.prefix_cache import ClientPrefixCache, auto_budget_bytes, kv_token_bytes
 
         o = self.options
-        return ClientPrefixCache(max_bytes=int(float(o.prefix_cache_mb) * (1 << 20)),
-                                 ttl_s=float(o.prefix_cache_ttl_s), max_entries=int(cfg.prefix_cache_max_entries))
+        if o.prefix_cache_mb == "auto":  # from this machine's memory and the model (pgw sdk serve)
+            arch = rt.model.arch
+            context = int(getattr(rt, "max_context", 0) or arch.max_position_embeddings)
+            budget = auto_budget_bytes(kv_token_bytes(arch), context)
+        else:
+            budget = int(float(o.prefix_cache_mb) * (1 << 20))
+        return ClientPrefixCache(max_bytes=budget, ttl_s=float(o.prefix_cache_ttl_s),
+                                 max_entries=int(cfg.prefix_cache_max_entries))
 
     # ---- mask supply: status numbers and the run-time scaler (pgw.sdk.sizing) ------------------------------
     def _watch_supply(self, h: ModelHandle) -> None:

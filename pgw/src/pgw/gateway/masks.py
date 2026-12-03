@@ -622,6 +622,19 @@ class WindowedReservation:
         r, wr = part.take(lid, rows)
         return rows, r, wr, chk
 
+    def take_claim(self, lid: LinearId | str, max_rows: int, checks: bool, verify: Any = None) -> Any:
+        """``MaskReservation.take_claim`` of the current part (the part :meth:`take_checked` would take from,
+        never crossing it): ``(rows, claim, checks)`` with the rows claimed in this call's order and derived
+        later, or ``None`` (nothing changed) when the part does not offer it."""
+        with self._lock:
+            if self._closed:
+                raise MaskReuseError("mask reservation is closed; its unused rows were burned")
+            part = self._current(lid)
+        fn = getattr(part, "take_claim", None)
+        if fn is None or (verify is not None and getattr(part, "take_checked_verify", False) is not True):
+            return None
+        return fn(lid, max_rows, checks, verify)
+
     # ---- native trip leases (PGW_TRIP_NATIVE) -----------------------------------------------------
     @property
     def trip_step_key(self) -> str | None:

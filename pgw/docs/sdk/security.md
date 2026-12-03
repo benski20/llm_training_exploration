@@ -61,8 +61,10 @@ The model weights are public. Their secrecy is not a goal.
   endpoint's region label, a coarse RTT bucket, peak concurrent streams: facts the traffic already shows); we map
   your connection's address to a coarse region, drop the address, and keep only hourly aggregates with small
   counts suppressed ([details](../operations/placement.md#demand-telemetry-and-privacy)).
-* **Prefix cache hits** (opt-in, `prefix_cache=True`): a request that reuses a cached prompt prefix sends only
-  its new tokens' rows, so we can tell that it continued an earlier request and roughly how long its context is.
+* **Prefix cache hits** (opt-in in the library, `prefix_cache=True`; on by default where `pgw sdk serve` serves
+  PGW Chat, `PGW_SERVE_PREFIX_CACHE=off` turns it off): a request that reuses a cached prompt prefix sends only
+  its new tokens' rows, so we can tell that it continued an earlier request, how many of its tokens were new,
+  and roughly how long its context is.
   No content is revealed ([configuration](configuration.md#prefix-cache)).
 * **A compromised client machine.** Anyone controlling the machine that runs your process can read
   everything your process can.

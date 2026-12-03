@@ -650,8 +650,142 @@ fn chunk_open_into(
     }
 }
 
+/// One chunk of [`open_span`]: chunk index, file offset, plaintext length, and the plaintext bytes
+/// `[skip, skip + take)` wanted at `out[dst..dst + take]`.
+#[derive(Clone, Copy, Debug)]
+pub struct OpenJob {
+    pub index: u32,
+    pub offset: u64,
+    pub plain_len: usize,
+    pub skip: usize,
+    pub take: usize,
+    pub dst: usize,
+}
+
+/// Why [`open_span`] failed.
+#[derive(Debug)]
+pub enum OpenError {
+    Io(io::Error),
+    /// Index of the chunk whose tag did not verify.
+    Auth(u32),
+}
+
+/// Read, authenticate and decrypt every chunk of `jobs` from `fd` and put the wanted plaintext bytes
+/// into `out`. A chunk that is wanted whole is read and decrypted in place in `out` (no other copy of
+/// its plaintext exists); a partly wanted chunk goes through a scratch buffer that is zeroized. On any
+/// failure the whole of `out` is zeroed: no unauthenticated byte, and nothing of the chunks that did
+/// verify, is left. The caller has checked that the `out` ranges lie inside `out` and do not overlap.
+pub fn open_span(sealer: &Sealer, fd: i32, jobs: &[OpenJob], out: &mut [u8]) -> Result<(), OpenError> {
+    // SAFETY: `fd` is a valid open descriptor owned by the caller for the whole call.
+    let f = ManuallyDrop::new(unsafe { File::from_raw_fd(fd) });
+    let mut scratch: Zeroizing<Vec<u8>> = Zeroizing::new(Vec::new());
+    let mut run = || -> Result<(), OpenError> {
+        for j in jobs {
+            let mut tag = [0u8; TAG_BYTES];
+            let nonce = sealer.nonce(u64::from(j.index));
+            let aad = sealer.aad(j.index);
+            if j.skip == 0 && j.take == j.plain_len {
+                let buf = &mut out[j.dst..j.dst + j.take];
+                f.read_exact_at(buf, j.offset).map_err(OpenError::Io)?;
+                f.read_exact_at(&mut tag, j.offset + j.plain_len as u64).map_err(OpenError::Io)?;
+                open_in_place(&sealer.aead, nonce, &aad, &tag, buf).map_err(|_| OpenError::Auth(j.index))?;
+            } else {
+                scratch.resize(j.plain_len, 0);
+                let buf = &mut scratch[..j.plain_len];
+                f.read_exact_at(buf, j.offset).map_err(OpenError::Io)?;
+                f.read_exact_at(&mut tag, j.offset + j.plain_len as u64).map_err(OpenError::Io)?;
+                open_in_place(&sealer.aead, nonce, &aad, &tag, buf).map_err(|_| OpenError::Auth(j.index))?;
+                out[j.dst..j.dst + j.take].copy_from_slice(&buf[j.skip..j.skip + j.take]);
+                zeroize::Zeroize::zeroize(buf);
+            }
+        }
+        Ok(())
+    };
+    let r = run();
+    scrub_stack();
+    if r.is_err() {
+        zeroize::Zeroize::zeroize(out);
+    }
+    r
+}
+
+/// ``chunks_open_span(key, nonce_prefix, header_digest, fd, jobs, out)``: read, authenticate and decrypt
+/// several encrypted segment chunks in one call, the GIL released throughout, and put the wanted plaintext
+/// bytes into the writable buffer ``out``. ``jobs`` is a list of ``(index, offset, plain_len, skip, take,
+/// dst)``: chunk ``index`` (nonce and AAD as in the writer) has ``plain_len`` plaintext bytes at file
+/// ``offset`` (the 16-byte tag follows); bytes ``[skip, skip + take)`` of its plaintext go to
+/// ``out[dst:dst + take]``. The ``out`` ranges must be in ascending order and must not overlap. Each chunk
+/// is opened exactly as ``chunk_open_into`` does (same key, nonce, AAD, tag check).
+///
+/// ``out`` must not be touched by any other thread during the call. On any failure (short read,
+/// authentication) all of ``out`` is zeroed and ``OSError`` / ``ValueError("auth: chunk <index> ...")`` is
+/// raised: no unauthenticated plaintext is ever left behind.
+#[pyfunction]
+fn chunks_open_span(
+    py: Python<'_>,
+    key: &Bound<'_, PyAny>,
+    nonce_prefix: &[u8],
+    header_digest: &[u8],
+    fd: i32,
+    jobs: Vec<(u64, u64, u64, u64, u64, u64)>,
+    out: &Bound<'_, PyAny>,
+) -> PyResult<()> {
+    use pyo3::exceptions::PyOSError;
+    check_fd(fd)?;
+    let pb = PyBuffer::<u8>::get(out).map_err(|_| PyTypeError::new_err("out must be a writable buffer of bytes"))?;
+    if pb.readonly() || !pb.is_c_contiguous() {
+        return Err(value_err("out must be writable and C-contiguous"));
+    }
+    let len = pb.len_bytes();
+    let mut end = 0u64;
+    let mut parsed = Vec::with_capacity(jobs.len());
+    for (index, offset, plain_len, skip, take, dst) in jobs {
+        if index > u64::from(u32::MAX) {
+            return Err(value_err(format!("chunk index {index} does not fit the 32-bit AAD field")));
+        }
+        let file_end = offset.checked_add(plain_len).and_then(|v| v.checked_add(TAG_BYTES as u64));
+        if file_end.is_none_or(|v| v > i64::MAX as u64) || plain_len > isize::MAX as u64 {
+            return Err(value_err("file offset out of range"));
+        }
+        if skip.checked_add(take).is_none_or(|v| v > plain_len) {
+            return Err(value_err(format!("chunk {index}: bytes [{skip}, {skip}+{take}) exceed {plain_len}")));
+        }
+        match dst.checked_add(take) {
+            Some(e) if dst >= end && e <= len as u64 => end = e,
+            _ => return Err(value_err(format!("chunk {index}: out range [{dst}, {dst}+{take}) is out of order"))),
+        }
+        parsed.push(OpenJob {
+            index: index as u32,
+            offset,
+            plain_len: plain_len as usize,
+            skip: skip as usize,
+            take: take as usize,
+            dst: dst as usize,
+        });
+    }
+    let sealer = sealer(key, nonce_prefix, header_digest)?;
+    let ptr = pb.buf_ptr() as usize;
+    let res = py.allow_threads(|| {
+        // SAFETY: `pb` holds a buffer export of `len` contiguous writable bytes (the object cannot be
+        // resized or freed while it lives) that nobody else touches during the call (documented contract).
+        let buf = unsafe { std::slice::from_raw_parts_mut(ptr as *mut u8, len) };
+        let r = open_span(&sealer, fd, &parsed, buf);
+        drop(sealer); // the key schedule is wiped here, on the thread that used it
+        r
+    });
+    drop(pb);
+    match res {
+        Ok(()) => Ok(()),
+        Err(OpenError::Io(e)) => Err(PyOSError::new_err(format!("chunk read failed: {e}"))),
+        Err(OpenError::Auth(i)) => {
+            Err(PyValueError::new_err(format!("auth: chunk {i} failed authentication (corrupt or tampered)")))
+        }
+    }
+}
+
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(chunk_open_into, m)?)?;
+    m.add_function(wrap_pyfunction!(chunks_open_span, m)?)?;
     m.add_function(wrap_pyfunction!(seal_chunks, m)?)?;
     m.add_function(wrap_pyfunction!(seal_ring_chunks, m)?)?;
     Ok(())

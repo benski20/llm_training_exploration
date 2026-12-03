@@ -32,6 +32,7 @@ import asyncio
 import hashlib
 import itertools
 import logging
+import os
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -42,7 +43,7 @@ import numpy as np
 from pgw.engine.kv_cache import KVCache
 from pgw.engine.prefix_cache import ConversationPrefixCache, PrefixHit, PrefixSink, _common_prefix, _Entry
 
-__all__ = ["ClientPrefixCache", "copy_prefix", "scope_key"]
+__all__ = ["ClientPrefixCache", "auto_budget_bytes", "copy_prefix", "kv_token_bytes", "scope_key"]
 
 log = logging.getLogger(__name__)
 
@@ -54,6 +55,33 @@ def scope_key(scope: str, conversation: str | None) -> str:
     """The prefix key of a request: its lookup ``scope`` (as a fixed-length digest, so no ``user`` or
     conversation string can alias another scope) and its conversation (settle waits are per key)."""
     return f"{hashlib.sha256(scope.encode()).hexdigest()}{_CONV}{conversation or ''}"
+
+
+#: ``prefix_cache_mb = "auto"``: never below the library's fixed default, never above this, ...
+AUTO_MIN_BYTES = 1 << 30
+AUTO_MAX_BYTES = 16 << 30
+#: ... at most this fraction of the machine's memory (the model, the mask stock's page cache and the live
+#: requests' own KV state need the rest) and at most this many conversations that fill the model's context.
+AUTO_RAM_FRACTION = 8
+AUTO_FULL_CONTEXTS = 4
+
+
+def kv_token_bytes(arch: Any) -> int:
+    """Bytes of float32 KV state per cached token of a model: keys and values of every layer."""
+    return 2 * int(arch.num_layers) * int(arch.num_kv_heads) * int(arch.head_dim) * 4 + 8
+
+
+def auto_budget_bytes(token_bytes: int, context_tokens: int, ram_bytes: int | None = None) -> int:
+    """The prefix cache's memory budget when none is configured (``prefix_cache_mb = "auto"``): an eighth of the
+    machine's memory, at most four conversations that fill the model's context, between 1 GiB and 16 GiB.
+    A function of the machine and the model only (64 GB and a 7B model: 8 GiB, about 74,000 tokens)."""
+    if ram_bytes is None:
+        try:
+            ram_bytes = int(os.sysconf("SC_PAGE_SIZE")) * int(os.sysconf("SC_PHYS_PAGES"))
+        except (AttributeError, OSError, ValueError):  # not known here: the fixed default
+            ram_bytes = 0
+    by_model = AUTO_FULL_CONTEXTS * max(1, int(context_tokens)) * max(1, int(token_bytes))
+    return max(AUTO_MIN_BYTES, min(AUTO_MAX_BYTES, int(ram_bytes) // AUTO_RAM_FRACTION, by_model))
 
 
 def _scope_of(key: str) -> str:
@@ -147,7 +175,7 @@ class ClientPrefixCache(ConversationPrefixCache):
         self._ids = itertools.count(1)
         self.scope_wait_s = max(0.0, float(scope_wait_s))
         self.stats.update({"moved": 0, "copied": 0, "copied_tokens": 0, "given_back": 0, "subsumed": 0,
-                           "scope_waits": 0})
+                           "scope_waits": 0, "truncated": 0})
 
     # ---- request side ----------------------------------------------------------------------------------
     def scope_settling(self, key: str) -> bool:
@@ -229,10 +257,34 @@ class ClientPrefixCache(ConversationPrefixCache):
         if n <= 0 or len(tokens) < n:
             cache.clear()
             return False
+        plen = getattr(sink, "prompt_len", None)
+        keep = self._fit(cache, n)
+        if keep < n:
+            # larger than the whole budget: keep the tokens that fit. The KV state of a position depends only on
+            # the tokens up to it, so the first `keep` positions are exactly what a request of those tokens holds;
+            # the dropped positions are zeroed by compact() below.
+            if keep < self.min_tokens:
+                cache.clear()
+                with self._lock:
+                    self.stats["refused"] += 1
+                return False
+            cache.truncate(keep)
+            n = keep
+            plen = None if plen is None else min(int(plen), keep)
+            with self._lock:
+                self.stats["truncated"] += 1
         cache.compact()
         arr = np.asarray(tokens[:n], dtype=np.int64).copy()
-        e = _ScopedEntry(arr, cache, self._clock(), self._scope_fn(sink.key), getattr(sink, "prompt_len", None))
+        e = _ScopedEntry(arr, cache, self._clock(), self._scope_fn(sink.key), plen)
         return self._store(e, sink.epoch)
+
+    def _fit(self, cache: KVCache, n: int) -> int:
+        """How many of the cache's ``n`` committed positions an entry within the budget can hold."""
+        cap = max(1, int(cache.capacity))
+        per = -(-int(cache.nbytes()) // cap) + 8  # bytes per position (rounded up) and its token id
+        if n * per <= self.max_bytes:
+            return n
+        return max(0, min(n, int(self.max_bytes) // per))
 
     def _store(self, e: _ScopedEntry, epoch: int, refused_stat: bool = True) -> bool:
         wiped: list[_Entry] = []

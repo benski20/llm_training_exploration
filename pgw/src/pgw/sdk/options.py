@@ -382,7 +382,10 @@ class SDKOptions:
             masked head (opt-in: the provider then sees a shorter prompt pass for a request that hits the cache,
             i.e. *that* it continued an earlier prompt); ``False``: off.
         prefix_cache_mb: Memory budget of the stored KV caches per model and process (MiB, default 1024; least
-            recently used entries are wiped first). Live requests' caches are not counted.
+            recently used entries are wiped first). Live requests' caches are not counted. ``"auto"`` (what
+            ``pgw sdk serve`` uses when nothing is set): from this machine's memory and the model
+            (:func:`pgw.sdk.prefix_cache.auto_budget_bytes`). A finished request whose KV state is larger than
+            the budget is kept up to the tokens that fit.
         prefix_cache_ttl_s: A stored KV cache unused this long is wiped (default 600 s).
         prefix_cache_scope: Which requests may reuse each other's prefixes: ``"user"`` (default: the same OpenAI
             ``user``, so one application user's timing cannot reveal another's prompts) or ``"client"`` (every
@@ -565,7 +568,7 @@ class SDKOptions:
     native: bool = True
     masked_head: Literal["auto", "on", "off"] = "auto"
     prefix_cache: bool | Literal["auto"] = "auto"
-    prefix_cache_mb: float = 1024.0
+    prefix_cache_mb: float | Literal["auto"] = 1024.0
     prefix_cache_ttl_s: float = 600.0
     prefix_cache_scope: Literal["user", "client"] = "user"
     hint: Literal["auto", "local", "provider"] = "auto"
@@ -702,7 +705,7 @@ class SDKOptions:
         # a long document's KV state is large (about 115 KB per token at 7B)
         pmb = os.environ.get("PGW_PREFIX_CACHE_MB", "").strip()
         if pmb:
-            base["prefix_cache_mb"] = float(pmb)
+            base["prefix_cache_mb"] = "auto" if pmb.lower() == "auto" else float(pmb)
         pttl = os.environ.get("PGW_PREFIX_CACHE_TTL_S", "").strip()
         if pttl:
             base["prefix_cache_ttl_s"] = float(pttl)
@@ -740,8 +743,10 @@ class SDKOptions:
             raise ValueError("lane must be 'auto', 'stream' or 'off'")
         if self.prefix_cache not in (True, False, "auto"):
             raise ValueError("prefix_cache must be True, False or 'auto'")
-        if not 1.0 <= float(self.prefix_cache_mb) <= float(1 << 20):
-            raise ValueError("prefix_cache_mb must be between 1 and 1048576")
+        if self.prefix_cache_mb != "auto" and not (
+                isinstance(self.prefix_cache_mb, (int, float)) and not isinstance(self.prefix_cache_mb, bool)
+                and 1.0 <= float(self.prefix_cache_mb) <= float(1 << 20)):
+            raise ValueError("prefix_cache_mb must be between 1 and 1048576, or 'auto'")
         if not 1.0 <= float(self.prefix_cache_ttl_s) <= 7 * 86400.0:
             raise ValueError("prefix_cache_ttl_s must be between 1 and 604800 seconds")
         if self.prefix_cache_scope not in ("user", "client"):

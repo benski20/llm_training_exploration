@@ -128,6 +128,7 @@ _NON_FIELD_ENV = {
     "PGW_PROMPT_STREAM_WAIT_S",  # read by pgw.sdk.engine (the gateway's mask_prompt_stream_wait_s)
     "PGW_PROMPT_LANE",  # read by pgw.gateway.runtime (prompt trips in blocks the trip lane takes: SPEC 9.4d)
     "PGW_MASK_READ_THREADS",  # read by pgw.maskstore.store (side-by-side W r reads of a prompt block)
+    "PGW_PROMPT_BLOCK_THREADS",  # read by pgw.engine.model (the blocks of a prompt trip side by side: SPEC 9.4d)
     # the client's float work of a prompt pass (timing only; rust/pgw-fast/src/attn.rs and layer.rs: SPEC 9.4d)
     "PGW_ATTN_PROMPT_THREADS", "PGW_ATTN_ROWBLOCK", "PGW_FLOAT_ROW_PAR",
     "PGW_MASK_YIELD_PROMPT_FOLLOW",  # read by pgw.sdk.maskyield (the factory follows a streamed prompt pass)

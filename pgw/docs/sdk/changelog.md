@@ -5,6 +5,16 @@ major version is 0, minor versions may change interfaces, and such changes are l
 
 ## Unreleased: automatic machine settings, a short setup, an AWS launch template
 
+* **Follow-up questions on an endpoint run only their new tokens.** `pgw sdk serve` now reuses the earlier turns
+  of a conversation whenever it serves PGW Chat (`--prefix-cache auto`; before, `auto` meant the library's
+  default, which is off with the encrypted output layer). The library's own default is unchanged. With reuse on,
+  our service can tell that a request began with the same tokens as an earlier one of your server (it continued
+  a conversation) and how many of its tokens were new, and estimate the conversation's length from timing;
+  nothing about content. `--prefix-cache off` or `PGW_SERVE_PREFIX_CACHE=off` turns it off. The cache's memory
+  is sized from the server (`prefix_cache_mb="auto"`: an eighth of its memory, at most four full contexts,
+  1 to 16 GiB; `PGW_PREFIX_CACHE_MB` sets it), and a conversation larger than the budget is now kept up to the
+  tokens that fit instead of not at all (`truncated` in the counters). Answers are bit-identical with reuse on
+  or off.
 * **Long prompts start sooner and run faster** (measured once, 7B, a prompt of 3,999 tokens, a c7i.8xlarge
   client beside an L40S provider, empty stock: first token after 126 s instead of 258 s).
   * The trips of a prompt of more than 1,024 tokens now travel on the provider's trip lane in blocks it takes
@@ -16,6 +26,12 @@ major version is 0, minor versions may change interfaces, and such changes are l
     reused. `PGW_PROMPT_STREAM=0` turns it off. `client.status()` shows `mask_stock.prompt_stream`.
   * A prompt block's masks are read and decrypted from the stock on several threads, and its check runs on the
     native pool (not yet measured on a server).
+  * The blocks of a long prompt's round trips are prepared and checked on several threads side by side instead
+    of one after the other (the masks of each block are read from the stock with one read and decrypted straight
+    into place). The mask every row takes, the bytes sent and their order are unchanged, and every check runs
+    before its result is used. Measured on a 4-vCPU machine at 7B shapes (two layers, no network): a 512-token
+    prompt pass takes 0.44-0.51 s instead of 0.58-0.72 s. Not yet measured on a server.
+    `PGW_PROMPT_BLOCK_THREADS=0` gives the old behaviour.
   * The client's own work inside a long prompt (its attention grows with the square of the length: 88 s of a
     243 s prompt pass at 8,000 tokens) is cheaper: the attention reads the keys and values once per eight prompt
     rows instead of once per row and may use up to 16 threads, and the norms, the SiLU gate and the residual adds

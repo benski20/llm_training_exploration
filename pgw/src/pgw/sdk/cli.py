@@ -1035,6 +1035,35 @@ def _serve_guard(token_file: Path | None, limit_flags: dict[str, Any], trusted_p
     return guard
 
 
+def _serve_options(prefix_cache: str, chat: bool, model: str | None, **kw: Any) -> tuple[Any, str]:
+    """The client options of ``pgw sdk serve`` and a line about conversation reuse to print (or ``""``).
+
+    ``--prefix-cache auto`` with PGW Chat served: reuse of a conversation's earlier turns is on (the library's own
+    default stays as it is), unless the configuration cannot have it (a schedule other than ``standard``, a fused
+    model variant): then the library's default applies and the line says why. ``on`` / ``off`` are taken as given.
+    The cache's memory is sized from the machine and the model unless ``PGW_PREFIX_CACHE_MB`` is set."""
+    from pgw.sdk.options import MODEL_VARIANTS, SDKOptions, canonical_model
+
+    more: dict[str, Any] = {}
+    if not os.environ.get("PGW_PREFIX_CACHE_MB", "").strip():
+        more["prefix_cache_mb"] = "auto"
+    if prefix_cache != "auto":
+        return SDKOptions.from_env(**kw, **more, prefix_cache=prefix_cache == "on"), ""
+    if not chat:
+        return SDKOptions.from_env(**kw, **more), ""
+    base = SDKOptions.from_env(**kw, **more)
+    why = ""
+    if base.schedule != "standard":
+        why = f"schedule {base.schedule!r}"
+    elif model is not None and canonical_model(model) in MODEL_VARIANTS:
+        why = f"model {canonical_model(model)}"
+    if why:
+        return base, f"note: earlier turns of a conversation are not reused ({why} does not combine with it)"
+    return (SDKOptions.from_env(**kw, **more, prefix_cache=True),
+            "conversation reuse: on (a follow-up runs only its new tokens; the provider can tell that a request "
+            "continued an earlier one and how many tokens were new; --prefix-cache off turns it off)")
+
+
 @sdk_group.command("serve")
 @click.option("--model", default=None, help="Model used when a request names none (default: as pgw setup, the "
               "service's default model for your key), prepared before the port opens")
@@ -1059,10 +1088,12 @@ def _serve_guard(token_file: Path | None, limit_flags: dict[str, Any], trusted_p
               "documents are searched for the passages closest to the question)")
 @click.option("--prefix-cache", type=click.Choice(["auto", "on", "off"]), default="auto", show_default=True,
               envvar="PGW_SERVE_PREFIX_CACHE",
-              help="Reuse the earlier turns of a conversation (chat follow-ups, requests with a conversation_id): a "
-              "follow-up on a long document then runs only its new tokens. on: the provider can tell that a "
-              "request continued an earlier one and how many tokens were new. auto: the library's default "
-              "(reuse only for models without the encrypted output layer)")
+              help="Reuse the earlier turns of a conversation: a follow-up on a long document then runs only its "
+              "new tokens. With it the provider can tell that a request began with the same tokens as an earlier "
+              "one of this port (it continued a conversation) and how many of its tokens were new; nothing about "
+              "what they are. auto: on when PGW Chat is served (the default), else the library's default; off: "
+              "never. Memory: PGW_PREFIX_CACHE_MB, by default from this machine's memory and the model "
+              "[PGW_SERVE_PREFIX_CACHE]")
 @click.option("--trusted-proxy", is_flag=True, envvar="PGW_SERVE_TRUSTED_PROXY",
               help="Every request comes through a reverse proxy of your own that ends TLS: believe its "
               "X-Forwarded-Proto, X-Forwarded-Host and X-Forwarded-For (the "
@@ -1099,7 +1130,7 @@ def serve_cmd(model: str | None, host: str, port: int, api_key_file: Path | None
     from pgw.sdk import profile
     from pgw.sdk.client import OpenAI
     from pgw.sdk.keys import parse_key
-    from pgw.sdk.options import SDKOptions, canonical_model
+    from pgw.sdk.options import canonical_model
     from pgw.sdk.serve import keep_memory_private, make_chat, make_server
 
     apply_malloc_tuning()
@@ -1116,15 +1147,18 @@ def serve_cmd(model: str | None, host: str, port: int, api_key_file: Path | None
         if not sep or not pinned.strip() or not fp.strip():
             raise click.BadParameter(f"--pin expects MODEL=FINGERPRINT, not {p!r}")
         fps[pinned.strip().lower()] = fp.strip().lower()
-    more: dict[str, Any] = {} if prefix_cache == "auto" else {"prefix_cache": prefix_cache == "on"}
+    okw: dict[str, Any] = {"cache_dir": cache_dir, "state_dir": state_dir, "model_fingerprints": fps or None}
     try:
-        opts = SDKOptions.from_env(cache_dir=cache_dir, state_dir=state_dir, model_fingerprints=fps or None, **more)
+        opts, prefix_note = _serve_options(prefix_cache, chat, model, **okw)
     except ValueError as exc:  # e.g. --prefix-cache on with PGW_SCHEDULE=fused
         raise click.ClickException(str(exc)) from None
     try:
         if model is None:
             model = _only_model(key_text, opts)
+            opts, prefix_note = _serve_options(prefix_cache, chat, model, **okw)  # the key's model is known now
         name = canonical_model(model)
+        if prefix_note:
+            click.echo(prefix_note, err=True)
         # the machine profile pgw setup chose, before any thread of the client starts: under the same-zone profile
         # this process stays on the decode CPUs and the mask factory on its own
         rec = profile.apply(opts.state_dir, name, parse_key(key_text).service_url)

@@ -568,6 +568,54 @@ class SegmentFile:
             del out[n:]
         return out
 
+    def read_span(self, first: ChunkRef, last: ChunkRef) -> bytes:
+        """The ciphertext of the consecutive chunks ``first`` .. ``last`` (of one linear) in one read."""
+        if self._f is None:
+            raise MaskStoreError(f"segment {self.header.segment_id} is closed")
+        size = last.offset + last.cipher_len - first.offset
+        try:
+            data = os.pread(self._f.fileno(), size, first.offset)
+        except OSError as exc:
+            raise MaskStoreError(f"read error in segment {self.header.segment_id}: {exc.strerror}") from exc
+        if len(data) != size:
+            raise MaskStoreError(f"segment {self.header.segment_id} is truncated")
+        return data
+
+    def decrypt_span_into(self, ref: ChunkRef, ct: memoryview, out: memoryview) -> None:
+        """Authenticate and decrypt chunk ``ref`` from its ciphertext ``ct`` (``ref.cipher_len`` bytes, e.g. a
+        slice of :meth:`read_span`) into ``out`` (exactly ``ref.plain_len`` writable bytes; nothing beyond them
+        is touched). The same key, nonce, associated data and tag check as :meth:`decrypt_into`. On a failed
+        tag ``out`` is zeroed and :class:`MaskStoreError` raised: the caller must not have used ``out`` before
+        this returns."""
+        dek = self._dek
+        if self._aead is None or dek is None:
+            raise MaskStoreError("segment data key not available")
+        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+        n = ref.plain_len
+        if len(ct) != n + GCM_TAG_BYTES or len(out) != n:
+            raise MaskStoreError(f"segment {self.header.segment_id} chunk {ref.index}: bad span")
+        tail = bytearray(31)  # update_into wants room for a partial block: the last <= 16 bytes go through here
+        try:
+            d = Cipher(algorithms.AES(dek), modes.GCM(chunk_nonce(self._nonce_prefix, ref.index),
+                                                       bytes(ct[n:]))).decryptor()
+            d.authenticate_additional_data(chunk_aad(self.header_digest, ref.index))
+            head = max(0, n - 16)
+            got = d.update_into(ct[:head], out) if head else 0
+            got += d.update_into(ct[head:n], tail)
+            out[head:n] = memoryview(tail)[: n - head]
+            d.finalize()
+            if got != n:  # pragma: no cover - GCM is a stream mode
+                raise InvalidTag
+        except InvalidTag as exc:
+            out[:] = bytes(n)
+            raise MaskStoreError(
+                f"segment {self.header.segment_id}: chunk {ref.index} failed authentication (corrupt or tampered)",
+                details={"segment_id": self.header.segment_id, "chunk": ref.index},
+            ) from exc
+        finally:
+            tail[:] = bytes(31)
+
     def iter_chunks(self) -> list[ChunkRef]:
         """All chunk references in file order."""
         return self.layout.chunks()

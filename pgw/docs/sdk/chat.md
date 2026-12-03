@@ -107,8 +107,10 @@ The **Encrypted** indicator at the top opens "What is true right now":
 ### What our service can see
 
 Which model you use, how many tokens each request has, when you send requests and how much traffic they make, your
-key (that is, your account) and your IP address. With `--prefix-cache on` it can also tell that a request continued
-an earlier one and roughly how long the conversation is. It never sees text. We do not describe this as
+key (that is, your account) and your IP address. With `--prefix-cache on` (the default on an
+[endpoint](#on-your-endpoint), off by default in the local app) it can also tell that a request continued an
+earlier one and how many of its tokens were new, and estimate roughly how long the conversation is. It never
+sees text. We do not describe this as
 "end-to-end encrypted" or "anonymous": our GPUs compute on your (encrypted) data, and your key identifies your account.
 
 ## Security of the local app
@@ -218,13 +220,29 @@ whole says so when it is uploaded ("This is a long document ... reading it takes
 answer starts"), and while the model reads it the place of the answer shows **"Reading your document: 40%"**
 with the tokens read so far (`progress` events of the chat's stream: rows done of total, counts only).
 
-Follow-up questions on a long document re-read the whole conversation unless prefix reuse is on (`pgw sdk serve
---prefix-cache on`, or `PGW_SERVE_PREFIX_CACHE=on`; default `auto`, the library's default). With it a follow-up
-runs only its new tokens. It changes what our service can tell about a request (that it continued an earlier
-one): see [Prefix cache](configuration.md#prefix-cache) before turning it on. A 7B conversation keeps about
-115 KB of memory per token on the server (460 MB at 4,000 tokens); set `PGW_PREFIX_CACHE_MB` above the
-default 1024 for documents beyond about 9,000 tokens, and `PGW_PREFIX_CACHE_TTL_S` above the default 600 if
-people take longer than ten minutes between questions.
+**Follow-up questions run only their new tokens.** On an endpoint the earlier turns of a conversation are
+reused (`pgw sdk serve --prefix-cache auto`, the default, turns reuse on whenever the chat is served; the client
+library's own default is unchanged). The second question on a long document then waits for its own few tokens,
+not for the document again, and takes encryption masks only for them. Answers are bit-identical to reading the
+whole conversation again.
+
+* **What our service learns with it, stated plainly.** A reused request sends only its new tokens, so our service
+  can tell that a request began with the same tokens as an earlier request of your server in the last ten minutes (the usual case: the next turn of a conversation; also a regenerated or edited turn, or a new conversation that starts with the same instructions and document), and how many of its tokens were new. From the timing of the answer it can also estimate roughly how long
+  the whole conversation is (without reuse it sees that length exactly, on every turn). It learns nothing about
+  what any token is: every row it receives is encrypted with a fresh one-time mask, as before. The analysis is in
+  [Prefix cache](configuration.md#prefix-cache).
+* **Turning it off:** `pgw sdk serve --prefix-cache off`, or `PGW_SERVE_PREFIX_CACHE=off` in the server's
+  environment. Every turn then reads its whole conversation again, and our service sees every turn's full
+  length instead.
+* **Where it does not apply:** with a schedule other than `standard` (`PGW_SCHEDULE`) or a fused model variant
+  the server starts without reuse and says so in one line at start-up.
+* **Memory.** The earlier turns stay in the server's memory only (never on disk, never sent anywhere), about
+  115 KB per token at 7B (460 MB at 4,000 tokens). The budget is sized from the server: an eighth of its memory,
+  at most four conversations that fill the model's context, between 1 GiB and 16 GiB (8 GiB on a 64 GB server:
+  about 74,000 tokens at 7B). `PGW_PREFIX_CACHE_MB` sets it yourself. Least recently used conversations are
+  wiped first. A conversation larger than the whole budget is kept up to the tokens that fit, and its next turn
+  reads the rest again. A conversation unused for ten minutes is wiped (`PGW_PREFIX_CACHE_TTL_S`, default 600):
+  the next question after a longer pause reads the whole conversation once more.
 
 * Documents that fit are sent whole.
 * Larger ones are cut into passages of about 220 tokens and the passages closest to your message are sent, in

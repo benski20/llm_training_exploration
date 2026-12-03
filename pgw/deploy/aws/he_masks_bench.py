@@ -374,6 +374,10 @@ def prompt_pass(c: Any, model: str) -> dict[str, Any]:
                                "chunk_on_demand": bool(getattr(rt.model, "prefill_chunk_demand", False)),
                                "prompt_stream_slots": int(getattr(rt, "prompt_stream_taken", 0) or 0),
                                "check_split": int(getattr(rt.backend, "prompt_check_split", 0) or 0),
+                               # threads that work on the blocks of a prompt trip side by side (0: one
+                               # block after the other); with it the profile's prepare_ms and finish_ms are
+                               # sums over those threads, so compare pass_ms
+                               "prompt_block_threads": int(getattr(rt.model, "prompt_block_threads", 0) or 0),
                                # seconds chunk reservations waited for the mask factory (cumulative; ahead
                                # reservations wait in the background, so an upper bound of what the pass lost)
                                "prompt_stream_wait_s": round(float(getattr(rt, "prompt_stream_wait_s", 0.0)), 2),

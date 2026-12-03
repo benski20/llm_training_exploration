@@ -489,6 +489,9 @@ class MaskReservation:
         #: Leases prepared ahead / attached from ahead (statistics).
         self.leases_ahead = 0
         self.leases_ahead_used = 0
+        #: :class:`MaskClaim` derivations running now (:meth:`take_claim`): :meth:`close` waits for them.
+        self._claims_busy = 0
+        self._claims_idle = threading.Condition(self._lock)
 
     def __repr__(self) -> str:
         return (
@@ -634,6 +637,65 @@ class MaskReservation:
                 verify(chk)
             r, wr = self._take_locked(key, ei, ex, start, rows, compact=True)
         return rows, r, wr, chk
+
+    def take_claim(
+        self, lid: LinearId | str, max_rows: int, checks: bool,
+        verify: Callable[[Any], None] | None = None,
+    ) -> tuple[int, MaskClaim, tuple[tuple[str, str], np.ndarray, np.ndarray] | None] | None:
+        """:meth:`take_checked` in two steps, for a caller that prepares several blocks of rows side by side.
+
+        This call does everything of :meth:`take_checked` that decides *which* rows the caller gets, under the
+        reservation's lock and in the caller's order: the same errors, the same ``verify`` before any row is
+        taken, the same ``rows = min(max_rows, rows left in the current extent)``, and the cursor of ``lid``
+        advanced past those rows (from here on they are never handed out again, whatever happens to the claim).
+        It returns ``(rows, claim, checks)``; ``claim.derive()`` then gives exactly the ``(r, W r)`` that
+        :meth:`take_checked` would have returned for the same cursor position: the rows are named by their
+        slots, which were fixed here. ``derive`` may run on any thread and at most once; a claim that is never
+        derived (``discard``, an error, a closed reservation) leaves its rows burned, like every row past the
+        cursor that was not used.
+
+        Returns ``None`` (nothing changed: the caller then uses :meth:`take_checked`) where the two-step form is
+        not offered: rows staged by :meth:`prefetch`, an in-memory ring segment, or no native row decoder.
+        """
+        key = self._key(lid)
+        if not isinstance(max_rows, int) or isinstance(max_rows, bool) or max_rows <= 0:
+            raise ConfigError(f"rows must be a positive int, got {max_rows!r}")
+        if not _native_unpack:
+            return None
+        with self._lock:
+            self._alive()
+            if self._lease or self._next:
+                self._settle_locked(key)
+            start = self._cursor[key]
+            if start >= self._slots:
+                raise MaskExhaustedError(
+                    "mask reservation exhausted", details={"linear": key, "needed": max_rows, "remaining": 0}
+                )
+            ei = self._cursor_extent(key, start)
+            ex = self._extents[ei]
+            if key in self._stage or not isinstance(ex.seg, SegmentFile):
+                return None
+            rows = min(max_rows, ex.end_row - start)
+            chk = self._compact_locked(key, ei) if checks else None
+            if verify is not None and chk is not None:
+                verify(chk)
+            rkey = self._rkey_cache.get((ei, key))
+            if rkey is None:
+                seed, _ = ex.secrets()
+                rkey = self._rkey_cache[(ei, key)] = bytearray(SeedExpander(seed).stream_key("r", key))
+            lin = self._linears[key][1]
+            slot0 = ex.ext.start + (start - ex.first_row)
+            # Advance first: whatever happens below or to the claim, these rows are never handed out again.
+            self._cursor[key] = start + rows
+            claim = MaskClaim(self, ex.seg, bytearray(rkey), ex.li[key], lin, slot0, rows)
+            if slot0 + rows >= ex.ext.start + ex.ext.count:  # this linear is done with the extent (_derive_locked)
+                done = self._chunk_cache.pop((ei, key), None)
+                if done is not None:
+                    _zero(done[1])
+                old = self._rkey_cache.pop((ei, key), None)
+                if old is not None:
+                    _zero(old)
+        return rows, claim, chk
 
     def _claim_plan_locked(
         self, key: str, max_rows: int, checks: bool, pending: set[int], deferred: list[bytearray],
@@ -1461,6 +1523,10 @@ class MaskReservation:
             if self._closed:
                 return
             self._closed = True
+            # Claims being derived on other threads read the segment files and keys wiped below: wait for them
+            # (bounded: one block's rows each). A claim not started yet finds the reservation closed and fails.
+            while self._claims_busy:
+                self._claims_idle.wait(1.0)
             # Native trip leases: no more rows, in-flight trips fail closed, keys zeroized, chunks
             # zeroed once no trip reads them; the cursor is the lease's (rows handed out).
             for lk, lease in self._lease.items():
@@ -1513,10 +1579,164 @@ class MaskReservation:
                 self.close()
 
 
+class MaskClaim:
+    """The next ``rows`` rows of one linear of a :class:`MaskReservation`, claimed by
+    :meth:`MaskReservation.take_claim` (the cursor is already past them) and not derived yet.
+
+    :meth:`derive` returns ``(r, W r)`` of exactly those slots, once, on any thread; it touches none of the
+    reservation's caches (its own copy of the ``r`` stream key, its own buffers), so several claims can be
+    derived side by side. The ``W r`` chunks of the rows are read from the segment file in one read and each is
+    authenticated and decrypted exactly as :meth:`MaskReservation.take_checked` does (the same key, nonce and
+    tag check per chunk; a failed tag zeroes everything read and raises, and nothing is returned). For ``K = 32``
+    a chunk whose rows are all wanted is decrypted straight into the result (no intermediate plaintext copy).
+    """
+
+    __slots__ = ("_cols_in", "_cols_out", "_li", "_res", "_rkey", "_seg", "_slot0", "_state", "rows")
+
+    def __init__(self, res: MaskReservation, seg: SegmentFile, rkey: bytearray, li: int, lin: SegmentLinear,
+                 slot0: int, rows: int):
+        self._res = res
+        self._seg = seg
+        self._rkey = rkey  #: this claim's own copy of the extent's ``r`` stream key (zeroed after use)
+        self._li = li
+        self._cols_in = int(lin.in_features)
+        self._cols_out = int(lin.out_features)
+        self._slot0 = slot0
+        self.rows = rows
+        self._state = 0  # 0: claimed, 1: derived or discarded
+
+    def discard(self) -> None:
+        """Give the claim up without deriving it (idempotent): its rows stay burned."""
+        with self._res._lock:
+            if self._state:
+                return
+            self._state = 1
+        _zero(self._rkey)
+
+    def derive(self) -> tuple[torch.Tensor, torch.Tensor]:
+        """``(r (rows, n) int64, W r (rows, m) uint32 for K <= 32 else int64)``: what ``take_checked`` returns.
+
+        Raises:
+            MaskReuseError: derived or discarded before, or the reservation was closed meanwhile.
+            MaskStoreError: read or authentication failure (nothing is returned; the rows stay consumed).
+        """
+        res = self._res
+        with res._lock:
+            if self._state:
+                raise MaskReuseError("mask claim was already used")
+            self._state = 1
+            if res._closed:
+                _zero(self._rkey)
+                raise MaskReuseError("mask reservation is closed; its unused rows were burned")
+            res._claims_busy += 1
+        r: torch.Tensor | None = None
+        try:
+            r = _mask_rows_keyed(self._rkey, self._cols_in, res.ring.k, self._slot0, self.rows)
+            t = time.perf_counter()
+            wr = self._read_wr(res.ring.k)
+            dt = time.perf_counter() - t
+            with _READ_STATS_LOCK:
+                READ_STATS[0] += dt
+                READ_STATS[1] += self.rows * self._cols_out * (res.ring.k // 8)
+                READ_STATS[2] += 1
+            return r, wr
+        except BaseException:
+            if r is not None:
+                r.numpy().fill(0)
+            raise
+        finally:
+            _zero(self._rkey)
+            with res._lock:
+                res._claims_busy -= 1
+                if not res._claims_busy:
+                    res._claims_idle.notify_all()
+
+    def _read_wr(self, k: int) -> torch.Tensor:
+        seg, layout = self._seg, self._seg.layout
+        cs = seg.header.chunk_slots
+        cols, rows, slot0, li = self._cols_out, self.rows, self._slot0, self._li
+        j0, j1 = slot0 // cs, (slot0 + rows - 1) // cs
+        refs = [layout.wr_chunk(li, j) for j in range(j0, j1 + 1)]
+        narrow = _native_unpack32 and k <= 32
+        direct = narrow and k == 32 and _LITTLE_ENDIAN  # packed 4-byte little-endian words are the uint32 rows
+        dest = np.empty((rows, cols), dtype=np.uint32 if narrow else np.int64)
+        row_bytes = cols * layout.bpe
+        tmp: bytearray | None = None
+        if direct and _native_open_span and seg._f is not None and seg._dek is not None:
+            # one native call for the whole span, the GIL released: same key, nonce, associated data and tag
+            # check per chunk; whole chunks are decrypted in place in ``dest``, any failure zeroes all of it
+            jobs = []
+            done = 0
+            for j, ref in zip(range(j0, j1 + 1), refs, strict=True):
+                in_chunk = slot0 + done - j * cs
+                n = min(rows - done, layout.chunk_rows(j) - in_chunk)
+                jobs.append((ref.index, ref.offset, ref.plain_len, in_chunk * row_bytes, n * row_bytes,
+                             done * row_bytes))
+                done += n
+            try:
+                native.fast.chunks_open_span(seg._dek, seg._nonce_prefix, seg.header_digest, seg._f.fileno(), jobs,
+                                             dest.view(np.uint8).reshape(-1))
+            except ValueError as exc:
+                dest.fill(0)
+                if not str(exc).startswith("auth: chunk "):
+                    raise
+                idx = int(str(exc).split()[2])
+                raise MaskStoreError(
+                    f"segment {seg.header.segment_id}: chunk {idx} failed authentication (corrupt or tampered)",
+                    details={"segment_id": seg.header.segment_id, "chunk": idx},
+                ) from exc
+            except OSError as exc:
+                dest.fill(0)
+                raise MaskStoreError(f"read error in segment {seg.header.segment_id}: {exc}") from exc
+            except BaseException:
+                dest.fill(0)
+                raise
+            return torch.from_numpy(dest)
+        try:
+            ct = memoryview(seg.read_span(refs[0], refs[-1]))
+            out = memoryview(dest).cast("B") if direct else None
+            base = refs[0].offset
+            done = 0
+            for j, ref in zip(range(j0, j1 + 1), refs, strict=True):
+                in_chunk = slot0 + done - j * cs
+                have = layout.chunk_rows(j)
+                n = min(rows - done, have - in_chunk)
+                part = ct[ref.offset - base : ref.offset - base + ref.cipher_len]
+                if out is not None and in_chunk == 0 and n == have:
+                    seg.decrypt_span_into(ref, part, out[done * row_bytes : (done + n) * row_bytes])
+                else:
+                    if tmp is None or len(tmp) != ref.plain_len:
+                        if tmp is not None:
+                            _zero(tmp)
+                        tmp = bytearray(ref.plain_len)
+                    seg.decrypt_span_into(ref, part, memoryview(tmp))
+                    if out is not None:
+                        out[done * row_bytes : (done + n) * row_bytes] = memoryview(tmp)[
+                            in_chunk * row_bytes : (in_chunk + n) * row_bytes]
+                    else:
+                        unpack = native.fast.unpack_rows_u32 if narrow else native.fast.unpack_rows
+                        piece = unpack(tmp, in_chunk, n, cols, k)
+                        dest[done : done + n] = piece
+                        piece.fill(0)  # decoded W r rows: secret-derived
+                    _zero(tmp)
+                done += n
+        except BaseException:
+            dest.fill(0)  # a failed chunk discards the whole read
+            raise
+        finally:
+            if tmp is not None:
+                _zero(tmp)
+        return torch.from_numpy(dest)
+
+
+_LITTLE_ENDIAN = bool(np.little_endian)
+_READ_STATS_LOCK = threading.Lock()
+
 _native_unpack = native.native_available("unpack_rows")
 _native_mask_rows = native.native_available("mask_rows")
 _native_mask_rows_key = native.native_available("mask_rows_with_key")
 _native_unpack32 = native.native_available("unpack_rows_u32")
+_native_open_span = native.native_available("chunks_open_span")
 
 
 #: ``r`` outputs of at most this many bytes use the native ChaCha20 (call overhead dominates) ...
