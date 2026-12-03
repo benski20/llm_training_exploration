@@ -292,11 +292,12 @@ def keep_memory_private() -> bool:
 
 def make_chat(client: Any, *, token: str, model: str | None, state_dir: Any, history: bool = True,
               doc_tokens: int | None = None, max_tokens: int = 1024,
-              front_door: FrontDoor | None = None) -> ChatApp:
+              front_door: FrontDoor | None = None, platform_url: str | None = None) -> ChatApp:
     """PGW Chat over ``client`` for this port: sign-in with ``token`` (the port's bearer token), conversations and
     documents under ``<state_dir>/chat`` (0600 files; ``history=False``: in memory only), the model picker limited
     to what the key serves. ``front_door``: what stands in front (:func:`make_server` replaces it with its
-    guard's)."""
+    guard's). ``platform_url``: the PGW platform's address; the chat then shows the platform's navigation as plain
+    links to it (:func:`pgw.chat.server.platform_address`)."""
     from pathlib import Path
 
     from pgw.chat.backend import SDKBackend
@@ -312,7 +313,7 @@ def make_chat(client: Any, *, token: str, model: str | None, state_dir: Any, his
                    documents=DiskDocuments(root / "documents") if history else MemoryDocuments(),
                    token=token, auth="cookie", mount=CHAT_MOUNT, deployment="endpoint", default_model=model,
                    max_tokens=max_tokens, history_dir=root / "conversations" if history else None,
-                   doc_tokens=doc_tokens, front_door=front_door)
+                   doc_tokens=doc_tokens, front_door=front_door, platform_url=platform_url)
 
 
 def make_server(client: Any, host: str = "127.0.0.1", port: int = 8000, *, model: str | None = None,

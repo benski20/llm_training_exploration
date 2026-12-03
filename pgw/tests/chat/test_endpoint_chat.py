@@ -695,3 +695,34 @@ def test_serve_command_has_the_off_switch() -> None:
     assert "--no-chat" in out and "--chat-document-tokens" in out and "/chat" in out
     assert "--prefix-cache [auto|on|off]" in out and "[default: auto]" in out  # reuse stays the library's default
     assert "--trusted-proxy" in out and "PGW_SERVE_TRUSTED_PROXY" in out
+    # where the chat is reached, for the platform's Chat page; the off switch; the platform's address for the look
+    for flag in ("--public-url", "--name", "--no-register", "--platform-url", "PGW_SERVE_PUBLIC_URL",
+                 "PGW_SERVE_REGISTER", "PGW_SERVE_PLATFORM_URL"):
+        assert flag in out, flag
+    for bad in (["--public-url", "ftp://h.example"], ["--platform-url", "https://h.example/p?x=1"]):
+        r = CliRunner().invoke(sdk_group, ["serve", "--model", "m", *bad], env={"PGW_API_KEY": ""})
+        assert r.exit_code != 0 and "address" in r.output, r.output
+
+
+def test_the_chat_names_the_platform_only_when_the_endpoint_was_told_its_address(tmp_path: Path) -> None:
+    from pgw.chat.server import platform_address
+
+    assert platform_address("https://Console.Example/platform/") == "https://console.example/platform"
+    assert platform_address("http://127.0.0.1:8443/platform") == "http://127.0.0.1:8443/platform"
+    for bad in ("javascript:alert(1)", "https://u:p@h.example/platform", "https://h.example/p?x=1",
+                "https://h.example/p#x", "//h.example/p", "https://h.example/a b", "https://h.example/" + "a" * 300):
+        with pytest.raises(ValueError, match="platform address"):
+            platform_address(bad)
+    e = Endpoint(tmp_path)
+    try:
+        assert "platform" not in e.http.get("/chat/api/session").json()  # not told: the chat stands alone
+        e.app.platform_url = platform_address("https://console.example/platform/")
+        # known before sign-in (the sign-in page has the platform's frame too); an address, nothing else
+        assert e.http.get("/chat/api/session").json()["platform"] == "https://console.example/platform"
+        assert e.login().json()["platform"] == "https://console.example/platform"
+        # the page still loads nothing from there: the policy names no other origin
+        csp = e.http.get("/chat/").headers["content-security-policy"]
+        assert "console.example" not in csp and "default-src 'none'" in csp and "script-src 'self'" in csp
+        assert e.http.get("/chat/").headers["referrer-policy"] == "no-referrer"
+    finally:
+        e.close()

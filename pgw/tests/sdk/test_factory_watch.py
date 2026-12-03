@@ -236,8 +236,8 @@ def test_a_request_waits_for_the_segment_being_made(tmp_path: Path) -> None:
 
 
 def test_the_wait_extension_is_bounded(tmp_path: Path) -> None:
-    """A segment due after the request's timeout_s does not extend the wait: mask_exhausted after mask_wait_s,
-    with when the factory expects the masks."""
+    """A segment due after the request's timeout_s does not extend the wait: mask_exhausted at once (the request
+    does not sit out mask_wait_s first), with when the factory expects the masks."""
     slow = {"phase": "producing", "stalled": None, "segment": {"slots": 64, "running_s": 1.0, "eta_s": 100.0},
             "segment_s": 120.0, "progress_at": time.time()}
     eng, h = _engine(tmp_path, slow, mask_wait_s=0.5, timeout_s=5.0)
@@ -248,7 +248,10 @@ def test_the_wait_extension_is_bounded(tmp_path: Path) -> None:
     finally:
         eng.close()
     assert time.monotonic() - t0 < 3
-    assert ei.value.code == "mask_exhausted" and "due in about 100s" in ei.value.message, ei.value.message
+    assert ei.value.code == "mask_exhausted", ei.value.message
+    assert "makes the rest in about 2 minutes, longer than this request may wait" in ei.value.message, ei.value.message
+    d = ei.value.details
+    assert d["reason"] == "mask_stock_filling" and d["eta_s"] > 5.0 and d["needed"] > d["available"]
 
 
 # ---- the maskgen watchdog: a provider that answers /readyz but finishes no maskgen item --------------------------

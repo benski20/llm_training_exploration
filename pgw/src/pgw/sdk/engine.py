@@ -2484,7 +2484,8 @@ class Engine:
         With streamed prompt masks (``PGW_PROMPT_STREAM=1`` and ``mask_admission="overcommit"``, on a loaded model
         that runs its prompt pass in chunks) the stock no longer bounds a prompt: ``prompt_stream`` is true,
         ``prompt_stream_rows`` is the chunk a request needs in stock to start, and ``prompt_tokens_max`` is what
-        the model's context allows."""
+        the model's context allows. A stock too small for one such chunk next to the answer's first chunks does not
+        stream: ``prompt_stream`` is false and the stock bounds the prompt."""
         from pgw.sdk import sizing
 
         fac = h.factory
@@ -2507,6 +2508,10 @@ class Engine:
         if rt is not None and adm == "overcommit":
             with contextlib.suppress(Exception):  # a display must not fail on a runtime that is being replaced
                 stream_rows = int(rt._prompt_stream_rows(1 << 30))
+        if stream_rows > top:
+            # the stock cannot hold the first chunk of a streamed prompt pass next to the answer's two chunks: a
+            # prompt runs as one pass or not at all, and the stock bounds it as without streaming
+            stream_rows = 0
         if stream_rows:  # the stock is not the limit any more: the model's context is
             ctx = int(getattr(rt, "max_context", 0) or 0)
             top = max(top, ctx - 1) if ctx > 1 else top

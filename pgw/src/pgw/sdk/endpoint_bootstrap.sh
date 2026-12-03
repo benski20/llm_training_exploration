@@ -25,6 +25,12 @@
 #   PGW_HOME            data directory (/var/lib/pgw)       PGW_REGION  AWS region (from the instance metadata)
 #   PGW_LOG_GROUP / PGW_METRIC_NAMESPACE   CloudWatch log group and metric namespace (empty: local logs only)
 #   PGW_CFN_STACK / PGW_CFN_RESOURCE       signal this stack resource when the endpoint answers (or fails)
+#   PGW_PUBLIC_URL      the address people reach the endpoint under (https://host[:port]); with it the service tells
+#                       the PGW service where its chat is, its name (the stack's) and whether it is ready, so that
+#                       the platform's Chat page lists it. PGW_LIST_ON_PLATFORM=no: nothing is told
+#   PGW_PLATFORM_URL    the PGW platform's address: the chat shows the platform's navigation as links to it
+#   PGW_CONVERSATION_REUSE   on (default) | off: reuse of a conversation's earlier turns (pgw sdk serve
+#                       --prefix-cache; with it the PGW service can tell that a request continued an earlier one)
 set -Euo pipefail
 # whatever the caller's umask: the settings below must be readable by the service user; every file that holds a
 # secret is created with its own mode by pgw-fetch-key
@@ -39,6 +45,13 @@ case "$PGW_MASK_STORE_GB" in
   *) STORE_GB="$PGW_MASK_STORE_GB" ;;
 esac
 : "${PGW_METRIC_NAMESPACE:=}" "${PGW_CFN_STACK:=}" "${PGW_CFN_RESOURCE:=}" "${PGW_REGION:=}"
+: "${PGW_PUBLIC_URL:=}" "${PGW_LIST_ON_PLATFORM:=yes}" "${PGW_PLATFORM_URL:=}" "${PGW_CONVERSATION_REUSE:=on}"
+# these four go into a file that systemd reads as an environment: only plain addresses and words get there
+case "$PGW_PUBLIC_URL" in *[!A-Za-z0-9.:/_~-]*) echo "WARNING: PGW_PUBLIC_URL is not a plain address; ignored"; PGW_PUBLIC_URL="" ;; esac
+case "$PGW_PLATFORM_URL" in *[!A-Za-z0-9.:/_~-]*) echo "WARNING: PGW_PLATFORM_URL is not a plain address; ignored"; PGW_PLATFORM_URL="" ;; esac
+case "$PGW_CONVERSATION_REUSE" in on) REUSE=auto ;; off) REUSE=off ;; *) echo "WARNING: PGW_CONVERSATION_REUSE is on or off; using on"; REUSE=auto ;; esac
+REGISTER=1; [ "$PGW_LIST_ON_PLATFORM" = no ] && REGISTER=0
+ENDPOINT_NAME=$(printf '%s' "${PGW_CFN_STACK:-$(hostname -s)}" | tr -c 'A-Za-z0-9._-' '-' | cut -c1-64)
 install -d -m 0755 /etc/pgw /var/log/pgw
 [ -n "${PGW_BOOTSTRAP_LOGGED:-}" ] || exec > >(tee -a /var/log/pgw/bootstrap.log) 2>&1  # stage 1 opened the log
 echo "== PGW endpoint bootstrap, stage 2 (the server) $(date -u +%FT%TZ)"
@@ -106,6 +119,11 @@ PGW_MASK_STORE_ON_DISK=1
 PGW_MASK_ADMISSION=overcommit
 ${STORE_GB:+PGW_MASK_STORE_GB=$STORE_GB}
 ${PGW_PREVIEW_MODELS:+PGW_SDK_PREVIEW_MODELS=$PGW_PREVIEW_MODELS}
+PGW_SERVE_PREFIX_CACHE=$REUSE
+PGW_SERVE_REGISTER=$REGISTER
+PGW_SERVE_NAME=$ENDPOINT_NAME
+${PGW_PUBLIC_URL:+PGW_SERVE_PUBLIC_URL=$PGW_PUBLIC_URL}
+${PGW_PLATFORM_URL:+PGW_SERVE_PLATFORM_URL=$PGW_PLATFORM_URL}
 ENV
 # MASK STOCK: sized to one request of the model's whole context and kept on disk (memory does not limit it), and a
 # request starts as soon as its prompt's masks are in stock. `pgw setup` below and the service both read this

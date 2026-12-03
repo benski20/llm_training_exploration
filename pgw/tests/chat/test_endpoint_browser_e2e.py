@@ -1,4 +1,4 @@
-"""The whole flow in a real browser on the small test model: the platform's Chat section unlocks, opens the
+"""The whole flow in a real browser on the small test model: the platform's Chat section opens the
 customer's own chat (served by ``pgw sdk serve``'s server next to the API, the client library behind it talking to
 a real provider process), sign-in with the access token, a PDF and a DOCX attached, a question about them, a
 streamed answer, regenerate, stop.
@@ -151,13 +151,14 @@ def test_quickstart_done_to_a_stopped_answer(stack: dict[str, Any], tmp_path: Pa
         page.click("button[type=submit]")
         page.wait_for_url(platform + "/platform/")
         page.click("a.nav-link[title=Chat]")
-        page.wait_for_selector("#chat-open")
+        page.wait_for_selector("#chat-endpoints")
         assert "What it sends to our GPUs is encrypted there; we never see your words." in page.inner_text("main")
+        # this endpoint did not register with the service: its address is typed (it stays in the browser)
+        page.click("#chat-other summary")
         page.fill("#chat-address", endpoint + "/v1")  # the EndpointUrl, as pasted from the stack's outputs
         _shot(page, "e2e-1-platform-chat")
-        with ctx.expect_page() as opened:
-            page.click("#chat-go")
-        chat = opened.value
+        page.click("#chat-go")  # the same tab: the chat reads as the platform's Chat section, on their server
+        chat = page
         chat.on("console", lambda m: errors.append(f"chat console: {m.text}")
                 if m.type == "error" and "401" not in m.text else None)
         chat.on("pageerror", lambda e: errors.append(f"chat: {e}"))

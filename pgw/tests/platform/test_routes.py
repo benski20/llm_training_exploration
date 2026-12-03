@@ -239,13 +239,14 @@ def test_quickstart_need_a_server_launches_the_aws_template() -> None:
     assert q == {"templateURL": [URL], "stackName": ["pgw-ep-endpoint"], "param_ServiceZoneId": ["use2-az2"],
                  "param_Model": ["default"], "param_ProviderCidr": ["203.0.113.7/32"],
                  "param_PackageVersion": ["0.1.0"], "param_PackageUrl": [WHEEL], "param_PackageSha256": [SHA]}
-    assert "pgw_live" not in link and "ApiKey" not in link  # the key is typed into the form, never in a link
+    # the key is typed into the form, never in a link; the endpoint's access token neither (AWS would ignore it)
+    assert "pgw_live" not in link and "ApiKey" not in link and "AccessToken" not in link
     assert 'rel="noopener noreferrer"' in html and "Launch in AWS" in html
     need = html.split('id="qs-need">', 1)[1].split("<details", 1)[0]
     for s in ("Creates, in your own AWS account: one 32-CPU server next to our GPUs, an internal address for it, "
               "and your API key as a secret in your Secrets Manager. We get no access.",
               "about $1.50 an hour for the server (on-demand c8i.8xlarge in us-east-2 on 2026-12-01; check your "
-              "region)", "data transfer", "one empty field", "from openai import OpenAI",
+              "region)", "data transfer", "an empty field for your API key", "from openai import OpenAI",
               "client = OpenAI()", "EndpointUrl", "AccessTokenConsole", "OPENAI_BASE_URL", "OPENAI_API_KEY",
               'eval "$(aws cloudformation describe-stacks --region us-east-2 --stack-name pgw-ep-endpoint --query '
               "\"Stacks[0].Outputs[?OutputKey=='Connect'].OutputValue\" --output text)\""):
@@ -296,7 +297,7 @@ def test_quickstart_need_a_server_launches_the_aws_template() -> None:
     c = _aws("us-east-2", **LAUNCH)
     r = c.post("/platform/quickstart/key", data={"csrf": csrf(c, "/platform/quickstart"), "path": "need"})
     assert r.status_code == 200 and 'id="qs-key-aws">pgw_live_' in r.text and 'id="qs-tab-need" checked' in r.text
-    assert "Paste it into the one empty field of the AWS form." in r.text
+    assert "Paste it into the ApiKey field of the AWS form." in r.text
     # the button is the provider's switch: without the template address, the zone or the package source there is
     # none (never a button that cannot work); the template stays a download under Details
     for missing in ("customer_template_url", "service_zone_id", "package_sha256"):

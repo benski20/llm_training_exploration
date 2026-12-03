@@ -28,6 +28,7 @@ from pgw.platform.client import (
     AccountsError,
     AuditEvent,
     CreatedKey,
+    Endpoint,
     ModelInfo,
     Org,
     Principal,
@@ -158,3 +159,7 @@ class ServiceAccountsClient:
 
     def audit(self, org_id: str, *, limit: int = 50) -> list[AuditEvent]:
         return [AuditEvent.parse(ev) for ev in self._call(lambda: self.store.audit_events(org_id, limit=limit))]
+
+    def endpoints(self, org_id: str) -> list[Endpoint]:
+        got = (Endpoint.parse(it) for it in self._call(lambda: self.store.endpoints(org_id)))
+        return [x for x in got if x is not None]

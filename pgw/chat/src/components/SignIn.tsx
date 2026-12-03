@@ -20,7 +20,7 @@ export function InsecureBanner() {
 
 /** The sign-in of an endpoint's chat: the access token, once. The page does not keep it; the server answers with a
  * session cookie that scripts cannot read. */
-export function SignIn({ onSignedIn }: { onSignedIn(s: SessionInfo): void }) {
+export function SignIn({ onSignedIn, handedOver }: { onSignedIn(s: SessionInfo): void; handedOver?: boolean }) {
   const [value, setValue] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -56,6 +56,11 @@ export function SignIn({ onSignedIn }: { onSignedIn(s: SessionInfo): void }) {
       <h1>Sign in to your chat</h1>
       <p>This chat runs on your own server. What it sends to our GPUs is encrypted there. Enter the endpoint&rsquo;s
         access token to open it.</p>
+      {handedOver ? (
+        <p className="signin-error" role="alert" data-testid="handoff-failed">
+          The access token this browser kept for the endpoint is not accepted here. Enter the endpoint&rsquo;s token.
+        </p>
+      ) : null}
       <form className="signin" onSubmit={submit}>
         <input type="password" className="field" aria-label="Access token" placeholder="Access token" autoComplete="off"
           autoFocus spellCheck={false} value={value} onChange={(e) => setValue(e.target.value)} />

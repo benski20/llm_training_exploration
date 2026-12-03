@@ -1,13 +1,13 @@
-// PGW platform, Chat page: a door to the customer's own chat.
+// PGW platform, Chat page: the fallback door to a chat whose endpoint is not listed.
 //
-// The chat is served by the customer's endpoint server, not by this platform. This script only remembers where it
-// is and points the "Open chat" link at it:
+// The chat is served by the customer's endpoint server, not by this platform. This script only remembers an
+// address the user typed and points the "Open chat" link at it:
 //   * the address is kept in this browser's localStorage and nowhere else;
 //   * this file makes no network request of any kind and never changes this page's own address, so the address
 //     cannot reach the platform (tests/platform/test_chat_page.py checks both, in the source and in a browser);
-//   * the link opens a new tab with rel="noopener noreferrer": no window handle for this page, no Referer for the
-//     chat;
+//   * the link opens the chat in this tab with rel="noreferrer": no Referer for the chat;
 //   * nothing is embedded: an iframe would put the provider's page around the customer's plaintext.
+// The listed endpoints and their access tokens are endpoint-token.js.
 (function () {
   "use strict";
   var KEY = "pgw-chat-address";

@@ -96,6 +96,9 @@ def _user_data_parts(tpl: dict[str, Any]) -> list[Any]:
     assert sep == ""
     return list(parts)
 
+NOVALUE = {"Ref": "AWS::NoValue"}
+
+
 
 def test_template_parses_and_every_reference_resolves(tpl: dict[str, Any]) -> None:
     assert tpl["AWSTemplateFormatVersion"] == "2010-09-09"
@@ -125,19 +128,19 @@ def test_template_parses_and_every_reference_resolves(tpl: dict[str, Any]) -> No
         "HostedZoneId", "InternetFacing", "AllowUnencryptedTest", "WebAclArn", "AccessLogs", "CloudFrontPrefixListId",
         "OriginSecretSerial", "Servers", "MaxServers", "UpdatePolicy", "UpdateSchedule", "DrainSeconds", "RequireToken",
         "AccessTokenSecretArn", "EnableSessionManager", "EndpointPort", "LogRetentionDays", "ImageId",
-        "MaskStoreGB"}
+        "MaskStoreGB", "AccessToken", "PlatformUrl", "ListOnPlatform", "ConversationReuse"}
     assert "PlacementGroup" not in TEMPLATE.read_text(encoding="utf-8")  # nothing may depend on one
 
 
 def test_one_required_secret_input_everything_else_defaulted(tpl: dict[str, Any]) -> None:
     params = tpl["Parameters"]
     groups = tpl["Metadata"]["AWS::CloudFormation::Interface"]["ParameterGroups"]
-    assert groups[0]["Parameters"] == ["ApiKey"]
+    assert groups[0]["Parameters"] == ["ApiKey", "AccessToken"]  # the second one is optional
     grouped = [p for g in groups for p in g["Parameters"]]
     assert sorted(grouped) == sorted(params) and len(grouped) == len(set(grouped))
     # the API key, and the service's zone ID that the launch link fills in: nothing else is without a default
     assert {k for k, v in params.items() if "Default" not in v} == {"ApiKey", "ServiceZoneId"}
-    assert [k for k, v in params.items() if v.get("NoEcho")] == ["ApiKey"]
+    assert [k for k, v in params.items() if v.get("NoEcho")] == ["ApiKey", "AccessToken"]
     for v in params.values():
         assert v.get("Description")
     assert re.fullmatch(params["ServiceZoneId"]["AllowedPattern"], "use2-az2")
@@ -148,7 +151,7 @@ def test_one_required_secret_input_everything_else_defaulted(tpl: dict[str, Any]
     assert params["Servers"]["Default"] == 1 and params["MaxServers"]["Default"] == 2
     # values that end up in the server's settings file are single-quoted there: no pattern may admit a quote
     for name in ("Model", "PackageVersion", "PackageUrl", "PackageSha256", "PackageSigner", "ServiceZoneId",
-                 "AccessTokenSecretArn"):
+                 "AccessTokenSecretArn", "PlatformUrl", "ListOnPlatform", "ConversationReuse", "AccessToken"):
         p = params[name]
         assert "AllowedValues" in p or not re.fullmatch(p["AllowedPattern"], "a'b"), name
     url = params["PackageUrl"]["AllowedPattern"]
@@ -160,6 +163,7 @@ def test_one_required_secret_input_everything_else_defaulted(tpl: dict[str, Any]
                           "InternetFacingNeedsAnAllowList", "InternetFacingNeedsACertificate",
                           "UnencryptedTestIsForInternetFacingOnly", "DomainNameNeedsACertificate",
                           "HostedZoneNeedsADomainName", "OwnTokenNeedsRequireToken", "PackageSignerNeedsPackageUrl",
+                          "OwnTokenIsOneOfTheTwo",
                           "PublicAccessIsItsOwnChoice", "FrontDoorOptionsNeedPublicAccess"}
     signer = params["PackageSigner"]["AllowedPattern"]  # a full fingerprint or nothing: never a short key id
     assert re.fullmatch(signer, "") and re.fullmatch(signer, "AB12" * 10) and not re.fullmatch(signer, "AB12CD34")
@@ -287,6 +291,17 @@ def test_the_api_key_goes_into_the_secret_and_nowhere_else(tpl: dict[str, Any]) 
         "MakeToken", {"Fn::Sub": "secretsmanager:${EndpointToken}"},
         {"Fn::Sub": "secretsmanager:${AccessTokenSecretArn}"}]}, ""]
     assert "GenerateSecretString" in res["EndpointToken"]["Properties"] and res["EndpointToken"]["Condition"] == "MakeToken"
+    # a token the customer enters (made in their browser by the platform's page, or their own) goes into that same
+    # secret and nowhere else; with the field empty the stack makes one as before
+    made = {"PasswordLength": 43, "ExcludePunctuation": True}
+    assert res["EndpointToken"]["Properties"]["SecretString"] == {"Fn::If": ["GivenToken", {"Ref": "AccessToken"}, NOVALUE]}
+    assert res["EndpointToken"]["Properties"]["GenerateSecretString"] == {"Fn::If": ["GivenToken", NOVALUE, made]}
+    assert tpl["Conditions"]["GivenToken"] == {"Fn::Not": [{"Fn::Equals": [{"Ref": "AccessToken"}, ""]}]}
+    assert [name for name, r in res.items() if "AccessToken" in _refs(r)] == ["EndpointToken"]
+    assert "AccessToken" not in _refs(tpl["Outputs"]) and "AccessToken" not in _refs(parts)
+    pat = tpl["Parameters"]["AccessToken"]["AllowedPattern"]
+    assert re.fullmatch(pat, "") and re.fullmatch(pat, "A" * 43) and re.fullmatch(pat, "a-b_" * 20)
+    assert not re.fullmatch(pat, "A" * 42) and not re.fullmatch(pat, "A" * 42 + "'") and not re.fullmatch(pat, "A" * 129)
     assert tpl["Conditions"]["MakeToken"] == {"Fn::And": [{"Condition": "WithToken"},
                                                          {"Fn::Equals": [{"Ref": "AccessTokenSecretArn"}, ""]}]}
     # the outputs name secrets, they never resolve one; the one resolved secret of the template is the origin
@@ -595,9 +610,16 @@ def test_bootstrap_stub_run_as_the_template_starts_it(tmp_path: Path) -> None:
         "PGW_MODEL": "qwen2.5-32b-instruct", "PGW_PREVIEW_MODELS": "qwen2.5-32b-instruct",
         "PGW_PACKAGE_URL": "https://example.invalid/pgw_sdk-0.1.0-py3-none-any.whl?X-Amz-Credential=a%2Fb&X-Amz-Signature=c",
         "PGW_PACKAGE_SHA256": wheel_sha, "PGW_SERVICE_ZONE_ID": "use2-az2", "PGW_LOG_GROUP": "/pgw/s",
-        "PGW_METRIC_NAMESPACE": "PGW/s", "PGW_CFN_STACK": "s", "PGW_CFN_RESOURCE": "EndpointGroup"})
+        "PGW_METRIC_NAMESPACE": "PGW/s", "PGW_CFN_STACK": "s", "PGW_CFN_RESOURCE": "EndpointGroup",
+        "PGW_PUBLIC_URL": "https://d111111abcdef8.cloudfront.net", "PGW_PLATFORM_URL": "https://console.example/platform",
+        "PGW_LIST_ON_PLATFORM": "yes", "PGW_CONVERSATION_REUSE": "on"})
     assert rc == 0, out
     assert "READY: the endpoint answers on port 8000. Ready. Expect about 18.2 tokens per second." in out
+    # where the chat is, what the endpoint is called, the platform's address and conversation reuse reach the service
+    env = (root / "etc/pgw/endpoint.env").read_text().splitlines()
+    for line in ("PGW_SERVE_PUBLIC_URL=https://d111111abcdef8.cloudfront.net", "PGW_SERVE_NAME=s", "PGW_SERVE_REGISTER=1",
+                 "PGW_SERVE_PLATFORM_URL=https://console.example/platform", "PGW_SERVE_PREFIX_CACHE=auto"):
+        assert line in env, line
     assert "WARNING: this server is in zone use2-az1, the PGW service is in use2-az2" in out
     # stage 1: Python, the release fetched and checked, installed; then stage 2 from inside it: everything else
     order = [next(i for i, c in enumerate(calls) if c.startswith(p)) for p in (
@@ -976,6 +998,12 @@ def test_a_public_address_needs_a_certificate_unless_the_named_test_switch_is_on
     assert _refused(tpl, AccessTokenSecretArn=own) == []
     assert [r.split(":")[0] for r in _refused(tpl, AccessTokenSecretArn=own, RequireToken="no")] == [
         "OwnTokenNeedsRequireToken"]
+    # a token typed into the form: alone, with the token required; never together with a secret of one's own
+    assert _refused(tpl, AccessToken="t" * 43) == []
+    assert [r.split(":")[0] for r in _refused(tpl, AccessToken="t" * 43, AccessTokenSecretArn=own)] == [
+        "OwnTokenIsOneOfTheTwo"]
+    assert [r.split(":")[0] for r in _refused(tpl, AccessToken="t" * 43, RequireToken="no")] == [
+        "OwnTokenIsOneOfTheTwo"]
     # no customer-facing text of the template tells a test story or names a conversation
     text = TEMPLATE.read_text(encoding="utf-8").split("# BEGIN bootstrap.sh")[0]
     assert "FOR A TEST ONLY" not in text and "this conversation" not in text.lower()
@@ -1038,7 +1066,7 @@ def test_allow_list_of_up_to_eight_ranges(tpl: dict[str, Any]) -> None:
 def test_no_output_holds_a_secret_and_the_token_is_one_step_away(tpl: dict[str, Any]) -> None:
     out, res = tpl["Outputs"], tpl["Resources"]
     secret_inputs = {k for k, v in tpl["Parameters"].items() if v.get("NoEcho")}
-    assert secret_inputs == {"ApiKey"}
+    assert secret_inputs == {"ApiKey", "AccessToken"}
     text = json.dumps(out)
     assert "{{resolve:" not in text and "ApiKeySecret" not in text
     for name, o in out.items():

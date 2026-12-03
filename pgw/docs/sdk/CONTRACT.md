@@ -160,6 +160,27 @@ speculative rows included); `maskgen_cols` / `maskgen_requests` = encrypted mask
 columns; the provider cannot see slots); bytes = masked payload bytes. Days are UTC. Usage reaches the database
 every few seconds (`PGW_SERVICE_ACCOUNTS_FLUSH_S`, 5), so the last seconds may be missing.
 
+### A3c. `POST /pgw/v1/sdk/endpoint` (where an endpoint's chat is; integration)
+
+Authenticated like `/pgw/v1/sdk/report` (SDK tenants only). Sent by `pgw sdk serve` when it serves PGW Chat and
+was given `--public-url` (`pgw.sdk.presence.Presence`; `--no-register` turns it off; never delays or fails the
+endpoint): at start, every 60 s (every 6 s until the model is ready), and `{"id": ..., "gone": true}` at
+shutdown.
+
+```json
+{"id": "pgw-ep-endpoint", "name": "pgw-ep-endpoint", "chat_url": "https://llm.example.com/chat/",
+ "model": "qwen2.5-7b-instruct", "status": "starting|setup|ready", "progress": 0.4}
+```
+
+Parsed by allow-list (`pgw.service.accounts.Accounts.record_endpoint`): `id` and `name` are 1 to 64 letters,
+digits, `.`, `_`, `-`; `chat_url` is an http(s) address ending in `/chat/` with no user, query or fragment, at
+most 300 characters; `progress` (0 to 1) only with `setup`. Any other field is ignored and never stored: no
+token, no key, nothing of a conversation. A malformed record is refused with 400. One row per organisation and
+`id`, renewed in place; at most 32 per organisation (the least recently seen makes room); at most one record per
+key and `id` every 5 s (429). The platform's Chat page lists the rows (`GET
+/pgw/v1/admin/orgs/{org}/endpoints`), shows one that was not renewed for 5 minutes as "not seen", and a row not
+renewed for 7 days is deleted. Reply `{"registered": true, "renew_s": 60}`.
+
 ### A3b. `POST /pgw/v1/sdk/report` (content-free request records; integration)
 
 Authenticated like `/pgw/v1/compute` (the installation's service token and/or client certificate; SDK tenants
@@ -388,6 +409,7 @@ settings of the page, all public and all unset by default:
 | `PGW_PLATFORM_PACKAGE_VERSION` | the release (`PackageVersion` of the launch template); alone, it states that this version is on the package index |
 | `PGW_PLATFORM_CUSTOMER_TEMPLATE_URL` | `https://` S3 address of the launch template (CloudFormation reads templates from S3 only) |
 | `PGW_PLATFORM_SERVICE_ZONE_ID` | availability zone ID of the service's GPUs (`use2-az2`) |
+| `PGW_PLATFORM_PUBLIC_URL` | the address people open the platform under (`https://console.example.com/platform`). The launch link passes it to the endpoint (`PlatformUrl`), whose chat then shows the platform's navigation as links back. Unset: the endpoint's chat stands alone |
 | `PGW_PLATFORM_PROVIDER_CIDR` | optional: the service's public address as `a.b.c.d/32` |
 
 The *I need a server* tab shows its **Launch in AWS** button only when the template address, the zone ID and a

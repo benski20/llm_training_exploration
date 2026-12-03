@@ -14,11 +14,12 @@ Metadata:
       ignore_checks: [W2506]
   AWS::CloudFormation::Interface:
     ParameterGroups:
-      - Label: {default: "The one thing you enter"}
-        Parameters: [ApiKey]
+      - Label: {default: "What you enter (the access token is optional)"}
+        Parameters: [ApiKey, AccessToken]
       - Label: {default: "Filled in by the link from your PGW console (change only if we tell you to)"}
         Parameters: [ServiceZoneId, Model, ProviderCidr, ProviderPortFrom, ProviderPortTo, PackageVersion,
-                     PackageUrl, PackageSha256, PackageSigner, ProviderServiceName, ProviderPrivateDns]
+                     PackageUrl, PackageSha256, PackageSigner, ProviderServiceName, ProviderPrivateDns,
+                     PlatformUrl]
       - Label: {default: "Your network (leave empty and the stack creates a small one)"}
         Parameters: [VpcId, SubnetId, NewSubnetCidr, NewVpcCidr, PublicIp]
       - Label: {default: "Who can reach the endpoint (private - your network only, or public - an https address that works from anywhere)"}
@@ -27,9 +28,10 @@ Metadata:
       - Label: {default: "Servers and updates (the defaults are right for most installations)"}
         Parameters: [Servers, MaxServers, UpdatePolicy, UpdateSchedule, DrainSeconds, RequireToken,
                      AccessTokenSecretArn, EnableSessionManager, EndpointPort, LogRetentionDays, ImageId,
-                     MaskStoreGB]
+                     MaskStoreGB, ListOnPlatform, ConversationReuse]
     ParameterLabels:
       ApiKey: {default: "Your PGW API key"}
+      AccessToken: {default: "Access token of the endpoint (paste the one your PGW console made, or leave empty)"}
       Access: {default: "Access - private or public"}
       ServiceZoneId: {default: "Availability zone ID of the PGW service"}
       VpcId: {default: "Your VPC (empty: create one)"}
@@ -48,6 +50,17 @@ Parameters:
       Your PGW API key (pgw_live_...). The stack stores it in AWS Secrets Manager in this account; the servers
       read it from there through their role. It is never put in a server's start-up script, a tag, a log or an
       output. Never put it in a link.
+  AccessToken:
+    Type: String
+    NoEcho: true
+    Default: ""
+    AllowedPattern: "(|[A-Za-z0-9_-]{43,128})"
+    ConstraintDescription: empty, or 43 to 128 letters, digits, - and _ (256 random bits or more)
+    Description: >-
+      Optional. The access token of the endpoint, when you bring one: the PGW console makes one in your browser
+      for this field, so that its Chat page can open your chat without asking. The stack stores it as a secret in
+      this account's Secrets Manager (the AccessTokenSecret output), like a token it makes itself. Empty: the
+      stack makes a random one. For a token that never passes through a browser use AccessTokenSecretArn.
   ServiceZoneId:
     Type: String
     AllowedPattern: "[a-z]{2,5}[0-9]-az[0-9]"
@@ -292,6 +305,31 @@ Parameters:
     Description: >-
       Optional: the ARN of a secret of your own, in this account and region, whose value (plain text) is the
       access token. The stack then makes no token and the servers read yours. Empty: the stack makes one.
+  PlatformUrl:
+    Type: String
+    Default: ""
+    AllowedPattern: "(|https://[A-Za-z0-9.-]{1,200}(:[0-9]{1,5})?(/[A-Za-z0-9._~-]{1,64}){0,4})"
+    ConstraintDescription: empty, or an https address such as https://console.example/platform
+    Description: >-
+      The address of the PGW platform (filled in by its link). The chat page of the endpoint then shows the
+      platform's navigation as links to it. Nothing is loaded from there. Empty: the chat stands alone.
+  ListOnPlatform:
+    Type: String
+    Default: "yes"
+    AllowedValues: ["yes", "no"]
+    Description: >-
+      yes: each server tells the PGW service the address of its chat, the stack's name, its model and whether it
+      is ready, at start and every minute, so that the PGW platform's Chat page lists this endpoint. Nothing
+      else is sent: no token, nothing of a conversation. no: the service is told nothing; you open the ChatUrl
+      output yourself.
+  ConversationReuse:
+    Type: String
+    Default: "on"
+    AllowedValues: ["on", "off"]
+    Description: >-
+      on: a follow-up question runs only its new tokens (the earlier turns are kept in the server's memory).
+      The PGW service can then tell that a request began with the same tokens as an earlier one of this
+      endpoint and how many of its tokens were new; nothing about what they are. off: every request runs whole.
   MaskStoreGB:
     Type: String
     Default: auto
@@ -385,6 +423,13 @@ Rules:
     Assertions:
       - Assert: !Equals [!Ref RequireToken, "yes"]
         AssertDescription: AccessTokenSecretArn needs RequireToken yes.
+  OwnTokenIsOneOfTheTwo:
+    RuleCondition: !Not [!Equals [!Ref AccessToken, ""]]
+    Assertions:
+      - Assert: !Equals [!Ref RequireToken, "yes"]
+        AssertDescription: AccessToken needs RequireToken yes.
+      - Assert: !Equals [!Ref AccessTokenSecretArn, ""]
+        AssertDescription: Give AccessToken or AccessTokenSecretArn, not both.
   PackageUrlNeedsItsHash:
     RuleCondition: !Not [!Equals [!Ref PackageUrl, ""]]
     Assertions:
@@ -449,6 +494,7 @@ Conditions:
   InApNortheast1: !Equals [!Ref "AWS::Region", ap-northeast-1]
   WithToken: !Equals [!Ref RequireToken, "yes"]
   MakeToken: !And [!Condition WithToken, !Equals [!Ref AccessTokenSecretArn, ""]]
+  GivenToken: !Not [!Equals [!Ref AccessToken, ""]]
   WithName: !Not [!Equals [!Ref DomainName, ""]]
   WithRecord: !Not [!Equals [!Ref HostedZoneId, ""]]
   GovCloud: !Equals [!Ref "AWS::Partition", aws-us-gov]
@@ -481,7 +527,9 @@ Resources:
     Properties:
       Name: !Join ["-", [!Ref "AWS::StackName", access-token, !Select [0, !Split ["-", !Select [2, !Split ["/", !Ref "AWS::StackId"]]]]]]
       Description: Access token of the PGW endpoint - give it to your applications as their OpenAI api_key
-      GenerateSecretString: {PasswordLength: 43, ExcludePunctuation: true}
+      # the token you entered (AccessToken), else a random one made here; either way it lives in this secret
+      SecretString: !If [GivenToken, !Ref AccessToken, !Ref "AWS::NoValue"]
+      GenerateSecretString: !If [GivenToken, !Ref "AWS::NoValue", {PasswordLength: 43, ExcludePunctuation: true}]
 
   # Access public: the secret CloudFront adds to every request it passes on (the origin custom header
   # X-PGW-Origin-Verify below). The servers read it through their role and believe CloudFront's forwarded headers
@@ -859,12 +907,23 @@ Resources:
                     PGW_METRIC_NAMESPACE='PGW/${AWS::StackName}'
                     PGW_CFN_STACK='${AWS::StackName}'
                     PGW_CFN_RESOURCE='EndpointGroup'
+                    PGW_PUBLIC_URL='${PublicUrl}'
+                    PGW_LIST_ON_PLATFORM='${ListOnPlatform}'
+                    PGW_PLATFORM_URL='${PlatformUrl}'
+                    PGW_CONVERSATION_REUSE='${ConversationReuse}'
                     CONF
                   - TokenSource: !If
                       - WithToken
                       - !If [MakeToken, !Sub "secretsmanager:${EndpointToken}", !Sub "secretsmanager:${AccessTokenSecretArn}"]
                       - ""
                     Preview: !FindInMap [Models, !Ref Model, Preview]
+                    # the address people reach the endpoint under (the ChatUrl output without /chat): the chat
+                    # tells the PGW service where it is, for the platform's Chat page (ListOnPlatform)
+                    PublicUrl: !Sub
+                      - "${Scheme}://${Host}${Port}"
+                      - Scheme: !If [Https, https, http]
+                        Host: !If [ViaCloudFront, !GetAtt Distribution.DomainName, !If [WithName, !Ref DomainName, !GetAtt LoadBalancer.DNSName]]
+                        Port: !If [Https, "", !Sub ":${EndpointPort}"]
                     # FRONT DOOR: the stack states the fact; the service derives which forwarded headers it
                     # believes. cloudfront: CloudFront's, on requests that carry the origin secret. tls: the load
                     # balancer's certificate ends TLS and adds no header. direct: the load balancer passes TCP on.

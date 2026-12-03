@@ -73,6 +73,7 @@ _ASSETS: dict[str, tuple[Path, str]] = {
     "platform.js": (STATIC_DIR / "platform.js", "text/javascript; charset=utf-8"),
     "theme.js": (STATIC_DIR / "theme.js", "text/javascript; charset=utf-8"),
     "chat-link.js": (STATIC_DIR / "chat-link.js", "text/javascript; charset=utf-8"),
+    "endpoint-token.js": (STATIC_DIR / "endpoint-token.js", "text/javascript; charset=utf-8"),
     "favicon.svg": (STATIC_DIR / "favicon.svg", "image/svg+xml"),
     **{f"fonts/{f}": (DESIGN_DIR / "fonts" / f, "font/woff2") for f in (
         "ibm-plex-sans-latin-wght-normal.woff2", "ibm-plex-sans-latin-ext-wght-normal.woff2",
@@ -147,6 +148,10 @@ class PlatformSettings(PGWSettings):
     service_region: str | None = None
     #: More pre-filled launch-template parameters, ``Name=value&Name=value`` (never a secret).
     launch_params: str | None = None
+    #: The address people open this platform under (``https://console.example/platform``). The launch link passes
+    #: it to the customer's endpoint (the template's ``PlatformUrl``), whose chat page then shows the platform's
+    #: navigation as links back here. Unset: the endpoint's chat stands alone.
+    public_url: str | None = None
 
     def quickstart_config(self) -> pages.QuickstartConfig:
         """The quickstart's settings, checked (:class:`pgw.platform.pages.QuickstartConfig`)."""
@@ -169,7 +174,10 @@ class PlatformSettings(PGWSettings):
                               "an address range such as 203.0.113.7/32"),
             region=val("service_region", r"[a-z]{2}(-gov)?-[a-z]+-\d", "an AWS region such as us-east-2"),
             launch_params=val("launch_params", r"[A-Za-z0-9]+=[A-Za-z0-9._:/-]+(&[A-Za-z0-9]+=[A-Za-z0-9._:/-]+)*",
-                              "Name=value pairs joined by & (letters, digits and . _ : / - only)"))
+                              "Name=value pairs joined by & (letters, digits and . _ : / - only)"),
+            platform_url=(val("public_url", r"https://[A-Za-z0-9.-]{1,200}(:[0-9]{1,5})?(/[A-Za-z0-9._~-]{1,64}){0,4}/?",
+                              "an https:// address such as https://console.example/platform") or "").rstrip("/")
+            or None)
         if cfg.package_sha256 and not cfg.package_url:
             raise ConfigError("package_sha256 needs package_url (the wheel it is the hash of)")
         return cfg
@@ -294,6 +302,21 @@ def create_platform_app(accounts: AccountsClient | None, settings: PlatformSetti
         return sessions.get(request.cookies.get(COOKIE_NAME))
 
     def to_login(request: Request) -> Response:
+        # A link from another site (the customer's own chat shows the platform's navigation as links here) arrives
+        # without the session cookie: browsers keep a SameSite=Strict cookie back on a cross-site navigation. The
+        # cookie stays Strict. Such a page view (a top-level GET, never a form post) is answered with a page of
+        # this origin that opens the same path again; that second request is same-site and carries the cookie. A
+        # browser with no session lands on sign-in then, as before.
+        h, path = request.headers, request.url.path
+        fetch = (h.get("sec-fetch-site"), h.get("sec-fetch-mode"), h.get("sec-fetch-dest"))
+        if (request.method == "GET" and fetch == ("cross-site", "navigate", "document")
+                and re.fullmatch(r"(/[A-Za-z0-9._~-]+)+/?", path)):
+            return HTMLResponse(
+                '<!doctype html><html lang="en"><head><meta charset="utf-8">'
+                f'<meta http-equiv="refresh" content="0;url={path}"><meta name="robots" content="noindex">'
+                f'<title>PGW</title></head><body><p><a href="{path}">Continue to the PGW platform</a></p></body>'
+                '</html>',
+                headers={"Cache-Control": "no-store"})
         return RedirectResponse(f"{prefix(request)}/login", status_code=303)
 
     async def call(fn: Callable[..., Any], *args: Any, **kw: Any) -> Any:
@@ -641,10 +664,14 @@ def create_platform_app(accounts: AccountsClient | None, settings: PlatformSetti
 
     @page("chat", "Chat")
     async def chat(request: Request, ctx: pages.Ctx, sess: ConsoleSession) -> Any:
-        """A door to the customer's own chat (served by their endpoint, never by this platform): locked until a
-        server of theirs has connected with a key."""
+        """The organisation's endpoints, each a door to the chat its server serves (never this platform): the
+        addresses the endpoints registered. No address or token is taken from the browser here."""
         assert accounts is not None
-        return pages.chat_page(ctx, keys=await call(accounts.list_keys, ctx.principal.org_id))
+        eps_fn = getattr(accounts, "endpoints", None)
+        eps, keys_l = await asyncio.gather(
+            optional(eps_fn, ctx.principal.org_id) if eps_fn is not None else asyncio.sleep(0),
+            call(accounts.list_keys, ctx.principal.org_id))
+        return pages.chat_page(ctx, keys=keys_l, endpoints=eps)
 
     @page("keys", "API keys")
     async def keys(request: Request, ctx: pages.Ctx, sess: ConsoleSession) -> Any:
