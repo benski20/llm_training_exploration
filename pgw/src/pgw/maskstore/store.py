@@ -1189,6 +1189,11 @@ class MaskReservation:
         dest: np.ndarray | None = None  # rows span chunks (native): one output, filled piece by piece
         narrow = compact and _native_unpack32 and self.ring.k <= 32
         done = 0
+        if _native_unpack and rows >= 2 * cs and rows * row_bytes >= _READ_MANY_BYTES and isinstance(
+                ex.seg, SegmentFile):
+            pool = _read_pool(-(-rows // cs))
+            if pool is not None:  # a prompt block: its chunks are read, authenticated and decoded side by side
+                return self._read_wr_many(pool, ei, ex, li, lin, slot0, rows, narrow)
         try:
             while done < rows:
                 slot = slot0 + done
@@ -1238,6 +1243,82 @@ class MaskReservation:
         t = unpack_ring(out, (rows, lin.out_features), self.ring)
         _zero(out)
         return t
+
+    def _read_wr_many(self, pool: ThreadPoolExecutor, ei: int, ex: _Extent, li: int, lin: SegmentLinear,
+                      slot0: int, rows: int, narrow: bool) -> torch.Tensor:
+        """:meth:`_read_wr` of rows that span several chunks of a segment file, the chunks side by side on
+        ``pool`` (``PGW_MASK_READ_THREADS``): each chunk is read, authenticated, decrypted and decoded into its
+        rows of one output exactly as the one-by-one loop does (the same values; every chunk's tag is still
+        verified before any of its rows is used, and a failure discards the whole output). The chunk cache ends
+        as that loop leaves it: holding the last chunk these rows touch."""
+        seg, layout = ex.seg, ex.seg.layout
+        cs = seg.header.chunk_slots
+        k, cols = self.ring.k, lin.out_features
+        ckey = (ei, lin.id)
+        pieces: list[tuple[int, int, int, int]] = []  # chunk, first row in it, rows, first output row
+        done = 0
+        while done < rows:
+            j = (slot0 + done) // cs
+            in_chunk = slot0 + done - j * cs
+            n = min(rows - done, layout.chunk_rows(j) - in_chunk)
+            pieces.append((j, in_chunk, n, done))
+            done += n
+        unpack = native.fast.unpack_rows_u32 if narrow else native.fast.unpack_rows
+        dest = np.empty((rows, cols), dtype=np.uint32 if narrow else np.int64)
+
+        def decode(buf: bytearray, in_chunk: int, n: int, at: int) -> None:
+            piece = unpack(buf, in_chunk, n, cols, k)
+            dest[at : at + n] = piece
+            piece.fill(0)  # decoded W r rows: secret-derived
+
+        def run(part: list[tuple[int, int, int, int]]) -> None:  # chunks nothing else holds: zeroed here
+            buf: bytearray | None = None
+            try:
+                for p in part:
+                    buf = _decrypt_buf(seg, layout.wr_chunk(li, p[0]), buf)
+                    decode(buf, p[1], p[2], p[3])
+                    _zero(buf)
+            finally:
+                if buf is not None:
+                    _zero(buf)
+
+        cached = self._chunk_cache.pop(ckey, None)
+        futs: list[Future[None]] = []
+        last_buf: bytearray | None = None
+        try:
+            try:
+                first = pieces[0]
+                mid = pieces[1:-1]
+                if cached is not None and cached[0] == first[0]:
+                    decode(cached[1], first[1], first[2], first[3])
+                else:
+                    mid = pieces[:-1]
+                # consecutive chunks per task: at most the pool's threads, each with a megabyte or more to do
+                per = max(1, -(-len(mid) // max(1, min(_READ_POOL_N, len(mid) * cs * cols * (k // 8) >> 20))))
+                futs = [pool.submit(run, mid[a : a + per]) for a in range(0, len(mid), per)]
+                last = pieces[-1]
+                # the last chunk stays cached (the next rows of this linear start in it): a reused buffer
+                reuse = None
+                if cached is not None:
+                    _zero(cached[1])
+                    reuse = cached[1]
+                    cached = None
+                last_buf = _decrypt_buf(seg, layout.wr_chunk(li, last[0]), reuse)
+                decode(last_buf, last[1], last[2], last[3])
+            finally:
+                if cached is not None:
+                    _zero(cached[1])
+                if futs:
+                    futures_wait(futs)
+            for f in futs:
+                f.result()
+        except BaseException:
+            dest.fill(0)
+            if last_buf is not None:
+                _zero(last_buf)
+            raise
+        self._chunk_cache[ckey] = (pieces[-1][0], last_buf)
+        return torch.from_numpy(dest)
 
     def checks(self, lid: LinearId | str) -> tuple[torch.Tensor, torch.Tensor]:
         """Freivalds vectors ``(u (c, m), uW (c, n))`` valid for the rows of the current extent.
@@ -1749,6 +1830,43 @@ def _decrypt_buf(seg: Any, ref: Any, reuse: bytearray | None = None) -> bytearra
     out = bytearray(plain)
     del plain
     return out
+
+
+def _read_threads() -> int:
+    """Threads that read, authenticate and decode the ``W r`` chunks of one take of many rows (a prompt block)
+    side by side: ``PGW_MASK_READ_THREADS`` (0 or 1: one by one, as always), else by the CPUs this process may
+    use: a quarter of them, between 2 and 6 (1 on a machine of fewer than 4). The values do not depend on it."""
+    raw = os.environ.get("PGW_MASK_READ_THREADS", "").strip()
+    if raw.isdigit():
+        return min(32, int(raw))
+    try:
+        cpus = len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):  # not Linux
+        cpus = os.cpu_count() or 1
+    return 1 if cpus < 4 else max(2, min(6, cpus // 4))
+
+
+#: ``W r`` bytes of one take from which its chunks are read side by side (a prompt block of a wide linear).
+_READ_MANY_BYTES = 4 << 20
+_READ_POOL: ThreadPoolExecutor | None = None
+_READ_POOL_LOCK = threading.Lock()
+_READ_POOL_N = -1
+
+
+def _read_pool(chunks: int) -> ThreadPoolExecutor | None:
+    """The process-wide pool of :func:`_read_threads` threads (made on first use), or ``None`` when the setting
+    is one thread or the read has fewer than three chunks."""
+    global _READ_POOL, _READ_POOL_N
+    if chunks < 3:
+        return None
+    if _READ_POOL_N < 0:
+        with _READ_POOL_LOCK:
+            if _READ_POOL_N < 0:
+                n = _read_threads()
+                if n >= 2:
+                    _READ_POOL = ThreadPoolExecutor(max_workers=n, thread_name_prefix="pgw-mask-read")
+                _READ_POOL_N = n
+    return _READ_POOL
 
 
 def _zero(buf: bytearray | memoryview) -> None:

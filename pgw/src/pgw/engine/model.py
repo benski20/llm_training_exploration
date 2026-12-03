@@ -1330,6 +1330,12 @@ class TransformerModel:
     #: effect: the same rows and bytes per linear in total, in ``ceil(rows / chunk)`` trips per linear whose
     #: sizes are a function of the public prompt length and this public setting.
     prefill_chunk_rows = _env_int("PGW_PREFILL_CHUNK_ROWS") or 0
+    #: Chunk only the passes that need it (``mask_prompt_stream_on_demand``; off: every long pass is chunked): a
+    #: pass runs in sub-passes only when one of its sequences' mask sessions is marked ``prompt_stream`` (its
+    #: prompt's masks are reserved chunk by chunk because the stock did not hold them at admission). A prompt
+    #: whose masks are in stock runs as one pass, which is faster (live, 7B, 3,999 rows, 2026-12-03: 89 s
+    #: against 104 s). Whether a pass is chunked then follows the client's mask stock, not the prompt's content.
+    prefill_chunk_demand = False
 
     def _prefill_chunk(self, st: PassState, pads: Any) -> int:
         """Rows per sub-pass of a chunked prefill for this pass, or 0 (one pass, as before)."""
@@ -1337,6 +1343,8 @@ class TransformerModel:
         if (chunk <= 0 or pads is not None or self.schedule is not None or not isinstance(st.ops, NativeFloatOps)
                 or any(tr is not None for tr in st.trees)):
             return 0
+        if self.prefill_chunk_demand and not any(getattr(s.session, "prompt_stream", False) for s in st.seqs):
+            return 0  # no sequence of this pass takes its prompt's masks chunk by chunk: one pass
         return chunk if max(int(t.numel()) for t in st.ids) > chunk else 0
 
     def _chunked_layers(self, st: PassState, chunk: int,
@@ -1940,7 +1948,8 @@ class TransformerModel:
     pipeline_min_rows = 16
     #: Blocks per pipelined round trip (2: halves, as before; 4: quarters for long prompts).
     pipeline_blocks = 2
-    #: Long prompt trips on the provider's trip lane (``PGW_PROMPT_LANE=1``, off by default). The lane takes a
+    #: Long prompt trips on the provider's trip lane (the gateway runtime turns it on; ``PGW_PROMPT_LANE=0``
+    #: keeps it off). The lane takes a
     #: block of at most its ticket's ``max_multi_rows`` rows (256) in one multi call; a block of more rows goes on
     #: the asyncio stream channel (msgpack and WebSocket frames on both ends' event loops). With this on, a
     #: pipelined round trip whose blocks would be larger is split in as many blocks as it takes for each to fit a

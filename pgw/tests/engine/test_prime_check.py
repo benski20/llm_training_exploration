@@ -187,6 +187,33 @@ def test_kernel_catches_tampering() -> None:
     assert F.trip_prime_output(_reply(yq, wr), wr, np.zeros_like(u), rhs, 32, bound)[0] == 3
 
 
+def test_output_half_over_column_ranges_gives_the_same_verdicts() -> None:
+    """The check of a prompt block runs over output-column ranges on the native pool
+    (``MaskedBackend.prompt_check_split``): the same status and bad-row count as on one thread."""
+    n, m, rows = 3584, 4608, 6
+    d = _setup(n, m, rows, seed=11)
+    xq, rhs = _prepare(d)
+    yq = xq @ d["w8"].numpy().astype(np.int64).T
+    bound = 1 << 27
+    wr = np.random.default_rng(12).integers(0, 2**32, (rows, m), dtype=np.int64).astype(np.uint32)
+    cases = [yq]
+    t = yq.copy()
+    t[4, m - 1] += 1
+    cases.append(t)
+    t = yq.copy()
+    t[1] += 7
+    t[5, 100] -= 3
+    cases.append(t)
+    t = yq.copy()
+    t[2, 9] += P31  # outside the cap
+    cases.append(t)
+    for t in cases:
+        one = F.trip_prime_output(_reply(t, wr), wr, d["u"], rhs, 32, bound)
+        for split in (2, 4, 7):
+            assert F.trip_prime_output(_reply(t, wr), wr, d["u"], rhs, 32, bound, split) == one
+    assert F.trip_prime_output(_reply(yq, wr), wr, d["u"], rhs, 32, bound, 4) == (0, 0)
+
+
 # ---- model level ---------------------------------------------------------------------------------------
 def _ids(n: int, s: int) -> list[int]:
     return [(s * 7 + i * 13) % 200 + 3 for i in range(n)]
@@ -231,6 +258,41 @@ def test_prime_model_exact(qwen_pack: InMemoryPack, monkeypatch: pytest.MonkeyPa
         assert torch.equal(a, b)
     assert be.stats.integrity_failures == 0 and be.stats.freivalds_checked > 0
     assert be.pending_checks == 0 and be.stats.deferred_checks == 0  # the prime check is never deferred
+
+
+def test_prime_model_exact_with_the_prompt_block_split(qwen_pack: InMemoryPack,
+                                                        monkeypatch: pytest.MonkeyPatch) -> None:
+    ref = _run(qwen_pack, PlainBackend(qwen_pack, DEFAULT_RING), lambda n, s: None)
+    splits: list[int] = []
+    real = F.trip_prime_output
+
+    def spy(*a: Any) -> Any:
+        splits.append(int(a[6]) if len(a) > 6 else 0)
+        return real(*a)
+
+    monkeypatch.setattr(F, "trip_prime_output", spy)
+    be = MaskedBackend(qwen_pack, None, LocalComputeClient(qwen_pack), DEFAULT_RING, qwen_pack.fingerprint,
+                       prime_check=True, min_soundness_bits=20)
+    assert be.prompt_check_split == 4
+    be.prompt_check_min_elems = 9 * 16  # the 9-row prompt's blocks count as prompt blocks; 1-row trips do not
+    got = _run(qwen_pack, be, _prime_res(qwen_pack))
+    for a, b in zip(ref, got, strict=True):
+        assert torch.equal(a, b)
+    assert 4 in splits and 0 in splits and be.stats.integrity_failures == 0
+
+    def tamper(lid: str, y: torch.Tensor) -> torch.Tensor:
+        if y.shape[0] < 9:
+            return y
+        y = y.clone()
+        y[3, 1] += 1
+        return y
+
+    be = MaskedBackend(qwen_pack, None, LocalComputeClient(qwen_pack, tamper=tamper), DEFAULT_RING,
+                       qwen_pack.fingerprint, prime_check=True)
+    be.prompt_check_min_elems = 9 * 16
+    with pytest.raises(IntegrityError):
+        _run(qwen_pack, be, _prime_res(qwen_pack))
+    assert be.stats.integrity_failures == 1
 
 
 def test_both_formats_interoperate(qwen_pack: InMemoryPack) -> None:

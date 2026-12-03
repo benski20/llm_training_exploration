@@ -26,6 +26,7 @@ import random
 import threading
 import time
 import uuid
+import weakref
 from collections.abc import AsyncIterator, Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -1323,9 +1324,11 @@ class ModelRuntime:
             else:
                 self.model.pipeline_blocks = int(pb)
         pl = os.environ.get("PGW_PROMPT_LANE", "").strip().lower()
-        if pl in ("true", "yes", "on") or (pl.isdigit() and int(pl) >= 1):
-            # long prompt trips in blocks the trip lane takes (a public, fixed setting; the same rows and bytes):
-            # 1 = blocks of the lane's capacity, a larger number = blocks of at most that many rows
+        if pl not in ("0", "false", "no", "off"):
+            # long prompt trips in blocks the trip lane takes (a public, fixed setting; the same rows and bytes).
+            # On by default (PGW_PROMPT_LANE=0 turns it off; live, 7B, 3,999 prompt rows, c7i.8xlarge beside an
+            # L40S, 2026-12-03: the prompt pass 179 s -> 99 s): 1 = blocks of the lane's capacity, a larger number
+            # = blocks of at most that many rows. Without a lane that takes such blocks nothing changes.
             self.model.pipeline_lane = int(pl) if pl.isdigit() else 1
         if c.lane != "off" and os.environ.get("PGW_SYNC_DECODE", "").strip() == "":
             # decode passes on the plaintext thread when the backend says a trip is fast (lane + TripEngine)
@@ -1335,6 +1338,10 @@ class ModelRuntime:
             self.model.set_float_ops(c.float_ops)
         if c.prefill_chunk_rows is not None:  # an explicit setting wins over PGW_PREFILL_CHUNK_ROWS
             self.model.prefill_chunk_rows = int(c.prefill_chunk_rows)
+        if getattr(self.settings, "mask_prompt_stream", False) and getattr(
+                self.settings, "mask_prompt_stream_on_demand", False):
+            # only the prompts whose masks are not in stock at admission run chunked (_reserve_incremental)
+            self.model.prefill_chunk_demand = True
         if self.fused2:
             self._enable_fused2_engine()
         env_set = os.environ.get("PGW_FLOAT_THREADS", "").strip() != "" and "float_threads" not in c.model_fields_set
@@ -1862,10 +1869,7 @@ class ModelRuntime:
         over = getattr(self.settings, "mask_admission", "entitled") == "overcommit"
         # mask_prompt_stream: only the prompt pass's first chunk now, the later ones as their sub-passes start
         stream = self._prompt_stream_rows(rows0) if over and not public else 0
-        first = (stream or rows0) + chunk  # never clipped to the cap: sizes do not depend on max_tokens
-        # plus one spare chunk: the ahead reservation is never stopped by the cap while the answer runs, so
-        # whether a background store transaction happens near the end does not depend on max_tokens either
-        entitled = chunk_entitlement(first, cap, chunk) + chunk
+        on_demand = bool(stream) and bool(getattr(self.model, "prefill_chunk_demand", False))
         async with self._ledger_lock:
             shared = self._shared_ledger()
             if shared is not None:  # several processes over one store: hold the cross-process admission lock
@@ -1874,6 +1878,12 @@ class ModelRuntime:
                 avail = await asyncio.to_thread(self._available_slots)
                 # overcommit: each live request is promised only its next chunk (extensions wait for the factory)
                 self.mask_ledger.per_session_cap = chunk if over else None
+                if on_demand and avail - self.mask_ledger.outstanding_all() >= rows0 + 2 * chunk:
+                    stream = 0  # the stock holds the whole prompt: reserved whole, one pass (not chunked)
+                first = (stream or rows0) + chunk  # never clipped to the cap: sizes do not depend on max_tokens
+                # plus one spare chunk: the ahead reservation is never stopped by the cap while the answer runs, so
+                # whether a background store transaction happens near the end does not depend on max_tokens either
+                entitled = chunk_entitlement(first, cap, chunk) + chunk
                 required = first + chunk if over else entitled  # what must be in stock for this request to start
                 if not self.mask_ledger.admit(avail, required):
                     held = await asyncio.to_thread(self.mask_ledger.outstanding_all)
@@ -1897,33 +1907,69 @@ class ModelRuntime:
                 hook = self.mask_wait_hook
                 if stream and hook is not None and avail < rows0 + 2 * chunk:
                     hook(rows0 + 2 * chunk)  # the factory should make the rest of the prompt's masks now
+                # [prompt rows, slots reserved so far, a chunk is waiting for masks]: what the mask factory's
+                # pacing reads (prompt_stream_state); dropped when the prompt's last chunk is reserved or on close
+                st: list[Any] = [rows0, first, False, None]
+                streams = self._prompt_streams
+                key = object()
+                if stream:
+                    streams[key] = st
 
                 def extend(slots: int) -> Any:  # a background (ahead) thread, or the backend's worker thread
                     in_prompt = bool(stream) and got[0] < rows0
                     give_up = time.monotonic() + (prompt_wait_s if in_prompt else wait_s)
                     delay = 0.01
                     told = 0.0
-                    while True:
-                        try:
-                            if reserve_ext is not None:
-                                part = reserve_ext(fp, ring, slots, session_id=rid)
-                            else:
-                                part = store.reserve(fp, ring, slots, session_id=rid, **kw)
-                            got[0] += int(slots)
-                            return part
-                        except MaskExhaustedError:
-                            # overcommit: wait for the factory (bounded), then fail closed as without it
-                            now = time.monotonic()
-                            if now + delay > give_up:
-                                raise
-                            if in_prompt and hook is not None and now - told >= 5.0:
-                                told = now
-                                hook(rows0 - got[0] + int(slots) + chunk)
-                            time.sleep(delay)
-                            delay = min(0.2, delay * 1.5)
+                    try:
+                        while True:
+                            try:
+                                if reserve_ext is not None:
+                                    part = reserve_ext(fp, ring, slots, session_id=rid)
+                                else:
+                                    part = store.reserve(fp, ring, slots, session_id=rid, **kw)
+                                got[0] += int(slots)
+                                if in_prompt:
+                                    st[1] = got[0]
+                                    self.prompt_stream_taken += int(slots)
+                                    if got[0] >= rows0:
+                                        streams.pop(key, None)
+                                return part
+                            except MaskExhaustedError as exc:
+                                # overcommit: wait for the factory (bounded), then fail closed as without it
+                                now = time.monotonic()
+                                if now + delay > give_up:
+                                    if not in_prompt:
+                                        raise
+                                    streams.pop(key, None)
+                                    # nothing of this chunk was sent; the request ends here: its masks are burned,
+                                    # its KV cache is dropped with it and nothing of it is kept for reuse
+                                    raise MaskExhaustedError(
+                                        f"the prompt pass ran out of masks: it had masks for {min(got[0], rows0)} of "
+                                        f"its {rows0} prompt rows and the mask factory did not supply the next "
+                                        f"{int(slots)} mask slots within {prompt_wait_s:.0f} s. The request was "
+                                        "stopped (nothing of it is reused). Check that the mask factory is running "
+                                        "(the Masks page), then retry",
+                                        details={"prompt_rows": rows0, "reserved": got[0], "needed": int(slots),
+                                                 "waited_s": prompt_wait_s, "model": self.name,
+                                                 "admission": "overcommit", "prompt_stream": True},
+                                    ) from exc
+                                if in_prompt:
+                                    if not st[2]:
+                                        st[2] = True
+                                        told = 0.0  # the factory is told at once (full rate while a chunk waits)
+                                    if hook is not None and now - told >= 5.0:
+                                        told = now
+                                        hook(rows0 - got[0] + int(slots) + chunk)
+                                time.sleep(delay)
+                                delay = min(0.2, delay * 1.5)
+                    finally:
+                        st[2] = False
 
                 w = WindowedReservation(res, extend, cap=entitled, window=chunk, ahead=True, public=public,
                                         chunked=True)
+                if stream:
+                    w.prompt_stream = True  # type: ignore[attr-defined]  # the engine chunks this prompt's pass
+                    st[3] = weakref.ref(w)
                 self.mask_ledger.add(w)  # publishes this process's entitlement before the lock is released
             finally:
                 if shared is not None:
@@ -1934,6 +1980,27 @@ class ModelRuntime:
     #: loop at admission, from a worker thread while a chunk waits; must not block). The client library points
     #: it at its mask factory (demand file, full rate). ``None``: nobody is told.
     mask_wait_hook: Callable[[int], None] | None = None
+    #: Mask slots reserved for later chunks of streamed prompt passes so far (a counter; the factory's pacing
+    #: subtracts them from the answers' consumption: a prompt's chunks are steps, not a rate).
+    prompt_stream_taken = 0
+
+    @property
+    def _prompt_streams(self) -> dict[Any, list[Any]]:
+        d: dict[Any, list[Any]] = self.__dict__.setdefault("_prompt_streams_d", {})
+        return d
+
+    def prompt_stream_state(self) -> tuple[int, int, int]:
+        """``(chunks waiting for masks now, prompt rows of running streamed prompt passes whose masks are not
+        reserved yet, slots reserved for prompt chunks so far)``: counts only, for the mask factory's pacing."""
+        waiting = left = 0
+        for key, st in list(self._prompt_streams.items()):
+            w = st[3]() if st[3] is not None else None
+            if st[3] is not None and (w is None or w.closed):  # the request ended (finished, failed, cancelled)
+                self._prompt_streams.pop(key, None)
+                continue
+            waiting += 1 if st[2] else 0
+            left += max(0, int(st[0]) - int(st[1]))
+        return waiting, left, int(self.prompt_stream_taken)
 
     def _prompt_stream_rows(self, rows0: int) -> int:
         """``mask_prompt_stream``: the rows of the prompt pass's first sub-pass when a prompt of ``rows0`` rows

@@ -1085,6 +1085,12 @@ class MaskedBackend(LinearBackend):
         #: decode may run on (:func:`pgw.engine.decode_native.auto_trip_split`); the per-trip path stays unsplit.
         self.trip_split_auto = not os.environ.get("PGW_TRIP_SPLIT", "").strip()
         self.trip_split_min_elems = max(1, _env_int_default("PGW_TRIP_SPLIT_MIN_ELEMS", 8192))
+        #: Prompt blocks (``_finish_trip``: a chunk of at least 2^20 rows x outputs): the prime-field check's
+        #: output half runs over this many output-column ranges on the native pool (``PGW_PROMPT_CHECK_SPLIT``,
+        #: default 4; 0 or 1: one thread, as it always was). The kernel's own split: exact sums mod p, the same
+        #: verdict whatever the partition. It was the one single-threaded kernel of a prompt block's finish.
+        self.prompt_check_split = max(0, _env_int_default("PGW_PROMPT_CHECK_SPLIT", 4))
+        self.prompt_check_min_elems = 1 << 20
         #: Deferred checks still pending above this many are all joined at the next prepare.
         self.max_pending_checks = 256
         #: Defer only checks of linears with at least this many outputs (public, per linear): handing
@@ -2625,7 +2631,12 @@ class MaskedBackend(LinearBackend):
             try:
                 if ch.u is not None and ch.rhs is not None and is_prime_token(ch.token):
                     # prime-field check (synchronous): range + u . yq == rhs (mod p) before W r is wiped
-                    status, bad = native.fast.trip_prime_output(yb, wn, ch.u, ch.rhs, k, bound)
+                    psplit = (self.prompt_check_split if ch.rows * meta.out_features >= self.prompt_check_min_elems
+                              else 0)
+                    if psplit >= 2:  # a prompt block: the same check over column ranges on the native pool
+                        status, bad = native.fast.trip_prime_output(yb, wn, ch.u, ch.rhs, k, bound, psplit)
+                    else:
+                        status, bad = native.fast.trip_prime_output(yb, wn, ch.u, ch.rhs, k, bound)
                     ch.rhs.fill(0)
                     ch.rhs = None
                     if status == 0:

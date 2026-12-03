@@ -970,6 +970,13 @@ class GatewaySettings(PGWSettings):
         300.0, ge=0, le=3600,
         description="mask_prompt_stream: how long a prompt chunk waits for the factory before failing closed",
     )
+    mask_prompt_stream_on_demand: bool = Field(
+        False,
+        description="mask_prompt_stream: chunk a prompt pass only when the stock does not hold the whole prompt at "
+        "admission (a prompt whose masks are in stock is reserved whole and runs as one pass, as without "
+        "mask_prompt_stream: fewer, larger trips). Whether a prompt pass is chunked then follows the client's mask "
+        "stock at that moment (never the prompt's content); the provider sees which of the two trip patterns ran",
+    )
     mask_burn_weight: float = Field(
         1.0,
         ge=0,
