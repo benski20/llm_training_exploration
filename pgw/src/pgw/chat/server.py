@@ -85,7 +85,7 @@ from pgw.chat.store import ConversationStore, valid_id
 from pgw.sdk.serve_guard import Arrival, FrontDoor
 
 __all__ = ["CSP", "DEFAULT_DOC_TOKENS", "DEFAULT_STATIC_DIR", "SECURITY_HEADERS", "ChatApp", "ChatHandler",
-           "ChatServer"]
+           "ChatServer", "platform_address"]
 
 log = logging.getLogger("pgw.chat")
 
@@ -138,6 +138,25 @@ _NOT_BUILT = (b"<!doctype html><meta charset=utf-8><title>PGW Chat</title><p>PGW
               b"installation (pgw/chat/static is missing). Build it with scripts/build-chat.sh.")
 
 
+def platform_address(raw: str) -> str:
+    """The PGW platform's address as the chat's page may link it: ``http(s)://host[:port][/path]`` without a
+    trailing slash (so that ``address + "/keys"`` is a page of it).
+
+    Raises:
+        ValueError: not an http(s) address, or one with a user name, a query or a fragment.
+    """
+    from urllib.parse import urlsplit
+
+    text = (raw or "").strip()
+    u = urlsplit(text)
+    path = u.path.rstrip("/")
+    if (u.scheme not in ("https", "http") or not u.hostname or u.username or u.password or u.query or u.fragment
+            or len(text) > 300 or not re.fullmatch(r"[A-Za-z0-9.\-\[\]:]+", u.netloc)
+            or not re.fullmatch(r"(/[A-Za-z0-9._~-]+)*", path)):
+        raise ValueError("the platform address must look like https://host/platform (no user, query or fragment)")
+    return f"{u.scheme}://{u.netloc.lower()}{path}"
+
+
 class _Generation:
     def __init__(self, gid: str, conversation_id: str):
         self.id = gid
@@ -172,6 +191,10 @@ class ChatApp:
             forwarded headers are believed: the scheme decides the cookie's ``Secure`` flag and what ``Origin``
             must use, the host is what ``Origin`` must name, and the address is what sign-in attempts are counted
             against. Default: nothing in front, no forwarded header is believed (any client could send them).
+        platform_url: The address of the PGW platform this endpoint was launched from (``https://host/platform``).
+            The page then carries the platform's navigation as plain links to that address, so that the chat
+            reads as one of the platform's sections; nothing is loaded from there (the policy still allows only
+            this server).
         trusted_proxy: Short for ``front_door=FrontDoor("proxy")``: one reverse proxy of the operator's own that
             ends TLS and sets ``X-Forwarded-Proto``, ``X-Forwarded-Host`` and ``X-Forwarded-For`` itself.
     """
@@ -181,7 +204,7 @@ class ChatApp:
                  static_dir: Path | None = None, default_model: str | None = None, heartbeat_s: float = 1.0,
                  max_tokens: int = 1024, history_dir: Path | None = None, demo: bool = False,
                  doc_tokens: int | None = None, trusted_proxy: bool = False,
-                 front_door: FrontDoor | None = None):
+                 front_door: FrontDoor | None = None, platform_url: str | None = None):
         if auth not in ("bearer", "cookie"):
             raise ValueError("auth must be 'bearer' or 'cookie'")
         if auth == "cookie" and not token:
@@ -197,6 +220,8 @@ class ChatApp:
         self.auth = auth
         self.mount = mount
         self.deployment = deployment
+        #: the PGW platform's address (``None``: not known): the page shows the platform's navigation as links to it
+        self.platform_url = platform_address(platform_url) if platform_url else None
         self.static_dir = Path(static_dir or DEFAULT_STATIC_DIR)
         self.device = device_profile()
         self.default_model = default_model or recommended_model(self.device)
@@ -839,6 +864,8 @@ class ChatHandler(BaseHTTPRequestHandler):
             return {"app": "PGW Chat", "auth": "bearer", "deployment": app.deployment, "signed_in": ok}
         out: dict[str, Any] = {"app": "PGW Chat", "auth": "cookie", "deployment": app.deployment,
                                "signed_in": sess is not None}
+        if app.platform_url:  # public, and needed before sign-in: the sign-in page carries the navigation too
+            out["platform"] = app.platform_url
         if sess is not None:
             out["csrf"] = sess.csrf
         return out

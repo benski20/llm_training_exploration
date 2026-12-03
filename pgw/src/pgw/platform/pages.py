@@ -14,7 +14,17 @@ from datetime import UTC, date, datetime, timedelta
 from urllib.parse import parse_qsl, urlencode
 
 from pgw.platform import diagrams, papers
-from pgw.platform.client import AuditEvent, CreatedKey, ModelInfo, Org, Principal, RequestPage, SdkKey, UsageRow
+from pgw.platform.client import (
+    AuditEvent,
+    CreatedKey,
+    Endpoint,
+    ModelInfo,
+    Org,
+    Principal,
+    RequestPage,
+    SdkKey,
+    UsageRow,
+)
 from pgw.platform.ui import (
     PRODUCT_ONE_LINE,
     PRODUCT_THREE_LINES,
@@ -590,6 +600,8 @@ class QuickstartConfig:
     #: More pre-filled, non-secret parameters of the launch template, as ``Name=value&Name=value`` (for example the
     #: VPC and subnet next to a provider that is reached on a private address).
     launch_params: str | None = None
+    #: This platform's public address (``PGW_PLATFORM_PUBLIC_URL``): the launched endpoint's chat links back to it.
+    platform_url: str | None = None
     #: The platform's Chat section is on (``PGW_PLATFORM_CHAT_PAGE``): the quickstart then mentions it.
     chat: bool = True
 
@@ -655,13 +667,15 @@ def first_call(model: str) -> str:
 def aws_launch_url(config: QuickstartConfig, region: str | None, model: str, default: str) -> str | None:
     """The AWS console's stack form for the customer's own account, with the template, the region and every
     parameter that is not secret filled in (``None``: the provider has not configured the launch, or the region is
-    not an AWS region). The API key is never part of it: the form has a hidden field for it."""
+    not an AWS region). The API key and the endpoint's access token are never part of it: the form has a hidden
+    field for each (and AWS ignores hidden fields in such a link)."""
     if not config.can_launch or not region or not _AWS_REGION.match(region):
         return None
     q = {"templateURL": config.template_url, "stackName": AWS_STACK, "param_ServiceZoneId": config.zone_id,
          "param_Model": model if model != default and model in AWS_MODELS else "default",
          "param_ProviderCidr": config.provider_cidr, "param_PackageVersion": config.package_version,
-         "param_PackageUrl": config.package_url, "param_PackageSha256": config.package_sha256}
+         "param_PackageUrl": config.package_url, "param_PackageSha256": config.package_sha256,
+         "param_PlatformUrl": config.platform_url if config.chat else None}
     for name, value in parse_qsl(config.launch_params or "", keep_blank_values=False):
         q["param_" + name] = value
     query = urlencode({k: v for k, v in q.items() if v})
@@ -704,6 +718,29 @@ def _key_box(ctx: Ctx, *, created: CreatedKey | None, model: str | None, path: s
     return (f'<form class="qs-keyform" method="post" action="{e(ctx.url("/quickstart/key"))}">{_hidden_csrf(ctx)}{hidden}'
             f'<span class="qs-note">{ask}</span>'
             f'<button class="btn btn-secondary btn-sm" type="submit">{icon("key", 14)}Create API key</button></form>')
+
+
+def _token_box(ctx: Ctx) -> str:
+    """The endpoint's access token, made by ``endpoint-token.js`` in the browser (never by this server, and never
+    sent to it): shown for pasting into the AWS form's ``AccessToken`` field and kept in this browser, so that the
+    Chat page opens the endpoint's chat signed in. AWS does not take secret fields from a link, hence the paste.
+    Without JavaScript, or with the field left empty, the stack makes a token itself."""
+    return (
+        f'<div class="qs-token" id="qs-token" data-stack="{e(AWS_STACK)}" hidden>'
+        '<p class="qs-note" id="qs-token-ask">Second field, optional: an access token for your endpoint, made in '
+        'this browser. With it, <strong>Chat</strong> here opens your chat without asking for a token. '
+        '<button type="button" class="btn btn-secondary btn-sm" id="qs-token-make">'
+        f'{icon("key", 14)}Make access token</button></p>'
+        '<div class="qs-key" id="qs-token-made" role="status" hidden>'
+        f'<p class="qs-key-note">{icon("check", 14, "text-ok")}<span><strong>Your endpoint\'s access token.'
+        '</strong> Paste it into the AccessToken field of the AWS form. It was made in this browser and is kept '
+        'here only; it is never sent to us. AWS stores it as a secret in your account.</span></p>'
+        '<div class="secret"><code class="secret-value mono" id="qs-token-value"></code>'
+        f'{copy_button("qs-token-value", "Copy token", text=True)}</div></div>'
+        '<p class="field-error" id="qs-token-error" role="alert" hidden>This browser cannot make or keep a token '
+        '(storage is blocked). Leave the AccessToken field empty: the stack makes one, and you read it from the '
+        'stack\'s secret.</p></div>'
+        f'<script src="{e(ctx.prefix)}/assets/endpoint-token.js" defer></script>')
 
 
 def _step(n: int, title: str, body: str) -> str:
@@ -932,8 +969,9 @@ def quickstart_page(ctx: Ctx, *, models: Sequence[ModelInfo], has_keys: bool, mo
         need1 = (
             diagrams.launch_flow()
             + _key_box(ctx, created=created, model=picked, path="need", suffix="-aws",
-                       ask="First: the AWS form has one empty field, your API key.",
-                       paste="Paste it into the one empty field of the AWS form.")
+                       ask="First: the AWS form has an empty field for your API key.",
+                       paste="Paste it into the ApiKey field of the AWS form.")
+            + (_token_box(ctx) if config.chat else "")
             + f'<div class="qs-actions"><a class="btn btn-primary qs-launch" id="qs-launch" href="{e(launch)}" '
             f'target="_blank" rel="noopener noreferrer">Launch in AWS{icon("arrow-right", 14)}</a></div>'
             + '<div id="qs-creates">' + _facts((
@@ -1010,17 +1048,97 @@ def chat_ready(keys: Sequence[SdkKey]) -> tuple[bool, bool]:
     return bool(live), any(k.last_used_at is not None for k in live)
 
 
-def chat_page(ctx: Ctx, *, keys: Sequence[SdkKey]) -> str:
-    """The Chat section: locked until the quickstart is done, then a door to the customer's own chat.
+#: An endpoint that has not renewed its registration for this long is shown as not seen (it renews every minute).
+ENDPOINT_STALE_S = 300.0
+#: Where the access token is when this browser does not hold it.
+HANDOFF_WHERE = ("This browser has no access token for this endpoint. It is in your AWS account: the secret that "
+               "the stack's <code>AccessTokenSecret</code> output names. The chat asks for it.")
+#: What happens to the access token on these pages (also in docs/sdk/chat.md and the security page).
+HANDOFF_FACT = ("Our servers never receive the access token or anything you say in the chat. The token is made and "
+              "kept by this page's code inside your browser and handed to your server in the part of the address "
+              "that browsers do not send.")
+
+
+def _endpoint_state(ep: Endpoint, now: float) -> tuple[str, str]:
+    """``(state, badge)`` of one endpoint: ``ready``, ``setup``, ``starting`` or ``stale``."""
+    age = max(0.0, now - ep.last_seen)
+    if age > ENDPOINT_STALE_S:
+        mins = int(age // 60)
+        ago = f"{mins} min" if mins < 120 else (f"{mins // 60} h" if mins < 2880 else f"{mins // 1440} days")
+        return "stale", badge(f"Not seen for {ago}", "warn", dot=True,
+                              title="The server stopped, or it cannot reach our service")
+    if ep.status == "ready":
+        return "ready", badge("Ready", "ok", dot=True)
+    if ep.status == "setup":
+        pct_ = f" {round(ep.progress * 100)}%" if ep.progress is not None else ""
+        return "setup", badge(f"Setting up{pct_}", dot=True,
+                              title="First start: the model is downloaded and prepared")
+    return "starting", badge("Starting", dot=True)
+
+
+def _endpoint_row(ep: Endpoint, now: float) -> str:
+    state, mark = _endpoint_state(ep, now)
+    host = ep.chat_url.split("//", 1)[1].split("/", 1)[0]
+    plain = ('<span class="chat-endpoint-plain" title="No certificate: the token and your text cross your network '
+             'unencrypted">http</span> ' if ep.chat_url.startswith("http://") else "")
+    meta = " · ".join(x for x in (e(ep.model) if ep.model else "", f'{plain}<span class="mono">{e(host)}</span>',
+                                  f"seen {time_tag(ep.last_seen, now)}") if x)
+    bar = ""
+    if state == "setup" and ep.progress is not None:
+        bar = f'<div class="chat-endpoint-bar" aria-hidden="true">{share_bar(ep.progress)}</div>'
+    look = "btn-primary" if state == "ready" else "btn-secondary"
+    # the same tab; no Referer; the script adds the access token as the address's fragment when this browser has it
+    return (f'<li class="chat-endpoint" data-endpoint="{e(ep.name)}" data-state="{state}">'
+            f'<div class="chat-endpoint-main"><div class="chat-endpoint-name">{e(ep.name)} {mark}</div>'
+            f'<div class="chat-endpoint-meta">{meta}</div>{bar}'
+            f'<p class="field-hint chat-endpoint-note" data-token-note hidden>{HANDOFF_WHERE}</p>'
+            '<p class="field-hint chat-endpoint-note" data-token-moved hidden>This endpoint\'s address is not the '
+            'one this browser\'s token was first used with, so the token is not handed over. Sign in with the '
+            'token from your AWS account.</p>'
+            '<p class="field-hint chat-endpoint-note" data-token-held hidden>This browser holds its access token: '
+            'the chat opens signed in. <button type="button" class="link-button" data-token-forget>Forget it'
+            '</button></p></div>'
+            f'<a class="btn {look} chat-endpoint-open" href="{e(ep.chat_url)}" rel="noreferrer" data-chat-open>'
+            f'Open chat{icon("arrow-right", 14)}</a></li>')
+
+
+def _other_address() -> str:
+    """The fallback: an address typed by the user (an endpoint that did not register). It stays in this browser."""
+    return (
+        '<details class="chat-other" id="chat-other"><summary>Another address</summary>'
+        '<div class="chat-open" id="chat-open">'
+        '<label class="field-label" for="chat-address">Address of your chat</label>'
+        '<div class="chat-open-row">'
+        # no name attribute and no <form>: nothing can submit this value to the platform
+        '<input class="input" id="chat-address" type="url" inputmode="url" autocomplete="off" spellcheck="false" '
+        'placeholder="https://your-endpoint.example/chat/" aria-describedby="chat-address-hint chat-address-note">'
+        '<a class="btn btn-secondary" id="chat-go" rel="noreferrer" aria-disabled="true">'
+        f'Open chat{icon("arrow-right", 14)}</a></div>'
+        '<p class="field-hint" id="chat-address-hint">For an endpoint that is not listed: the <code>ChatUrl</code> '
+        'output of your stack, or <code>http://SERVER:8000/chat/</code> of your own <code>pgw sdk serve</code>.'
+        '</p>'
+        '<p class="field-hint" id="chat-address-note">An address typed here is remembered in this browser only. It '
+        'is not sent to us.</p>'
+        '<p class="field-error" id="chat-address-error" role="alert" hidden></p>'
+        '<p class="field-hint" id="chat-remembered" hidden>Remembered in this browser. '
+        '<button type="button" class="link-button" id="chat-forget">Forget it</button></p>'
+        '</div></details>')
+
+
+def chat_page(ctx: Ctx, *, keys: Sequence[SdkKey], endpoints: Sequence[Endpoint] | None = None) -> str:
+    """The Chat section: the organisation's endpoints, each a door to the chat that its server serves.
 
     The chat itself (its pages, conversations, documents and the SDK) is served by the customer's endpoint
-    server (``pgw sdk serve``, under ``/chat``), never by this platform. This page only holds a link to it:
+    server (``pgw sdk serve``, under ``/chat``), never by this platform. This page lists where those chats are:
 
-    * The address is typed by the user and kept in this browser's local storage by ``chat-link.js``. The field
-      has no ``name`` and is not inside a form, so no submission can carry it here, and the script makes no
-      request at all.
-    * The chat opens in a new tab with ``noopener noreferrer``: this page gets no handle on that tab and the
-      chat gets no ``Referer``.
+    * An endpoint registers its chat address, name, model and start-up state with the service, with the
+      organisation's API key (``endpoints``; ``None``: the accounts service does not offer the list). That is all
+      the platform learns of it.
+    * The endpoint's access token is made by ``endpoint-token.js`` in the browser at launch and kept in this
+      browser's storage. It is never part of a request to the platform: no form field, no query string. Opening
+      a chat adds it to the chat's address as the fragment, which browsers do not send; the chat's page signs in
+      with it and removes it from the address.
+    * The chat opens in this tab, on the customer's server (the address bar shows it), with no ``Referer``.
     * Nothing of the chat is embedded here. An ``<iframe>`` of the customer's chat inside a provider page would
       put the provider's page around the customer's plaintext: it could draw over it or trick clicks into it,
       and the user could no longer tell from the address bar whose page they type into. The chat refuses to be
@@ -1028,7 +1146,10 @@ def chat_page(ctx: Ctx, *, keys: Sequence[SdkKey]) -> str:
     """
     has_key, connected = chat_ready(keys)
     head = page_head("Chat", CHAT_TRUST)
-    if not (has_key and connected):
+    eps = list(endpoints or ())
+    scripts = (f'<script src="{e(ctx.prefix)}/assets/endpoint-token.js" defer></script>'
+               f'<script src="{e(ctx.prefix)}/assets/chat-link.js" defer></script>')
+    if not eps and not (has_key and connected):
         def item(done: bool, title: str, text: str) -> str:
             mark = (f'<span class="chat-step-mark is-done">{icon("check", 14)}</span>' if done
                     else f'<span class="chat-step-mark">{icon("circle", 14)}</span>')
@@ -1037,44 +1158,42 @@ def chat_page(ctx: Ctx, *, keys: Sequence[SdkKey]) -> str:
                     f'{e(title)}{state}</div><div class="chat-step-text">{text}</div></div></li>')
 
         steps = (item(has_key, "Create an API key", "The quickstart makes one for you.")
-                 + item(connected, "Run the quickstart on a server",
-                        "Chat opens as soon as a server of yours has connected with the key. We see that it "
-                        "connected, never what is said."))
+                 + item(connected, "Launch a server",
+                        "Chat opens here as soon as a server of yours is running. We see that it runs and where "
+                        "its chat is, never what is said."))
         body = (f'<div class="chat-locked" id="chat-locked"><div class="chat-locked-icon">{icon("lock", 20)}</div>'
-                '<h2 class="chat-locked-title">Chat opens when your quickstart is done</h2>'
+                '<h2 class="chat-locked-title">No endpoint yet</h2>'
                 '<p class="chat-locked-text">A chat with document upload comes with your server. It '
                 'answers by encrypted inference: our GPUs compute on encrypted data. Two steps to go:</p>'
                 f'<ol class="chat-steps">{steps}</ol>'
-                f'<a class="btn btn-primary" href="{e(ctx.url("/quickstart"))}">Open the quickstart'
+                f'<a class="btn btn-primary" href="{e(ctx.url("/quickstart"))}?path=need">Launch a server'
                 f'{icon("arrow-right", 14)}</a></div>')
         return head + card(body)
-    body = (
-        '<div class="chat-open" id="chat-open">'
-        '<label class="field-label" for="chat-address">Address of your chat</label>'
-        '<div class="chat-open-row">'
-        # no name attribute and no <form>: nothing can submit this value to the platform
-        '<input class="input" id="chat-address" type="url" inputmode="url" autocomplete="off" spellcheck="false" '
-        'placeholder="https://your-endpoint.example/chat/" aria-describedby="chat-address-hint chat-address-note">'
-        '<a class="btn btn-primary" id="chat-go" target="_blank" rel="noopener noreferrer" aria-disabled="true">'
-        f'Open chat{icon("arrow-right", 14)}</a></div>'
-        '<p class="field-hint" id="chat-address-hint">Launched in AWS: paste the <code>ChatUrl</code> output of '
-        'your stack. Your own server: <code>http://SERVER:8000/chat/</code>, served by <code>pgw sdk serve</code>.'
-        '</p>'
-        '<p class="field-hint" id="chat-address-note">The address is remembered in this browser only. It is not '
-        'sent to us.</p>'
-        '<p class="field-error" id="chat-address-error" role="alert" hidden></p>'
-        '<p class="field-hint" id="chat-remembered" hidden>Remembered in this browser. '
-        '<button type="button" class="link-button" id="chat-forget">Forget it</button></p>'
-        '<noscript><p class="field-hint">Without JavaScript this page cannot remember the address: open your '
-        '<code>ChatUrl</code> directly in a new tab.</p></noscript>'
-        '</div>'
-        f'<script src="{e(ctx.prefix)}/assets/chat-link.js" defer></script>')
-    steps = ('<ol class="chat-facts">'
-             '<li>Paste the address above and press <strong>Open chat</strong>. It opens in a new tab, on your '
-             'server.</li>'
-             '<li>Sign in with your endpoint\'s access token. In AWS, the <code>AccessTokenConsole</code> output '
-             'of your stack shows it.</li>'
-             '<li>Bookmark the chat. You do not need this page to reach it again.</li></ol>')
+    if eps:
+        rows = "".join(_endpoint_row(ep, ctx.now) for ep in eps)
+        listing = (f'<ul class="chat-endpoints" id="chat-endpoints">{rows}</ul>'
+                   '<noscript><p class="field-hint">Without JavaScript the chat asks for the access token: it is '
+                   'in your AWS account, in the secret that the stack\'s <code>AccessTokenSecret</code> output '
+                   'names.</p></noscript>')
+        title = "Your endpoint" if len(eps) == 1 else "Your endpoints"
+    else:
+        listing = (
+            '<div class="chat-none" id="chat-none"><p class="chat-none-text"><strong>No endpoint has registered '
+            'yet.</strong> A server launched from the quickstart appears here a few minutes after its stack is '
+            'complete. A server you run yourself appears when <code>pgw sdk serve</code> is started with '
+            '<code>--public-url</code>.</p>'
+            f'<a class="btn btn-primary" href="{e(ctx.url("/quickstart"))}?path=need">Launch a server'
+            f'{icon("arrow-right", 14)}</a></div>')
+        title = "Your endpoints"
+    body = listing + _other_address() + scripts
+    steps = ('<ul class="chat-facts">'
+             '<li><strong>Open chat</strong> takes this tab to your server. The address bar then shows your '
+             'server, not ours.</li>'
+             f'<li id="chat-token-fact">{HANDOFF_FACT}</li>'
+             '<li>Another browser, or a colleague: the token is in your AWS account, in the secret that the '
+             'stack\'s <code>AccessTokenSecret</code> output names. The chat asks for it once.</li>'
+             '<li>Stricter: keep the token out of every browser\'s storage by giving the stack a secret of your '
+             'own (<code>AccessTokenSecretArn</code>) and signing in by hand.</li></ul>')
     limits = ('<ul class="chat-facts">'
               '<li><strong>No user accounts.</strong> The chat has one access token. Everyone who signs in sees '
               'the same conversations.</li>'
@@ -1086,7 +1205,7 @@ def chat_page(ctx: Ctx, *, keys: Sequence[SdkKey]) -> str:
               'banner.</li>'
               '<li>Conversations and the text of uploaded documents stay on your server. You delete them '
               'there.</li></ul>')
-    return (head + card(body) + f'<div class="grid-2">{card(steps, title="Open it")}'
+    return (head + card(body, title=title) + f'<div class="grid-2">{card(steps, title="How it opens")}'
             f'{card(limits, title="Limits")}</div>' + _review_line(ctx))
 
 

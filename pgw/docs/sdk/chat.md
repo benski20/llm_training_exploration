@@ -144,10 +144,35 @@ the port of the OpenAI-compatible API: `http://server.internal:8000/chat/`, or t
 network open it in a browser; nothing is installed on their machines. `pgw sdk serve --no-chat` turns it off.
 
 **Who serves what.** The chat's pages, its conversations, the reading of uploaded documents and the client
-library all run on your server. The PGW platform has a *Chat* page that only holds a link to your address (kept in
-your browser's local storage, never sent to us) and opens it in a new tab; it unlocks once a server of yours has
-connected with an API key. Nothing of your chat is loaded from, or
-embedded in, a page of ours.
+library all run on your server. Nothing of your chat is loaded from, or embedded in, a page of ours.
+
+**Opened from the PGW platform.** The platform's *Chat* page lists your organisation's endpoints and opens one in
+the same tab. From then on the address bar shows your server. The chat draws the platform's navigation beside
+itself as plain links back to the platform, so the two read as one product; it loads nothing from the platform.
+
+* *How the platform knows the address.* An endpoint with a public address (`pgw sdk serve --public-url
+  https://llm.example.com`, set by a launched stack) tells our service the address of its chat, its name, the model and
+  whether it is `starting`, in `setup` or `ready`: at start, every minute, and when it stops. That record is all
+  the platform learns: no token and nothing of a conversation. An endpoint that has not been heard from for
+  five minutes is shown as not seen, and is forgotten after a week. `--no-register` (`ListOnPlatform=no` in the
+  stack) sends nothing; *Another address* on the Chat page then opens a chat from an address you type, which
+  stays in your browser.
+* *How the chat opens signed in.* **Our servers never receive the access token or anything you say in the
+  chat.** The platform's quickstart can make the token inside your browser (256 random bits). You paste it into
+  the `AccessToken` field of the AWS form, AWS stores it as a secret in your account, and the browser keeps it in
+  its storage for the platform's site. *Open chat* adds it to the chat's address as the fragment (`#token=...`),
+  the part of an address that browsers do not send to any server and that is not in a `Referer`. Your server's
+  page takes it out of the address bar and the history before anything else runs, signs in with it as if you
+  had typed it, and keeps only the session cookie. The token is handed to the first address it was used with
+  and to no other. Before the first *Open chat*, check that the address shown for the endpoint is your stack's
+  `ChatUrl`: the list holds what was registered with your organisation's API keys.
+* *Another browser or a colleague.* The Chat page says where the token is (the secret that the stack's
+  `AccessTokenSecret` output names, in your AWS account) and the chat asks for it once.
+* *What you rely on.* The platform page's code handles the token inside your browser. We serve that code. It is
+  one short script that makes no network request, and both pages forbid scripts from anywhere else
+  (`Content-Security-Policy`) and send no `Referer`. It has not been independently reviewed. Anyone who can use
+  the browser profile can open the chat. **The stricter option:** issue the token yourself, give the stack its
+  secret (`AccessTokenSecretArn`), and sign in by hand; then no page of ours ever handles it.
 
 **Sign-in.** The page asks once for the endpoint's access token (the `--token-file` token, the one your
 applications send as `api_key`). The server answers with a session cookie: `HttpOnly`, `SameSite=Strict`, limited

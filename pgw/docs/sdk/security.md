@@ -63,9 +63,19 @@ The model weights are public. Their secrecy is not a goal.
   counts suppressed ([details](../operations/placement.md#demand-telemetry-and-privacy)).
 * **Prefix cache hits** (opt-in in the library, `prefix_cache=True`; on by default where `pgw sdk serve` serves
   PGW Chat, `PGW_SERVE_PREFIX_CACHE=off` turns it off): a request that reuses a cached prompt prefix sends only
-  its new tokens' rows, so we can tell that it continued an earlier request, how many of its tokens were new,
-  and roughly how long its context is.
+  its new tokens' rows, so we can tell that it began with the same tokens as an earlier request of the same
+  client in the last ten minutes (the usual case: the next turn of a conversation; also a regenerated or edited
+  turn, or a new conversation that starts with the same instructions and document), how many of its tokens were
+  new, and roughly how long its context is.
   No content is revealed ([configuration](configuration.md#prefix-cache)).
+* **Where an endpoint's chat is** (`pgw sdk serve --public-url`, on in a launched stack; `--no-register` or
+  `ListOnPlatform=no` turns it off): the endpoint tells us the address of its chat, its name, its model and
+  whether it is ready, so that the platform's Chat page can list it. No token and no content.
+* **The endpoint's access token in a browser.** The platform's quickstart can make the token inside your browser
+  and its Chat page hands it to your endpoint in the address's fragment. Our servers never receive it; the code
+  that handles it is a page script that we serve, so this path trusts that script (it makes no network request;
+  it has not been independently reviewed). The stricter option is a token of your own
+  (`AccessTokenSecretArn`), which no page of ours handles ([PGW Chat](chat.md#on-your-endpoint)).
 * **A compromised client machine.** Anyone controlling the machine that runs your process can read
   everything your process can.
 * **Availability.** We can refuse or delay service. We cannot make you accept a wrong answer.

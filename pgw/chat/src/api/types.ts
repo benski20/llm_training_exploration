@@ -32,6 +32,8 @@ export interface SessionInfo {
   signed_in: boolean;
   /** Cookie sessions: sent back in X-PGW-CSRF on state-changing calls. */
   csrf?: string;
+  /** An endpoint that knows the PGW platform's address: the page shows the platform's navigation as links to it. */
+  platform?: string;
 }
 
 /** local: `pgw chat` on the user's own computer; endpoint: a server in the customer's own account. */

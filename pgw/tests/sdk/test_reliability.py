@@ -387,7 +387,11 @@ def test_a_stock_on_disk_with_overcommit_starts_with_what_is_there_and_takes_the
         cap = int(stock["capacity_slots"])
         assert cap == 100 + 32  # the budget plus one segment: less than the request may use (prompt + 200 + 16)
         assert stock["admission"] == "overcommit" and stock["on_disk"] is True and stock["cold_above_slots"] == 0
-        assert stock["prompt_tokens_max"] == cap - 16 and "kept on disk" in stock["target_reason"]
+        assert "kept on disk" in stock["target_reason"]
+        # this stock is smaller than one chunk of a streamed prompt pass (256 rows for this model), so a prompt runs
+        # as one pass and the stock bounds it; the status says so instead of naming the model's context
+        assert stock["prompt_tokens_max"] == cap - 16 and stock["prompt_stream"] is False
+        assert stock["prompt_stream_rows"] is None
         assert st["integrity_failures"] == 0 and st["requests_waiting_for_masks"] == 0 and st["mask_wait"] is None
         # idle: the factory fills the stock to its target again
         assert _wait(lambda: int(c.status()["models"][MODEL]["masks_available"]) >= cap - 2 * 32, 120)

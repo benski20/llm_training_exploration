@@ -5,6 +5,20 @@ major version is 0, minor versions may change interfaces, and such changes are l
 
 ## Unreleased: automatic machine settings, a short setup, an AWS launch template
 
+* **Chat is part of the platform.** The platform's Chat page lists your organisation's endpoints and opens one in
+  the same tab; the chat, still served by your own server, shows the platform's navigation beside itself as links
+  back. For the list, `pgw sdk serve --public-url URL` (set by a launched stack) tells our service the address of
+  its chat, its name, its model and whether it is ready, every minute; nothing else, and `--no-register`
+  (`ListOnPlatform=no`) turns it off. New options: `--public-url`, `--name`, `--no-register`, `--platform-url`.
+* **The chat opens signed in.** The quickstart can make the endpoint's access token inside your browser; you
+  paste it into the new hidden `AccessToken` field of the AWS form (AWS ignores hidden fields in a launch link,
+  so it is never in the link), AWS stores it in the stack's secret, and the browser keeps it. The Chat page hands
+  it to your server in the address's fragment, which browsers do not send; the chat signs in and removes it from
+  the address and the history. Our servers never receive the token. An empty field keeps the old behaviour (the
+  stack makes the token); `AccessTokenSecretArn` stays the stricter choice.
+* **Launch template:** new parameters `AccessToken`, `ListOnPlatform`, `PlatformUrl` and `ConversationReuse`
+  (`on` by default: with it our service can tell that a request began with the same tokens as an earlier one of
+  your endpoint and how many of its tokens were new). Not launched with these yet.
 * **Follow-up questions on an endpoint run only their new tokens.** `pgw sdk serve` now reuses the earlier turns
   of a conversation whenever it serves PGW Chat (`--prefix-cache auto`; before, `auto` meant the library's
   default, which is off with the encrypted output layer). The library's own default is unchanged. With reuse on,

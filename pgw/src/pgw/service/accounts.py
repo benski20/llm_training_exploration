@@ -60,6 +60,7 @@ __all__ = [
     "add_sdk_routes",
     "attest_mac",
     "day_of",
+    "parse_chat_url",
     "revoke_key_everywhere",
     "tenant_for_key",
 ]
@@ -69,6 +70,7 @@ log = logging.getLogger(__name__)
 SDK_ENROLL_PATH = "/pgw/v1/sdk/enroll"
 SDK_USAGE_PATH = "/pgw/v1/sdk/usage"
 SDK_REPORT_PATH = "/pgw/v1/sdk/report"
+SDK_ENDPOINT_PATH = "/pgw/v1/sdk/endpoint"
 ADMIN_PREFIX = "/pgw/v1/admin"
 SDK_TENANT_PREFIX = "sdk."
 ADMIN_TOKEN_PREFIX = "pgwa-"  # noqa: S105 - a prefix, not a secret
@@ -122,6 +124,10 @@ CREATE TABLE IF NOT EXISTS signup_links (
     link_id TEXT PRIMARY KEY, digest BLOB NOT NULL UNIQUE, created_at REAL NOT NULL, expires_at REAL NOT NULL,
     max_uses INTEGER NOT NULL, uses INTEGER NOT NULL DEFAULT 0, revoked_at REAL, org_quota INTEGER, models TEXT,
     created_by TEXT, last_used_at REAL);
+CREATE TABLE IF NOT EXISTS endpoints (
+    org_id TEXT NOT NULL, endpoint_id TEXT NOT NULL, key_id TEXT NOT NULL, name TEXT NOT NULL,
+    chat_url TEXT NOT NULL, model TEXT, status TEXT NOT NULL, progress REAL, first_seen REAL NOT NULL,
+    last_seen REAL NOT NULL, PRIMARY KEY (org_id, endpoint_id));
 """
 _SCHEMA_VERSION = "1"
 _USAGE_FIELDS = ("trips", "rows", "tokens", "maskgen_cols", "maskgen_requests", "bytes_in", "bytes_out",
@@ -131,6 +137,49 @@ _REPORT_FIELDS = ("requests", "prompt_tokens", "completion_tokens", "errors", "c
 _REPORT_MAX_ITEMS = 256
 _REPORT_BURST = 4096
 _ERROR_CODE_RE = re.compile(r"^[a-z0-9_.-]{1,64}$")
+#: Endpoint registration (``POST /pgw/v1/sdk/endpoint``): what one record may hold, and how many an organisation
+#: and a key may keep. A record that was not renewed for ``ENDPOINT_FORGET_S`` is deleted.
+ENDPOINT_STATES = ("starting", "setup", "ready")
+ENDPOINT_FORGET_S = 7 * 86400.0
+_ENDPOINT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_ENDPOINT_MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,95}$")
+_ENDPOINT_HOST_RE = re.compile(r"^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$")
+_ENDPOINTS_PER_ORG = 32
+_ENDPOINT_MIN_INTERVAL_S = 5.0
+
+
+def parse_chat_url(raw: Any) -> str | None:
+    """The address of an endpoint's chat as the platform may show and link it: ``http(s)://host[:port]/chat/``
+    (a path that ends in ``/chat/``), at most 300 characters, no user name, password, query or fragment. Anything
+    else is ``None``: the address becomes a link on a signed-in page, so it is parsed, not trusted."""
+    from urllib.parse import urlsplit
+
+    if not isinstance(raw, str) or not 0 < len(raw) <= 300 or raw != raw.strip() or any(ord(c) < 33 or ord(c) > 126
+                                                                                      for c in raw):
+        return None
+    try:
+        u = urlsplit(raw)
+        port = u.port
+    except ValueError:
+        return None
+    host = u.hostname or ""
+    if u.scheme not in ("https", "http") or u.username or u.password or u.query or u.fragment or "@" in u.netloc:
+        return None
+    if ":" not in host and not _ENDPOINT_HOST_RE.match(host):
+        return None
+    if ":" in host:  # an IPv6 literal
+        import ipaddress
+
+        try:
+            ipaddress.IPv6Address(host)
+        except ValueError:
+            return None
+        host = f"[{host}]"
+    path = u.path
+    if not path.endswith("/chat/") or not re.fullmatch(r"[A-Za-z0-9._~/-]{1,120}", path) or ".." in path \
+            or "//" in path:
+        return None
+    return f"{u.scheme}://{host.lower()}{':' + str(port) if port else ''}{path}"
 _LIMIT_FIELDS = ("daily_token_quota", "rows_per_s", "burst_rows", "max_installations")
 
 
@@ -335,6 +384,41 @@ class AccountsStore:
             d["detail"] = json.loads(d["detail"]) if d["detail"] else {}
             out.append(d)
         return out
+
+    # ---- endpoints (a managed endpoint's chat address and state, renewed by its heartbeat) ----------
+    def upsert_endpoint(self, org_id: str, key_hex: str, rec: Mapping[str, Any]) -> None:
+        """Insert or renew one endpoint's record; old records of the organisation are dropped first."""
+        now = self.clock()
+        with self._tx() as c:
+            c.execute("DELETE FROM endpoints WHERE last_seen < ?", (now - ENDPOINT_FORGET_S,))
+            have = c.execute("SELECT 1 FROM endpoints WHERE org_id = ? AND endpoint_id = ?",
+                             (org_id, rec["id"])).fetchone()
+            if have is None:
+                n = c.execute("SELECT COUNT(*) FROM endpoints WHERE org_id = ?", (org_id,)).fetchone()[0]
+                if n >= _ENDPOINTS_PER_ORG:  # the least recently seen makes room
+                    c.execute("DELETE FROM endpoints WHERE rowid IN (SELECT rowid FROM endpoints WHERE org_id = ? "
+                              "ORDER BY last_seen ASC LIMIT ?)", (org_id, n - _ENDPOINTS_PER_ORG + 1))
+                c.execute("INSERT INTO endpoints (org_id, endpoint_id, key_id, name, chat_url, model, status, "
+                          "progress, first_seen, last_seen) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                          (org_id, rec["id"], "sk_" + key_hex, rec["name"], rec["chat_url"], rec["model"],
+                           rec["status"], rec["progress"], now, now))
+            else:
+                c.execute("UPDATE endpoints SET key_id = ?, name = ?, chat_url = ?, model = ?, status = ?, "
+                          "progress = ?, last_seen = ? WHERE org_id = ? AND endpoint_id = ?",
+                          ("sk_" + key_hex, rec["name"], rec["chat_url"], rec["model"], rec["status"],
+                           rec["progress"], now, org_id, rec["id"]))
+
+    def remove_endpoint(self, org_id: str, endpoint_id: str) -> None:
+        with self._tx() as c:
+            c.execute("DELETE FROM endpoints WHERE org_id = ? AND endpoint_id = ?", (org_id, endpoint_id))
+
+    def endpoints(self, org_id: str) -> list[dict[str, Any]]:
+        """The organisation's registered endpoints, most recently seen first."""
+        rows = self._conn().execute(
+            "SELECT endpoint_id AS id, key_id, name, chat_url, model, status, progress, first_seen, last_seen "
+            "FROM endpoints WHERE org_id = ? AND last_seen >= ? ORDER BY last_seen DESC, endpoint_id",
+            (org_id, self.clock() - ENDPOINT_FORGET_S))
+        return [dict(r) for r in rows]
 
     # ---- organisations ------------------------------------------------------------------------------
     def create_org(self, org_id: str, name: str | None = None, *, daily_token_quota: int | None = None,
@@ -950,6 +1034,7 @@ class Accounts:
         self._db_today: dict[str, tuple[float, int]] = {}  # key_hex -> (tokens, trips) flushed today
         self._lane_models: dict[str, set[str]] = {}
         self._report_buckets: dict[str, Any] = {}  # key_hex -> TokenBucket of reported records
+        self._endpoint_seen: dict[tuple[str, str], float] = {}  # (key_hex, endpoint id) -> last registration
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self.refresh_s = float(getattr(settings, "accounts_refresh_s", 2.0))
@@ -1276,6 +1361,68 @@ class Accounts:
             self.store.add_requests(rows, keep_days=keep)
         return {"accepted": len(rows)}
 
+    # ---- endpoint registration (a managed endpoint says where its chat is) --------------------------
+    def record_endpoint(self, tenant: str, body: Any) -> dict[str, Any]:
+        """``POST /pgw/v1/sdk/endpoint`` (blocking): an endpoint server (``pgw sdk serve`` with the chat) says where
+        its chat is and how far its start-up is, so that the platform's Chat page can list the organisation's
+        endpoints. Sent at start and every minute; ``{"id", "gone": true}`` at shutdown removes the record.
+
+        Parsed by allow-list: ``id`` and ``name`` (letters, digits, ``._-``), ``chat_url``
+        (:func:`parse_chat_url`), ``model``, ``status`` (:data:`ENDPOINT_STATES`) and ``progress`` (0 to 1).
+        Nothing else is stored: no token, no key, nothing about a conversation.
+
+        Raises:
+            AuthError: not an active SDK tenant.  PGWError(protocol): malformed body.
+        """
+        if not tenant.startswith(SDK_TENANT_PREFIX):
+            raise PGWError("endpoints register with an SDK key", code=ErrorCode.PERMISSION_DENIED)
+        st = self._keys.get(tenant)
+        now = self.clock()
+        if st is None or not st.active(now):
+            raise AuthError("credentials revoked or expired")
+        if not isinstance(body, dict):
+            raise PGWError("body must be a JSON object", code=ErrorCode.PROTOCOL)
+        eid = body.get("id")
+        if not isinstance(eid, str) or not _ENDPOINT_NAME_RE.match(eid):
+            raise PGWError("id must be 1 to 64 letters, digits, '.', '_' or '-'", code=ErrorCode.PROTOCOL)
+        gone = body.get("gone") is True
+        with self._lock:  # per key and endpoint: a record is one row, renewed at most every few seconds
+            if len(self._endpoint_seen) > 4096:
+                self._endpoint_seen = {k: v for k, v in self._endpoint_seen.items()
+                                       if now - v < _ENDPOINT_MIN_INTERVAL_S}
+            slot = (st.rec.key_hex, eid + ("\x00gone" if gone else ""))
+            every = 1.0 if gone else _ENDPOINT_MIN_INTERVAL_S
+            last = self._endpoint_seen.get(slot, 0.0)
+            if now - last < every:
+                raise RateLimitedError("endpoint registrations from this SDK key come too fast; send them later",
+                                       details={"retry_after_s": round(every - (now - last), 3),
+                                                "limit": "sdk_endpoint"})
+            self._endpoint_seen[slot] = now
+        if gone:
+            self.store.remove_endpoint(st.rec.org_id, eid)
+            return {"registered": False}
+        name = body.get("name", eid)
+        url = parse_chat_url(body.get("chat_url"))
+        model = body.get("model")
+        status = body.get("status")
+        progress = body.get("progress")
+        if not isinstance(name, str) or not _ENDPOINT_NAME_RE.match(name):
+            raise PGWError("name must be 1 to 64 letters, digits, '.', '_' or '-'", code=ErrorCode.PROTOCOL)
+        if url is None:
+            raise PGWError("chat_url must be an http(s) address that ends in /chat/, without user, query or "
+                           "fragment", code=ErrorCode.PROTOCOL)
+        if model is not None and not (isinstance(model, str) and _ENDPOINT_MODEL_RE.match(model)):
+            raise PGWError("model must be a model name", code=ErrorCode.PROTOCOL)
+        if status not in ENDPOINT_STATES:
+            raise PGWError(f"status must be one of {', '.join(ENDPOINT_STATES)}", code=ErrorCode.PROTOCOL)
+        if isinstance(progress, bool) or not (progress is None or (isinstance(progress, int | float)
+                                                                    and 0.0 <= float(progress) <= 1.0)):
+            raise PGWError("progress must be a number from 0 to 1", code=ErrorCode.PROTOCOL)
+        self.store.upsert_endpoint(st.rec.org_id, st.rec.key_hex, {
+            "id": eid, "name": name, "chat_url": url, "model": model, "status": status,
+            "progress": None if progress is None else round(float(progress), 3)})
+        return {"registered": True, "renew_s": 60}
+
     # ---- keys (runtime side) ------------------------------------------------------------------------
     def revoke_key(self, key_id: str, *, actor: str | None = None) -> dict[str, Any]:
         """Revoke a key everywhere and refuse its tenant in this process at once."""
@@ -1543,6 +1690,15 @@ def add_report_route(app: Any, accounts: Accounts, handler: Any) -> None:
 
     app.add_route(SDK_REPORT_PATH, _guard(report), methods=["POST"], include_in_schema=False)
 
+    async def endpoint(request: Any) -> Any:
+        # the address and state of an endpoint's chat, for the platform's Chat page (Accounts.record_endpoint)
+        ident = await _maybe_await(handler.authenticate(request.headers.get("authorization"),
+                                                        _client_cert_subject(request.scope)))
+        body = await _read_json(request)
+        return await asyncio.to_thread(accounts.record_endpoint, str(ident.tenant_id), body)
+
+    app.add_route(SDK_ENDPOINT_PATH, _guard(endpoint), methods=["POST"], include_in_schema=False)
+
 
 def add_admin_routes(app: Any, accounts: Accounts) -> None:
     """The admin API (contract appendix A4). Only registered with ``accounts_admin_api``."""
@@ -1694,6 +1850,12 @@ def add_admin_routes(app: Any, accounts: Accounts) -> None:
         nxt = recs[-1]["id"] if len(recs) >= max(1, min(int(lim), 500)) else None
         return {"requests": recs, "next_before": nxt}
 
+    async def endpoints_(request: Any) -> Any:
+        who = await run(lambda: admin(request))
+        oid = request.path_params["org"]
+        scoped(who, oid, request)
+        return {"endpoints": await run(lambda: store.endpoints(oid))}
+
     async def models_(request: Any) -> Any:
         who = await run(lambda: admin(request))
         oid = request.path_params["org"]
@@ -1732,6 +1894,7 @@ def add_admin_routes(app: Any, accounts: Accounts) -> None:
     app.add_route(p + "/orgs/{org}/audit", _guard(audit), methods=["GET"], include_in_schema=False)
     app.add_route(p + "/orgs/{org}/requests", _guard(requests_), methods=["GET"], include_in_schema=False)
     app.add_route(p + "/orgs/{org}/models", _guard(models_), methods=["GET"], include_in_schema=False)
+    app.add_route(p + "/orgs/{org}/endpoints", _guard(endpoints_), methods=["GET"], include_in_schema=False)
 
 
 def served_models(accounts: Accounts) -> list[dict[str, Any]]:

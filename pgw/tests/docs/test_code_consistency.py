@@ -206,6 +206,7 @@ _NON_FIELD_ENV = {
     "PGW_PLATFORM_CUSTOMER_TEMPLATE_URL",
     "PGW_PLATFORM_SERVICE_ZONE_ID",
     "PGW_PLATFORM_PROVIDER_CIDR",
+    "PGW_PLATFORM_PUBLIC_URL",  # the platform's own address, passed to launched endpoints (PlatformSettings)
     "PGW_TRIP_FAST",  # native trip / decode stack switches the SDK sets (pgw.sdk.engine.NATIVE_ENV)
     "PGW_TRIP_NATIVE",
     "PGW_TRIP_DRIVER",
@@ -263,6 +264,8 @@ _NON_FIELD_ENV = {
     # pgw.sdk.serve_guard.FrontDoor)
     "PGW_SERVE_FRONT_DOOR", "PGW_SERVE_ORIGIN_SECRET_FILE",
     "PGW_SERVE_PREFIX_CACHE",  # pgw sdk serve --prefix-cache (a click option's envvar, pgw.sdk.cli)
+    # pgw sdk serve: where the chat is reached and the platform's address (click options' envvars, pgw.sdk.cli)
+    "PGW_SERVE_PUBLIC_URL", "PGW_SERVE_NAME", "PGW_SERVE_REGISTER", "PGW_SERVE_PLATFORM_URL",
     "PGW_PREFIX_CACHE_MB", "PGW_PREFIX_CACHE_TTL_S",  # SDKOptions.prefix_cache_mb / prefix_cache_ttl_s (from_env)
     "PGW_PREFILL_CHUNK_ROWS",  # read by pgw.engine.model (the chunk of a chunked prompt pass: SPEC 9.4d)
 }

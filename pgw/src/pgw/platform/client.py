@@ -23,7 +23,8 @@ from typing import Any, Literal, Protocol, runtime_checkable
 from pgw.core.errors import ErrorCode, PGWError
 
 __all__ = [
-    "AccountsClient", "AccountsError", "AuditEvent", "CreatedKey", "HttpAccountsClient", "ModelInfo", "Org",
+    "AccountsClient", "AccountsError", "AuditEvent", "CreatedKey", "Endpoint", "HttpAccountsClient", "ModelInfo",
+    "Org",
     "Principal",
     "RequestPage", "RequestRecord", "SdkKey", "SignedUp", "UsageRow",
 ]
@@ -267,6 +268,44 @@ class AuditEvent:
                    reason=reason if re.fullmatch(r"[a-z0-9_.-]{1,64}", reason) else None)
 
 
+_ENDPOINT_URL_RE = re.compile(r"^https?://[A-Za-z0-9.\-\[\]:]{1,260}/(?:[A-Za-z0-9._~-]+/)*chat/$")
+
+
+@dataclass(frozen=True)
+class Endpoint:
+    """An endpoint server of the organisation as it registered itself (``pgw sdk serve`` with the chat): where
+    its chat is and how far its start-up is. An address and a state, nothing else: no token, no content."""
+
+    id: str
+    name: str
+    #: ``http(s)://host[:port]/.../chat/``: checked again here, because it becomes a link on a signed-in page.
+    chat_url: str
+    model: str | None = None
+    #: ``starting`` (the process is up), ``setup`` (the model is being prepared) or ``ready``.
+    status: str = "starting"
+    #: 0..1 while ``status`` is ``setup`` and the endpoint reports it.
+    progress: float | None = None
+    first_seen: float = 0.0
+    last_seen: float = 0.0
+
+    @classmethod
+    def parse(cls, d: Mapping[str, Any]) -> Endpoint | None:
+        eid, url = _s(d.get("id")), _s(d.get("chat_url"))
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", eid) or len(url) > 300 \
+                or not _ENDPOINT_URL_RE.match(url):
+            return None
+        name = _s(d.get("name"), eid)
+        model = _opt_s(d.get("model"))
+        status = _s(d.get("status"))
+        progress = _opt_f(d.get("progress"))
+        return cls(id=eid, name=name if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", name) else eid,
+                   chat_url=url,
+                   model=model if model and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,95}", model) else None,
+                   status=status if status in ("starting", "setup", "ready") else "starting",
+                   progress=progress if progress is not None and 0.0 <= progress <= 1.0 else None,
+                   first_seen=_opt_f(d.get("first_seen")) or 0.0, last_seen=_opt_f(d.get("last_seen")) or 0.0)
+
+
 @dataclass(frozen=True)
 class SignedUp:
     """The result of a sign-up link: a new organisation and its access token (``pgwa-...``, shown once)."""
@@ -307,6 +346,8 @@ class AccountsClient(Protocol):
     def models(self, org_id: str) -> list[ModelInfo]: ...
 
     # Optional: ``audit(org_id, *, limit) -> list[AuditEvent]`` (shown on Settings when present).
+    # Optional: ``endpoints(org_id) -> list[Endpoint]`` (the Chat page lists them when present): the endpoint
+    # servers of the organisation that registered their chat address, most recently seen first.
     # Optional: ``signup(code, org_name, *, client) -> SignedUp`` (sign-up links, ``/signup``): redeems a sign-up
     # code once; a refused code raises ``AccountsError(kind="denied")`` with a message safe to show.
 
@@ -462,3 +503,8 @@ class HttpAccountsClient:
     def audit(self, org_id: str, *, limit: int = 50) -> list[AuditEvent]:
         d = self._call("GET", f"/orgs/{org_id}/audit", params={"limit": limit})
         return [AuditEvent.parse(ev) for ev in d.get("events", []) if isinstance(ev, dict)]
+
+    def endpoints(self, org_id: str) -> list[Endpoint]:
+        d = self._call("GET", f"/orgs/{org_id}/endpoints")
+        got = (Endpoint.parse(it) for it in d.get("endpoints", []) if isinstance(it, dict))
+        return [x for x in got if x is not None]

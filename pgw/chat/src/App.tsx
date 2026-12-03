@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useRef, useState, type DragEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type DragEvent, type ReactNode } from "react";
 import { ApiError, api, base, chat, setSession, setToken } from "./api/client";
 import type { ChatEvent, ConversationSummary, ErrorView, Info, Message, SessionInfo, Status } from "./api/types";
 import { Composer, type Pending } from "./components/Composer";
 import { IconLock, IconSidebar, IconSliders, Mark } from "./components/Icons";
 import { ModelPicker } from "./components/ModelPicker";
 import { OptionsPanel, loadSampling, saveSampling, type Sampling } from "./components/OptionsPanel";
+import { PlatformRail } from "./components/PlatformRail";
 import { PrivacyPanel } from "./components/PrivacyPanel";
 import { SettingsPanel } from "./components/SettingsPanel";
 import { SetupCard, isSettingUp } from "./components/SetupCard";
@@ -14,9 +15,11 @@ import { type Live, Thread } from "./components/Thread";
 import { download, fileName, toJSON, toMarkdown } from "./lib/export";
 import { liveRate } from "./lib/format";
 import { here, onHere, setDeployment } from "./lib/place";
+import { platformBase } from "./lib/platformNav";
 import { indicator } from "./lib/privacy";
+import { takeEarlyToken } from "./lib/early";
 import { applyTheme, loadTheme, type ThemePref } from "./lib/theme";
-import { takeTokenFromLocation } from "./lib/token";
+import { forgetToken, takeTokenFromLocation } from "./lib/token";
 
 const MODEL_KEY = "pgw-chat-model";
 const ALT_KEY = "pgw-chat-alternatives";
@@ -72,7 +75,7 @@ export function NoToken() {
 let fileKey = 0;
 
 export function App() {
-  const [token] = useState(() => takeTokenFromLocation(window.location, window.history));
+  const [token] = useState(() => takeEarlyToken() ?? takeTokenFromLocation(window.location, window.history));
   const [session, setSess] = useState<SessionInfo | null>(null);
   const [info, setInfo] = useState<Info | null>(null);
   const [fatal, setFatal] = useState<ErrorView | null>(null);
@@ -126,6 +129,34 @@ export function App() {
   }, []);
 
   const signedIn = session?.signed_in ?? false;
+
+  // An endpoint opened from the PGW platform: the platform's page handed this browser's copy of the access token
+  // over in the address's fragment (already removed from the address). Sign in with it once and keep it nowhere:
+  // the server answers with its session cookie, as for a token typed into the sign-in form.
+  const [handoff, setHandoff] = useState<"idle" | "failed">("idle");
+  const handed = useRef(false);
+  useEffect(() => {
+    if (!session || session.auth !== "cookie" || !token) return;
+    forgetToken();
+    if (session.signed_in || handed.current) return;
+    handed.current = true;
+    api.login(token).then(setSess, () => setHandoff("failed"));
+  }, [session, token]);
+
+  // the platform's look (a plain white canvas and its accent) when the endpoint is shown as the platform's Chat
+  const platform = platformBase(session?.platform);
+  useEffect(() => {
+    document.documentElement.classList.toggle("platform", platform !== null);
+  }, [platform]);
+  const frame = (node: ReactNode) =>
+    platform ? (
+      <div className="with-platform">
+        <PlatformRail base={platform} />
+        <div className="platform-main">{node}</div>
+      </div>
+    ) : (
+      node
+    );
 
   // boot
   useEffect(() => {
@@ -517,9 +548,13 @@ export function App() {
       </div>
     );
   if (!session) return <div className="gate is-loading" aria-busy="true" />;
-  if (!session.signed_in)
-    return session.auth === "cookie" ? <SignIn onSignedIn={setSess} /> : <NoToken />;
-  if (!info) return <div className="gate is-loading" aria-busy="true" />;
+  if (!session.signed_in) {
+    if (session.auth !== "cookie") return <NoToken />;
+    // the hand-off is on its way: no sign-in form in between
+    if (token && handoff !== "failed") return frame(<div className="gate is-loading" aria-busy="true" />);
+    return frame(<SignIn onSignedIn={setSess} handedOver={handoff === "failed"} />);
+  }
+  if (!info) return frame(<div className="gate is-loading" aria-busy="true" />);
 
   const ind = indicator(info, status);
   const setting = isSettingUp(status);
@@ -542,7 +577,7 @@ export function App() {
       editing={editing} onCancelEdit={cancelEdit} />
   );
 
-  return (
+  return frame(
     <div className={`app${sidebar ? " has-sidebar" : ""}`}>
       {info.demo ? <div className="demo-banner">Demo mode: canned answers, no model and no GPU.</div> : null}
       <Sidebar open={sidebar} conversations={convs} current={current} persistent={info.history.persistent}

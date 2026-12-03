@@ -244,9 +244,11 @@ def test_pages_reference_no_origin_but_their_own(client: TestClient) -> None:
             assert "@import" not in page and "url(" not in page and "srcset" not in page
             for action in re.findall(r'<form\b[^>]*\baction="([^"]*)"', page):
                 assert action.startswith("/platform/"), (path, action)
-            # links leave the platform only for the documented AWS console address
+            # links leave the platform only for the documented AWS console address, and on the Chat page for the
+            # chat of the organisation's own endpoints (the addresses those endpoints registered)
+            own = {ep.chat_url for ep in FixtureAccounts().sample_endpoints} if path == "/platform/chat" else set()
             for href in re.findall(r'<a\b[^>]*\bhref="([^"]*)"', page):
-                if href.startswith(("/platform/", "#")):
+                if href.startswith(("/platform/", "#")) or href in own:
                     continue
                 assert href.startswith(ALLOWED_LINK_ORIGINS), (path, href)
                 seen_aws = True

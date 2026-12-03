@@ -22,6 +22,7 @@ from pgw.platform.client import (
     AccountsError,
     AuditEvent,
     CreatedKey,
+    Endpoint,
     ModelInfo,
     Org,
     Principal,
@@ -95,6 +96,12 @@ class FixtureAccounts:
             self._keys[k.id] = k
         self._usage = self._make_usage(now, seed)
         self._log = self._make_log(now, seed)
+        self.sample_endpoints: list[Endpoint] = [
+            Endpoint("pgw-ep-endpoint", "pgw-ep-endpoint", "https://d111111abcdef8.cloudfront.net/chat/", m7,
+                     "ready", None, now - 9 * _DAY, now - 20),
+            Endpoint("pgw-ep-staging", "pgw-ep-staging", "https://chat.staging.northwind.example/chat/", m7,
+                     "setup", 0.4, now - 240, now - 15),
+        ]
         self._audit: list[AuditEvent] = [
             AuditEvent(now - 41 * 60, "sdk.enroll.ok", None, "key_supp02"),
             AuditEvent(now - 5 * 3600, "sdk.enroll.failed", None, "key_old005", "revoked"),
@@ -248,3 +255,9 @@ class FixtureAccounts:
         self._check(org_id)
         with self._lock:
             return list(self._audit[:limit])
+
+    def endpoints(self, org_id: str) -> list[Endpoint]:
+        """The sample organisation's endpoints (``self.sample_endpoints``; tests replace the list)."""
+        self._check(org_id)
+        with self._lock:
+            return list(self.sample_endpoints)

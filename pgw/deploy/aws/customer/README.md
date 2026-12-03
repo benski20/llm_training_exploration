@@ -13,7 +13,7 @@ GPUs only see data encrypted with one-time masks, and we get no role, login or d
 
    `https://console.aws.amazon.com/cloudformation/home?region=REGION#/stacks/quickcreate?templateURL=TEMPLATE_URL&stackName=pgw-ep-endpoint&param_ServiceZoneId=ZONE_ID`
 
-2. **Paste your API key** into the one empty field, tick the box that allows the stack to create its own roles,
+2. **Paste your API key** into the `ApiKey` field (`AccessToken` below it is optional), tick the box that allows the stack to create its own roles,
    and press *Create stack*. Wait for the status `CREATE_COMPLETE` (6 minutes in our launches). If the stack
    fails, its *Events* tab names the reason: delete the stack and launch again.
 3. **Use it.** Run the line called `Connect` in the stack's *Outputs* tab, in a shell inside your network (with
@@ -36,6 +36,7 @@ Template version 2, as recorded in `STATUS.md` (2026-12-02 section) and the laun
 | a launch in another AWS account than the service's (cross-account) | **untested** |
 | your own name and certificate (`InternetFacing=yes`, `CertificateArn`, `DomainName`, `HostedZoneId`) | not launched; the form's rules and the outputs are checked offline by the tests |
 | token rotation, replacement of a failed server, rolling update, scheduled refresh | not rehearsed on a launched stack |
+| `AccessToken`, `ListOnPlatform`, `PlatformUrl`, `ConversationReuse` (added 2026-12-03) | **not launched.** Checked offline by the tests and `cfn-lint`. The servers' settings now name the endpoint's public address; with `Access=public` that is the CloudFront name, so the servers start only once the distribution exists, which should lengthen a public launch by about the servers' setup time (an estimate, not measured) |
 | `pgw endpoint env`, `pgw.sdk.endpoint.from_stack` | tested with `boto3` replaced by a stub; no run against AWS is recorded |
 | the `pgw-sdk` package on the public Python package index | **not there** (checked 2026-12-01). A launch needs `PackageUrl` and `PackageSha256`. No release is signed |
 | PrivateLink (`ProviderServiceName`) | design only: our side does not exist |
@@ -275,7 +276,13 @@ your account. Four ways to hand it to an application, shortest first:
 Whoever reads the token needs `secretsmanager:GetSecretValue` on that one secret; that is your account's own
 access control. `TryIt` and `TryItPython` are complete first requests that fetch it the same way.
 
-- **Your own secret** (`AccessTokenSecretArn`): the ARN of a secret in this account and region whose value is
+- **A token you enter** (`AccessToken`, a hidden field of the form): the stack stores it in the same secret
+  instead of making one, so the four ways above work unchanged. The PGW platform's quickstart makes such a token
+  inside your browser and shows it for this field; the browser keeps it, and the platform's Chat page then opens
+  your chat signed in. The token is never sent to the PGW service, and it is never part of the launch link (AWS
+  ignores hidden fields in a link). It does pass through that browser and your clipboard. For a token that
+  never does, use the next option.
+- **Your own secret** (`AccessTokenSecretArn`; the stricter choice): the ARN of a secret in this account and region whose value is
   the token as plain text (not JSON). The stack then makes none; the servers' role may read yours. A secret
   encrypted with your own KMS key also needs `kms:Decrypt` for the servers' role, which this template does not
   add. To rotate either kind: change the secret's value. Each server reads it again once a minute
@@ -536,6 +543,10 @@ applications' requests and answers, a few kilobytes per answer.
 | `DrainSeconds` | 300 | time a server being replaced has to finish its answers |
 | `RequireToken` | yes | every request must carry the access token; `no`: network rules alone decide who may call |
 | `AccessTokenSecretArn` | empty | a secret of your own that holds the token; empty: the stack makes one |
+| `AccessToken` | empty | hidden: a token you enter (43 to 128 letters, digits, `-`, `_`), stored in the stack's secret; empty: the stack makes one. Not together with `AccessTokenSecretArn` |
+| `ListOnPlatform` | yes | each server tells the PGW service the address of its chat, the stack's name, the model and whether it is ready (at start and every minute), so that the platform's Chat page lists the endpoint; `no`: nothing is told |
+| `PlatformUrl` | empty | the PGW platform's address (the launch link fills it in): the chat page shows the platform's navigation as links to it; nothing is loaded from there |
+| `ConversationReuse` | on | a follow-up question runs only its new tokens. The PGW service can then tell that a request began with the same tokens as an earlier one of this endpoint and how many of its tokens were new; nothing about what they are. `off`: every request runs whole |
 | `EnableSessionManager` | no | `yes`: your administrators can open a shell |
 | `MaskStoreGB` | auto | disk for the encryption masks, which sets the longest prompt; `auto`: one request of the model's whole context, at most 320 GB. The servers' disk follows it ([the server and its disk](#the-server-and-its-disk)) |
 | `EndpointPort` | 8000 | the servers' port (and the load balancer's, without a certificate) |

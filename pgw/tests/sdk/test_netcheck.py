@@ -176,7 +176,8 @@ def test_cli_defaults_to_the_keys_endpoint(monkeypatch: pytest.MonkeyPatch) -> N
     assert {p.split("?")[0] for _, p, _ in f.seen} <= {"/pgw/v1/enroll/ca", "/v1/netprobe"}
     monkeypatch.setenv("PGW_API_KEY", "pgw_test_not-a-key")
     bad = CliRunner().invoke(sdk_group, ["netcheck"])
-    assert bad.exit_code != 0 and "PGW_API_KEY" in bad.output and "not-a-key" not in bad.output
+    # the message names the problem (the key may also be the stored one, so it does not name the variable)
+    assert bad.exit_code != 0 and "API key: this is not a PGW SDK key" in bad.output and "not-a-key" not in bad.output
 
 
 def test_spent_probe_budget_reports_the_rate_so_far() -> None:

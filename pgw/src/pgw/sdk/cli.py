@@ -14,6 +14,7 @@ import os
 import secrets
 import shutil
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -1115,11 +1116,27 @@ def _serve_options(prefix_cache: str, chat: bool, model: str | None, **kw: Any) 
               "X-PGW-Origin-Verify (required with --front-door cloudfront, optional with proxy). A request "
               "without it is treated as --front-door direct. Re-read when it changes "
               "[PGW_SERVE_ORIGIN_SECRET_FILE]")
+@click.option("--public-url", default=None, envvar="PGW_SERVE_PUBLIC_URL", metavar="URL",
+              help="The address people reach this endpoint under (https://host[:port]). With it and the chat, "
+              "the endpoint tells the service where its chat is, its name, its model and whether it is ready, "
+              "at start and every minute, so that the platform's Chat page lists it. Nothing else is sent: no "
+              "token, nothing of a conversation [PGW_SERVE_PUBLIC_URL]")
+@click.option("--name", "endpoint_name", default=None, envvar="PGW_SERVE_NAME", metavar="NAME",
+              help="The endpoint's name on the platform's Chat page (letters, digits, . _ -; default: this "
+              "machine's host name; a launched stack sets its stack name) [PGW_SERVE_NAME]")
+@click.option("--register/--no-register", "register", default=True, envvar="PGW_SERVE_REGISTER",
+              help="With --public-url: tell the service the chat's address (default). --no-register: tell it "
+              "nothing; the platform's Chat page then opens the chat from an address you type there "
+              "[PGW_SERVE_REGISTER]")
+@click.option("--platform-url", default=None, envvar="PGW_SERVE_PLATFORM_URL", metavar="URL",
+              help="The address of the PGW platform (https://host/platform). The chat then shows the platform's "
+              "navigation as plain links to it; nothing is loaded from there [PGW_SERVE_PLATFORM_URL]")
 @_serve_limit_options
 def serve_cmd(model: str | None, host: str, port: int, api_key_file: Path | None, token_file: Path | None,
               cache_dir: Path | None, state_dir: Path | None, pins: tuple[str, ...], chat: bool,
               chat_document_tokens: int | None, prefix_cache: str, trusted_proxy: bool, front_door: str | None,
-              origin_secret_file: Path | None, **limit_flags: Any) -> None:
+              origin_secret_file: Path | None, public_url: str | None, endpoint_name: str | None, register: bool,
+              platform_url: str | None, **limit_flags: Any) -> None:
     """Serve the client library on an OpenAI-compatible HTTP port (POST /v1/chat/completions, GET /v1/models,
     GET /healthz) for applications on this machine or in your network, and PGW Chat under /chat for people. Run
     'pgw setup' first. Prompts and answers are plaintext on this port: keep it inside your own network.
@@ -1135,6 +1152,18 @@ def serve_cmd(model: str | None, host: str, port: int, api_key_file: Path | None
 
     apply_malloc_tuning()
     keep_memory_private()  # the key and the token are in this process: no other process of this user may read it
+    chat_url = platform = None
+    try:
+        if (public_url or "").strip():
+            from pgw.sdk.presence import chat_address
+
+            chat_url = chat_address(public_url or "")
+        if (platform_url or "").strip():
+            from pgw.chat.server import platform_address
+
+            platform = platform_address(platform_url or "")
+    except ValueError as exc:
+        raise click.BadParameter(str(exc)) from None
     if api_key_file is not None:
         key_text = api_key_file.read_text(encoding="utf-8").strip()
     else:
@@ -1198,13 +1227,33 @@ def serve_cmd(model: str | None, host: str, port: int, api_key_file: Path | None
         else:
             try:
                 chat_app = make_chat(client, token=chat_token, model=name, state_dir=state,
-                                     doc_tokens=chat_document_tokens, front_door=guard.front_door)
+                                     doc_tokens=chat_document_tokens, front_door=guard.front_door,
+                                     platform_url=platform)
             except Exception as exc:  # the API must not fail to start because of the chat
                 click.echo(f"note: the chat under /chat is off ({type(exc).__name__})", err=True)
     srv = make_server(client, host, port, model=name, token=token, chat=chat_app, guard=guard)
+    presence = None
+    ready = threading.Event()
+    if chat_app is not None and chat_url and register:
+        # the platform's Chat page lists this endpoint: its chat's address and its state, nothing else
+        import socket
+
+        from pgw.sdk.presence import Presence
+        from pgw.sdk.presence import endpoint_name as clean_name
+
+        def endpoint_state() -> tuple[str, float | None]:
+            return ("ready", None) if ready.is_set() else ("setup", _setup_share(client, name))
+
+        presence = Presence(lambda: client._engine.session, name=clean_name(endpoint_name or socket.gethostname()),
+                            chat_url=chat_url, model=name, state=endpoint_state).start()
+        click.echo(f"registered with the service as {presence.name!r}: {chat_url} (--no-register turns it off)",
+                   err=True)
     try:
         click.echo(f"preparing {name} ...", err=True)
         client.warmup(name)
+        ready.set()
+        if presence is not None:
+            presence.kick()
         click.echo(f"ready: http://{host}:{srv.server_address[1]}/v1 (model {name})", err=True)
         click.echo(f"front door: {guard.front_door.kind} ({guard.front_door.describe()})", err=True)
         if chat_app is not None:
@@ -1216,8 +1265,23 @@ def serve_cmd(model: str | None, host: str, port: int, api_key_file: Path | None
     except Exception as exc:
         raise click.ClickException(_scrub(str(getattr(exc, "message", None) or exc), key_text)) from None
     finally:
+        if presence is not None:
+            presence.close()
         srv.server_close()
         client.close()
+
+
+def _setup_share(client: Any, model: str) -> float | None:
+    """The share of the model's one-time setup that is done (0..1), when the client's status states one."""
+    try:
+        m = client.status()["models"].get(model) or {}
+        for holder in (m, m.get("factory") or {}, m.get("mask_supply") or {}):
+            su = holder.get("setup") if isinstance(holder, dict) else None
+            if isinstance(su, dict) and isinstance(su.get("percent"), int | float):
+                return max(0.0, min(1.0, float(su["percent"]) / 100.0))
+    except Exception:  # the status is best effort here
+        return None
+    return None
 
 
 IDLE_UNIT = "pgw-idle-hold.service"

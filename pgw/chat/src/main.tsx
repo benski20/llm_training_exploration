@@ -1,3 +1,5 @@
+// First: a token in the address's fragment leaves the address bar and the history before anything else runs.
+import "./lib/early";
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { App } from "./App";
