@@ -1,0 +1,135 @@
+{
+ "torch": "2.15.0+cpu",
+ "args": {
+  "models": [
+   "qwen2.5-7b",
+   "qwen2.5-32b"
+  ],
+  "threads": 3,
+  "plain_slots": 128,
+  "pks_slots": 1024,
+  "segments": 2,
+  "tmp": "/dev/shm",
+  "json": "/dev/shm/he-out/scale_7b_32b.json"
+ },
+ "models": {
+  "qwen2.5-7b": {
+   "preset": "qwen2.5-7b",
+   "layers": 28,
+   "layer_linears": 4,
+   "layer_sum_out": 49664,
+   "layer_sum_in": 29696,
+   "slot_mb_decoder_layers": 5.562368,
+   "host_cpus": 4,
+   "plain": {
+    "threads_3": {
+     "backend": "cpu_native",
+     "segment_slots": 128,
+     "cpu_ms_per_slot": 41.67,
+     "wall_ms_per_slot": 28.27,
+     "slots_per_s": 35.38
+    },
+    "threads_1": {
+     "backend": "cpu_native",
+     "segment_slots": 128,
+     "cpu_ms_per_slot": 36.83,
+     "wall_ms_per_slot": 34.6,
+     "slots_per_s": 28.9
+    }
+   },
+   "hint": {
+    "layer_wall_s": 11.38,
+    "layer_cpu_s": 20.2,
+    "layer_bytes": 76284416,
+    "model_gb": 2.136,
+    "model_cpu_s": 565.5,
+    "model_wall_s": 318.6,
+    "threads": 3,
+    "note": "decoder layers only; the masked head's hint adds vocab x 1.5 KB"
+   },
+   "pks": {
+    "segment_slots": 1024,
+    "groups_per_request": 4,
+    "engine": "pks-v3:pgw_pks:avx512ifma",
+    "requests_per_layer_segment": 4.0,
+    "self_checked_rows_last_segment": 4096,
+    "private_check_vectors": 14,
+    "up_mb_per_slot": 6.595,
+    "down_mb_per_slot": 6.258,
+    "client_cpu_ms_per_slot": 32.31,
+    "provider_cpu_ms_per_slot_hint_cached": 437.99,
+    "provider_wall_ms_per_slot_hint_cached": 366.43,
+    "provider_cpu_ms_per_slot_hint_recomputed": 1061.03,
+    "provider_wall_ms_per_slot_hint_recomputed": 696.39,
+    "provider_threads": 3,
+    "provider_device": "cpu",
+    "wall_ms_per_slot_serial": 391.34
+   },
+   "identity": {
+    "slots": 256,
+    "linears": 4,
+    "values_compared": 12743680,
+    "bit_identical": true
+   }
+  },
+  "qwen2.5-32b": {
+   "preset": "qwen2.5-32b",
+   "layers": 64,
+   "layer_linears": 4,
+   "layer_sum_out": 72704,
+   "layer_sum_in": 43008,
+   "slot_mb_decoder_layers": 18.612224,
+   "host_cpus": 4,
+   "plain": {
+    "threads_3": {
+     "backend": "cpu_native",
+     "segment_slots": 128,
+     "cpu_ms_per_slot": 179.59,
+     "wall_ms_per_slot": 89.09,
+     "slots_per_s": 11.22
+    },
+    "threads_1": {
+     "backend": "cpu_native",
+     "segment_slots": 128,
+     "cpu_ms_per_slot": 160.1,
+     "wall_ms_per_slot": 131.6,
+     "slots_per_s": 7.6
+    }
+   },
+   "hint": {
+    "layer_wall_s": 21.66,
+    "layer_cpu_s": 41.15,
+    "layer_bytes": 111673856,
+    "model_gb": 7.147,
+    "model_cpu_s": 2633.7,
+    "model_wall_s": 1386.1,
+    "threads": 3,
+    "note": "decoder layers only; the masked head's hint adds vocab x 1.5 KB"
+   },
+   "pks": {
+    "segment_slots": 1024,
+    "groups_per_request": 4,
+    "engine": "pks-v3:pgw_pks:avx512ifma",
+    "requests_per_layer_segment": 4.0,
+    "self_checked_rows_last_segment": 4096,
+    "private_check_vectors": 14,
+    "up_mb_per_slot": 21.037,
+    "down_mb_per_slot": 20.939,
+    "client_cpu_ms_per_slot": 109.61,
+    "provider_cpu_ms_per_slot_hint_cached": 1680.36,
+    "provider_wall_ms_per_slot_hint_cached": 1372.87,
+    "provider_cpu_ms_per_slot_hint_recomputed": 4296.42,
+    "provider_wall_ms_per_slot_hint_recomputed": 2770.83,
+    "provider_threads": 3,
+    "provider_device": "cpu",
+    "wall_ms_per_slot_serial": 1457.66
+   },
+   "identity": {
+    "slots": 256,
+    "linears": 4,
+    "values_compared": 18655232,
+    "bit_identical": true
+   }
+  }
+ }
+}

@@ -1,0 +1,185 @@
+{
+ "what": "pgw.service.memplan.pks_throughput(model, 'device', MemConfig(maskgen_cols=cols), rates): the repository's ESTIMATE model of one GPU serving pks-v3 items back to back (kernels calibrated on a T4; H100 rates are datasheet estimates in the repo; the L40S rates are this note's assumption). Not a measurement.",
+ "rows": {
+  "qwen2.5-7b|H100 SXM (estimate)|256": {
+   "slots_per_s": 163.73,
+   "cycle_s": 1.6,
+   "stages_s": {
+    "key_switch": 0.78,
+    "hint_gemm_switch": 0.6,
+    "planes": 0.06,
+    "y_gemm": 0.04,
+    "keys_device": 0.03,
+    "reply_d2h": 0.02,
+    "upload_h2d": 0.02,
+    "ring_rows_device": 0.01,
+    "reply_pack_device": 0.0
+   }
+  },
+  "qwen2.5-7b|H100 SXM (estimate)|1024": {
+   "slots_per_s": 449.89,
+   "cycle_s": 2.3,
+   "stages_s": {
+    "key_switch": 1.02,
+    "hint_gemm_switch": 0.6,
+    "upload_h2d": 0.33,
+    "y_gemm": 0.16,
+    "planes": 0.07,
+    "reply_d2h": 0.06,
+    "keys_device": 0.03,
+    "reply_pack_device": 0.01,
+    "ring_rows_device": 0.01
+   }
+  },
+  "qwen2.5-7b|L40S (assumed: 60% of 733 int8 TOPS, 0.72 TB/s, 142 SMs x 2.52 GHz)|256": {
+   "slots_per_s": 118.11,
+   "cycle_s": 2.2,
+   "stages_s": {
+    "hint_gemm_switch": 1.24,
+    "key_switch": 0.59,
+    "planes": 0.2,
+    "y_gemm": 0.08,
+    "keys_device": 0.03,
+    "reply_d2h": 0.02,
+    "reply_pack_device": 0.01,
+    "ring_rows_device": 0.01,
+    "upload_h2d": 0.0
+   }
+  },
+  "qwen2.5-7b|L40S (assumed: 60% of 733 int8 TOPS, 0.72 TB/s, 142 SMs x 2.52 GHz)|1024": {
+   "slots_per_s": 328.31,
+   "cycle_s": 3.1,
+   "stages_s": {
+    "hint_gemm_switch": 1.24,
+    "key_switch": 1.09,
+    "y_gemm": 0.31,
+    "planes": 0.23,
+    "upload_h2d": 0.11,
+    "reply_d2h": 0.06,
+    "keys_device": 0.05,
+    "reply_pack_device": 0.03,
+    "ring_rows_device": 0.01
+   }
+  },
+  "qwen2.5-7b|Kaggle T4 (measured)|256": {
+   "slots_per_s": 15.11,
+   "cycle_s": 16.9,
+   "stages_s": {
+    "hint_gemm_switch": 12.37,
+    "key_switch": 2.98,
+    "y_gemm": 0.78,
+    "planes": 0.65,
+    "reply_d2h": 0.07,
+    "keys_device": 0.04,
+    "ring_rows_device": 0.03,
+    "reply_pack_device": 0.02,
+    "upload_h2d": 0.0
+   }
+  },
+  "qwen2.5-7b|Kaggle T4 (measured)|1024": {
+   "slots_per_s": 49.82,
+   "cycle_s": 20.6,
+   "stages_s": {
+    "hint_gemm_switch": 12.37,
+    "key_switch": 3.86,
+    "y_gemm": 3.11,
+    "planes": 0.75,
+    "reply_d2h": 0.19,
+    "keys_device": 0.15,
+    "reply_pack_device": 0.09,
+    "ring_rows_device": 0.03,
+    "upload_h2d": 0.0
+   }
+  },
+  "qwen2.5-32b|H100 SXM (estimate)|256": {
+   "slots_per_s": 48.12,
+   "cycle_s": 5.3,
+   "stages_s": {
+    "key_switch": 2.44,
+    "hint_gemm_switch": 2.33,
+    "planes": 0.21,
+    "y_gemm": 0.15,
+    "keys_device": 0.06,
+    "reply_d2h": 0.06,
+    "upload_h2d": 0.03,
+    "ring_rows_device": 0.03,
+    "reply_pack_device": 0.01
+   }
+  },
+  "qwen2.5-32b|H100 SXM (estimate)|1024": {
+   "slots_per_s": 134.83,
+   "cycle_s": 7.6,
+   "stages_s": {
+    "key_switch": 3.17,
+    "hint_gemm_switch": 2.33,
+    "upload_h2d": 0.99,
+    "y_gemm": 0.61,
+    "planes": 0.24,
+    "reply_d2h": 0.15,
+    "keys_device": 0.06,
+    "reply_pack_device": 0.03,
+    "ring_rows_device": 0.03
+   }
+  },
+  "qwen2.5-32b|L40S (assumed: 60% of 733 int8 TOPS, 0.72 TB/s, 142 SMs x 2.52 GHz)|256": {
+   "slots_per_s": 31.5,
+   "cycle_s": 8.1,
+   "stages_s": {
+    "hint_gemm_switch": 5.15,
+    "key_switch": 1.83,
+    "planes": 0.66,
+    "y_gemm": 0.32,
+    "keys_device": 0.06,
+    "reply_d2h": 0.06,
+    "reply_pack_device": 0.02,
+    "ring_rows_device": 0.02,
+    "upload_h2d": 0.0
+   }
+  },
+  "qwen2.5-32b|L40S (assumed: 60% of 733 int8 TOPS, 0.72 TB/s, 142 SMs x 2.52 GHz)|1024": {
+   "slots_per_s": 91.23,
+   "cycle_s": 11.2,
+   "stages_s": {
+    "hint_gemm_switch": 5.15,
+    "key_switch": 3.39,
+    "y_gemm": 1.29,
+    "planes": 0.77,
+    "upload_h2d": 0.27,
+    "reply_d2h": 0.15,
+    "keys_device": 0.1,
+    "reply_pack_device": 0.09,
+    "ring_rows_device": 0.02
+   }
+  },
+  "qwen2.5-32b|Kaggle T4 (measured)|256": {
+   "slots_per_s": 3.67,
+   "cycle_s": 69.8,
+   "stages_s": {
+    "hint_gemm_switch": 54.54,
+    "key_switch": 9.28,
+    "y_gemm": 3.42,
+    "planes": 2.13,
+    "reply_d2h": 0.17,
+    "ring_rows_device": 0.1,
+    "keys_device": 0.08,
+    "reply_pack_device": 0.07,
+    "upload_h2d": 0.0
+   }
+  },
+  "qwen2.5-32b|Kaggle T4 (measured)|1024": {
+   "slots_per_s": 12.21,
+   "cycle_s": 83.9,
+   "stages_s": {
+    "hint_gemm_switch": 54.54,
+    "y_gemm": 13.69,
+    "key_switch": 12.03,
+    "planes": 2.47,
+    "reply_d2h": 0.44,
+    "keys_device": 0.34,
+    "reply_pack_device": 0.27,
+    "ring_rows_device": 0.1,
+    "upload_h2d": 0.0
+   }
+  }
+ }
+}

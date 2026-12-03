@@ -190,5 +190,6 @@ sandbox cannot SSH); `jobs/demo.sh` was run on a client and its endpoint answere
 | `jobs/profile.sh`, `cpubench.sh`, `demo.sh`, `sh.sh`, `mark.sh`, `waitfor.sh` | instances | py-spy sample of a live client, client CPU bench, the demo services, one command, markers |
 | `jobs/gpubench.sh`, `kernelbench.sh`, `pybench.sh` | instances | the GPU alone at a model's shapes (`provider_trip_anatomy.py --preset 7b\|32b`), the mask kernel bench, any client-only benchmark script |
 | `jobs/maskrate.sh`, `maskprofile.sh`, `factorylog.sh`, `mask_rate.py` | client instance | idle mask supply (slots/s, MB per slot), py-spy of the factory process, what the factory logged (starts, scaling, segments) |
+| `jobs/hemasks.sh`, `he_masks_bench.py` | client instance | plain masks against provider-assisted masks (`pks-v3`): a long prompt with an empty stock, idle supply, CPU and bytes per slot, answers compared bit for bit (not run yet; numbers measured without a GPU are in `benchmarks/results/he-masks-20261203`) |
 | `jobs/nettoggle.sh`, `xchg_probe.py` | both instances | one kernel / NIC / socket setting per time slot on both ends on a shared clock, around a plain-TCP exchange probe and optionally the lane path test |
 | `jobs/profilecheck.sh` | client instance | what `pgw sdk setup --verbose` says and whether the automatic profile's NIC settings really change (and come back) |
