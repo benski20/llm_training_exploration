@@ -9,8 +9,9 @@
 # short answer runs while the factory refills (tokens/s beside a filling factory) and the refill is timed (idle
 # slots/s over a long window); EXTRA=--no-warm skips those three.
 # Vars: PEER, MODEL, NAME; SCHEMES (plain,pks-v3: a comma list of scheme[:workers[:threads]], e.g.
-# plain,pks-v3,plain:8:2,pks-v3:16; plain alone is the library's automatic layout for this machine, plain:1:1 one
-# single-thread mask process, the base line), PROMPT_TOKENS (4000), TOKENS (256), SECONDS_ (150: the idle supply window),
+# plain,pks-v3,plain:8:2,pks-v3:16; plain alone is the library's default, one mask process with a thread per mask core;
+# plain:percore a single-thread mask process per mask core (the mask_per_core option); plain:1:1 one single-thread
+# mask process, the base line), PROMPT_TOKENS (4000), TOKENS (256), SECONDS_ (150: the idle supply window),
 # TARGET_SLOTS (0: the long request rounded up to whole 1024-slot segments, 5,120 slots = 31.7 GB of masks at 7B;
 # set explicitly because a stock sized by a GB budget is capped by the machine's memory and a request larger than
 # the stock is refused), REQ_TIMEOUT (3600 s per request, the wait for masks included), TIMEOUT (seconds for the

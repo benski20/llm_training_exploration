@@ -38,11 +38,14 @@ def test_auto_scheme_resolves_to_plain_except_weight_free() -> None:
         assert resolve_mask_scheme(s) == s
     o = SDKOptions()
     assert (o.mask_scheme, o.scheme, o.workers, o.nice, o.segment_slots, o.first_segment_slots) == (
-        "auto", "plain", default_mask_workers(physical_cores(), "plain"), 19, 128, 32)
-    # a mask process per core, one thread in each (threads inside one process share a serial part)
-    assert o.threads == default_mask_threads("plain") == 1
-    assert default_mask_threads("plain", 64) == 1 and default_mask_threads("pks-v3", 64) == 1
-    assert default_mask_workers(4, "plain") == 3 and default_mask_workers(16, "plain") == 14
+        "auto", "plain", 1, 19, 128, 32)
+    assert o.threads == default_mask_threads("plain") >= 1
+    assert default_mask_threads("plain", 4) == 3 and default_mask_threads("plain", 1) == 1
+    assert default_mask_threads("plain", 64) == 16 and default_mask_threads("pks-v3", 64) == 1
+    # mask_per_core: a single-thread mask process per core but one (but two from 8)
+    per = SDKOptions(mask_per_core=True)
+    assert (per.workers, per.threads) == (default_mask_workers(physical_cores(), "plain", per_core=True), 1)
+    assert default_mask_workers(4, "plain", per_core=True) == 3 and default_mask_workers(16, "plain", True) == 14
     assert SDKOptions(factory_weights="stream").scheme == "pks-v3"  # no int8 weights at rest: encrypted
     # the fused schedule keeps pks-v3 under "auto" (the local K56 generator does not fit a laptop at 7B yet); an
     # explicit plain is honoured there
@@ -109,12 +112,14 @@ def _plan_for(tmp_path: Path, **opts: Any) -> Any:
 
 def test_factory_plan_for_local_masks(tmp_path: Path) -> None:
     from pgw.sdk.factory import factory_env
-    from pgw.sdk.options import default_mask_workers, physical_cores
+    from pgw.sdk.options import default_mask_threads, default_mask_workers, physical_cores
 
     p = _plan_for(tmp_path / "a", mask_target_slots=1000, mask_workers=1, mask_threads=2)
     assert (p.scheme, p.workers, p.threads, p.nice) == ("plain", 1, 2, 19)
     auto = _plan_for(tmp_path / "auto", mask_target_slots=1000)  # no pack to size from: the options' defaults
-    assert (auto.workers, auto.threads) == (default_mask_workers(physical_cores(), "plain"), 1)
+    assert (auto.workers, auto.threads) == (1, default_mask_threads("plain"))
+    per = _plan_for(tmp_path / "per", mask_target_slots=1000, mask_per_core=True)
+    assert (per.workers, per.threads) == (default_mask_workers(physical_cores(), "plain", per_core=True), 1)
     assert (p.segment_slots, p.first_segment_slots, p.target_slots, p.low_water_slots) == (128, 32, 1000, 872)
     assert p.hint_key_file is None and p.hint_work == ()
     env = factory_env(p)

@@ -320,16 +320,24 @@ the downloaded model itself (its layers and matrix sizes), so a 32B model gets 3
 2. **CPU budget**: every CPU but one for the mask factory, but two from 8 CPUs. It runs at the lowest priority.
    Under the [same-zone server profile](#the-same-zone-server-profile): one thread per physical core that is not
    kept for decoding.
-3. **Local supply** (`plain` masks): threads x the rate per thread, scaled by the model's int8 weights. Measured
-   at 7B (7.1 GB of weights) on 4 threads:
+3. **Local supply** (`plain` masks): one process with a thread per budgeted core. One thread makes the rate of
+   the table; t threads make 1 / (0.23 + 0.77 / t) times that (threads share a serial part: 3.4 times at 12
+   threads). The table's 7B value was measured on a 4-core AMX machine (one process, one thread); the others
+   are scaled from it (estimates). On a 32-vCPU AMX client at 7B, one process with 12 threads made 62 slots/s
+   while a request waited and 35 slots/s refilling afterwards (measured, one run; the rule expects 84).
+   `PGW_MASK_PER_CORE=1` runs a single-thread process per core instead ([Configuration](configuration.md));
+   it is off by default because it slowed the requests themselves there.
 
-| CPU | slots/s per thread at 7B | at 32B (32.0 GB, scaled: estimate) |
+| CPU | slots/s of one thread at 7B | at 32B (32.0 GB, scaled: estimate) |
 |---|---|---|
-| AMX | 7.8 | 1.7 |
-| AVX-512 VNNI | 6.0 | 1.3 |
-| AVX-VNNI | 4.6 | 1.0 |
-| AVX2 | 4.0 | 0.9 |
-| none of these | 0.9 | 0.2 |
+| AMX | 24.7 | 6.4 |
+| AVX-512 VNNI | 19.0 | 4.9 |
+| AVX-VNNI | 10.8 | 2.8 |
+| AVX2 | 9.5 | 2.4 |
+| none of these | 2.8 | 0.7 |
+
+   Where `pgw setup` could measure the write rate of the disk under the mask stock, the factory makes masks no
+   faster than 90 % of it (`PGW_MASK_STORE_MBPS` sets it by hand; `0`: no limit).
 
 4. **Provider-assisted supply** (`pks-v3`: our GPUs compute on encrypted mask seeds; your machine does less
    work but moves more bytes). It is the smaller of two bounds. CPU: 35 ms of one core per slot at 7B, 112 ms at
@@ -339,7 +347,8 @@ the downloaded model itself (its layers and matrix sizes), so a 32B model gets 3
    (`--provider-masks` or `PGW_MASK_ASSIST=auto`), the throughput was measured, and it gives at least 1.5 times
    the local supply. Otherwise `plain`, with a warning that names the fix. When the setup chooses `pks-v3` it
    prints the one line to add to your environment (`PGW_MASK_SCHEME=pks-v3`).
-6. **Workers**: `plain` runs one worker per 16 threads. `pks-v3` runs one single-threaded worker per budgeted CPU.
+6. **Workers**: `plain` runs one worker per 16 threads (with `PGW_MASK_PER_CORE=1`, a single-thread worker per
+   core that memory and the disk carry). `pks-v3` runs one single-threaded worker per budgeted CPU.
 7. **Stock**: the target is the larger of four typical requests per answer at once (a typical request is 256
    prompt + 256 answer tokens) and two minutes of demand. It is capped at 16384 slots and at half of the free
    disk (6.2 MB per slot at 7B, 19.2 MB at 32B).
@@ -388,8 +397,9 @@ plan (pgw setup): plain, 1 x 3, target 2541 slots; about 16.9 tokens/s expected,
 When requests wait for masks, or demand exceeds production while the stock is under a quarter of its target,
 for 20 seconds:
 
-1. the client gives the mask factory every CPU of the machine (under the same-zone server profile: every CPU
-   of the factory's own cores, never the decode cores) and writes one log line
+1. the client gives the mask factory every physical core of the machine (under the same-zone server profile:
+   every one of the factory's own cores, never the decode cores; it keeps the number of processes and never
+   adds a second thread on a core that already runs one) and writes one log line
    (`mask demand (15.0 slots/s) exceeds supply (9.0 slots/s): mask factory scaled, 1 x 3 -> 1 x 4 ...`);
 2. if that is not enough and you set `PGW_MASK_ASSIST=auto`, and `pgw setup` measured a link fast enough, it
    switches the factory to `pks-v3`;

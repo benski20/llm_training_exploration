@@ -1696,7 +1696,8 @@ class Engine:
             mbps = o.mask_store_mbps if o.mask_store_mbps is not None else saved.get("disk_write_mbps")
             mach = dataclasses.replace(mach, disk_write_mbps=float(mbps) if mbps else None)
             lay = sizing.plain_layout(shape, mach, head=head, budget=_profile_threads(scheme),
-                                      segment_slots=o.segment_slots_for(scheme), k=int(rt.ring.k))
+                                      segment_slots=o.segment_slots_for(scheme), k=int(rt.ring.k),
+                                      per_core=bool(o.mask_per_core))
             if not scaled and ew is None and et is None and saved.get("layout_reason") and saved.get("workers"):
                 # what pgw setup chose on this machine (with the model's files and the disk it measured)
                 w, t = int(saved["workers"]), int(saved.get("threads") or 1)

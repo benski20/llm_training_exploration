@@ -16,9 +16,13 @@ model's shape):
    1.25 covers prompts (one slot per prompt token).
 2. *CPU budget*: every physical core but one (but two from 8 cores) for the mask factory, at the lowest priority;
    under the same-zone profile the cores its thread split leaves beside the decode cores.
-3. *Plain supply* (:func:`plain_layout`): one single-thread factory process per budgeted core (threads inside one
-   process stop adding: 2.4x at 4 threads and by that measure 3.4x at 12, where processes add up; measured at 7B
-   shapes on 4 AMX cores: 82 slots/s from one process of 3 threads, 116 from 3 processes of one).
+3. *Plain supply* (:func:`plain_layout`): one factory process with a thread per budgeted core (one process per
+   16 threads). Threads inside one process stop adding (2.4x at 4 threads and by that measure 3.4x at 12) where
+   processes add up (measured at 7B shapes on 4 AMX cores: 82 slots/s from one process of 3 threads, 116 from 3
+   processes of one), but a process per core is opt-in (``per_core``, the ``mask_per_core`` option): on a
+   32-vCPU client at 7B twelve processes filled a cold stock at 75 slots/s against 62, and slowed the requests
+   themselves (the prompt pass of 4,000 tokens 215 s against 174 s, a short answer 8.6 against 18.5 tokens/s,
+   also while the processes were paused). The rest of this rule is the ``per_core`` layout:
    One process takes ``0.00314 ms x MB of int8 weights + 11.8 ms x million output elements`` per slot with AMX
    (36.8 ms at 7B, 4.7 ms at 0.5B, 160 ms at 32B measured), the weight part slower in proportion without AMX;
    several processes together reach 86 % of the sum. Fewer processes when memory does not hold them (a third of
@@ -547,11 +551,14 @@ class WorkerLayout:
 
 def plain_layout(shape: ModelShape, machine: MachineInfo, *, head: bool = True, budget: int | None = None,
                  decode_budget: int | None = None, model_bytes: int | None = None,
-                 segment_slots: int = PLAIN_SEGMENT_SLOTS, k: int = 32, disk_mbps: float | None = None
-                 ) -> WorkerLayout:
+                 segment_slots: int = PLAIN_SEGMENT_SLOTS, k: int = 32, disk_mbps: float | None = None,
+                 per_core: bool = False) -> WorkerLayout:
     """Processes and threads of a plain mask factory on ``machine`` (rule 3 of the module docstring).
 
     Args:
+        per_core: One single-thread process per mask core (fewer when memory or the disk carry fewer) instead of
+            one process with a thread per core (one per 16 threads). Not the default: see ``SDKOptions.
+            mask_per_core``.
         budget: Cores for masks while the machine is idle (default: every physical core but one, but two from 8
             cores; the same-zone profile passes the cores its thread split leaves).
         decode_budget: Cores for masks while a request decodes (default: the cores :func:`reserved_cores` does not
@@ -563,8 +570,25 @@ def plain_layout(shape: ModelShape, machine: MachineInfo, *, head: bool = True, 
     idle = max(1, int(budget)) if budget else max(1, cores - (2 if cores >= 8 else 1))
     dec = max(1, int(decode_budget)) if decode_budget else max(1, cores - reserved_cores(cores))
     dec = min(dec, idle)
-    workers, limit = min(MAX_WORKERS, idle), "cpu"
     why = [f"{idle} of {cores} core(s) for masks"]
+    if not per_core:
+        workers = max(1, -(-idle // PLAIN_THREADS_PER_WORKER))
+        threads = max(1, idle // workers)
+        cpu = layout_slots_per_s(shape, machine.kernel, workers, threads, head)
+        mbps = machine.disk_write_mbps if disk_mbps is None else float(disk_mbps)
+        disk = DISK_WRITE_SHARE * mbps * 1e6 / max(1, shape.slot_bytes(head, k)) if mbps and mbps > 0 else None
+        if disk is not None and cpu > disk:
+            why.append(f"the disk takes {_n(disk)} slots/s ({mbps:.0f} MB/s measured, {DISK_WRITE_SHARE:.0%} of "
+                       "it for new masks)")
+        total = workers * threads
+        # (no budget of its own while a request decodes: the request-aware production alone holds it back)
+        return WorkerLayout(workers=workers, threads=threads, decode_threads=total,
+                            slots_per_s=round(min(cpu, disk) if disk else cpu, 2), cpu_slots_per_s=round(cpu, 2),
+                            disk_slots_per_s=None if disk is None else round(disk, 2),
+                            max_slots_per_s=round(disk, 2) if disk else 0.0,
+                            limit="disk" if disk is not None and cpu > disk else "cpu", reason="; ".join(why),
+                            idle_cores=idle, decode_cores=dec)
+    workers, limit = min(MAX_WORKERS, idle), "cpu"
     # memory: every process keeps the segment it is making
     per = worker_bytes(shape, head, segment_slots, k)
     if machine.mem_bytes:
@@ -774,7 +798,7 @@ def plan_masks(shape: ModelShape, machine: MachineInfo, link: LinkInfo, *, rows:
                head: bool = True, threads_budget: int | None = None, cpus_for: Any = None,
                same_zone: bool = False, model_bytes: int | None = None,
                segment_slots: int = PLAIN_SEGMENT_SLOTS, workers: int | None = None, threads: int | None = None
-               ) -> MaskPlan:
+               , per_core: bool = False) -> MaskPlan:
     """The mask method and sizes for ``shape`` on ``machine`` over ``link`` (the rule of the module docstring).
 
     Args:
@@ -800,7 +824,8 @@ def plan_masks(shape: ModelShape, machine: MachineInfo, link: LinkInfo, *, rows:
     budget = max(1, int(threads_budget)) if threads_budget else factory_threads(machine.cpus)
     # plain: processes and threads from the cores, the memory and the stock's disk (rule 3)
     layout = plain_layout(shape, machine, head=head, budget=int(threads_budget) if threads_budget else None,
-                          model_bytes=model_bytes, segment_slots=segment_slots, k=56 if fused else 32)
+                          model_bytes=model_bytes, segment_slots=segment_slots, k=56 if fused else 32,
+                          per_core=per_core)
     layout = layout.explicit(shape, machine.kernel, workers, threads, head)
     plain = layout.slots_per_s
     pks = pks_slots_per_s(shape, budget, link, head)

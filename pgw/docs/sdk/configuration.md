@@ -19,8 +19,10 @@ behaviour of the OpenAI client it replaces.
 | `factory_weights` | `PGW_FACTORY_WEIGHTS`, else `"pack"` | where the background mask processes get their check values from. `"pack"` keeps the public int8 weights in the cache (6.5 / 31 / 70 GB at 7B / 32B / 72B). `"stream"` (opt-in; masks by `pks-v3`, which `mask_scheme="auto"` then means) keeps no int8 weights: whenever a small encrypted stock of check values runs low, the weights are streamed once more, checked against the pinned fingerprint and dropped. Trade: about 1-2 % more network and a stock of 0.6 / 1.9 / 3.1 GB instead of the weights ([below](#keeping-no-weights-factory_weightsstream)) |
 | `factory_weights_source` | `PGW_FACTORY_WEIGHTS_SOURCE`, else `"provider"` | with `factory_weights="stream"`: stream the weights from our provisioning endpoint (`"provider"`) or pack the pinned public checkpoint from Hugging Face on each pass (`"hf"`; packed one checkpoint shard at a time, so it needs about one shard, 4 GB, plus the pack in temporary disk: 8.7 / 16 / 34 / 75 GB at 7B / 14B / 32B / 72B, not the bfloat16 checkpoint). Neither is trusted: every tensor is checked |
 | `check_stock_segments` | `PGW_CHECK_STOCK_SEGMENTS`, else 64 | with `factory_weights="stream"`: segments of check values one weight pass prepares (one segment is 1024 mask slots); the next pass starts at a quarter |
-| `mask_workers` | plain: 1; `pks-v3` / `mlwe`: a quarter of the CPUs (1 to 8) | background mask-generation processes per model |
-| `mask_threads` | plain: every CPU but one (at most 16); `pks-v3` / `mlwe`: 1 | threads per mask-generation process |
+| `mask_workers` | plain: 1; `pks-v3` / `mlwe`: a quarter of the CPUs (1 to 8) | background mask-generation processes per model. Set alone for plain masks, the processes share the mask cores as threads |
+| `mask_threads` | plain: every core for masks (every CPU but one, at most 16; under the same-zone profile the cores not kept for decoding); `pks-v3` / `mlwe`: 1 | threads per mask-generation process |
+| `mask_per_core` | `PGW_MASK_PER_CORE`, else off | plain masks from one single-thread process per mask core instead of one process with a thread per core (fewer processes when memory or the stock's disk carry fewer). It fills an empty stock faster and is off by default: on a 32-vCPU client at 7B (measured, one run each) twelve processes made 75 slots/s against 62 while a request waited, but the prompt pass of a 4,000-token prompt took 215 s against 174 s and a short answer ran at 8.6 against 18.5 tokens/s |
+| `mask_store_mbps` | `PGW_MASK_STORE_MBPS`, else what `pgw setup` measured under the state directory | megabytes per second the mask stock's disk takes. A plain factory makes masks no faster than 90 % of it and runs no more processes than reach that rate. `0`: no limit |
 | `mask_nice` | plain: 19 (the lowest priority); `pks-v3` / `mlwe`: 10 | priority of the mask-generation processes: your process's own work always runs first, the masks use the CPU it leaves idle (while it waits on round trips) |
 | `mask_segment_slots` | plain: 128 (first segment 32); `pks-v3` / `mlwe`: 1024 (first 64) | masks per stored segment. A segment becomes usable as a whole, so smaller ones reach a waiting request sooner; while the stock is low or a request waits, segments are smaller still (a waiting request's shortfall, plain only) |
 | `mask_low_water_slots` | plain: the target minus one segment; `pks-v3` / `mlwe`: half the target | below this stock the factory refills up to the target (`mask_target_slots`, else `mask_store_gb`). Plain: the stock is topped up whenever a segment fits, while idle and during answers |
@@ -70,7 +72,8 @@ With the default `mask_scheme="auto"` on the standard schedule, masks are made b
 machine from the public int8 weights (`plain`): nothing about them involves our service, so it needs no network and
 no one-time setup, and it is as private as masking gets. The defaults are sized for a laptop or a small VM:
 
-* **One process, every core but one, lowest priority** (`mask_workers` 1, `mask_threads` CPUs - 1, `mask_nice` 19).
+* **One process, every core but one, lowest priority** (`mask_workers` 1, `mask_threads` CPUs - 1, `mask_nice` 19;
+  `pgw setup` and `pgw sdk status` say what runs, why, and the fill rate to expect).
   Decoding is limited by round trips to our GPU (about 57 per token at 7B), so your process mostly waits; the mask
   process uses those idle cores and yields at once when your process needs a core.
 * **Small segments.** The first segment of a new or empty stock is 32 mask slots, then the size grows with the stock
@@ -170,6 +173,8 @@ together with conversation prefix reuse (the choices share the prompt among them
 | `PGW_CHECK_STOCK_SEGMENTS` | `64` | `check_stock_segments` |
 | `PGW_MASK_WORKERS` | plain: 1; encrypted: a quarter of the CPUs | `mask_workers` |
 | `PGW_MASK_THREADS` | plain: every CPU but one; encrypted: 1 | `mask_threads` |
+| `PGW_MASK_PER_CORE` | unset (off) | `mask_per_core` |
+| `PGW_MASK_STORE_MBPS` | unset (what `pgw setup` measured) | `mask_store_mbps` |
 | `PGW_MASK_YIELD` | unset (automatic) | `mask_yield`: unset or `auto` turns it on only while the CPU idle states are held; `1` forces it on; `0` lets the mask factory produce at full rate while a request decodes ([Onboarding](onboarding.md#the-mask-factory-yields-to-a-running-answer)) |
 | `PGW_MASK_YIELD_RESERVE_SLOTS` | unset | `mask_yield_reserve_slots`: the stock kept for the next request before the factory pauses |
 | `PGW_MASK_AUTOSCALE` | `1` | `mask_autoscale`: `0` keeps the mask factory at its configured size ([Onboarding](onboarding.md#kept-healthy-while-it-runs)) |

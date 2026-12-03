@@ -6,8 +6,9 @@ with an empty mask stock served faster when the provider computes ``W8 r`` on en
         --prompt-tokens 4000 --answer-tokens 256 --rate-seconds 150 --out results/he-masks
 
 ``--schemes`` is a list of configurations ``scheme[:workers[:threads]]`` (``plain:8:2``: plain masks from 8 factory
-processes of 2 threads each; without the numbers, the library's own choice for this machine: ``plain`` is the
-automatic layout of ``pgw.sdk.sizing.plain_layout``, ``plain:1:1`` one single-thread process, the base line).
+processes of 2 threads each; without the numbers, the library's own choice for this machine: for ``plain`` one
+process with a thread per mask core; ``plain:percore`` is the ``mask_per_core`` option, a single-thread process per
+mask core; ``plain:1:1`` one single-thread process, the base line).
 For each configuration, in its own cache
 and state directory (so its stock starts empty; the model is provisioned once per configuration),
 one process per configuration (``--one-scheme``; the native switches and the engine are process-wide):
@@ -80,6 +81,8 @@ QUESTION = "\n\nIn two sentences, say what the text above describes."
 def parse_config(label: str) -> tuple[str, int, int]:
     """``scheme[:workers[:threads]]`` -> ``(scheme, workers, threads)`` (0: the library's default)."""
     parts = label.split(":")
+    if parts == ["plain", "percore"]:
+        return "plain", -1, 0
     if parts[0] not in SCHEMES or len(parts) > 3:
         raise SystemExit(f"--schemes: {label!r} is not scheme[:workers[:threads]] with a scheme of {SCHEMES}")
     try:
@@ -289,7 +292,7 @@ def run_scheme(args: argparse.Namespace) -> int:
     scheme, workers, threads = parse_config(label)
     out = Path(args.out)
     res: dict[str, Any] = {"config": label, "scheme": scheme, "target_slots": args.target_slots,
-                           "mask_workers": workers or "default",
+                           "mask_workers": "per core" if workers == -1 else workers or "default",
                            "mask_threads": threads or "default", "model": args.model, "host_cpus": os.cpu_count(),
                            "errors": []}
 
@@ -305,7 +308,9 @@ def run_scheme(args: argparse.Namespace) -> int:
                           "mask_target_slots": args.target_slots, "timeout_s": args.timeout,
                           "mask_wait_s": args.timeout,
                           "ready_timeout_s": args.timeout, "speculation": "off", "prefix_cache": False}
-    if workers:
+    if workers == -1:
+        kw["mask_per_core"] = True
+    elif workers:
         kw["mask_workers"] = workers
     if threads:
         kw["mask_threads"] = threads

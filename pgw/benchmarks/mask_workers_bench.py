@@ -237,7 +237,9 @@ def run_layout(work: Path, pack: Path, fp: str, label: str, workers: int, thread
                 dec.start()
             if dec is not None and started and budget is not None:
                 write_directive(ydir, budget, mode="bench", active=1)
-            if made >= a.slots:
+            # (under a thread budget a paused worker keeps its claim on the segment it began, and the others stop
+            # at the target less that claim: the fill ends one segment per worker early)
+            if made >= a.slots - (workers * a.segment_slots if budget is not None else 0):
                 break
             if child.poll() is not None:
                 raise RuntimeError(f"{label}: the factory exited ({child.returncode}): "

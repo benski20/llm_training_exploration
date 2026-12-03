@@ -316,8 +316,8 @@ The disk is the stock divided by 0.9, plus 60 GB for the system and the model's 
 
 * **A new server answers before the stock is full.** A request starts as soon as the masks of its prompt are in
   stock, and its answer takes masks as they are made. Short prompts work within minutes of a start; the stock
-  then fills while the server is idle (32,768 masks: about half an hour at 20 masks a second, not yet measured
-  on this template). The chat shows how long a document it can take at each moment, and
+  then fills while the server is idle (32,768 masks: 9 to 16 minutes at the 62 and 35 masks a second measured
+  on a 32-vCPU client at 7B, one run; not yet measured on this template). The chat shows how long a document it can take at each moment, and
   `pgw sdk status` on the server shows the stock.
 * **A prompt that cannot fit is refused at once**, in words that say how long a prompt the server takes; it
   is never cut silently and never fails halfway for this reason.

@@ -375,7 +375,8 @@ def run_setup(model: str, *, api_key: str | None = None, options: Any = None, sa
     plan = sizing.plan_masks(shape, mach2, link, rows=rows, tau=tau, streams=streams, allow_assist=assist,
                              scheme=opts.mask_scheme, fused=fused, head=head, same_zone=choice.same_zone,
                              model_bytes=files or None, segment_slots=opts.segment_slots_for("plain"),
-                             workers=opts.mask_workers, threads=opts.mask_threads, **budget)
+                             workers=opts.mask_workers, threads=opts.mask_threads,
+                             per_core=bool(opts.mask_per_core), **budget)
     workers, threads = plan.workers, plan.threads
     target, target_why = plan.target_slots, plan.target_reason
     slot_b = plan.target_bytes // max(1, plan.target_slots)

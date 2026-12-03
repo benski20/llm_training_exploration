@@ -475,8 +475,13 @@ What it costs: disk (the table above), and volume throughput when a long prompt 
 30,000-token prompt at 7B are 185 GB; a volume that carries 750 MB/s needs at least four minutes to read them,
 and with the zero-fill of consumed segments (`shred_zero_fill`, the default; see above) the same amount is
 written again. On an SSD-backed volume set `PGW_MASKSTORE_SHRED_ZERO_FILL=false` for such prompts. Filling 202 GB
-from empty takes the factory 32,768 slots: 27 minutes at 20 slots per second. **None of this has run on a real
-server yet**: the sizes are arithmetic, the admission, the early failures and the bit-identical answer are
+from empty takes the factory 32,768 slots: 9 to 16 minutes at the 62 and 35 slots per second one mask process
+with 12 threads made on a 32-vCPU client at 7B (measured, one run: 62 while a request waited for its masks, 35
+refilling between requests; 6.2 MB per slot, so 380 and 215 MB/s of writes). A cold 4,000-token prompt there
+waited 71 s for its masks and then spent 174 s in its prompt pass: for long prompts the prompt pass, not the
+masks, is most of the time to the first token. Where `pgw setup` measured the disk under the stock, the factory
+makes masks no faster than 90 % of its write rate (`PGW_MASK_STORE_MBPS`): 109 slots/s at 7B on a 750 MB/s
+volume (arithmetic). **A stock of this size has not run on a real server yet**: the sizes are arithmetic, the admission, the early failures and the bit-identical answer are
 tested locally on a small model (`tests/sdk/test_reliability.py`, `tests/sdk/test_sizing.py`), and the effect
 of a stock larger than memory on tokens per second at 7B to 32B is not measured.
 

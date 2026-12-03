@@ -285,25 +285,26 @@ def test_scheduler_selects_service_per_segment_single_process() -> None:
 
 
 # ---- store safety: concurrent writer processes and readers ----------------------------------------
-def test_concurrent_writer_and_reader_processes_never_share_slots(tmp_path: Path) -> None:
+@pytest.mark.parametrize(("nw", "nr"), [(3, 3), (8, 5)])  # 8: a mask process per core, as the SDK sizes them
+def test_concurrent_writer_and_reader_processes_never_share_slots(tmp_path: Path, nw: int, nr: int) -> None:
     key = tmp_path / "kek"
     write_key_file(key)
     root = tmp_path / "store"
     MaskStore.open(root, FileKeyProvider(key), low_water_slots=0).close()
     writers = [CTX.Process(target=fleet_workers.write_loop,
-                           args=(str(root), str(key), 4, 20, i, str(tmp_path / f"w{i}.txt"))) for i in range(3)]
+                           args=(str(root), str(key), 4, 20, i, str(tmp_path / f"w{i}.txt"))) for i in range(nw)]
     readers = [CTX.Process(target=fleet_workers.reserve_until,
                            args=(str(root), str(key), 70, 100 + i, str(tmp_path / f"r{i}.txt"), 90.0))
-               for i in range(3)]
+               for i in range(nr)]
     for p in writers + readers:
         p.start()
     for p in writers + readers:
         p.join(180)
         assert p.exitcode == 0, p
-    seg_ids = [ln for i in range(3) for ln in (tmp_path / f"w{i}.txt").read_text().split()]
-    assert len(seg_ids) == len(set(seg_ids)) == 12
+    seg_ids = [ln for i in range(nw) for ln in (tmp_path / f"w{i}.txt").read_text().split()]
+    assert len(seg_ids) == len(set(seg_ids)) == 4 * nw
     slots: Counter[tuple[str, int]] = Counter()
-    for i in range(3):
+    for i in range(nr):
         for ln in (tmp_path / f"r{i}.txt").read_text().splitlines():
             sid, start, count = ln.split()
             assert sid in seg_ids
@@ -314,7 +315,8 @@ def test_concurrent_writer_and_reader_processes_never_share_slots(tmp_path: Path
     st = MaskStore.open(root, FileKeyProvider(key), low_water_slots=0)
     try:
         _assert_clean(st.verify_integrity())
-        assert st.available_slots("ab" * 32, RING_K40_A12) == 240 - sum(slots.values())
+        assert sum(slots.values()) >= 70 * nr  # every reader got what it asked for
+        assert st.available_slots("ab" * 32, RING_K40_A12) == 80 * nw - sum(slots.values())
     finally:
         st.close()
 

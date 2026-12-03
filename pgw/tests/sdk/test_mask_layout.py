@@ -25,13 +25,18 @@ def _m(cpus: int, cores: int | None = None, mem_gb: float = 64.0, **kw: Any) -> 
     return MachineInfo(cpus, "amx", int(mem_gb * GB), 500 * GB, cores=cores, **kw)
 
 
+def _layout(*a: Any, **kw: Any) -> Any:
+    kw.setdefault("per_core", True)  # the mask_per_core option; the default layout: tests/sdk/test_sizing.py
+    return z.plain_layout(*a, **kw)
+
+
 def test_layout_is_a_process_per_core_and_keeps_the_decode_cores() -> None:
-    lay = z.plain_layout(S7, _m(8, 4))  # 4 cores, 8 hyperthreads: cores count
+    lay = _layout(S7, _m(8, 4))  # 4 cores, 8 hyperthreads: cores count
     assert (lay.workers, lay.threads, lay.limit) == (3, 1, "cpu") and lay.reason == "3 of 4 core(s) for masks"
     assert lay.decode_threads == 2 and lay.max_slots_per_s == 0 and lay.disk_slots_per_s is None
     assert lay.slots_per_s == pytest.approx(3 * 24.75 * z.WORKER_EFFICIENCY, abs=0.1)
     # the same-zone profile's split: 12 of 16 cores for masks, the decode's 4 are never touched
-    aws = z.plain_layout(S7, _m(32, 16, mem_gb=64), budget=12)
+    aws = _layout(S7, _m(32, 16, mem_gb=64), budget=12)
     assert (aws.workers, aws.threads, aws.decode_threads) == (12, 1, 12)
     # more processes than one beats more threads in one: the model's own numbers say so
     assert z.layout_slots_per_s(S7, "amx", 4, 1) > 1.4 * z.layout_slots_per_s(S7, "amx", 1, 4)
@@ -39,25 +44,25 @@ def test_layout_is_a_process_per_core_and_keeps_the_decode_cores() -> None:
 
 def test_layout_never_outruns_the_disk() -> None:
     slot_mb = S7.slot_bytes() / 1e6
-    lay = z.plain_layout(S7, _m(32, 16, mem_gb=61, disk_write_mbps=750.0), budget=12, model_bytes=15 * GB)
+    lay = _layout(S7, _m(32, 16, mem_gb=61, disk_write_mbps=750.0), budget=12, model_bytes=15 * GB)
     cap = 0.9 * 750.0 / slot_mb
     assert lay.limit == "disk" and lay.max_slots_per_s == pytest.approx(cap, abs=0.01) == lay.slots_per_s
     assert 105 < cap < 115 and lay.workers < 12 and "the disk takes" in lay.reason
     # the fewest processes that still reach the disk's rate; one fewer would not
     assert z.layout_slots_per_s(S7, "amx", lay.workers, 1) >= cap > z.layout_slots_per_s(S7, "amx", lay.workers - 1, 1)
-    fast = z.plain_layout(S7, _m(32, 16, mem_gb=61, disk_write_mbps=1000.0), budget=12, model_bytes=15 * GB)
+    fast = _layout(S7, _m(32, 16, mem_gb=61, disk_write_mbps=1000.0), budget=12, model_bytes=15 * GB)
     assert fast.workers > lay.workers and fast.max_slots_per_s == pytest.approx(0.9 * 1000.0 / slot_mb, abs=0.01)
     # a disk faster than the cores: all the cores, the limit stays as a guard
-    nvme = z.plain_layout(S7, _m(32, 16, mem_gb=128, disk_write_mbps=5000.0), budget=12, model_bytes=15 * GB)
+    nvme = _layout(S7, _m(32, 16, mem_gb=128, disk_write_mbps=5000.0), budget=12, model_bytes=15 * GB)
     assert (nvme.workers, nvme.limit) == (12, "cpu") and nvme.max_slots_per_s > nvme.slots_per_s
     # 0: no limit
-    assert z.plain_layout(S7, _m(32, 16, disk_write_mbps=750.0), budget=12, disk_mbps=0).max_slots_per_s == 0
+    assert _layout(S7, _m(32, 16, disk_write_mbps=750.0), budget=12, disk_mbps=0).max_slots_per_s == 0
 
 
 def test_layout_memory_and_explicit() -> None:
-    tight = z.plain_layout(S7, _m(8, 4, mem_gb=16), budget=2, model_bytes=15 * GB)
+    tight = _layout(S7, _m(8, 4, mem_gb=16), budget=2, model_bytes=15 * GB)
     assert (tight.workers, tight.threads, tight.limit) == (1, 2, "memory")
-    lay = z.plain_layout(S7, _m(32, 16), budget=12)
+    lay = _layout(S7, _m(32, 16), budget=12)
     one = lay.explicit(S7, "amx", 1, None, True)
     assert (one.workers, one.threads, one.limit) == (1, 12, "explicit") and one.reason == "mask_workers set explicitly"
     both = lay.explicit(S7, "amx", 2, 3, True)
@@ -151,3 +156,53 @@ def test_bench_splits_a_request_into_wait_prefill_and_decode() -> None:
     later = [[x[0] - 4.5, *x[1:]] for x in rows[7:]]  # the same request with its masks in stock
     warm = mod.phases(later, {"ttft_s": 1.5, "seconds": 4.0}, {"seconds": 0.01, "waited": False}, [])
     assert (warm["start_s"], warm["mask_wait_s"], warm["waited"], warm["prefill_s"]) == (0.0, 0.01, False, 1.49)
+
+
+# ---- end to end: several mask processes change no bit of an answer -------------------------------------------------
+@pytest.mark.timeout(900)
+def test_answers_are_bit_identical_with_one_and_with_four_mask_processes(provider: Any, tmp_path: Path) -> None:
+    """A cold client (empty stock) per layout against a real provider on loopback (tiny model): the answer made
+    with masks from four factory processes equals the one made with masks from one, log-probability by
+    log-probability, and both equal the reference; the stock was made by several of the four, every segment
+    checked."""
+    import time
+
+    from pgw import OpenAI
+    from pgw.modelpack import ModelPack
+    from tests.sdk.conftest import MODEL
+    from tests.sdk.test_e2e_cpu import GREEDY, PROMPT, _reference
+
+    with ModelPack.open(provider.pack_dir) as pk:
+        fp = pk.fingerprint
+    ref = _reference(provider.pack_dir, GREEDY)["choices"][0]["logprobs"]["content"]
+    got: dict[int, Any] = {}
+    for workers in (1, 4):
+        root = tmp_path / f"w{workers}"
+        c = OpenAI(api_key=provider.new_key(), cache_dir=root / "cache", state_dir=root / "state",
+                   model_fingerprints={MODEL: fp}, mask_scheme="plain", mask_workers=workers, mask_threads=1,
+                   mask_target_slots=1024, mask_segment_slots=64, mask_autoscale=False, timeout=300,
+                   ready_timeout_s=600)
+        try:
+            out = c.chat.completions.create(model=MODEL, messages=PROMPT, **GREEDY)
+            got[workers] = out.to_dict()["choices"][0]["logprobs"]["content"]
+            again = c.chat.completions.create(model=MODEL, messages=PROMPT, **GREEDY)
+            assert again.to_dict()["choices"][0]["logprobs"]["content"] == got[workers]
+            deadline = time.monotonic() + 120
+            st: dict[str, Any] = {}
+            while time.monotonic() < deadline:  # the stock fills to its low-water mark with every process at work
+                st = c.status()["models"][MODEL]
+                fac = st.get("factory") or {}
+                if (st.get("masks_available") or 0) >= 1024 - 2 * 64 and (
+                        workers == 1 or int(fac.get("workers_reporting") or 0) >= 2):
+                    break
+                time.sleep(0.5)
+            fac = st["factory"]
+            assert fac["scheme"] == "plain" and (fac["workers"], fac["threads"]) == (workers, 1)
+            assert st["integrity_failures"] == 0 and not fac.get("halted") and st["last_mask_wait"]["seconds"] >= 0
+            made = sum(int(t.get("slots") or 0) for t in (fac.get("totals") or {}).values())
+            assert made >= (st.get("masks_available") or 0) > 0  # the fleet's totals are read as one
+            if workers > 1:  # (a process that found the stock full before its first segment reports nothing)
+                assert 2 <= fac["workers_reporting"] <= workers
+        finally:
+            c.close()
+    assert got[1] == got[4] == ref

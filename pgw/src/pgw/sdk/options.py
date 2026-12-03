@@ -160,12 +160,14 @@ def resolve_mask_scheme(scheme: str, factory_weights: str = "pack", fused: bool 
     return "pks-v3" if factory_weights == "stream" or fused else "plain"
 
 
-def default_mask_threads(scheme: str, cpus: int | None = None) -> int:
-    """Threads per factory worker: 1 (plain masks scale with processes, not with threads inside one:
-    :func:`default_mask_workers`; the client sizes a model's factory from its shape, the memory and the disk with
-    :func:`pgw.sdk.sizing.plain_layout`, which gives threads to a process only when memory holds fewer processes
-    than there are cores). ``cpus`` is accepted for callers of earlier releases."""
-    return 1
+def default_mask_threads(scheme: str, cpus: int | None = None, per_core: bool = False) -> int:
+    """Threads of the factory: plain uses every core but one in one process (at the lowest priority, so the
+    gateway is never slowed; ``per_core``: 1, the processes of :func:`default_mask_workers` have one thread each);
+    the encrypted schemes 1 per worker."""
+    if scheme != "plain" or per_core:
+        return 1
+    n = cpus if cpus is not None else (available_cpus() or 2)
+    return max(1, min(16, n - 1))
 
 
 def physical_cores() -> int:
@@ -239,12 +241,15 @@ def canonical_model(name: str) -> str:
         details={"model": name})
 
 
-def default_mask_workers(cpus: int | None = None, scheme: str = "pks-v3") -> int:
-    """Background mask workers. Plain: one single-thread process per physical core but one (but two from 8 cores),
-    at the lowest priority (``cpus``: that many cores instead of this machine's; the client then lowers the number
-    to what memory and the stock's disk carry: :func:`pgw.sdk.sizing.plain_layout`). The encrypted schemes: a
-    quarter of the CPUs, at least 1, at most 8 (each at low priority)."""
+def default_mask_workers(cpus: int | None = None, scheme: str = "pks-v3", per_core: bool = False) -> int:
+    """Background mask workers. Plain: 1 (with :func:`default_mask_threads` threads); with ``per_core`` (the
+    ``mask_per_core`` option) one single-thread process per physical core but one (but two from 8 cores; ``cpus``:
+    that many cores instead of this machine's; the client then lowers the number to what memory and the stock's
+    disk carry: :func:`pgw.sdk.sizing.plain_layout`). The encrypted schemes: a quarter of the CPUs, at least 1, at
+    most 8 (each at low priority)."""
     if scheme == "plain":
+        if not per_core:
+            return 1
         c = int(cpus) if cpus is not None else physical_cores()
         return max(1, min(64, c - (2 if c >= 8 else 1)))
     n = cpus if cpus is not None else (available_cpus() or 2)
@@ -280,12 +285,16 @@ class SDKOptions:
             the provider computes ``W8 r`` on encrypted ``r``; about 13 MB of network per mask slot at 7B and a
             one-time hint) or ``"mlwe"`` (module-LWE; internal review only; large hint). With a mask box none runs
             (the box makes the masks) unless ``mask_box_fallback="local"`` starts the local factory.
-        mask_workers: Factory worker processes per model [``PGW_MASK_WORKERS``] (default: plain automatic, one
-            single-thread process per physical core but one (but two from 8 cores; under the same-zone profile the
-            cores beside the decode cores), fewer when memory or the stock's disk carry fewer; encrypted CPUs / 4,
-            1..8). ``pgw setup`` and ``pgw sdk status`` say what was chosen and why.
-        mask_threads: Threads per factory worker [``PGW_MASK_THREADS``] (default: 1; plain: more only where memory
-            holds fewer processes than there are cores).
+        mask_workers: Factory worker processes per model [``PGW_MASK_WORKERS``] (default: plain 1; encrypted
+            CPUs / 4, 1..8). Set alone for plain masks, the processes share the mask cores as threads. ``pgw
+            setup`` and ``pgw sdk status`` say what runs and why.
+        mask_threads: Threads per factory worker [``PGW_MASK_THREADS``] (default: plain every core for masks, at
+            most 16; encrypted 1).
+        mask_per_core: [``PGW_MASK_PER_CORE``] Plain masks from one single-thread process per mask core instead of
+            one process with a thread per core (fewer processes when memory or the stock's disk carry fewer:
+            :func:`pgw.sdk.sizing.plain_layout`). Fills an empty stock faster; off by default because on a
+            32-vCPU client at 7B the twelve processes slowed the requests themselves (measured: the prompt pass of
+            a 4,000-token prompt 215 s against 174 s, a short answer 8.6 against 18.5 tokens/s).
         mask_store_mbps: [``PGW_MASK_STORE_MBPS``] Megabytes per second the stock's disk takes: a plain factory
             never makes more masks than 90 % of it (it is rate-limited, and runs no more processes than that
             needs). ``None`` (default): what ``pgw setup`` measured on this machine (nothing is limited before a
@@ -536,6 +545,7 @@ class SDKOptions:
     mask_workers: int | None = None
     mask_threads: int | None = None
     mask_store_mbps: float | None = None
+    mask_per_core: bool = False
     mask_nice: int | None = None
     mask_autoscale: bool = True
     mask_yield: bool | None = None
@@ -608,6 +618,9 @@ class SDKOptions:
         t = _env_int("PGW_MASK_THREADS", None)
         if t is not None:
             base["mask_threads"] = t
+        per_core = os.environ.get("PGW_MASK_PER_CORE", "").strip().lower()
+        if per_core:
+            base["mask_per_core"] = per_core in ("1", "true", "yes", "on")
         mbps = os.environ.get("PGW_MASK_STORE_MBPS", "").strip()
         if mbps:
             base["mask_store_mbps"] = float(mbps)
@@ -850,11 +863,13 @@ class SDKOptions:
 
     def workers_for(self, scheme: str) -> int:
         """Factory worker processes for ``scheme``."""
-        return self.mask_workers if self.mask_workers is not None else default_mask_workers(scheme=scheme)
+        return self.mask_workers if self.mask_workers is not None else default_mask_workers(
+            scheme=scheme, per_core=self.mask_per_core)
 
     def threads_for(self, scheme: str) -> int:
         """Threads per factory worker for ``scheme``."""
-        return self.mask_threads if self.mask_threads is not None else default_mask_threads(scheme)
+        return self.mask_threads if self.mask_threads is not None else default_mask_threads(
+            scheme, per_core=self.mask_per_core)
 
     def nice_for(self, scheme: str) -> int:
         """Niceness increment of the factory processes for ``scheme``."""
