@@ -5,6 +5,20 @@ major version is 0, minor versions may change interfaces, and such changes are l
 
 ## Unreleased: automatic machine settings, a short setup, an AWS launch template
 
+* **Long prompts and documents: a mask stock on disk, and requests that start with what is in stock**
+  ([Scaling](scaling.md#a-stock-on-disk-for-long-prompts-mask_store_on_disk)).
+  * New option `mask_store_on_disk` (`PGW_MASK_STORE_ON_DISK`): the stock holds one request of the model's whole
+    context (at most 320 GB; `mask_store_gb` overrides), limited by the disk and not by memory. The managed
+    endpoint sets it with `mask_admission="overcommit"`, and its disk follows the model (270 / 370 / 390 GiB;
+    template parameter `MaskStoreGB`).
+  * A request that can never fit, or that would wait far beyond its time budget while the stock fills, fails
+    at once with a message that says how long a prompt can start. `client.status()` and `pgw sdk status` show
+    what the stock holds and admits (`mask_stock`).
+  * PGW Chat budgets documents by the stock, says at upload how long a document it can take right now, shows
+    "Preparing encryption masks: N of M" while an admitted message waits, and puts stock errors in plain words.
+  * Why it was needed: `pgw setup` sized the stock for two minutes of demand (2,603 slots at 7B on the
+    endpoint), so a prompt of a few thousand tokens was refused. Not yet run on a real server.
+
 * **`pgw sdk serve` is held to the standard of a public API**
   ([settings](configuration.md#the-openai-compatible-port-pgw-sdk-serve)).
   * Wrong tokens are limited: after 10 from one address a lockout that starts at 1 s and doubles up to 15

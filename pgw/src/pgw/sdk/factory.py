@@ -128,6 +128,11 @@ class FactoryPlan:
     #: request-aware production (:mod:`pgw.sdk.maskyield`): where the client processes tell the factory to pause or
     #: slow down while a request decodes; ``None``: never paced (``mask_yield=False``)
     yield_dir: Path | None = None
+    #: a stock kept on disk (``mask_store_on_disk``): segments committed while the store already holds this many
+    #: slots are dropped from the page cache (the mask store's ``cold_above_slots``); ``None``: never
+    cold_above_slots: int | None = None
+    #: what set ``target_slots``, in plain words (status displays)
+    target_reason: str = ""
 
 
 #: pks-v3 encrypts in groups of 256 slots and amortises the upload's public NTTs over the groups of one request:
@@ -172,6 +177,8 @@ def factory_env(plan: FactoryPlan) -> dict[str, str]:
         "PGW_MASKSTORE_TARGET_SLOTS": str(plan.target_slots),
         "PGW_MASKSTORE_LOW_WATER_SLOTS": str(plan.low_water_slots),
     }
+    if plan.cold_above_slots is not None:
+        env["PGW_MASKSTORE_COLD_ABOVE_SLOTS"] = str(int(plan.cold_above_slots))
     if plan.demand_file is not None:
         env["PGW_FACTORY_DEMAND_FILE"] = str(plan.demand_file)
     if plan.yield_dir is not None:
@@ -882,7 +889,10 @@ class FactoryProcess:
                                "workers": self.plan.workers, "threads": self.plan.threads,
                                "scheme": self.plan.scheme, "replans": self.replans,
                                "factory_weights": self.plan.factory_weights,
-                               "target_slots": self.plan.target_slots, "low_water_slots": self.plan.low_water_slots}
+                               "target_slots": self.plan.target_slots, "low_water_slots": self.plan.low_water_slots,
+                               "segment_slots": self.plan.segment_slots,
+                               "target_reason": getattr(self.plan, "target_reason", "") or None,
+                               "cold_above_slots": getattr(self.plan, "cold_above_slots", None)}
         out.update(read_factory_state(self.plan.state_dir))
         out.pop("watch", None)
         out["nudges"] = self.nudges

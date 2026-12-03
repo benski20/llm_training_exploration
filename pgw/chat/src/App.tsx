@@ -315,6 +315,9 @@ export function App() {
           }
           return { ...l, ...timing, text: l.text + e.text };
         });
+      } else if (e.type === "waiting") {
+        const wait = e.for === "masks" && e.need ? { have: e.have ?? 0, need: e.need } : null;
+        setLive((l) => (l ? { ...l, wait } : l));
       } else if (e.type === "done" || e.type === "error") {
         setMessages((ms) => [...ms, e.message]);
         setLive(null);
@@ -370,7 +373,7 @@ export function App() {
       }
       added.push({ key, name: file.name, state: "reading" });
       api.upload(file, model).then(
-        (r) => setFiles((fs) => fs.map((f) => (f.key === key ? { ...f, state: "ready", doc: r.document, fits: r.fits, budget: r.budget } : f))),
+        (r) => setFiles((fs) => fs.map((f) => (f.key === key ? { ...f, state: "ready", doc: r.document, fits: r.fits, budget: r.budget, note: r.note ?? undefined } : f))),
         (e: unknown) =>
           setFiles((fs) =>
             fs.map((f) =>

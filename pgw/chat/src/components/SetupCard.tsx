@@ -38,7 +38,7 @@ export function SetupCard({ info, status, onRetry }: { info: Info; status: Statu
     );
   }
   const pct = status.percent;
-  const heading = status.phase === "preparing" ? "Preparing masks" : "Setting up encrypted inference";
+  const heading = status.phase === "preparing" ? "Preparing encryption masks" : "Setting up encrypted inference";
   return (
     <section className="setup-card" role="status" aria-live="polite">
       <div className="setup-head">

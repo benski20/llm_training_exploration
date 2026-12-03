@@ -163,7 +163,7 @@ def test_security_paper_says_what_has_not_been_reviewed_and_what_is_not_defended
     endpoint_md = " ".join((PGW_ROOT / "docs/sdk/managed-endpoint.md").read_text().split())
     for s in ("releases are not signed", "proprietary licence", "That last hop is not encrypted",
               "launched in a real account twice on 2026-12-01", "**not launched yet**", "prefer private",
-              "limits on wrong tokens, request rate", "150 GiB", "every 30 seconds",
+              "limits on wrong tokens, request rate", "270 GiB", "every 30 seconds",
               "$1.50", "$1.43", "$1.69", "$1.61", "$2.12", "120 seconds", "8 MiB"):
         assert s in endpoint_md, s
 
@@ -171,7 +171,7 @@ def test_security_paper_says_what_has_not_been_reviewed_and_what_is_not_defended
 def test_deployment_paper_describes_access_as_the_document_does() -> None:
     body = " ".join(_text(_body(papers.DEPLOYMENT)).split())
     for s in ("Access=public", "cloudfront.net", "InternetFacing=yes", "AllowedCidr", "Private (the default)",
-              "That last hop is not encrypted", "$1.50", "$2.12", "us-east-2 on 2026-12-01", "150 GiB",
+              "That last hop is not encrypted", "$1.50", "$2.12", "us-east-2 on 2026-12-01", "270 GiB",
               "every 30 seconds", "120 seconds", "8 MiB", "has not been launched yet", "prefer private"):
         assert s in body, s
     quickstart_md = (PGW_ROOT / "docs/sdk/quickstart.md").read_text()

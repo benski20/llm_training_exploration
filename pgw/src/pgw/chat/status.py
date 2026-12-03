@@ -10,7 +10,61 @@ from __future__ import annotations
 import re
 from typing import Any
 
-__all__ = ["error_view", "summarize"]
+__all__ = ["error_view", "mask_room", "summarize", "wait_words"]
+
+#: the share of the factory's last measured rate a forecast counts on (it may be held back for a running answer)
+RATE_SHARE = 0.8
+
+
+def wait_words(seconds: float | None) -> str:
+    """``"under a minute"`` / ``"about 4 minutes"`` for a forecast."""
+    if seconds is None:
+        return "a few minutes"
+    s = max(0.0, float(seconds))
+    if s < 50:
+        return "under a minute"
+    m = round(s / 60)
+    return "about a minute" if m <= 1 else f"about {m} minutes"
+
+
+def mask_room(stock: Any, max_tokens: int) -> dict[str, Any] | None:
+    """How long a prompt the client library can protect: every prompt token that is not reused from an earlier
+    turn, and every answer token, takes one one-time encryption mask from the library's mask stock.
+
+    ``stock``: a model's ``mask_stock`` of :meth:`pgw.OpenAI.status` (``None``, or without its figures: ``None``,
+    and the chat then budgets by the model's context alone). Returns counts only::
+
+        prompt_tokens_max   the longest prompt the stock can ever start (its capacity, less what a request needs
+                            beside its prompt: two chunks, and with the default admission its max_tokens)
+        prompt_tokens_now   the longest prompt that starts within the library's wait for masks: what is in stock
+                            plus what the factory makes in that time (at 80 % of its last measured rate)
+        ready_in_s          until prompt_tokens_now reaches prompt_tokens_max (None: now, or no rate known)
+        stock_slots, capacity_slots, slots_per_s, admission, waiting ({"needed", "available"} or None)
+    """
+    if not isinstance(stock, dict) or not isinstance(stock.get("capacity_slots"), int | float):
+        return None
+    from pgw.sdk.sizing import prompt_room
+
+    cap = int(stock["capacity_slots"])
+    adm = "overcommit" if stock.get("admission") == "overcommit" else "entitled"
+    chunk = int(stock.get("chunk_slots") or 8)
+    top = prompt_room(cap, adm, max_tokens, chunk)
+    beside = cap - top  # what a request needs in stock beside its prompt
+    have = _num(stock.get("stock_slots"))
+    rate = _num(stock.get("slots_per_s"))
+    wait = _num(stock.get("wait_s")) or 0.0
+    now, ready = top, None
+    if have is not None:
+        soon = have + (rate * wait * RATE_SHARE if rate else 0.0)
+        now = int(max(0, min(top, soon - beside)))
+        if now < top and rate:
+            ready = max(0.0, (top + beside - have) / (rate * RATE_SHARE) - wait)
+    w = stock.get("waiting")
+    return {"prompt_tokens_max": int(top), "prompt_tokens_now": int(now), "ready_in_s": ready,
+            "stock_slots": None if have is None else int(have), "capacity_slots": cap,
+            "slots_per_s": rate, "admission": adm,
+            "waiting": {"needed": int(w.get("needed") or 0), "available": int(w.get("available") or 0)}
+            if isinstance(w, dict) else None}
 
 
 def _num(v: Any) -> float | None:
@@ -38,7 +92,17 @@ def summarize(status: dict[str, Any], model: str, *, warming: bool = False,
         "prefix_cache": isinstance(h.get("prefix_cache"), dict),
         # the scheme this model's factory runs (``auto`` resolves per schedule), else the client's
         "mask_scheme": (h.get("factory") or {}).get("scheme") or status.get("mask_scheme"), "error": None,
+        # the stock of one-time encryption masks: how many are ready, how many it holds, what a request waits for
+        "mask_stock": None,
     }
+    ms = h.get("mask_stock")
+    if isinstance(ms, dict) and ms.get("capacity_slots"):
+        w = ms.get("waiting")
+        out["mask_stock"] = {
+            "ready": _num(ms.get("stock_slots")), "capacity": _num(ms.get("capacity_slots")),
+            "prompt_tokens_max": _num(ms.get("prompt_tokens_max")), "slots_per_s": _num(ms.get("slots_per_s")),
+            "waiting": {"needed": int(w.get("needed") or 0), "available": int(w.get("available") or 0)}
+            if isinstance(w, dict) else None}
     state = h.get("state")
     def sub(d: dict[str, Any], key: str) -> dict[str, Any]:
         v = d.get(key)
@@ -92,7 +156,8 @@ def summarize(status: dict[str, Any], model: str, *, warming: bool = False,
         seg = sub(health, "segment")
         if seg:
             out["eta_s"] = _num(seg.get("eta_s"))
-        return put("preparing", "Preparing masks", "The background mask factory is making the next batch.")
+        return put("preparing", "Preparing encryption masks", "The background mask factory is making the next "
+                   "batch.")
     return put("ready", "Ready")
 
 
@@ -117,6 +182,51 @@ _KINDS: dict[str, tuple[str, str, bool]] = {
 _UNREACHABLE = re.compile(r"transport error|connecterror|connection (?:failed|refused|reset)|unreachable", re.I)
 
 
+#: the library's sentences about its mask stock (older releases carry no ``details["reason"]``)
+_TOO_LONG = re.compile(r"mask slots.*more than the (\d+) the\s+mask stock", re.S)
+_NO_MASKS = re.compile(r"no masks in stock|not enough mask slots|mask slots in stock to start", re.I)
+
+
+def _mask_words(err: Any, kind: str, msg: str) -> tuple[str, str, str, bool] | None:
+    """``(kind, title, message, retryable)`` for an error that is about the stock of encryption masks, else
+    ``None``. The message says what happened and what to do, in plain words, with counts only."""
+    d: dict[str, Any] = err.details if isinstance(getattr(err, "details", None), dict) else {}
+    reason = d.get("reason")
+    sent = "Nothing of this message left this server."
+    m = _TOO_LONG.search(msg)
+    if reason == "mask_stock_capacity" or (kind == "bad_request" and m is not None):
+        cap = d.get("stock_capacity") or (int(m.group(1)) if m else None)
+        top = d.get("prompt_tokens_max") or (max(0, int(cap) - 16) if cap else None)
+        size = f" of up to about {int(top):,} tokens" if top else ""
+        if d.get("admission") == "overcommit":
+            why = "This message, with its documents and the conversation before it, is longer than"
+        else:
+            why = ("This message, its documents, the conversation before it and the room kept for the answer need "
+                   "more than")
+        return (kind, "Too long to encrypt in one message",
+                f"{why} this server can encrypt at once: every token needs a one-time encryption mask, and the "
+                f"server keeps {int(cap):,} of them ready at most. Send a shorter message or a smaller document"
+                f"{size}, or start a new conversation. {sent}" if cap else
+                f"{why} this server can encrypt at once. Send a shorter message or a smaller document, or start a "
+                f"new conversation. {sent}", False)
+    if reason == "mask_stock_filling":
+        need, have = d.get("needed"), d.get("available")
+        now = d.get("prompt_tokens_now")
+        counts = (f"This message needs {int(need):,} encryption masks and {int(have):,} are ready; "
+                  if isinstance(need, int) and isinstance(have, int) else "")
+        shorter = (f", or send a shorter message now (up to about {int(now):,} tokens)"
+                   if isinstance(now, int) and now >= 64 else "")
+        return (kind, "Encryption masks are still being prepared",
+                f"{counts}the rest take {wait_words(_num(d.get('eta_s')))} to make. Try again then{shorter}. {sent}",
+                True)
+    if kind == "not_ready" and _NO_MASKS.search(msg) and not _UNREACHABLE.search(msg) \
+            and "factory is failing" not in msg and "halted" not in msg and "disk" not in msg:
+        return (kind, "Encryption masks are still being prepared",
+                "The server did not have enough one-time encryption masks ready for this message in time. They are "
+                f"made continuously in the background; try again in a minute or two. {sent}", True)
+    return None
+
+
 def error_view(exc: BaseException) -> dict[str, Any]:
     """``{"kind", "title", "message", "code", "retryable"}`` for one exception (unknown ones become ``internal``
     with a generic message: their text could carry anything)."""
@@ -130,6 +240,10 @@ def error_view(exc: BaseException) -> dict[str, Any]:
     else:
         kind, title, retry = "internal", "Something went wrong", True
     msg = err.message if isinstance(err.message, str) else ""
+    plain = _mask_words(err, kind, msg)
+    if plain is not None:  # the mask stock's limits, in the user's words (never the library's raw sentence)
+        kind, title, msg, retry = plain
+        return {"kind": kind, "title": title, "message": msg[:600], "code": str(err.code), "retryable": retry}
     if kind == "not_ready" and _UNREACHABLE.search(msg):
         # the library reports a provider it cannot reach as "unavailable" (NotReadyError): not a local setup state
         kind, title, retry = _KINDS["APIConnectionError"]

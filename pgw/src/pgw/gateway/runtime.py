@@ -1867,14 +1867,16 @@ class ModelRuntime:
                 # overcommit: each live request is promised only its next chunk (extensions wait for the factory)
                 over = getattr(self.settings, "mask_admission", "entitled") == "overcommit"
                 self.mask_ledger.per_session_cap = chunk if over else None
-                if not self.mask_ledger.admit(avail, first + chunk if over else entitled):
+                required = first + chunk if over else entitled  # what must be in stock for this request to start
+                if not self.mask_ledger.admit(avail, required):
                     held = await asyncio.to_thread(self.mask_ledger.outstanding_all)
                     raise MaskExhaustedError(
                         f"not enough mask slots for this request: it can use up to {need} ({rows0} prompt rows + the "
                         f"decode budget), {avail} are available and {held} are promised to running requests. Lower "
                         "max_tokens, or retry when the mask factory has added more (the Masks page shows the stock)",
                         details={"needed": need, "entitled": entitled, "available": avail, "promised": held,
-                                 "model": self.name},
+                                 "required": required, "prompt_rows": rows0, "admission":
+                                 "overcommit" if over else "entitled", "model": self.name},
                     )
                 res = await _reserve_shielded(self.mask_store, self.fingerprint, self.ring, first, rid,
                                               **self._reserve_kw())

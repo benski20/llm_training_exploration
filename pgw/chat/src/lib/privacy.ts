@@ -60,6 +60,23 @@ export function facts(info: Info, st: Status | null): Fact[] {
       ". The masks are the keys, and the GPU service never holds them. It computes on the encrypted values and " +
       "cannot recover your text from them.",
   });
+  const ms = st?.mask_stock;
+  if (ms && ms.capacity)
+    out.push({
+      id: "masks",
+      tone: "info",
+      title:
+        ms.ready === null
+          ? `Encryption masks: up to ${ms.capacity.toLocaleString("en-US")} kept ready`
+          : `Encryption masks ready: ${ms.ready.toLocaleString("en-US")} of ${ms.capacity.toLocaleString("en-US")}`,
+      detail:
+        "Every token of a prompt or an answer uses one one-time mask, and no mask is used twice. " +
+        (ms.prompt_tokens_max
+          ? `With a full stock one message can bring about ${ms.prompt_tokens_max.toLocaleString("en-US")} tokens. `
+          : "") +
+        `More are made ${onHere()} in the background whenever no answer is being written` +
+        (ms.waiting ? "; a message is waiting for its masks now." : "."),
+    });
   const n = st?.verified_requests ?? 0;
   const bad = st?.integrity_failures ?? 0;
   out.push({

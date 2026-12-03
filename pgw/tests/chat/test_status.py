@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from pgw.chat.backend import recommended_model
-from pgw.chat.status import error_view, summarize
+from pgw.chat.status import error_view, mask_room, summarize, wait_words
 from pgw.sdk import errors as E
 
 M = "qwen2.5-0.5b-instruct"
@@ -82,3 +82,92 @@ def test_recommended_variant_only_when_served(monkeypatch: Any) -> None:
     assert recommended_model(big, served={"qwen2.5-3b-instruct"}) == "qwen2.5-3b-instruct"  # not served
     assert recommended_model(big, served={v}) == v
     assert recommended_model({"cpus": 8, "memory_gb": 16}, served={v}) == "qwen2.5-3b-instruct"  # too small
+
+
+# ---- the stock of one-time encryption masks ---------------------------------------------------------------------
+STOCK = {"stock_slots": 2603, "target_slots": 2475, "capacity_slots": 2603, "admission": "entitled",
+         "chunk_slots": 8, "slots_per_s": 18.0, "wait_s": 120.0, "prompt_tokens_max": 2587, "waiting": None}
+
+
+def test_mask_room_says_how_long_a_prompt_can_be_now_and_at_most() -> None:
+    assert mask_room(None, 1024) is None and mask_room({"stock_slots": 5}, 1024) is None
+    # the default admission keeps max_tokens in stock: the owner's case (2603 slots, 1024 for the answer)
+    full = mask_room(STOCK, 1024)
+    assert full is not None and full["prompt_tokens_max"] == full["prompt_tokens_now"] == 2603 - 1024 - 24
+    assert full["ready_in_s"] is None and full["waiting"] is None
+    # overcommit: only the prompt and two chunks
+    over = mask_room({**STOCK, "admission": "overcommit"}, 1024)
+    assert over is not None and over["prompt_tokens_max"] == over["prompt_tokens_now"] == 2587
+    # a stock that is filling: what is there plus what the factory makes within the wait (at 80 % of its rate)
+    low = mask_room({**STOCK, "admission": "overcommit", "stock_slots": 500}, 1024)
+    assert low is not None and low["prompt_tokens_now"] == 500 + int(18 * 120 * 0.8) - 16 == 2212
+    assert low["prompt_tokens_max"] == 2587 and round(low["ready_in_s"]) == round(2103 / 14.4 - 120) == 26
+    # no rate known yet: what is in stock
+    cold = mask_room({**STOCK, "admission": "overcommit", "stock_slots": 500, "slots_per_s": None}, 1024)
+    assert cold is not None and cold["prompt_tokens_now"] == 484 and cold["ready_in_s"] is None
+    empty = mask_room({**STOCK, "stock_slots": 0, "slots_per_s": None}, 1024)
+    assert empty is not None and empty["prompt_tokens_now"] == 0
+    # the stock unknown: the capacity
+    blind = mask_room({**STOCK, "stock_slots": None, "admission": "overcommit"}, 1024)
+    assert blind is not None and blind["prompt_tokens_now"] == 2587
+    w = mask_room({**STOCK, "waiting": {"needed": 5557, "available": 1200, "since": 1.0}}, 1024)
+    assert w is not None and w["waiting"] == {"needed": 5557, "available": 1200}
+    assert (wait_words(20), wait_words(70), wait_words(240), wait_words(None)) == (
+        "under a minute", "about a minute", "about 4 minutes", "a few minutes")
+
+
+def test_status_shows_the_stock_level_and_a_waiting_request() -> None:
+    s = summarize(_st(state="ready", masks_available=1200, mask_stock={
+        **STOCK, "stock_slots": 1200, "waiting": {"needed": 5557, "available": 1200, "since": 1.0}}), M)
+    assert s["phase"] == "ready" and s["mask_stock"] == {
+        "ready": 1200.0, "capacity": 2603.0, "prompt_tokens_max": 2587.0, "slots_per_s": 18.0,
+        "waiting": {"needed": 5557, "available": 1200}}
+    assert summarize(_st(state="ready", masks_available=900), M)["mask_stock"] is None
+    p = summarize(_st(state="ready", masks_available=0, factory={"health": {"phase": "producing"}}), M)
+    assert p["phase"] == "preparing" and p["title"] == "Preparing encryption masks"
+
+
+#: the sentence the client library raised on a managed endpoint (2026-12-03), word for word
+RAW = ("this request may use up to 5557 mask slots (prompt + max_tokens), more than the 2603 the mask stock of model "
+       "'qwen2.5-7b-instruct' can hold; lower max_tokens or raise mask_store_gb (docs/sdk/scaling.md)")
+
+
+def test_errors_about_the_mask_stock_are_said_in_plain_words() -> None:
+    def plain(v: dict[str, Any]) -> None:
+        for raw in ("mask slots", "mask_store_gb", "max_tokens", "docs/sdk", "mask_admission", "pgw sdk"):
+            assert raw not in v["message"], v["message"]
+        assert "encrypt" in v["message"] and "Nothing of this message left this server." in v["message"]
+
+    # a release that carries no details: recognised by its words
+    v = error_view(E.BadRequestError(RAW, code="payload_too_large"))
+    assert (v["kind"], v["title"], v["retryable"]) == ("bad_request", "Too long to encrypt in one message", False)
+    assert "keeps 2,603 of them ready at most" in v["message"] and "up to about 2,587 tokens" in v["message"]
+    plain(v)
+    # this release: by its details
+    v = error_view(E.BadRequestError("this request's prompt takes 40016 mask slots at once ...", details={
+        "reason": "mask_stock_capacity", "stock_capacity": 32896, "prompt_tokens_max": 32880,
+        "admission": "overcommit", "required": 40016}))
+    assert v["title"] == "Too long to encrypt in one message" and "32,896" in v["message"]
+    assert "the conversation before it, is longer than this server can encrypt at once" in v["message"]
+    plain(v)
+    v = error_view(E.NotReadyError(
+        "this request needs 21000 mask slots in stock to start and 1000 are there; the mask factory of model 'm' "
+        "makes the rest in about 21 minutes, longer than this request may wait (20s). Retry then, or send a shorter "
+        "prompt now (pgw sdk status shows the stock)", code="mask_exhausted",
+        details={"reason": "mask_stock_filling", "needed": 21000, "available": 1000, "eta_s": 1250.0,
+                 "prompt_tokens_now": 984}))
+    assert (v["kind"], v["title"], v["retryable"]) == ("not_ready", "Encryption masks are still being prepared", True)
+    assert "needs 21,000 encryption masks and 1,000 are ready" in v["message"] and "about 21 minutes" in v["message"]
+    assert "up to about 984 tokens" in v["message"]
+    plain(v)
+    v = error_view(E.NotReadyError("no masks in stock for model 'm' after waiting 120s; the mask factory is making "
+                                   "128 more mask slots, due in about 6s (retry then, raise mask_wait_s, or lower "
+                                   "max_tokens)", code="mask_exhausted"))
+    assert v["title"] == "Encryption masks are still being prepared" and v["retryable"] is True
+    plain(v)
+    # what is not about the stock keeps its own words: a failing factory, an unreachable provider
+    v = error_view(E.NotReadyError("no masks in stock for model 'm' after waiting 5s; the mask factory is failing: "
+                                   "exit 1"))
+    assert v["title"] == "Not ready yet" and "factory is failing" in v["message"]
+    assert error_view(E.NotReadyError("no masks: transport error (ConnectError)"))["kind"] == "connection"
+    assert error_view(E.BadRequestError("temperature must be >= 0"))["message"] == "temperature must be >= 0"

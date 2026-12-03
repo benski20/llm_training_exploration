@@ -26,7 +26,8 @@ Metadata:
                      WebAclArn, AccessLogs, CloudFrontPrefixListId, OriginSecretSerial]
       - Label: {default: "Servers and updates (the defaults are right for most installations)"}
         Parameters: [Servers, MaxServers, UpdatePolicy, UpdateSchedule, DrainSeconds, RequireToken,
-                     AccessTokenSecretArn, EnableSessionManager, EndpointPort, LogRetentionDays, ImageId]
+                     AccessTokenSecretArn, EnableSessionManager, EndpointPort, LogRetentionDays, ImageId,
+                     MaskStoreGB]
     ParameterLabels:
       ApiKey: {default: "Your PGW API key"}
       Access: {default: "Access - private or public"}
@@ -291,6 +292,16 @@ Parameters:
     Description: >-
       Optional: the ARN of a secret of your own, in this account and region, whose value (plain text) is the
       access token. The stack then makes no token and the servers read yours. Empty: the stack makes one.
+  MaskStoreGB:
+    Type: String
+    Default: auto
+    AllowedValues: [auto, "16", "32", "64", "128", "204", "256", "304", "320", "448", "640"]
+    Description: >-
+      Disk for the encryption masks, in GB; it sets the longest prompt one request can carry (one mask per token:
+      6.2 MB at 7B, 9.3 MB at 14B, 19.2 MB at 32B). auto (default): one request of the model's whole context
+      (32768 tokens: 202 GB at 7B, 303 GB at 14B), at most 320 GB (32B: about 16600 tokens; 640 gives the 32B its
+      whole context). The disk of each server follows this value; a smaller one costs less and takes shorter
+      documents.
   EnableSessionManager:
     Type: String
     Default: "no"
@@ -387,20 +398,38 @@ Rules:
 
 Mappings:
   # Server and disk per model. T1..T5: instance types in order of preference, all 32 vCPUs with AMX (64 GB, the
-  # last 128 / 256 GB). The 7B and 32B rows are the configuration measured on 2026-12-01 (c8i.8xlarge, 150 GB gp3
-  # at 750 MB/s and 6000 IOPS: deploy/aws/awsrun.py, TEST-IN-THE-MORNING.md); the 14B row is an estimate.
-  # Grace: seconds a new server may take before the load balancer's health check counts (estimates).
+  # last 128 / 256 GB). Servers and disk speed (gp3 at 750 MB/s and 6000 IOPS) are the configuration measured on
+  # 2026-12-01 with the 7B and the 32B (c8i.8xlarge: deploy/aws/awsrun.py, TEST-IN-THE-MORNING.md); the 14B row is
+  # an estimate. Grace: seconds a new server may take before the load balancer's health check counts (estimates).
+  # DiskGiB (MaskStoreGB=auto): the mask stock at one request of the model's whole context, at most 320 GB
+  # (pgw.sdk.sizing.on_disk_target: 202 GB at 7B, 303 GB at 14B, 320 GB at 32B), which may fill 90 % of the free
+  # disk, plus 60 GB for the system, the Python environment and the model's public data (45 GB at 32B):
+  # (store / 0.9 + 60) GB in GiB, rounded up to 10. These sizes are computed; no server has run with them yet.
   Models:
     default:
-      {T1: c8i.8xlarge, T2: c7i.8xlarge, T3: m8i.8xlarge, T4: m7i.8xlarge, T5: r7i.8xlarge, DiskGiB: 150, DiskMbps: 750, Grace: 1800, Preview: ""}
+      {T1: c8i.8xlarge, T2: c7i.8xlarge, T3: m8i.8xlarge, T4: m7i.8xlarge, T5: r7i.8xlarge, DiskGiB: 270, DiskMbps: 750, Grace: 1800, Preview: ""}
     qwen2.5-7b-instruct:
-      {T1: c8i.8xlarge, T2: c7i.8xlarge, T3: m8i.8xlarge, T4: m7i.8xlarge, T5: r7i.8xlarge, DiskGiB: 150, DiskMbps: 750, Grace: 1800, Preview: ""}
+      {T1: c8i.8xlarge, T2: c7i.8xlarge, T3: m8i.8xlarge, T4: m7i.8xlarge, T5: r7i.8xlarge, DiskGiB: 270, DiskMbps: 750, Grace: 1800, Preview: ""}
     qwen2.5-14b-instruct:
-      {T1: c8i.8xlarge, T2: c7i.8xlarge, T3: m8i.8xlarge, T4: m7i.8xlarge, T5: r7i.8xlarge, DiskGiB: 150, DiskMbps: 750, Grace: 2700, Preview: qwen2.5-14b-instruct}
+      {T1: c8i.8xlarge, T2: c7i.8xlarge, T3: m8i.8xlarge, T4: m7i.8xlarge, T5: r7i.8xlarge, DiskGiB: 370, DiskMbps: 750, Grace: 2700, Preview: qwen2.5-14b-instruct}
     qwen2.5-32b-instruct:
-      {T1: c8i.8xlarge, T2: c7i.8xlarge, T3: m8i.8xlarge, T4: m7i.8xlarge, T5: r7i.8xlarge, DiskGiB: 150, DiskMbps: 750, Grace: 3600, Preview: qwen2.5-32b-instruct}
+      {T1: c8i.8xlarge, T2: c7i.8xlarge, T3: m8i.8xlarge, T4: m7i.8xlarge, T5: r7i.8xlarge, DiskGiB: 390, DiskMbps: 750, Grace: 3600, Preview: qwen2.5-32b-instruct}
+  # Disk for a MaskStoreGB chosen by hand, by the same rule (never under 100 GiB); auto is not read (Models is).
+  StoreDisk:
+    auto: {DiskGiB: 270}
+    "16": {DiskGiB: 100}
+    "32": {DiskGiB: 100}
+    "64": {DiskGiB: 130}
+    "128": {DiskGiB: 190}
+    "204": {DiskGiB: 270}
+    "256": {DiskGiB: 330}
+    "304": {DiskGiB: 380}
+    "320": {DiskGiB: 390}
+    "448": {DiskGiB: 520}
+    "640": {DiskGiB: 720}
 
 Conditions:
+  AutoStore: !Equals [!Ref MaskStoreGB, auto]
   CreateVpc: !Equals [!Ref VpcId, ""]
   CreateSubnet: !Or [!Condition CreateVpc, !Not [!Equals [!Ref NewSubnetCidr, ""]]]
   WithPublicIp: !Or [!Equals [!Ref PublicIp, "yes"], !And [!Equals [!Ref PublicIp, auto], !Condition CreateVpc]]
@@ -793,7 +822,10 @@ Resources:
         BlockDeviceMappings:
           - DeviceName: /dev/xvda
             Ebs:
-              VolumeSize: !FindInMap [Models, !Ref Model, DiskGiB]
+              VolumeSize: !If
+                - AutoStore
+                - !FindInMap [Models, !Ref Model, DiskGiB]
+                - !FindInMap [StoreDisk, !Ref MaskStoreGB, DiskGiB]
               VolumeType: gp3
               Iops: 6000
               Throughput: !FindInMap [Models, !Ref Model, DiskMbps]
@@ -813,6 +845,7 @@ Resources:
                     PGW_TOKEN_SOURCE='${TokenSource}'
                     PGW_MODEL='${Model}'
                     PGW_PREVIEW_MODELS='${Preview}'
+                    PGW_MASK_STORE_GB='${MaskStoreGB}'
                     PGW_PORT='${EndpointPort}'
                     PGW_FRONT_DOOR='${FrontDoor}'
                     PGW_ORIGIN_SECRET_SOURCE='${OriginSecretSource}'

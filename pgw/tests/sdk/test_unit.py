@@ -778,6 +778,111 @@ def test_requests_waiting_for_masks_are_served_in_arrival_order(tmp_path: Path) 
     assert h.mask_waiters == []
 
 
+def test_overcommit_needs_only_the_prompt_in_stock_and_says_so_when_it_cannot_fit(tmp_path: Path) -> None:
+    """``mask_admission="overcommit"``: the answer takes its masks as the factory makes them, so only the prompt
+    and two chunks must fit the stock. A request entitled to more than the stock holds waits and starts; a prompt
+    that can never fit fails at once, in words about the prompt."""
+    eng, h = _mask_engine(tmp_path, mask_wait_s=30.0, mask_admission="overcommit")
+    stock = {"n": 0}
+    seen: list[Any] = []
+
+    class _RT:
+        state = "ready"
+
+        def __init__(self, rows: int, max_tokens: int):
+            self.rows, self.max_tokens = rows, max_tokens
+
+        async def open_sessions(self, prompts: Any, params: Any, **kw: Any) -> Any:
+            required = self.rows + 16
+            if stock["n"] < required:
+                seen.append(dict(h.mask_wait) if h.mask_wait else None)
+                stock["n"] += 20  # the factory
+                raise MaskExhaustedError("no masks", details={
+                    "entitled": self.rows + self.max_tokens + 16, "required": required, "prompt_rows": self.rows,
+                    "available": stock["n"] - 20, "promised": 0, "admission": "overcommit"})
+            return [SimpleNamespace()]
+
+    try:
+        # capacity 116: prompt 40 + max_tokens 500 is far above it, the prompt and two chunks (56) are not
+        eng.call(eng._open(h, _RT(40, 500), [0] * 40, None, "r1", None, time.monotonic() + 30), timeout_s=30)
+        assert seen[0] is None and seen[1]["needed"] == 56 and seen[1]["available"] == 0  # what it waited for
+        assert h.mask_wait is None and h.mask_waiters == []
+        st = eng.mask_stock(h, available=stock["n"])
+        assert (st["capacity_slots"], st["admission"], st["prompt_tokens_max"], st["waiting"]) == (
+            116, "overcommit", 100, None)
+        t0 = time.monotonic()
+        with pytest.raises(E.BadRequestError) as ei:
+            eng.call(eng._open(h, _RT(101, 8), [0] * 101, None, "r2", None, time.monotonic() + 30), timeout_s=30)
+        assert time.monotonic() - t0 < 5 and h.mask_waiters == [] and h.mask_wait is None
+        e = ei.value
+        assert e.code == "payload_too_large" and "prompt takes 117 mask slots" in e.message
+        assert "about 100 tokens" in e.message and "mask_store_gb" in e.message
+        assert e.details["reason"] == "mask_stock_capacity" and e.details["prompt_tokens_max"] == 100
+        assert e.details["stock_capacity"] == 116 and e.details["admission"] == "overcommit"
+    finally:
+        eng.close()
+
+
+def test_a_request_whose_masks_cannot_be_made_in_time_fails_at_once_with_when(tmp_path: Path) -> None:
+    """The stock can hold the request but is far from it: instead of waiting out mask_wait_s and failing then, the
+    request fails at once with the time to retry after; one the factory covers in time waits as before."""
+    eng, h = _mask_engine(tmp_path, mask_wait_s=20.0, timeout_s=60.0)
+    h.factory.plan = SimpleNamespace(target_slots=40000, segment_slots=128, demand_file=None)
+    # the factory makes a 128-slot segment every 8 s (16 slots/s); nothing is being made right now
+    h.factory.health = lambda: {"phase": "producing", "segment_s": 8.0, "progress_at": time.time()}
+    calls = {"n": 0}
+
+    class _RT:
+        state = "ready"
+
+        def __init__(self, required: int, available: int):
+            self.required, self.available = required, available
+
+        async def open_sessions(self, prompts: Any, params: Any, **kw: Any) -> Any:
+            calls["n"] += 1
+            if calls["n"] > 1:
+                return [SimpleNamespace()]
+            raise MaskExhaustedError("no masks", details={
+                "entitled": self.required, "required": self.required, "prompt_rows": self.required - 16,
+                "available": self.available, "promised": 0, "admission": "overcommit"})
+
+    try:
+        t0 = time.monotonic()
+        with pytest.raises(E.NotReadyError) as ei:  # 20,000 slots short: 1250 s at 16 slots/s
+            eng.call(eng._open(h, _RT(21000, 1000), [0], None, "big", None, time.monotonic() + 60), timeout_s=30)
+        e = ei.value
+        assert time.monotonic() - t0 < 5 and h.mask_waiters == [] and h.mask_wait is None
+        assert "needs 21000 mask slots in stock to start and 1000 are there" in e.message
+        assert "21 minutes" in e.message and "shorter prompt" in e.message
+        assert e.details["reason"] == "mask_stock_filling" and e.details["prompt_tokens_now"] == 984
+        assert 1240 <= e.details["eta_s"] <= 1260
+        calls["n"] = 0  # 200 slots short: 16 s, within its wait: it waits and starts
+        eng.call(eng._open(h, _RT(1200, 1000), [0], None, "ok", None, time.monotonic() + 60), timeout_s=30)
+        assert calls["n"] == 2
+    finally:
+        eng.close()
+
+
+def test_status_lines_show_what_the_stock_holds_and_admits() -> None:
+    from pgw.sdk.cli import stock_line, supply_lines
+
+    st = {"stock_slots": 1200, "target_slots": 32768, "capacity_slots": 32896, "admission": "overcommit",
+          "target_reason": "one request of the model's whole context (32768 tokens), kept on disk",
+          "prompt_tokens_max": 32880, "cold_above_slots": 6935, "waiting": {"needed": 5557, "available": 1200}}
+    line = stock_line({"mask_stock": st})
+    assert line is not None and line.startswith("stock: holds up to 32896 slots (one request of the model's whole")
+    assert "a prompt of up to 32880 tokens can start" in line and "mask_admission=overcommit" in line
+    assert "above 6935 slots in stock are kept on disk only" in line
+    assert "a request waits for masks: 1200 of 5557 slots in stock" in line
+    ent = stock_line({"mask_stock": {**st, "admission": "entitled", "cold_above_slots": None, "waiting": None}})
+    assert ent is not None and "prompt + max_tokens" in ent and "kept on disk only" not in ent
+    assert stock_line({}) is None and stock_line({"mask_stock": {"capacity_slots": 0}}) is None
+    sup = {"stock_slots": 1200, "target_slots": 32768, "scheme": "plain", "workers": 1, "threads": 12,
+           "production_slots_per_s": 18.0, "demand_slots_per_s": 0.0, "updated_at": time.time()}
+    lines = supply_lines("m", {"mask_supply": sup, "mask_stock": st})
+    assert lines[0].startswith("masks: 1200 of 32768 slots in stock") and lines[1] == line
+
+
 def test_a_request_larger_than_the_stock_fails_at_once(tmp_path: Path) -> None:
     eng, h = _mask_engine(tmp_path, mask_wait_s=30.0)
 

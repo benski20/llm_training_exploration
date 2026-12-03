@@ -124,7 +124,8 @@ def test_template_parses_and_every_reference_resolves(tpl: dict[str, Any]) -> No
         "NewSubnetCidr", "NewVpcCidr", "PublicIp", "Access", "AllowedCidr", "CertificateArn", "DomainName",
         "HostedZoneId", "InternetFacing", "AllowUnencryptedTest", "WebAclArn", "AccessLogs", "CloudFrontPrefixListId",
         "OriginSecretSerial", "Servers", "MaxServers", "UpdatePolicy", "UpdateSchedule", "DrainSeconds", "RequireToken",
-        "AccessTokenSecretArn", "EnableSessionManager", "EndpointPort", "LogRetentionDays", "ImageId"}
+        "AccessTokenSecretArn", "EnableSessionManager", "EndpointPort", "LogRetentionDays", "ImageId",
+        "MaskStoreGB"}
     assert "PlacementGroup" not in TEMPLATE.read_text(encoding="utf-8")  # nothing may depend on one
 
 
@@ -185,8 +186,87 @@ def test_model_table_sets_servers_and_disk(tpl: dict[str, Any]) -> None:
     assert "InstanceType" not in data and "KeyName" not in data  # the type comes from the list; no SSH key pair
     ebs = data["BlockDeviceMappings"][0]["Ebs"]
     assert ebs["Encrypted"] is True and ebs["VolumeType"] == "gp3"
-    assert ebs["VolumeSize"]["Fn::FindInMap"][2] == "DiskGiB" and ebs["Throughput"]["Fn::FindInMap"][2] == "DiskMbps"
+    assert ebs["Throughput"]["Fn::FindInMap"][2] == "DiskMbps"
+    cond, by_model, by_hand = ebs["VolumeSize"]["Fn::If"]  # the disk follows the mask stock: the model's, or by hand
+    assert cond == "AutoStore" and tpl["Conditions"]["AutoStore"] == {"Fn::Equals": [{"Ref": "MaskStoreGB"}, "auto"]}
+    assert by_model["Fn::FindInMap"] == ["Models", {"Ref": "Model"}, "DiskGiB"]
+    assert by_hand["Fn::FindInMap"] == ["StoreDisk", {"Ref": "MaskStoreGB"}, "DiskGiB"]
     assert data["MetadataOptions"] == {"HttpTokens": "required", "HttpEndpoint": "enabled", "HttpPutResponseHopLimit": 1}
+
+
+def _disk_rule(store_gb: float) -> int:
+    """The template's rule: the stock may fill 90 % of the free disk, 60 GB are for the system, the environment and
+    the model's public data; in GiB, rounded up to 10, never under 100."""
+    gib = (store_gb / 0.9 + 60.0) * 1e9 / 2**30
+    return max(100, int(-(-gib // 10) * 10))
+
+
+def test_the_disk_holds_a_mask_stock_for_one_request_of_the_whole_context(tpl: dict[str, Any]) -> None:
+    """``MaskStoreGB=auto``: what ``pgw.sdk.sizing.on_disk_target`` asks for (one request of the model's context, at
+    most 320 GB) fits each model's volume by the sizing code's own disk rule, with the model's data beside it."""
+    from pgw.sdk import sizing
+
+    assert sizing.ON_DISK_MAX_GB == 320.0 and sizing.ON_DISK_DISK_SHARE == 0.9
+    models = tpl["Mappings"]["Models"]
+    # bytes of one slot (pgw.sdk.sizing, tests/sdk/test_sizing.py), tokens of context, GB of public data in the cache
+    facts = {"qwen2.5-7b-instruct": (6_170_624, 32768, 13.0), "qwen2.5-14b-instruct": (9_259_008, 32768, 30.0),
+             "qwen2.5-32b-instruct": (19_220_480, 32768, 45.0)}
+    want = {"qwen2.5-7b-instruct": (32768, 270), "qwen2.5-14b-instruct": (32768, 370),
+            "qwen2.5-32b-instruct": (16648, 390)}
+    for name, (slot, ctx, cache_gb) in facts.items():
+        target, why = sizing.on_disk_target(slot, ctx)
+        disk = models[name]["DiskGiB"]
+        assert (target, disk) == want[name], (name, target, disk, why)
+        assert disk == _disk_rule(target * slot / 1e9), name
+        free = disk * 2**30 - (cache_gb + 12.0) * 1e9  # 12 GB: the system and the Python environment
+        fit = sizing.stock_fit(slot, disk_free_bytes=int(free), disk_share=sizing.ON_DISK_DISK_SHARE)
+        got, limited = sizing.on_disk_target(slot, ctx, disk=fit)
+        assert got == target and "limited by" not in limited, (name, got, limited)
+        assert (target + 128) * slot <= sizing.ON_DISK_DISK_SHARE * free, name  # one segment above the target too
+    assert models["default"]["DiskGiB"] == models["qwen2.5-7b-instruct"]["DiskGiB"]
+    # by hand: the same rule for every value on offer; 640 GB is the 32B's whole context
+    p = tpl["Parameters"]["MaskStoreGB"]
+    assert p["Default"] == "auto" and p["AllowedValues"][0] == "auto"
+    table = tpl["Mappings"]["StoreDisk"]
+    assert set(table) == set(p["AllowedValues"])
+    for gb in p["AllowedValues"][1:]:
+        assert table[gb]["DiskGiB"] == _disk_rule(float(gb)), gb
+    assert 640e9 // 19_220_480 >= 32768 and "640" in p["Description"] and "320 GB" in p["Description"]
+    conf = next(x for x in _user_data_parts(tpl) if isinstance(x, dict))["Fn::Sub"][0]
+    assert "PGW_MASK_STORE_GB='${MaskStoreGB}'" in conf
+
+
+def test_the_server_keeps_its_stock_on_disk_and_starts_with_what_is_there(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Stage 2 writes the mask stock's settings where ``pgw setup`` and the service both read them: on disk,
+    ``overcommit``, and a budget only when the stack names one. They parse to the SDK options meant."""
+    text = STAGE2.read_text(encoding="utf-8")
+    env = text.split("cat > /etc/pgw/endpoint.env <<ENV\n")[1].split("\nENV\n")[0].splitlines()
+    assert "PGW_MASK_STORE_ON_DISK=1" in env and "PGW_MASK_ADMISSION=overcommit" in env
+    assert "${STORE_GB:+PGW_MASK_STORE_GB=$STORE_GB}" in env
+    assert "EnvironmentFile=/etc/pgw/endpoint.env" in text and "/etc/pgw/endpoint.env | xargs" in text
+    if shutil.which("bash") is None or not Path("/usr/bin/install").exists():
+        return
+    from pgw.sdk.options import SDKOptions
+
+    base = {"PGW_KEY_SOURCE": "secretsmanager:k", "PGW_PREINSTALLED": "1", "PGW_REGION": "us-east-2"}
+    for given, budget in (({}, None), ({"PGW_MASK_STORE_GB": "auto"}, None), ({"PGW_MASK_STORE_GB": "128"}, "128"),
+                          ({"PGW_MASK_STORE_GB": "12; rm"}, None)):
+        rc, out, _calls, root = _stub_run(tmp_path / f"s{len(given)}{budget}{len(str(given))}", {**base, **given},
+                                          preinstalled=True)
+        assert rc == 0, out
+        lines = [ln for ln in (root / "etc/pgw/endpoint.env").read_text().splitlines() if "=" in ln]
+        settings = dict(ln.split("=", 1) for ln in lines)
+        assert settings["PGW_MASK_STORE_ON_DISK"] == "1" and settings["PGW_MASK_ADMISSION"] == "overcommit"
+        assert settings.get("PGW_MASK_STORE_GB") == budget, (given, settings)
+        assert ("is not a number" in out) is ("rm" in str(given))
+        monkeypatch.delenv("PGW_MASK_STORE_GB", raising=False)
+        for k, v in settings.items():
+            if k.startswith("PGW_MASK_"):
+                monkeypatch.setenv(k, v)
+        opts = SDKOptions.from_env()
+        assert opts.mask_store_on_disk is True and opts.mask_admission == "overcommit"
+        assert opts.mask_store_gb == (float(budget) if budget else SDKOptions.mask_store_gb)
 
 
 def test_the_api_key_goes_into_the_secret_and_nowhere_else(tpl: dict[str, Any]) -> None:

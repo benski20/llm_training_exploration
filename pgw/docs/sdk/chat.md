@@ -218,6 +218,28 @@ The message then says exactly what was used, for example "9 of 84 passages used,
 question (pages 2, 5-7)", and that notice stays with the conversation and its export. A question about a part
 that was not sent cannot be answered from the document: ask more specifically, or raise the budget.
 
+**Encryption masks set a second limit.** Every token sent to the model is protected by a one-time encryption
+mask, made on your server ahead of use and kept in a stock ([Scaling](scaling.md#a-stock-on-disk-for-long-prompts-mask_store_on_disk)).
+The chat budgets documents by that stock as well as by the model's context:
+
+* The budget of a message is what the stock holds right now, less the conversation so far and a small reserve.
+  A document that does not fit is cut to the closest passages as above, and the attachment says so when it is
+  uploaded, for example "Right now a message can bring 1,800 tokens of documents, because the one-time
+  encryption masks that protect every word sent to the model are still being prepared. 2,100 of 32,896 are
+  ready. In about 4 minutes it can take 4,000 tokens."
+* When not even a short passage fits, the message is not sent: the chat says when to try again, and the
+  conversation stays as it was. A conversation that has grown beyond what the stock can ever hold is refused in
+  the same way, with the advice to start a new one.
+* A message that was admitted and waits for masks shows "Preparing encryption masks: N of M" where the answer
+  will appear.
+* `GET /chat/api/info` (`limits.document_limit`) carries the longest document a message can bring now and at
+  most, and why.
+
+An engine error about the mask stock that still reaches the chat is shown in plain words ("Too long to encrypt
+in one message", "Encryption masks are still being prepared"), with the note that nothing of the message left
+the server. On a [managed endpoint](managed-endpoint.md) the stock holds one request of the model's whole
+context at 7B and 14B, so after its first fill the model's context is the limit that applies.
+
 ## What the app can do
 
 Conversations with search (titles and messages), rename and delete; streaming answers with a stop button (or

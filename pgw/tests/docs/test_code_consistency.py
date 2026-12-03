@@ -140,6 +140,7 @@ _NON_FIELD_ENV = {
     "PGW_SDK_PREVIEW_MODELS",  # pgw.sdk.options.preview_models: measurement-only preview of pinned models
     "PGW_PKS_ISA",  # pgw_pks (Rust): caps the ISA of the pks-v3 and check-vector kernels
     "PGW_MASK_ADMISSION",  # SDKOptions.mask_admission
+    "PGW_MASK_STORE_ON_DISK",  # SDKOptions.mask_store_on_disk
     "PGW_MASK_BOX",  # SDKOptions.mask_box (a customer mask box's pairing string; pgw.sdk.maskbox)
     "PGW_MASK_BOX_FALLBACK",  # SDKOptions.mask_box_fallback
     "PGW_MASK_BOX_AUDIT",  # SDKOptions.mask_box_audit

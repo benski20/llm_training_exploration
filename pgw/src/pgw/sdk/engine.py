@@ -269,6 +269,9 @@ class ModelHandle:
     started_at: float | None = None
     #: requests waiting for masks, in arrival order (the head polls the stock; see ``Engine._open``)
     mask_waiters: list[asyncio.Event] = field(default_factory=list)
+    #: what the request at the head of that queue waits for: ``{"needed", "available", "since"}`` (slots that must
+    #: be in stock for it to start, slots in stock at its last look); ``None`` while nothing waits
+    mask_wait: dict[str, Any] | None = None
     #: requests that failed before reaching the provider, by error code (status only; never reported, S12)
     local_errors: dict[str, int] = field(default_factory=dict)
     #: the persisted integrity halt of this (key, model) (:mod:`pgw.sdk.halt`), as last read
@@ -311,6 +314,7 @@ class ModelHandle:
                                "verified_requests": self.verified_requests,
                                "integrity_failures": self.integrity_failures,
                                "requests_waiting_for_masks": len(self.mask_waiters),
+                               "mask_wait": dict(self.mask_wait) if self.mask_wait else None,
                                "gate": self.gate.public(),
                                "last_integrity_check_ok_at": self.last_verified_at,
                                "last_integrity_failure_at": self.last_integrity_failure_at}
@@ -1598,6 +1602,9 @@ class Engine:
                 saved.get("threads") or _profile_threads(scheme) or o.threads_for(scheme))
         target, low = self._mask_levels(rt, scheme, saved_target=saved.get("target_slots"))
         seg = max(16, min(o.segment_slots_for(scheme), target))
+        note = getattr(self, "_stock_note", None)
+        target_why = str(note[1]) if note and note[0] == target else (
+            "mask_target_slots was set explicitly" if o.mask_target_slots is not None else "")
         hint_key = None
         if scheme == "pks-v3":
             hint_key = h.provisioned.hint_key_file or (sdir / "pks-hint.key")
@@ -1641,7 +1648,8 @@ class Engine:
             store_fingerprint=getattr(rt, "fingerprint", None) or None, schedule="fused2" if fused else "standard",
             # one private set per worker start and per failed or aborted segment
             check_stock_private=max(8, 2 * int(workers) + 2),
-            cpus=_profile_factory_cpus(max(1, int(workers)) * max(1, int(threads))))
+            cpus=_profile_factory_cpus(max(1, int(workers)) * max(1, int(threads))),
+            cold_above_slots=self._cold_above(rt, target), target_reason=target_why)
 
     def _saved_plan(self, h: ModelHandle, scheme: str, fused: bool) -> dict[str, Any]:
         """What ``pgw setup`` sized for this model on this machine (workers, threads, stock target), when it was
@@ -1665,6 +1673,24 @@ class Engine:
         (fewer, larger provider runs)."""
         o = self.options
         target = o.mask_target_slots
+        if target is None and o.mask_store_on_disk:
+            from pgw.sdk import sizing
+
+            # a stock for long prompts, kept on disk: one request of the model's whole context unless a budget was
+            # asked for; the disk limits it, memory does not (pgw.sdk.sizing.on_disk_target, _cold_above)
+            slot = max(1, self._slot_bytes(rt))
+            typical = 256 + 256 * (int(o.spec_rows) if o.speculation != "off" else 1) + 16
+            ctx = getattr(rt, "max_context", None)
+            target, why = sizing.on_disk_target(
+                slot, int(ctx) if isinstance(ctx, int) and ctx > 0 else None,
+                budget_gb=float(o.mask_store_gb) if sizing.budget_set(o) else None,
+                disk=self._stock_fit(rt, slot, on_disk=True)[0],
+                at_least=int(saved_target) if isinstance(saved_target, int) and saved_target > 0 else 0,
+                floor=typical)
+            note = (int(target), why)
+            if getattr(self, "_stock_note", None) != note:  # said once per size
+                self._stock_note = note
+                log.info("mask stock target: %d slots (%.1f GB): %s", target, target * slot / 1e9, why)
         if target is None:
             from pgw.sdk import sizing
 
@@ -1696,18 +1722,34 @@ class Engine:
             low = max(1, target - seg) if scheme == "plain" else max(1, target // 2)
         return int(target), int(min(low, target))
 
-    def _stock_fit(self, rt: Any, slot: int) -> Any:
+    def _cold_above(self, rt: Any, target: int) -> int | None:
+        """``mask_store_on_disk``: the stock level from which new segments are dropped from the page cache (what
+        memory holds beside the model's files and the client, :func:`pgw.sdk.sizing.stock_fit`); ``None`` when
+        the option is off, the whole target fits memory, or the memory is not known."""
+        if not self.options.mask_store_on_disk or self.options.mask_target_slots is not None:
+            return None
+        try:
+            mem = self._stock_fit(rt, max(1, self._slot_bytes(rt)), on_disk=True)[1]
+        except Exception:  # pragma: no cover - defensive: the segments then stay cached
+            return None
+        if mem.slots is None or mem.slots >= int(target):
+            return None
+        return max(0, int(mem.slots))
+
+    def _stock_fit(self, rt: Any, slot: int, on_disk: bool = False) -> Any:
         """The largest mask stock this machine carries for ``rt``'s model (memory beside the model's int8 weights
-        and the client, and the disk; :func:`pgw.sdk.sizing.stock_fit`). Measured once per engine and slot size."""
+        and the client, and the disk; :func:`pgw.sdk.sizing.stock_fit`). Measured once per engine and slot size.
+        ``on_disk`` (``mask_store_on_disk``): ``(what the disk alone holds, at the on-disk share; what memory alone
+        holds)`` instead."""
         import shutil
 
         from pgw.sdk import sizing
 
-        cache: dict[int, Any] = self.__dict__.setdefault("_stock_fits", {})
-        if slot in cache:
-            return cache[slot]
+        cache: dict[Any, Any] = self.__dict__.setdefault("_stock_fits", {})
+        if (slot, on_disk) in cache:
+            return cache[(slot, on_disk)]
         model = free = None
-        on_disk = 0
+        stock_on_disk = 0
         try:
             model = int(sum(int(s.out_features) * int(s.in_features) for s in rt.pack.linear_specs()))
         except Exception:
@@ -1715,13 +1757,20 @@ class Engine:
         try:
             state = Path(self.layout.state)  # the mask stores live under <state>/sessions/<key>/masks
             free = int(shutil.disk_usage(state).free)
-            on_disk = sum(f.stat().st_size for d in (state / "sessions").glob("*/masks") for f in d.rglob("*")
-                          if f.is_file())
+            stock_on_disk = sum(f.stat().st_size for d in (state / "sessions").glob("*/masks")
+                                for f in d.rglob("*") if f.is_file())
         except OSError:
             log.debug("free disk unknown for the stock guard", exc_info=True)
-        cache[slot] = sizing.stock_fit(slot, mem_bytes=sizing._memory_bytes() if model is not None else None,
-                                       model_bytes=model or 0, disk_free_bytes=free, stock_bytes_on_disk=on_disk)
-        return cache[slot]
+        mem = sizing._memory_bytes() if model is not None else None
+        if on_disk:
+            cache[(slot, True)] = (
+                sizing.stock_fit(slot, disk_free_bytes=free, stock_bytes_on_disk=stock_on_disk,
+                                 disk_share=sizing.ON_DISK_DISK_SHARE),
+                sizing.stock_fit(slot, mem_bytes=mem, model_bytes=model or 0))
+        else:
+            cache[(slot, False)] = sizing.stock_fit(slot, mem_bytes=mem, model_bytes=model or 0,
+                                                    disk_free_bytes=free, stock_bytes_on_disk=stock_on_disk)
+        return cache[(slot, on_disk)]
 
     def _tables_dir(self, prov: Any) -> Path | None:
         """The fused tables' shared, memory-mapped cache (:mod:`pgw.modelpack.table_cache`): the gateway and every
@@ -1955,10 +2004,16 @@ class Engine:
                         continue
                     fac = h.factory
                     demand = getattr(fac.plan, "demand_file", None) if fac is not None else None
+                    # what must be in stock for this request to start: everything it may use (the default
+                    # admission), or its prompt and two chunks (overcommit: the answer's masks come as they are made)
+                    want = int(exc.details.get("required") or exc.details.get("entitled")
+                               or exc.details.get("needed") or 0)
+                    promised = int(exc.details.get("promised") or 0)
+                    h.mask_wait = {"needed": want + promised, "available": int(exc.details.get("available") or 0),
+                                   "since": h.mask_wait["since"] if h.mask_wait else time.time()}
                     if demand is not None and self.options.factory:
                         # the factory refills only below its low-water mark: ask it for what this request waits for
-                        want = int(exc.details.get("entitled") or exc.details.get("needed") or 0)
-                        write_demand(demand, want + int(exc.details.get("promised") or 0))
+                        write_demand(demand, want + promised)
                     if h.mask_yield is not None:
                         h.mask_yield.kick()  # a request waits for masks: the factory runs at full rate at once
                     broken = fac is not None and fac.owner and fac.failures >= 3 and fac.last_error
@@ -1971,10 +2026,11 @@ class Engine:
                     fac_error = hl.get("last_error") if isinstance(hl.get("last_error"), str) else None
                     stock_why = _check_stock_trouble(fac)
                     first_fill = self._first_fill(h, setup_deadline) and disk is None
-                    deficit = (int(exc.details.get("entitled") or exc.details.get("needed") or 0)
-                               + int(exc.details.get("promised") or 0) - int(exc.details.get("available") or 0))
+                    deficit = want + promised - int(exc.details.get("available") or 0)
                     limit = self._mask_limit(h, mask_deadline, setup_deadline, t_open, deadline, deficit) if (
                         disk is None) else mask_deadline
+                    if not (broken or stock_why or first_fill or fst.get("halted")) and disk is None:
+                        self._too_far(h, exc, rid, deficit, limit)
                     if broken or stock_why or time.monotonic() + delay > limit:
                         why = f"; the mask factory is failing: {fac.last_error}" if broken and fac is not None else (
                             "" if self.options.factory else "; the background mask factory is off (factory=False)")
@@ -2011,6 +2067,8 @@ class Engine:
                 head = bool(waiters) and waiters[0] is ticket
                 with contextlib.suppress(ValueError):
                     waiters.remove(ticket)
+                if head or not waiters:
+                    h.mask_wait = None  # the next in line reports its own need at its first look
                 if head and waiters:
                     waiters[0].set()  # the next request in line tries now
 
@@ -2157,19 +2215,113 @@ class Engine:
         return self._setup_why(hl) if hl.get("setup") else self._eta_why(hl)
 
     def _never_fits(self, h: ModelHandle, exc: MaskExhaustedError, rid: str) -> None:
-        """Fail at once (no wait) when the request is entitled to more mask slots than this client's stock can ever
-        hold (the factory's target plus one segment): waiting could not help."""
+        """Fail at once (no wait) when the request needs more mask slots in stock at once than this client's stock
+        can ever hold (the factory's target plus one segment): waiting could not help. With the default admission
+        that is everything the request may use (prompt + ``max_tokens``); with ``mask_admission="overcommit"`` only
+        its prompt and two chunks (the answer takes its masks as the factory makes them)."""
+        from pgw.sdk import sizing
+
         fac = h.factory
-        entitled = exc.details.get("entitled") if isinstance(exc.details, dict) else None
+        d = exc.details if isinstance(exc.details, dict) else {}
+        entitled = d.get("entitled")
         if fac is None or not isinstance(entitled, int):
             return
         cap = int(fac.plan.target_slots) + int(fac.plan.segment_slots)
-        if entitled > cap:
+        req = d.get("required")
+        required: int = req if isinstance(req, int) else entitled
+        if required <= cap:
+            return
+        over = d.get("admission") == "overcommit"
+        rows = d.get("prompt_rows")
+        details = {"entitled": entitled, "required": required, "stock_capacity": cap,
+                   "admission": "overcommit" if over else "entitled", "reason": "mask_stock_capacity",
+                   "prompt_tokens": rows if isinstance(rows, int) else None,
+                   "prompt_tokens_max": sizing.prompt_room(cap, "overcommit")}
+        if over:
             raise BadRequestError(
-                f"this request may use up to {entitled} mask slots (prompt + max_tokens), more than the {cap} the "
-                f"mask stock of model {h.name!r} can hold; lower max_tokens or raise mask_store_gb "
+                f"this request's prompt takes {required} mask slots at once (one per prompt token that is not "
+                f"reused from an earlier turn), more than the {cap} the mask stock of model {h.name!r} can hold; "
+                f"shorten the prompt to about {details['prompt_tokens_max']} tokens or raise mask_store_gb "
                 "(docs/sdk/scaling.md)", code=str(ErrorCode.PAYLOAD_TOO_LARGE), request_id=rid,
-                details={"entitled": entitled, "stock_capacity": cap}) from exc
+                details=details) from exc
+        raise BadRequestError(
+            f"this request may use up to {entitled} mask slots (prompt + max_tokens), more than the {cap} the "
+            f"mask stock of model {h.name!r} can hold; lower max_tokens or raise mask_store_gb, or set "
+            "mask_admission='overcommit' so that only the prompt has to be in stock (docs/sdk/scaling.md)",
+            code=str(ErrorCode.PAYLOAD_TOO_LARGE), request_id=rid, details=details) from exc
+
+    def _cover_eta(self, h: ModelHandle, deficit: int) -> float | None:
+        """Seconds until the factory has made ``deficit`` more slots at its last measured rate (the segment in
+        progress, then whole segments); ``None`` while no rate is known or the factory is not producing."""
+        fac = h.factory
+        if fac is None or not self.options.factory or deficit <= 0:
+            return None
+        hl = _health_of(fac)
+        full = hl.get("segment_s")
+        if hl.get("stalled") or not isinstance(full, int | float) or full <= 0:
+            return None
+        seg = hl.get("segment") if isinstance(hl.get("segment"), dict) else None
+        first = float(seg["eta_s"]) if seg is not None and isinstance(seg.get("eta_s"), int | float) else float(full)
+        per = max(1, int(fac.plan.segment_slots))
+        return first + max(0, -(-int(deficit) // per) - 1) * float(full)
+
+    def _too_far(self, h: ModelHandle, exc: MaskExhaustedError, rid: str, deficit: int, limit: float) -> None:
+        """Fail at once, with the time to retry after, when the masks this request waits for cannot be made before
+        its wait ends: even at twice the factory's last measured rate (the estimate is of a factory that may have
+        been held back for a running answer). Otherwise the request would wait out ``mask_wait_s`` and fail then."""
+        eta = self._cover_eta(h, deficit)
+        left = limit - time.monotonic()
+        if eta is None or eta / 2.0 <= max(0.0, left):
+            return
+        d = exc.details if isinstance(exc.details, dict) else {}
+        promised = int(d.get("promised") or 0)
+        required = int(d.get("required") or d.get("entitled") or d.get("needed") or 0)
+        need, avail = required + promised, int(d.get("available") or 0)
+        rows = d.get("prompt_rows")
+        # the prompt that could start now: the stock less what running answers are promised and less what this
+        # request needs beyond its prompt
+        now_fits = max(0, avail - promised - (required - int(rows))) if isinstance(rows, int) else None
+        raise NotReadyError(
+            f"this request needs {need} mask slots in stock to start and {avail} are there; the mask factory of "
+            f"model {h.name!r} makes the rest in about {_minutes(eta)}, longer than this request may wait "
+            f"({max(0.0, left):.0f}s). Retry then, or send a shorter prompt now (pgw sdk status shows the stock)",
+            code=str(exc.code), request_id=rid,
+            details={"reason": "mask_stock_filling", "needed": need, "available": avail,
+                     "eta_s": round(float(eta), 1), "prompt_tokens": rows if isinstance(rows, int) else None,
+                     "prompt_tokens_now": now_fits}) from exc
+
+    def mask_stock(self, h: ModelHandle, available: Any = None) -> dict[str, Any] | None:
+        """The model's mask stock for status displays and for callers that size a prompt before sending it (PGW
+        Chat): slots in stock, the target and what set it, the most the stock can hold, the admission mode, the
+        longest prompt it can ever admit, the factory's rate and what the request at the head of the mask queue
+        waits for. ``None`` without a local factory. Public counts only."""
+        from pgw.sdk import sizing
+
+        fac = h.factory
+        if fac is None:
+            return None
+        plan = fac.plan
+        target, seg = int(plan.target_slots), int(getattr(plan, "segment_slots", 0) or 0)
+        adm = self.options.mask_admission
+        sup = h.supply or {}
+        rate = sup.get("segment_slots_per_s") or None
+        if rate is None:
+            with contextlib.suppress(Exception):
+                full = _health_of(fac).get("segment_s")
+                if isinstance(full, int | float) and full > 0 and seg:
+                    rate = round(seg / float(full), 2)
+        if available is None:
+            available = sup.get("stock_slots")
+        return {"stock_slots": int(available) if isinstance(available, int | float) else None,
+                "target_slots": target, "capacity_slots": target + seg,
+                "target_reason": getattr(plan, "target_reason", "") or None,
+                "on_disk": bool(self.options.mask_store_on_disk),
+                "cold_above_slots": getattr(plan, "cold_above_slots", None),
+                "admission": adm, "chunk_slots": sizing.CHUNK_SLOTS,
+                "prompt_tokens_max": sizing.prompt_room(target + seg, "overcommit"),
+                "slots_per_s": float(rate) if isinstance(rate, int | float) else None,
+                "wait_s": float(self.options.mask_wait_s),
+                "waiting": dict(h.mask_wait) if h.mask_wait else None}
 
     def _budget(self, timeout_s: float | None) -> float:
         """Whole-request budget: an explicit per-request ``timeout`` bounds everything (waiting for a model that is
@@ -2627,6 +2779,11 @@ class Engine:
                                "session": self.session.public() if self.session else None,
                                "models": {n: h.public() for n, h in list(self.models.items())},
                                "local_errors": dict(self.local_errors)}
+        for n, h in list(self.models.items()):  # the stock as callers size prompts by it (counts only)
+            with contextlib.suppress(Exception):
+                stock = self.mask_stock(h, out["models"][n].get("masks_available"))
+                if stock is not None:
+                    out["models"][n]["mask_stock"] = stock
         if self.router is not None:  # routing = "signed": directory version, endpoints, probe RTTs (no secrets)
             out["routing"] = self.router.status()
         if self.mask_box is not None:  # the customer mask box (no token, no pairing secret)
@@ -2817,6 +2974,14 @@ def read_status(layout: CacheLayout) -> dict[str, Any]:
 
 def _as_dict(v: Any) -> dict[str, Any]:
     return v if isinstance(v, dict) else {}
+
+
+def _minutes(seconds: float) -> str:
+    """``"40 seconds"`` / ``"3 minutes"`` for a wait."""
+    s = max(0.0, float(seconds))
+    if s < 90:
+        return f"{max(1, round(s)):d} seconds"
+    return f"{round(s / 60):d} minutes"
 
 
 def _health_of(fac: Any) -> dict[str, Any]:

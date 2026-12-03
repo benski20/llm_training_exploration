@@ -91,6 +91,8 @@ export interface Uploaded {
   /** Tokens of documents one message may bring with the model in use. */
   budget: number;
   fits: boolean;
+  /** Plain words when the stock of encryption masks, not the model, is what cuts the document. */
+  note?: string | null;
 }
 
 export const api = {

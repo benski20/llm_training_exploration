@@ -75,6 +75,15 @@ class MaskStoreSettings(PGWSettings):
         "filesystems (disable there to save the write bandwidth)",
     )
     fsync: bool = Field(True, description="fsync state changes (never disable in production)")
+    cold_above_slots: int | None = Field(
+        None,
+        ge=0,
+        description="A stock larger than the memory left beside the model: a segment committed while the store "
+        "already holds at least this many unconsumed slots of its fingerprint and ring is dropped from the "
+        "operating system's page cache once it is durable (posix_fadvise DONTNEED after the fsync). It stays on "
+        "disk, encrypted as every segment, and is read back when it is used (one read of its bytes from the "
+        "volume). Unset: never dropped. Where and when the bytes are cached is all this changes",
+    )
 
     # ---- rollback protection (SPEC 7.6) ----------------------------------------------------------
     journal: bool = Field(True, description="Keep the HMAC-chained generation journal (needs a MAC-capable provider)")

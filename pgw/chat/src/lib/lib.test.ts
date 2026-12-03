@@ -67,6 +67,16 @@ describe("privacy copy", () => {
     expect(all.find((f) => f.id === "prefix")?.title).toBe("Conversation reuse is off");
     expect(all.find((f) => f.id === "history")?.detail).toContain("not by an extra password");
   });
+  it("shows the stock of encryption masks when the server reports it", () => {
+    expect(facts(INFO, ST).find((f) => f.id === "masks")).toBeUndefined();
+    const stock = { ready: 1200, capacity: 32896, prompt_tokens_max: 32880, slots_per_s: 18, waiting: null };
+    const f = facts(INFO, { ...ST, mask_stock: stock }).find((x) => x.id === "masks");
+    expect(f?.title).toBe("Encryption masks ready: 1,200 of 32,896");
+    expect(f?.detail).toMatch(/no mask is used twice/);
+    expect(f?.detail).toMatch(/about 32,880 tokens/);
+    const w = facts(INFO, { ...ST, mask_stock: { ...stock, waiting: { needed: 5000, available: 1200 } } });
+    expect(w.find((x) => x.id === "masks")?.detail).toMatch(/waiting for its masks now/);
+  });
   it("names the prefix-cache signal when it is on, and flags demo and failures", () => {
     const on = facts(INFO, { ...ST, prefix_cache: true });
     expect(on.find((f) => f.id === "prefix")?.detail).toMatch(/can then tell that a request continued/);

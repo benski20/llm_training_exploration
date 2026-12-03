@@ -46,8 +46,9 @@ from pathlib import Path
 from typing import Any
 
 __all__ = ["REF_7B", "LinkInfo", "MachineInfo", "MaskPlan", "ModelShape", "StockFit", "SupplyTracker",
-           "detect_machine", "pass_ms", "pks_slots_per_s", "plain_slots_per_s", "plan_masks", "same_zone_tok_s",
-           "scale_step", "shape_from_pack", "stock_fit", "supply_warning", "tok_s"]
+           "context_of_pack", "detect_machine", "on_disk_target", "pass_ms", "pks_slots_per_s", "plain_slots_per_s",
+           "plan_masks", "prompt_room", "same_zone_tok_s", "scale_step", "shape_from_pack", "stock_fit",
+           "supply_warning", "tok_s"]
 
 MB = 1e6
 #: H100 time per MB of int8 weights read by a trip (``benchmarks/scaling_model.py``, the measured 7B calibration).
@@ -92,6 +93,20 @@ STOCK_DISK_SHARE = 0.5
 STOCK_MEM_MARGIN = 0.15
 STOCK_HOT_SHARE = 1.0
 CLIENT_WORK_BYTES = 4 << 30
+#: The stock on disk (``mask_store_on_disk``, :func:`on_disk_target`; the managed endpoint runs with it). Sized so
+#: that one request of the model's whole context finds its masks (one slot per prompt or answer token), at most
+#: this many GB: 32768 slots are 202 GB at 7B, 303 GB at 14B and 630 GB at 32B, which the factory of the
+#: recommended server fills in about 30 / 55 / 100 minutes; the cap keeps a 32B stock at about half its context
+#: (16,600 slots, under an hour to fill). ``mask_store_gb`` asks for another size. Such a stock may take this
+#: share of the disk that is free without it; memory does not limit it: the segments beyond what memory holds
+#: beside the model are dropped from the page cache as they are written (``cold_above_slots`` of the mask store)
+#: and read back from the volume when used. Not yet measured on a real server.
+ON_DISK_MAX_GB = 320.0
+ON_DISK_DISK_SHARE = 0.9
+#: The most slots an on-disk stock is ever given (four whole contexts of a 32k model).
+ON_DISK_MAX_SLOTS = 131072
+#: Slots of one mask chunk of the client library (its gateway's ``mask_chunk_slots``).
+CHUNK_SLOTS = 8
 #: Most threads of one plain worker, most workers.
 PLAIN_THREADS_PER_WORKER = 16
 MAX_WORKERS = 64
@@ -175,6 +190,18 @@ def shape_from_pack(path: Path | str, name: str | None = None) -> ModelShape:
         arch = pack.arch
         head = (int(arch.hidden_size), int(arch.vocab_size))
         return ModelShape.from_linears(name or str(pack.name), specs, head=head)
+
+
+def context_of_pack(path: Path | str) -> int | None:
+    """The model's context length in tokens, from its pack's manifest; ``None`` when it cannot be read."""
+    from pgw.modelpack import ModelPack
+
+    try:
+        with ModelPack.open(Path(path)) as pack:
+            n = int(pack.arch.max_position_embeddings)
+            return n if n > 0 else None
+    except Exception:  # sizing only: an unknown context means the on-disk cap
+        return None
 
 
 # ---- the machine and the link ------------------------------------------------------------------------------
@@ -396,13 +423,15 @@ class StockFit:
 
 
 def stock_fit(slot_bytes: int, *, mem_bytes: int | None = None, model_bytes: int = 0,
-              disk_free_bytes: int | None = None, stock_bytes_on_disk: int = 0) -> StockFit:
+              disk_free_bytes: int | None = None, stock_bytes_on_disk: int = 0,
+              disk_share: float = STOCK_DISK_SHARE) -> StockFit:
     """The largest mask stock (slots of ``slot_bytes``) that fits this machine.
 
     Memory: ``model_bytes`` (the model files that must stay in the page cache), the client's working memory
     (:data:`CLIENT_WORK_BYTES`) and the stock stay under ``mem_bytes`` less :data:`STOCK_MEM_MARGIN`. Disk: the
-    stock takes at most :data:`STOCK_DISK_SHARE` of the disk that is free without it (``stock_bytes_on_disk``: the
-    stock already there, so a full stock does not halve its own target at the next start)."""
+    stock takes at most ``disk_share`` (:data:`STOCK_DISK_SHARE`) of the disk that is free without it
+    (``stock_bytes_on_disk``: the stock already there, so a full stock does not halve its own target at the next
+    start)."""
     slot = max(1, int(slot_bytes))
     best: tuple[int, str, str] | None = None
     if mem_bytes:
@@ -411,11 +440,53 @@ def stock_fit(slot_bytes: int, *, mem_bytes: int | None = None, model_bytes: int
                 f"limited by memory: {mem_bytes / 2**30:.0f} GB RAM, {model_bytes / 2**30:.0f} GB model")
     if disk_free_bytes is not None:
         free = disk_free_bytes + max(0, int(stock_bytes_on_disk))
-        fit = int(free * STOCK_DISK_SHARE // slot)
+        fit = int(free * disk_share // slot)
         if best is None or fit < best[0]:
             best = (fit, "disk", f"limited by the disk: {free / 2**30:.0f} GB free, "
-                    f"{STOCK_DISK_SHARE:.0%} of it for masks")
+                    f"{disk_share:.0%} of it for masks")
     return StockFit(None) if best is None else StockFit(*best)
+
+
+def on_disk_target(slot_bytes: int, context: int | None, *, budget_gb: float | None = None,
+                   disk: StockFit | None = None, at_least: int = 0, floor: int = 528) -> tuple[int, str]:
+    """``(target slots, why)`` of a mask stock kept on disk (``mask_store_on_disk``).
+
+    Without ``budget_gb`` (no ``mask_store_gb`` asked for): one request of the model's whole ``context`` (one slot
+    per prompt or answer token), at most :data:`ON_DISK_MAX_GB`, and never less than ``at_least`` (what ``pgw
+    setup`` sized for the demand). With it: that budget. Either way at most :data:`ON_DISK_MAX_SLOTS` and what
+    ``disk`` holds (:func:`stock_fit` of the disk alone, never under ``floor``: one typical request)."""
+    slot = max(1, int(slot_bytes))
+    if budget_gb is not None:
+        target = int(budget_gb * 1e9 // slot)
+        why = f"the mask_store_gb budget of {budget_gb:g} GB, kept on disk"
+    else:
+        ctx = int(context) if context else 0
+        cap = int(ON_DISK_MAX_GB * 1e9 // slot)
+        if ctx and ctx <= cap:
+            target, why = ctx, f"one request of the model's whole context ({ctx} tokens), kept on disk"
+        elif ctx:
+            target = cap
+            why = (f"{ON_DISK_MAX_GB:g} GB kept on disk: {cap} of the {ctx} tokens of the model's context "
+                   "(mask_store_gb asks for more)")
+        else:
+            target, why = cap, f"{ON_DISK_MAX_GB:g} GB kept on disk (the model's context is not known)"
+        if at_least > target:
+            target, why = int(at_least), "sized by pgw setup"
+    target = max(64, min(int(target), ON_DISK_MAX_SLOTS))
+    if disk is not None:
+        target, limited = disk.cap(target, floor=floor)
+        why = limited or why
+    return int(target), why
+
+
+def prompt_room(capacity_slots: int, admission: str, max_tokens: int = 0, chunk: int = CHUNK_SLOTS) -> int:
+    """The longest prompt (tokens that take a mask: those not reused from an earlier turn) a stock of
+    ``capacity_slots`` can ever admit. ``overcommit``: the prompt and two chunks must be in stock at once.
+    ``entitled``: the prompt, ``max_tokens`` (rounded up to whole chunks) and two chunks."""
+    c = max(1, int(chunk))
+    if admission == "overcommit":
+        return max(0, int(capacity_slots) - 2 * c)
+    return max(0, int(capacity_slots) - (-(-max(0, int(max_tokens)) // c) * c) - 3 * c)
 
 
 def budget_set(options: Any, env: Any = None) -> bool:

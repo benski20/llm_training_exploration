@@ -152,6 +152,18 @@ export interface Status {
   prefix_cache: boolean;
   mask_scheme: string | null;
   error: ErrorView | null;
+  /** The stock of one-time encryption masks (absent: an older server, or no figures yet). */
+  mask_stock?: MaskStock | null;
+}
+
+/** One-time encryption masks: how many are ready, how many the server keeps at most, what a request waits for. */
+export interface MaskStock {
+  ready: number | null;
+  capacity: number | null;
+  /** The longest prompt (tokens) one message can bring when the stock is full. */
+  prompt_tokens_max: number | null;
+  slots_per_s: number | null;
+  waiting: { needed: number; available: number } | null;
 }
 
 export interface Usage {
@@ -215,5 +227,7 @@ export type ChatEvent =
       alternatives?: number;
     }
   | { type: "delta"; text: string; index?: number }
+  /** Sent while the request waits for one-time encryption masks (`for: null`: it no longer waits). */
+  | { type: "waiting"; for: "masks" | null; have?: number; need?: number }
   | { type: "done"; message: Message; error: null }
   | { type: "error"; message: Message; error: ErrorView };
