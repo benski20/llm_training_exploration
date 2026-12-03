@@ -147,6 +147,29 @@ that reason with or without these changes).
   4,000 tokens per message, the chat's room estimate counted the stock as the limit with the mask stream on, and
   there was no progress display for the prompt pass.
 
+## Third round on AWS: the defaults as merged (one run each, 2026-12-03)
+
+Same client (c7i.8xlarge) and provider (L40S), 7B, 256 answer tokens, lane blocks and the streamed prompt pass on by
+default, mask stock capped at 5,120 slots, started empty. Raw results: `aws/lc2-*.json`; the earlier rounds:
+`aws/lc-*.json`.
+
+| prompt tokens | first token, cold | prompt pass, cold | prompt pass, second request | decode after | short answer after |
+|---|---|---|---|---|---|
+| 3,999 | 124.5 s | 106.2 s | 93.0 s (masks in stock, one pass) | 11.7 tok/s | 15.6 tok/s |
+| 7,993 | 260.1 s | 243.3 s | 229.7 s | 9.3 tok/s | 16.8 tok/s |
+| 15,833 | 652.0 s | 633.8 s | 778.3 s | 6.6 tok/s | 8.7 tok/s |
+
+* **Identity across runs**: the 3,999-token request with both settings off (`lc2-off`) and with the defaults
+  (`lc2-default`) gave the same answer-token digest and the same log-probability digest.
+* **Decode** after the long prompt: 10.7 -> 11.7 tok/s at 4,000, 7.8 -> 9.3 at 8,000, 5.3 -> 6.6 at 16,000 (the
+  attention threads of the second pass).
+* **What bounds a prompt larger than the stock**: mask production beside the pass. The pass moved 25-33 rows/s
+  while the factory, sharing the CPU with it, reported 32-38 slots/s (62-75 when nothing else runs). The second
+  16,000-token request was slower than the first (778 s against 634 s; 406 s of it in `prepare`, which includes
+  waiting for masks). A stock that already holds the prompt avoids this (the 4,000 case: 93 s).
+* **What grows faster than the prompt**: the client's attention during the pass (`step`): 28 s at 4,000, 88 s at
+  8,000, 296 s at 16,000.
+
 ## Second pass (same day): decode at long context, chat and SDK limits, prefix reuse
 
 Three things, in the owner's order. Nothing here changes what the provider sees by default; answers are
