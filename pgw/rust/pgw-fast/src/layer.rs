@@ -220,6 +220,97 @@ pub(crate) fn silu_rows_split(gs: &[f32], os: &mut [f32], inter: usize, split: u
     assert!(ok, "SiLU task panicked");
 }
 
+/// Elements from which a multi-row float op of a prompt pass runs in row ranges on the persistent pool.
+const ROWS_PAR_MIN_ELEMS: usize = 1 << 18;
+
+/// Whether multi-row float ops may run in row ranges (`PGW_FLOAT_ROW_PAR=0` turns it off; read once).
+fn rows_par_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !matches!(std::env::var("PGW_FLOAT_ROW_PAR").ok().as_deref().map(str::trim), Some("0" | "off" | "false")))
+}
+
+/// Run `f(r0, r1)` over disjoint row ranges covering `0..rows`: on the persistent pool when the pass has at
+/// least two rows and `elems` elements reach [`ROWS_PAR_MIN_ELEMS`] (a prompt pass: these ops ran on one
+/// thread, 2.7 ms per prompt row over 28 layers at 7B, mostly the SiLU gate), else one call on this thread.
+/// Every row is computed by the same operations whatever the ranges, so the bits do not depend on them.
+pub(crate) fn par_rows(rows: usize, elems: usize, f: &(dyn Fn(usize, usize) + Sync)) {
+    let pool = crate::prepare::pool::global();
+    if rows < 2 || elems < ROWS_PAR_MIN_ELEMS || pool.workers() == 0 || !rows_par_on() {
+        f(0, rows);
+        return;
+    }
+    let tasks = rows.min(4 * (pool.workers() + 1));
+    let ok = pool.run(tasks, &|i| f(rows * i / tasks, rows * (i + 1) / tasks));
+    assert!(ok, "float row task panicked");
+}
+
+/// A raw output pointer shared by the row-range tasks of one call (they write disjoint rows).
+#[derive(Clone, Copy)]
+struct RowsOut(*mut f32);
+// SAFETY: the tasks write pairwise disjoint row ranges, and the call outlives them (Pool::run).
+unsafe impl Sync for RowsOut {}
+impl RowsOut {
+    /// Rows `[r0, r1)` of width `n`.
+    ///
+    /// # Safety
+    /// In bounds; no other task holds these rows.
+    #[allow(clippy::mut_from_ref)]
+    unsafe fn rows(&self, r0: usize, r1: usize, n: usize) -> &mut [f32] {
+        // SAFETY: the caller's.
+        unsafe { std::slice::from_raw_parts_mut(self.0.add(r0 * n), (r1 - r0) * n) }
+    }
+}
+
+/// [`rms_rows`] in row ranges ([`par_rows`]).
+pub(crate) fn rms_rows_par(xs: &[f32], ws: &[f32], eps: f64, os: &mut [f32], n: usize) {
+    let rows = os.len().checked_div(n).unwrap_or(0);
+    assert!(xs.len() >= rows * n);
+    let out = RowsOut(os.as_mut_ptr());
+    let out = &out;
+    par_rows(rows, rows * n, &|r0, r1| {
+        // SAFETY: rows [r0, r1) are this task's, in bounds of `os`.
+        rms_rows(&xs[r0 * n..r1 * n], ws, eps, unsafe { out.rows(r0, r1, n) }, n);
+    });
+}
+
+/// `ho = hs + ys`, then `os = rms_norm(ho)`, in row ranges ([`par_rows`]).
+pub(crate) fn add_rms_rows_par(hs: &[f32], ys: &[f32], ws: &[f32], eps: f64, ho: &mut [f32], os: &mut [f32], n: usize) {
+    let rows = os.len().checked_div(n).unwrap_or(0);
+    assert!(hs.len() >= rows * n && ys.len() >= rows * n && ho.len() >= rows * n);
+    let (h2, out) = (RowsOut(ho.as_mut_ptr()), RowsOut(os.as_mut_ptr()));
+    let (h2, out) = (&h2, &out);
+    par_rows(rows, rows * n, &|r0, r1| {
+        // SAFETY: rows [r0, r1) of both outputs are this task's, in bounds.
+        let (hr, or) = unsafe { (h2.rows(r0, r1, n), out.rows(r0, r1, n)) };
+        add_rows(&hs[r0 * n..r1 * n], &ys[r0 * n..r1 * n], hr);
+        rms_rows(hr, ws, eps, or, n);
+    });
+}
+
+/// [`add_rows`] in row ranges ([`par_rows`]).
+pub(crate) fn add_rows_par(hs: &[f32], ys: &[f32], os: &mut [f32], n: usize) {
+    let rows = os.len().checked_div(n).unwrap_or(0);
+    assert!(hs.len() >= rows * n && ys.len() >= rows * n);
+    let out = RowsOut(os.as_mut_ptr());
+    let out = &out;
+    par_rows(rows, rows * n, &|r0, r1| {
+        // SAFETY: rows [r0, r1) are this task's, in bounds of `os`.
+        add_rows(&hs[r0 * n..r1 * n], &ys[r0 * n..r1 * n], unsafe { out.rows(r0, r1, n) });
+    });
+}
+
+/// [`silu_rows`] in row ranges ([`par_rows`]).
+pub(crate) fn silu_rows_par(gs: &[f32], os: &mut [f32], inter: usize) {
+    let rows = os.len().checked_div(inter).unwrap_or(0);
+    assert!(gs.len() >= rows * 2 * inter);
+    let out = RowsOut(os.as_mut_ptr());
+    let out = &out;
+    par_rows(rows, rows * inter, &|r0, r1| {
+        // SAFETY: rows [r0, r1) are this task's, in bounds of `os`.
+        silu_rows(&gs[r0 * 2 * inter..r1 * 2 * inter], unsafe { out.rows(r0, r1, inter) }, inter);
+    });
+}
+
 fn shape2(a: &Bound<'_, PyArray2<f32>>, name: &str) -> PyResult<(usize, usize)> {
     if !a.is_c_contiguous() {
         return Err(verr(format!("{name} must be C-contiguous float32")));
@@ -246,7 +337,7 @@ fn float_rms_norm<'py>(
     let (xs, ws) = (xr.as_slice()?, wr.as_slice()?);
     let os = orw.as_slice_mut()?;
     let _ = rows;
-    py.allow_threads(|| rms_rows(xs, ws, eps, os, n));
+    py.allow_threads(|| rms_rows_par(xs, ws, eps, os, n));
     Ok(())
 }
 
@@ -275,10 +366,7 @@ fn float_add_rms_norm<'py>(
     let mut ow = out.try_readwrite().map_err(|e| verr(format!("out: {e}")))?;
     let (hs, ys, ws) = (hr.as_slice()?, yr.as_slice()?, wr.as_slice()?);
     let (ho, os) = (hw.as_slice_mut()?, ow.as_slice_mut()?);
-    py.allow_threads(|| {
-        add_rows(hs, ys, ho);
-        rms_rows(ho, ws, eps, os, n);
-    });
+    py.allow_threads(|| add_rms_rows_par(hs, ys, ws, eps, ho, os, n));
     Ok(())
 }
 
@@ -299,7 +387,8 @@ fn float_add<'py>(
     let mut ow = out.try_readwrite().map_err(|e| verr(format!("out: {e}")))?;
     let (hs, ys) = (hr.as_slice()?, yr.as_slice()?);
     let os = ow.as_slice_mut()?;
-    py.allow_threads(|| add_rows(hs, ys, os));
+    let n = s.1;
+    py.allow_threads(|| add_rows_par(hs, ys, os, n));
     Ok(())
 }
 
@@ -323,13 +412,59 @@ fn float_silu_mul<'py>(
     let gs = gr.as_slice()?;
     let os = ow.as_slice_mut()?;
     let _ = rows;
-    py.allow_threads(|| silu_rows_split(gs, os, inter, split));
+    py.allow_threads(|| {
+        if split < 2 && rows >= 2 {
+            silu_rows_par(gs, os, inter) // a multi-row pass: row ranges
+        } else {
+            silu_rows_split(gs, os, inter, split)
+        }
+    });
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn row_ranges_give_the_bits_of_one_range() {
+        let (rows, n, inter) = (37usize, 9000usize, 8192usize);
+        let gen = |len: usize, seed: u64| -> Vec<f32> {
+            let mut s = seed;
+            (0..len)
+                .map(|_| {
+                    s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    ((s >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * 6.0
+                })
+                .collect()
+        };
+        assert!(rows * n >= ROWS_PAR_MIN_ELEMS && rows * inter >= ROWS_PAR_MIN_ELEMS);
+        let (h, y, w) = (gen(rows * n, 1), gen(rows * n, 2), gen(n, 3));
+        let (mut a, mut b) = (vec![0f32; rows * n], vec![0f32; rows * n]);
+        rms_rows(&h, &w, 1e-6, &mut a, n);
+        rms_rows_par(&h, &w, 1e-6, &mut b, n);
+        assert_eq!(a, b);
+        let (mut s1, mut s2) = (vec![0f32; rows * n], vec![0f32; rows * n]);
+        add_rows(&h, &y, &mut s1);
+        rms_rows(&s1, &w, 1e-6, &mut a, n);
+        add_rms_rows_par(&h, &y, &w, 1e-6, &mut s2, &mut b, n);
+        assert_eq!((&s1, &a), (&s2, &b));
+        add_rows_par(&h, &y, &mut s2, n);
+        assert_eq!(s1, s2);
+        let g = gen(rows * 2 * inter, 4);
+        let (mut a, mut b) = (vec![0f32; rows * inter], vec![0f32; rows * inter]);
+        silu_rows(&g, &mut a, inter);
+        silu_rows_par(&g, &mut b, inter);
+        assert_eq!(a, b);
+        // uneven ranges cover every row once
+        let hits: Vec<std::sync::atomic::AtomicUsize> = (0..rows).map(|_| Default::default()).collect();
+        par_rows(rows, usize::MAX, &|r0, r1| {
+            for h in &hits[r0..r1] {
+                h.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        });
+        assert!(hits.iter().all(|h| h.load(std::sync::atomic::Ordering::Relaxed) == 1));
+    }
 
     #[test]
     fn exp_matches_libm_closely() {

@@ -47,6 +47,8 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(attn_isa_level, m)?)?;
     m.add_function(wrap_pyfunction!(attn_set_isa_cap, m)?)?;
     m.add_function(wrap_pyfunction!(attn_set_split, m)?)?;
+    m.add_function(wrap_pyfunction!(attn_set_rowblock, m)?)?;
+    m.add_function(wrap_pyfunction!(attn_prompt_threads, m)?)?;
     m.add_function(wrap_pyfunction!(bf16_round, m)?)?;
     Ok(())
 }
@@ -453,6 +455,108 @@ mod simd {
         _mm512_storeu_pd(out.add(8), _mm512_mul_pd(_mm512_cvtps_pd(_mm512_extractf32x8_ps::<1>(r)), sc));
     }
 
+    /// Scores of one query head (`qh`, `16 nc` floats) over positions `[tj, te)` of one KV head (`kp`: that
+    /// head's key of position 0, `stride` elements between positions) into `srow[tj..te]`: the dot in float32
+    /// (16 lane sums, the fixed tree), widened and scaled. Each score is computed alone, by the same operations
+    /// whether it falls in a batch of sixteen, of four or of one, so any split of a range gives the same bits.
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx2")]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe fn scores_head_512<T: Kv>(qh: *const f32, kp: *const T, stride: usize, nc: usize, tj: usize,
+                                                te: usize, srow: *mut f64, scale: f64) {
+        // sixteen positions at a time: independent accumulator chains, and the sixteen fixed trees
+        // reduced together by lane permutes (each add pairs exactly the lanes the one-score tree
+        // pairs, first operand first), so every score has the bits of the one-at-a-time code
+        let mut j = tj;
+        while j + 16 <= te {
+            let kr = kp.add(j * stride);
+            let mut acc = [_mm512_setzero_ps(); 16];
+            for c in 0..nc {
+                let qv = _mm512_loadu_ps(qh.add(16 * c));
+                for (i, a) in acc.iter_mut().enumerate() {
+                    *a = _mm512_add_ps(*a, _mm512_mul_ps(qv, ld16(kr.add(i * stride + 16 * c))));
+                }
+            }
+            tree16x16(&acc, scale, srow.add(j));
+            j += 16;
+        }
+        // then four at a time (independent chains; each score's operations unchanged)
+        while j + 4 <= te {
+            let kr = kp.add(j * stride);
+            let mut acc = [_mm512_setzero_ps(); 4];
+            for c in 0..nc {
+                let qv = _mm512_loadu_ps(qh.add(16 * c));
+                for (i, a) in acc.iter_mut().enumerate() {
+                    *a = _mm512_add_ps(*a, _mm512_mul_ps(qv, ld16(kr.add(i * stride + 16 * c))));
+                }
+            }
+            for (i, a) in acc.iter().enumerate() {
+                let v8 = _mm256_add_ps(_mm512_castps512_ps256(*a), _mm512_extractf32x8_ps::<1>(*a));
+                *srow.add(j + i) = tree8(v8) as f64 * scale;
+            }
+            j += 4;
+        }
+        for j in j..te {
+            let kr = kp.add(j * stride);
+            let mut acc = _mm512_setzero_ps();
+            for c in 0..nc {
+                acc = _mm512_add_ps(acc, _mm512_mul_ps(_mm512_loadu_ps(qh.add(16 * c)), ld16(kr.add(16 * c))));
+            }
+            let v8 = _mm256_add_ps(_mm512_castps512_ps256(acc), _mm512_extractf32x8_ps::<1>(acc));
+            *srow.add(j) = tree8(v8) as f64 * scale;
+        }
+    }
+
+    /// One tile of the value pass for one row and all `groups` heads of a KV head: `tn` positions whose values
+    /// start at `vt` (that KV head's value of the tile's first position), the heads' `e` at `eh + h * es`
+    /// (the tile's first position first), their accumulators at `acc0 + h * astride` (`16 nc` floats each) and
+    /// their dens in `dens[h]`. `init`: the first tile of the row (accumulators and dens start from 0); else
+    /// they continue from memory (float32 / float64 stores and loads are exact), so every head adds `e_j v_j`
+    /// in `j` order from position 0 whatever the tiling: the bits of [`pv_group_512`] over the whole range.
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx2")]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe fn pv_row_tile_512<T: Kv>(eh: *const f32, es: usize, tn: usize, vt: *const T, stride: usize,
+                                                groups: usize, nc: usize, acc0: *mut f32, astride: usize,
+                                                dens: &mut [f64], init: bool) {
+        let hmax = if nc >= 8 { 2 } else { 4 };
+        let mut h0 = 0;
+        while h0 < groups {
+            let hn = (groups - h0).min(hmax);
+            let mut den = [0f64; 4];
+            den[..hn].copy_from_slice(&dens[h0..h0 + hn]);
+            let mut outs = [std::ptr::null_mut::<f32>(); 4];
+            for (i, o) in outs.iter_mut().enumerate().take(hn) {
+                *o = acc0.add((h0 + i) * astride);
+            }
+            let e0 = eh.add(h0 * es);
+            let mut c = 0;
+            while c < nc {
+                let first = c == 0;
+                let vo = vt.add(16 * c);
+                macro_rules! pv {
+                    ($n:literal) => {
+                        match hn {
+                            4 => pv_heads_512::<T, $n, 4>(e0, es, tn, vo, stride, &outs, 16 * c, &mut den, first, init),
+                            3 => pv_heads_512::<T, $n, 3>(e0, es, tn, vo, stride, &outs, 16 * c, &mut den, first, init),
+                            2 => pv_heads_512::<T, $n, 2>(e0, es, tn, vo, stride, &outs, 16 * c, &mut den, first, init),
+                            _ => pv_heads_512::<T, $n, 1>(e0, es, tn, vo, stride, &outs, 16 * c, &mut den, first, init),
+                        }
+                    };
+                }
+                let step = match nc - c {
+                    r if r >= 8 => { pv!(8); 8 }
+                    r if r >= 4 => { pv!(4); 4 }
+                    r if r >= 2 => { pv!(2); 2 }
+                    _ => { pv!(1); 1 }
+                };
+                c += step;
+            }
+            dens[h0..h0 + hn].copy_from_slice(&den[..hn]);
+            h0 += hn;
+        }
+    }
+
     #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx2")]
     pub(super) unsafe fn scores_512<T: Kv>(q_t: &[f32], k: &[T], j0: usize, j1: usize, g: usize, dm: Dims,
                                            s_t: P<f64>, lmax: usize, bm_t: P<f64>, b: usize, nbmax: usize) {
@@ -461,55 +565,13 @@ mod simd {
         let stride = kvh * hd;
         let nc = hd / 16;
         assert!(j1 * stride <= k.len() && (g + 1) * hd <= stride && q_t.len() >= nh * hd);
-        let (qp, kp) = (q_t.as_ptr(), k.as_ptr());
+        let (qp, kp) = (q_t.as_ptr(), k.as_ptr().add(g * hd));
         let mut tj = j0;
         while tj < j1 {
             let te = (tj + TILE).min(j1);
             for h in 0..groups {
                 let hq = g * groups + h;
-                let qh = qp.add(hq * hd);
-                let srow = s_t.0.add(hq * lmax);
-                // sixteen positions at a time: independent accumulator chains, and the sixteen fixed trees
-                // reduced together by lane permutes (each add pairs exactly the lanes the one-score tree
-                // pairs, first operand first), so every score has the bits of the one-at-a-time code
-                let mut j = tj;
-                while j + 16 <= te {
-                    let kr = kp.add(j * stride + g * hd);
-                    let mut acc = [_mm512_setzero_ps(); 16];
-                    for c in 0..nc {
-                        let qv = _mm512_loadu_ps(qh.add(16 * c));
-                        for (i, a) in acc.iter_mut().enumerate() {
-                            *a = _mm512_add_ps(*a, _mm512_mul_ps(qv, ld16(kr.add(i * stride + 16 * c))));
-                        }
-                    }
-                    tree16x16(&acc, scale, srow.add(j));
-                    j += 16;
-                }
-                // then four at a time (independent chains; each score's operations unchanged)
-                while j + 4 <= te {
-                    let kr = kp.add(j * stride + g * hd);
-                    let mut acc = [_mm512_setzero_ps(); 4];
-                    for c in 0..nc {
-                        let qv = _mm512_loadu_ps(qh.add(16 * c));
-                        for (i, a) in acc.iter_mut().enumerate() {
-                            *a = _mm512_add_ps(*a, _mm512_mul_ps(qv, ld16(kr.add(i * stride + 16 * c))));
-                        }
-                    }
-                    for (i, a) in acc.iter().enumerate() {
-                        let v8 = _mm256_add_ps(_mm512_castps512_ps256(*a), _mm512_extractf32x8_ps::<1>(*a));
-                        *srow.add(j + i) = tree8(v8) as f64 * scale;
-                    }
-                    j += 4;
-                }
-                for j in j..te {
-                    let kr = kp.add(j * stride + g * hd);
-                    let mut acc = _mm512_setzero_ps();
-                    for c in 0..nc {
-                        acc = _mm512_add_ps(acc, _mm512_mul_ps(_mm512_loadu_ps(qh.add(16 * c)), ld16(kr.add(16 * c))));
-                    }
-                    let v8 = _mm256_add_ps(_mm512_castps512_ps256(acc), _mm512_extractf32x8_ps::<1>(acc));
-                    *srow.add(j) = tree8(v8) as f64 * scale;
-                }
+                scores_head_512::<T>(qp.add(hq * hd), kp, stride, nc, tj, te, s_t.0.add(hq * lmax), scale);
             }
             tj = te;
         }
@@ -525,7 +587,7 @@ mod simd {
     /// either may be kept, and `exp(s - m)` is the same for both, so the attention bits do not change).
     #[inline]
     #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx2")]
-    unsafe fn max_512(p: *const f64, n: usize) -> f64 {
+    pub(super) unsafe fn max_512(p: *const f64, n: usize) -> f64 {
         let mut mv = _mm512_set1_pd(f64::NEG_INFINITY);
         let n8 = n / 8 * 8;
         let mut j = 0;
@@ -920,6 +982,10 @@ pub(crate) fn attend_rows_budget<T: Kv>(q: &[f32], k: &[T], v: &[T], rows: usize
     if rows == 0 {
         return;
     }
+    if rowblock_eligible(rows, start, dm, block) {
+        attend_rowblock(q, k, v, rows, start, dm, out, threads);
+        return;
+    }
     if fused_eligible(rows, dm, threads, start) {
         attend_fused(q, k, v, rows, start, dm, out, threads, block);
         return;
@@ -1034,6 +1100,194 @@ fn attend_fused<T: Kv>(q: &[f32], k: &[T], v: &[T], rows: usize, start: usize, d
         });
     };
     run_units(pool, rows * kvh, &unit);
+}
+
+/// Rows per unit of [`attend_rowblock`]: the rows that share one pass over a KV head's keys and values.
+const RB_ROWS: usize = 8;
+
+/// Positions per key tile of [`attend_rowblock`] (8 KiB of float32 keys of one KV head at 7B: in L1 for
+/// every row and head of the unit).
+const RB_KTILE: usize = 16;
+
+/// Positions per value tile of [`attend_rowblock`] (as [`PV_TILE`]: 128 KiB of one KV head at 7B).
+const RB_VTILE: usize = 256;
+
+/// Context length from which a prompt-sized pass runs as [`attend_rowblock`] (below it a KV head's keys and
+/// values stay in cache from row to row anyway).
+const RB_MIN_LEN: usize = 512;
+
+/// [`attend_rowblock`] switch (tests, benches, `PGW_ATTN_ROWBLOCK`): 0 = automatic, 1 = whenever the kernels
+/// allow, 2 = never.
+static ROWBLOCK_MODE: AtomicU8 = AtomicU8::new(0);
+
+fn rowblock_mode() -> u8 {
+    static ENV: OnceLock<u8> = OnceLock::new();
+    let m = ROWBLOCK_MODE.load(Ordering::Relaxed);
+    if m != 0 {
+        return m;
+    }
+    // PGW_ATTN_ROWBLOCK=0: never (the units of attend_fused, as before); read once
+    *ENV.get_or_init(|| match std::env::var("PGW_ATTN_ROWBLOCK").ok().as_deref().map(str::trim) {
+        Some("0") | Some("off") | Some("false") => 2,
+        _ => 0,
+    })
+}
+
+/// Whether a v1 (`block = 0`) pass runs as [`attend_rowblock`]: a prompt-sized pass (at least two row blocks)
+/// over a context that does not stay in cache from one row to the next. AVX-512 kernels only.
+pub(crate) fn rowblock_eligible(rows: usize, start: usize, dm: Dims, block: usize) -> bool {
+    let mode = rowblock_mode();
+    if block != 0 || mode == 2 || rows == 0 || dm.hd % 16 != 0 || dm.kvh == 0 || dm.nh % dm.kvh != 0
+        || dm.nh / dm.kvh > 64 || !cfg!(target_arch = "x86_64") || isa_level() < 2
+    {
+        return false;
+    }
+    mode == 1 || (rows >= 2 * RB_ROWS && start + rows >= RB_MIN_LEN)
+}
+
+/// Threads of a prompt-sized pass (`threads = 0`: automatic). [`auto_threads`] stops at 8 (what a decode
+/// row and a short prompt can use); a pass with at least 32 thresholds of work ([`attn_min_work`]; 7B: 256
+/// rows over 37 positions, so every long prompt) may use half the CPUs up to 16: on a client with two
+/// hardware threads per core that is one thread per core. `PGW_ATTN_PROMPT_THREADS` (read at each call)
+/// sets the count for these passes; `PGW_ATTN_THREADS` (the caller's `threads`) still wins. Bits do not
+/// depend on it.
+pub(crate) fn prompt_threads(rows: usize, start: usize, dm: Dims, threads: usize) -> usize {
+    if threads > 0 {
+        return threads;
+    }
+    if let Some(n) = std::env::var("PGW_ATTN_PROMPT_THREADS").ok().and_then(|v| v.trim().parse::<usize>().ok()) {
+        if n > 0 {
+            return n.min(64);
+        }
+    }
+    let t = auto_threads(rows, start, 0);
+    let min = attn_min_work();
+    let work = rows.saturating_mul(start + rows).saturating_mul(dm.nh * dm.hd);
+    if t > 1 && min > 0 && work >= 32 * min {
+        return t.max((cpus() / 2).min(16));
+    }
+    t
+}
+
+thread_local! {
+    /// Per-thread scratch of an [`attend_rowblock`] unit: scores and `e` `(rows of the unit, group heads, len)`
+    /// and the dens.
+    static ROWBLK: RefCell<(Vec<f64>, Vec<f32>, Vec<f64>)> = const { RefCell::new((Vec::new(), Vec::new(), Vec::new())) };
+}
+
+/// The v1 formulation of a prompt-sized pass with one pass over the keys and one over the values per **block
+/// of rows** instead of per row. [`attend_fused`] streams a KV head's whole prefix of keys and values from
+/// memory once per row (7B at 8,000 positions: 4 MB of each per row and KV head, beyond the core's cache), and
+/// that stream, not the arithmetic, is what bounds it. Here a unit is ([`RB_ROWS`] consecutive rows, KV head):
+///
+/// 1. **scores**: the keys in tiles of [`RB_KTILE`] positions; for each tile every row of the unit and every
+///    head of the group computes its scores of that tile ([`simd::scores_head_512`]: each score alone, the same
+///    operations as in any other grouping);
+/// 2. per (row, head): the maximum over the row's scores (the rule of [`attend_tile`] with one block) and
+///    `e_j = exp(s_j - m) as f32`, one element at a time;
+/// 3. **values**: the values in tiles of [`RB_VTILE`] positions; for each tile every row adds its `e_j v_j` of
+///    that tile to its accumulators (in the output row) and its dens, which continue from the previous tile:
+///    each `(row, head, d)` chain still adds in `j` order from position 0, and each den likewise;
+/// 4. `o_d = (acc_d / den) as f32` in float64.
+///
+/// A row's operations and their order per result are those of [`attend_tile`] / [`attend_fused`] with one
+/// block; rows only share the tiles they read. So the bits are identical for any thread count and any number
+/// of rows in the pass (tests compare with [`attend_row_ref`]).
+#[cfg(target_arch = "x86_64")]
+#[allow(clippy::too_many_arguments)]
+fn attend_rowblock<T: Kv>(q: &[f32], k: &[T], v: &[T], rows: usize, start: usize, dm: Dims, out: &mut [f32],
+                          threads: usize) {
+    let Dims { nh, kvh, hd, scale } = dm;
+    let groups = nh / kvh;
+    let (w, stride, nc) = (nh * hd, kvh * hd, hd / 16);
+    assert!(q.len() >= rows * w && out.len() >= rows * w && k.len() >= (start + rows) * stride
+            && v.len() >= (start + rows) * stride && groups <= 64 && hd % 16 == 0 && isa_detected() >= 2);
+    let pool = pool_for(prompt_threads(rows, start, dm, threads));
+    let op = P(out.as_mut_ptr());
+    let unit = |i: usize| {
+        let (rb, g) = (i / kvh, i % kvh);
+        let (t0, t1) = (rb * RB_ROWS, ((rb + 1) * RB_ROWS).min(rows));
+        let nr = t1 - t0;
+        let lmax = start + t1; // the length of the unit's last row
+        ROWBLK.with(|c| {
+            let mut c = c.borrow_mut();
+            let (s, e, dens) = &mut *c;
+            let need = nr * groups * lmax;
+            if s.len() < need || s.capacity() > 2 * need + (1 << 17) {
+                // a long pass must not keep its scratch for good on every pool thread
+                *s = vec![0f64; need];
+                *e = vec![0f32; need];
+            }
+            dens.clear();
+            dens.resize(nr * groups, 0.0);
+            let (sp, ep) = (s.as_mut_ptr(), e.as_mut_ptr());
+            // SAFETY: the CPU has AVX-512 (asserted above); every index is in bounds of q, k, v (asserted) and of
+            // the (nr, groups, lmax) scratch (a row's positions end at its length <= lmax); the unit writes
+            // rows [t0, t1) x the heads of group g of `out`, no other unit's.
+            unsafe {
+                let kp = k.as_ptr().add(g * hd);
+                let mut tj = 0;
+                while tj < lmax {
+                    let te = (tj + RB_KTILE).min(lmax);
+                    for r in 0..nr {
+                        let len = start + t0 + r + 1;
+                        if tj >= len {
+                            continue;
+                        }
+                        let qr = q.as_ptr().add((t0 + r) * w + g * groups * hd);
+                        for h in 0..groups {
+                            simd::scores_head_512::<T>(qr.add(h * hd), kp, stride, nc, tj, te.min(len),
+                                                       sp.add((r * groups + h) * lmax), scale);
+                        }
+                    }
+                    tj = te;
+                }
+                for r in 0..nr {
+                    let len = start + t0 + r + 1;
+                    for h in 0..groups {
+                        let srow = sp.add((r * groups + h) * lmax);
+                        let x = simd::max_512(srow, len);
+                        let m = if x > f64::NEG_INFINITY { x } else { f64::NEG_INFINITY };
+                        simd::exp_row_512(srow, ep.add((r * groups + h) * lmax), len, m);
+                    }
+                }
+                let vp = v.as_ptr().add(g * hd);
+                let mut tv = 0;
+                while tv < lmax {
+                    let te = (tv + RB_VTILE).min(lmax);
+                    for r in 0..nr {
+                        let len = start + t0 + r + 1;
+                        if tv >= len {
+                            continue;
+                        }
+                        simd::pv_row_tile_512::<T>(ep.add(r * groups * lmax + tv), lmax, te.min(len) - tv,
+                                                   vp.add(tv * stride), stride, groups, nc,
+                                                   op.at((t0 + r) * w + g * groups * hd).0, hd,
+                                                   &mut dens[r * groups..(r + 1) * groups], tv == 0);
+                    }
+                    tv = te;
+                }
+                for r in 0..nr {
+                    for h in 0..groups {
+                        let den = dens[r * groups + h];
+                        let o = std::slice::from_raw_parts_mut(op.at((t0 + r) * w + (g * groups + h) * hd).0, hd);
+                        for od in o.iter_mut() {
+                            *od = (*od as f64 / den) as f32;
+                        }
+                    }
+                }
+            }
+        });
+    };
+    run_units(pool, rows.div_ceil(RB_ROWS) * kvh, &unit);
+}
+
+/// Other architectures have no row-block kernels ([`rowblock_eligible`] is false there).
+#[cfg(not(target_arch = "x86_64"))]
+#[allow(clippy::too_many_arguments)]
+fn attend_rowblock<T: Kv>(q: &[f32], k: &[T], v: &[T], rows: usize, start: usize, dm: Dims, out: &mut [f32],
+                          threads: usize) {
+    attend_fused(q, k, v, rows, start, dm, out, threads, 0);
 }
 
 /// Positions per unit of the score and exp phases of [`attend_split`] (a multiple of 16; 256 KiB of float32
@@ -1539,6 +1793,20 @@ fn attn_set_split(mode: u8) {
     SPLIT_MODE.store(mode.min(2), Ordering::Relaxed);
 }
 
+/// The row-block engine of prompt-sized passes ([`attend_rowblock`]): 0 = automatic, 1 = whenever the kernels
+/// allow, 2 = never (tests and benches: the bits do not depend on it).
+#[pyfunction]
+fn attn_set_rowblock(mode: u8) {
+    ROWBLOCK_MODE.store(mode.min(2), Ordering::Relaxed);
+}
+
+/// The threads a prompt-sized pass of `rows` rows from position `start` uses when none are given (status
+/// and benches; see [`prompt_threads`]).
+#[pyfunction]
+fn attn_prompt_threads(rows: usize, start: usize, nh: usize, kvh: usize, hd: usize) -> usize {
+    prompt_threads(rows, start, Dims { nh, kvh, hd, scale: 1.0 }, 0)
+}
+
 /// float32 -> bfloat16 bit patterns (round to nearest even), as the bf16 cache stores them.
 #[pyfunction]
 fn bf16_round<'py>(x: &Bound<'py, numpy::PyArray1<f32>>, out: &Bound<'py, numpy::PyArray1<u16>>) -> PyResult<()> {
@@ -1850,6 +2118,60 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn rowblock_matches_original_kernel() {
+        if isa_detected() < 2 {
+            return;
+        }
+        for (nh, kvh, hd) in [(28usize, 4usize, 128usize), (40, 8, 128), (14, 2, 64), (6, 2, 32), (4, 4, 16), (3, 1, 48)] {
+            let dm = Dims { nh, kvh, hd, scale: 1.0 / (hd as f64).sqrt() };
+            let st = kvh * hd;
+            // rows that do and do not fill the last unit, lengths around the key and value tiles, a pass from 0
+            for (len, rows) in [(1usize, 1usize), (9, 9), (40, 17), (257, 8), (300, 33), (530, 16), (777, 5)] {
+                let q = data(rows * nh * hd, 31 + len as u64);
+                let k = data(len * st, 32);
+                let v = data(len * st, 33);
+                let start = len - rows;
+                let mut want = vec![0f32; rows * nh * hd];
+                for t in 0..rows {
+                    attend_row_ref(&q[t * nh * hd..(t + 1) * nh * hd], &k, &v, start + t + 1, dm,
+                                   &mut want[t * nh * hd..(t + 1) * nh * hd]);
+                }
+                let kb: Vec<u16> = k.iter().map(|&x| bf16_rne(x)).collect();
+                let vb: Vec<u16> = v.iter().map(|&x| bf16_rne(x)).collect();
+                let mut wantb = vec![0f32; rows * nh * hd];
+                attend_tile(&q, &kb, &vb, rows, start, dm, &mut wantb, 1, 0);
+                for threads in [1usize, 2, 3, 5, 16] {
+                    let mut a = vec![0f32; rows * nh * hd];
+                    attend_rowblock(&q, &k, &v, rows, start, dm, &mut a, threads);
+                    assert_eq!(a, want, "dims {nh}/{kvh}/{hd} len {len} rows {rows} threads {threads}");
+                    let mut a = vec![0f32; rows * nh * hd];
+                    attend_rowblock(&q, &kb, &vb, rows, start, dm, &mut a, threads);
+                    assert_eq!(a, wantb, "bf16 dims {nh}/{kvh}/{hd} len {len} rows {rows} threads {threads}");
+                }
+            }
+        }
+        // the public entry takes prompt-sized passes there and gives the same bits as the fused units
+        let dm = Dims { nh: 14, kvh: 2, hd: 64, scale: 0.125 };
+        let (len, rows) = (700usize, 40usize);
+        assert!(rowblock_eligible(rows, len - rows, dm, 0) && !rowblock_eligible(rows, len - rows, dm, 256));
+        assert!(!rowblock_eligible(RB_ROWS, len - RB_ROWS, dm, 0) && !rowblock_eligible(rows, 0, dm, 0));
+        let (q, k, v) = (data(rows * 14 * 64, 41), data(len * 128, 42), data(len * 128, 43));
+        let (mut a, mut b) = (vec![0f32; rows * 14 * 64], vec![0f32; rows * 14 * 64]);
+        attend_rows(&q, &k, &v, rows, len - rows, dm, &mut a, 3, 0);
+        attend_fused(&q, &k, &v, rows, len - rows, dm, &mut b, 3, 0);
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn prompt_threads_rules() {
+        let dm = Dims { nh: 28, kvh: 4, hd: 128, scale: 1.0 };
+        assert_eq!(prompt_threads(256, 4000, dm, 5), 5); // an explicit count wins
+        let t = prompt_threads(256, 4000, dm, 0);
+        assert_eq!(t, cpus().min(8).max((cpus() / 2).min(16)));
+        assert_eq!(prompt_threads(2, 10, dm, 0), auto_threads(2, 10, 0)); // little work: as before
     }
 
     #[test]
