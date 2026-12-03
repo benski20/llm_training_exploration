@@ -563,3 +563,26 @@ Per turn in `results.json`: `ttft_s`, `prompt_pass_s`, `rows_run`, `rows_reused`
 Optional: `TARGET_SLOTS` (5120), `REQ_TIMEOUT` (3600), `TIMEOUT`, `EXTRA` (`--opt NAME=VALUE`, `--preview`). It
 runs the document's prompt pass 1 + `TURNS` times without reuse and once with it: roughly 10 to 15 minutes at
 4,000 tokens by the tables above (a projection, not measured).
+
+## Fifth round on AWS: conversations through the API, side-by-side block preparation (one run each, 2026-12-03)
+
+A fresh c7i.8xlarge client beside an L40S provider, 7B.
+
+**A conversation through the client API** (`aws/api-4k.json`, `deploy/aws/jobs/apicontext.sh`): a first message with
+a 3,996-token document holding planted facts, then three follow-ups that each ask for one fact and re-send the
+whole conversation, as any OpenAI-compatible client does.
+
+| turn | prompt tokens | first token, reuse off | first token, reuse on | tokens run / reused with reuse on |
+|---|---|---|---|---|
+| 0 | 3,996 | 101.5 s | 96.1 s | 3,996 / 0 |
+| 1 | 4,026 | 91.6 s | 1.7 s | 26 / 4,000 |
+| 2 | 4,055 | 103.3 s | 1.2 s | 25 / 4,030 |
+| 3 | 4,084 | 106.6 s | 1.2 s | 25 / 4,059 |
+
+Every answer contained its planted fact; the answers with reuse on and off are identical turn by turn; no integrity
+failures. Decode 9-11 tok/s in both. Requests over the 32,768-token window (non-streaming, streaming, and messages
+plus `max_tokens`) each got a 400 `context_length_exceeded` naming the window and the request's size within 0.2 s.
+
+**Block preparation side by side** (`aws/lc4-8k.json`): 7,993 prompt tokens, cold: first token 225.7 s (fourth
+round: 241.7 s), prompt pass 207.5 s (223.4 s); answer digests equal to the earlier rounds. Less than projected
+(160-195 s).

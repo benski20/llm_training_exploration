@@ -1,0 +1,342 @@
+{
+ "model": "qwen2.5-7b-instruct",
+ "prompt_tokens_asked": 4000,
+ "turns": 3,
+ "answer_tokens": 128,
+ "document_sized": "cut with the pack's tokenizer",
+ "host_cpus": 32,
+ "facts": [
+  "amber",
+  "birch",
+  "cedar",
+  "delta"
+ ],
+ "runs": {
+  "reuse_off": {
+   "warmup_s": 5.28,
+   "turns": [
+    {
+     "ttft_s": 101.541,
+     "seconds": 101.96,
+     "prompt_pass_s": 90.146,
+     "prompt_tokens": 3996,
+     "rows_reused": 0,
+     "rows_run": 3996,
+     "progress_prompt_rows": 3996,
+     "completion_tokens": 5,
+     "finish_reason": "stop",
+     "answer": "4217",
+     "fact_in_answer": true,
+     "digest": {
+      "answer_tokens": 4,
+      "answer_tokens_sha256": "7ed30b879464d6ffa2fa66de2142ccfa34adc76caf4500d6edfe0675f1b1bcb0",
+      "answer_logprobs_sha256": "2a8a8fab73aa4f77bb3e677614b9e7f1dc4b63963e7d4709f1a30ee4afe553c2"
+     },
+     "decode_tokens_per_s": 9.15
+    },
+    {
+     "ttft_s": 91.62,
+     "seconds": 91.993,
+     "prompt_pass_s": 91.528,
+     "prompt_tokens": 4026,
+     "rows_reused": 0,
+     "rows_run": 4026,
+     "progress_prompt_rows": 4026,
+     "completion_tokens": 5,
+     "finish_reason": "stop",
+     "answer": "5596",
+     "fact_in_answer": true,
+     "digest": {
+      "answer_tokens": 4,
+      "answer_tokens_sha256": "0cd59c7652d525419df36c0fe13c9689165dae171ea023a5ae19b81af6857709",
+      "answer_logprobs_sha256": "908c5911aa1d4bf4e5aebdf828484bf9db252f126b8617f71234dd659702e035"
+     },
+     "decode_tokens_per_s": 10.83
+    },
+    {
+     "ttft_s": 103.268,
+     "seconds": 103.628,
+     "prompt_pass_s": 103.214,
+     "prompt_tokens": 4055,
+     "rows_reused": 0,
+     "rows_run": 4055,
+     "progress_prompt_rows": 4055,
+     "completion_tokens": 5,
+     "finish_reason": "stop",
+     "answer": "6975",
+     "fact_in_answer": true,
+     "digest": {
+      "answer_tokens": 4,
+      "answer_tokens_sha256": "80be19aff93670f8fa9f8b072b93451fadb9938e5a58f7942a97c12c3e0c71a0",
+      "answer_logprobs_sha256": "8c4687a0d1144fc9ab110089d095f287474c8429765187a752d825fa7e788780"
+     },
+     "decode_tokens_per_s": 11.22
+    },
+    {
+     "ttft_s": 106.637,
+     "seconds": 107.012,
+     "prompt_pass_s": 106.589,
+     "prompt_tokens": 4084,
+     "rows_reused": 0,
+     "rows_run": 4084,
+     "progress_prompt_rows": 4084,
+     "completion_tokens": 5,
+     "finish_reason": "stop",
+     "answer": "8354",
+     "fact_in_answer": true,
+     "digest": {
+      "answer_tokens": 4,
+      "answer_tokens_sha256": "ee196c49e9d68cd83c569a5206474be3ece723b7cf2cf39198bffad73e0d80ae",
+      "answer_logprobs_sha256": "ec6f6b2bef57631edcb0d8283eee6933d2e264ad49693fef4b9fbc92d29c0adb"
+     },
+     "decode_tokens_per_s": 10.7
+    }
+   ],
+   "prefix_cache": null,
+   "integrity_failures": 0,
+   "mask_stock": {
+    "stock_slots": 304,
+    "target_slots": 5120,
+    "capacity_slots": 5248,
+    "target_reason": "mask_target_slots was set explicitly",
+    "on_disk": false,
+    "cold_above_slots": null,
+    "admission": "overcommit",
+    "chunk_slots": 8,
+    "prompt_tokens_max": 32767,
+    "prompt_stream": true,
+    "prompt_stream_rows": 256,
+    "slots_per_s": 56.95,
+    "wait_s": 3600.0,
+    "waiting": null
+   }
+  },
+  "reuse_on": {
+   "warmup_s": 5.39,
+   "turns": [
+    {
+     "ttft_s": 96.14,
+     "seconds": 96.572,
+     "prompt_pass_s": 95.969,
+     "prompt_tokens": 3996,
+     "rows_reused": 0,
+     "rows_run": 3996,
+     "progress_prompt_rows": 3996,
+     "completion_tokens": 5,
+     "finish_reason": "stop",
+     "answer": "4217",
+     "fact_in_answer": true,
+     "digest": {
+      "answer_tokens": 4,
+      "answer_tokens_sha256": "7ed30b879464d6ffa2fa66de2142ccfa34adc76caf4500d6edfe0675f1b1bcb0",
+      "answer_logprobs_sha256": "2a8a8fab73aa4f77bb3e677614b9e7f1dc4b63963e7d4709f1a30ee4afe553c2"
+     },
+     "decode_tokens_per_s": 9.08
+    },
+    {
+     "ttft_s": 1.746,
+     "seconds": 2.174,
+     "prompt_pass_s": 1.153,
+     "prompt_tokens": 4026,
+     "rows_reused": 4000,
+     "rows_run": 26,
+     "progress_prompt_rows": 26,
+     "completion_tokens": 5,
+     "finish_reason": "stop",
+     "answer": "5596",
+     "fact_in_answer": true,
+     "digest": {
+      "answer_tokens": 4,
+      "answer_tokens_sha256": "0cd59c7652d525419df36c0fe13c9689165dae171ea023a5ae19b81af6857709",
+      "answer_logprobs_sha256": "908c5911aa1d4bf4e5aebdf828484bf9db252f126b8617f71234dd659702e035"
+     },
+     "decode_tokens_per_s": 10.54
+    },
+    {
+     "ttft_s": 1.158,
+     "seconds": 1.546,
+     "prompt_pass_s": 1.072,
+     "prompt_tokens": 4055,
+     "rows_reused": 4030,
+     "rows_run": 25,
+     "progress_prompt_rows": 25,
+     "completion_tokens": 5,
+     "finish_reason": "stop",
+     "answer": "6975",
+     "fact_in_answer": true,
+     "digest": {
+      "answer_tokens": 4,
+      "answer_tokens_sha256": "80be19aff93670f8fa9f8b072b93451fadb9938e5a58f7942a97c12c3e0c71a0",
+      "answer_logprobs_sha256": "8c4687a0d1144fc9ab110089d095f287474c8429765187a752d825fa7e788780"
+     },
+     "decode_tokens_per_s": 10.32
+    },
+    {
+     "ttft_s": 1.224,
+     "seconds": 1.658,
+     "prompt_pass_s": 1.06,
+     "prompt_tokens": 4084,
+     "rows_reused": 4059,
+     "rows_run": 25,
+     "progress_prompt_rows": 25,
+     "completion_tokens": 5,
+     "finish_reason": "stop",
+     "answer": "8354",
+     "fact_in_answer": true,
+     "digest": {
+      "answer_tokens": 4,
+      "answer_tokens_sha256": "ee196c49e9d68cd83c569a5206474be3ece723b7cf2cf39198bffad73e0d80ae",
+      "answer_logprobs_sha256": "ec6f6b2bef57631edcb0d8283eee6933d2e264ad49693fef4b9fbc92d29c0adb"
+     },
+     "decode_tokens_per_s": 11.02
+    }
+   ],
+   "prefix_cache": {
+    "hits": 3,
+    "misses": 1,
+    "mismatches": 0,
+    "reused_tokens": 12089,
+    "stored": 3,
+    "refused": 0,
+    "evicted": 0,
+    "expired": 0,
+    "wiped_all": 0,
+    "waits": 3,
+    "moved": 3,
+    "copied": 0,
+    "copied_tokens": 0,
+    "given_back": 0,
+    "subsumed": 0,
+    "scope_waits": 0,
+    "truncated": 0,
+    "entries": 0,
+    "bytes": 0,
+    "max_bytes": 1073741824,
+    "ttl_s": 600,
+    "settling": 1
+   },
+   "integrity_failures": 0,
+   "mask_stock": {
+    "stock_slots": 1188,
+    "target_slots": 5120,
+    "capacity_slots": 5248,
+    "target_reason": "mask_target_slots was set explicitly",
+    "on_disk": false,
+    "cold_above_slots": null,
+    "admission": "overcommit",
+    "chunk_slots": 8,
+    "prompt_tokens_max": 32767,
+    "prompt_stream": true,
+    "prompt_stream_rows": 256,
+    "slots_per_s": 57.46,
+    "wait_s": 3600.0,
+    "waiting": null
+   }
+  }
+ },
+ "errors": [],
+ "context_tokens": 32768,
+ "over_limit": [
+  {
+   "case": "prompt over the window",
+   "error": {
+    "type": "BadRequestError",
+    "status_code": 400,
+    "code": "context_length_exceeded",
+    "message": "this model's maximum context length is 32768 tokens; your messages are 69022 tokens, which leaves no room for an answer. Shorten the messages"
+   },
+   "seconds": 0.177,
+   "refused_400": true
+  },
+  {
+   "case": "prompt over the window, streaming",
+   "error": {
+    "type": "BadRequestError",
+    "status_code": 400,
+    "code": "context_length_exceeded",
+    "message": "this model's maximum context length is 32768 tokens; your messages are 69022 tokens, which leaves no room for an answer. Shorten the messages"
+   },
+   "seconds": 0.155,
+   "refused_400": true
+  },
+  {
+   "case": "prompt + max_tokens over the window",
+   "error": {
+    "type": "BadRequestError",
+    "status_code": 400,
+    "code": "context_length_exceeded",
+    "message": "this model's maximum context length is 32768 tokens; you requested 32800 tokens (32 in the messages, 32768 in max_tokens). Shorten the messages or lower max_tokens to at most 32736 (max_completion_tokens is an upper bound instead: the answer then ends at the context window)"
+   },
+   "seconds": 0.001,
+   "refused_400": true
+  }
+ ],
+ "identity": {
+  "equal": true,
+  "per_turn": [
+   true,
+   true,
+   true,
+   true
+  ],
+  "ttft_s": {
+   "reuse_off": [
+    101.541,
+    91.62,
+    103.268,
+    106.637
+   ],
+   "reuse_on": [
+    96.14,
+    1.746,
+    1.158,
+    1.224
+   ]
+  },
+  "rows_run": {
+   "reuse_off": [
+    3996,
+    4026,
+    4055,
+    4084
+   ],
+   "reuse_on": [
+    3996,
+    26,
+    25,
+    25
+   ]
+  }
+ },
+ "options": {
+  "cache_dir": "/workspace/pgw-apicontext/c",
+  "state_dir": "/workspace/pgw-apicontext/s",
+  "mask_scheme": "plain",
+  "mask_admission": "overcommit",
+  "timeout_s": "3600.0",
+  "mask_wait_s": "3600.0",
+  "ready_timeout_s": "3600.0",
+  "speculation": "off",
+  "mask_target_slots": "5120"
+ },
+ "env": {
+  "PGW_AGENT": "/opt/pgw-agent/instance_agent.py",
+  "PGW_JOB_N": "2",
+  "PGW_PROFILE": "same-zone",
+  "PGW_JOB_RESULT_DIR": "/opt/pgw-jobs/job-002-result",
+  "PGW_LANE_SPIN_AUTO_US": "4000",
+  "PGW_TRIP_FAST": "1",
+  "PGW_TRIP_NATIVE": "1",
+  "PGW_TRIP_DRIVER": "1",
+  "PGW_DECODE_NATIVE": "1",
+  "PGW_TRIP_DECRYPT_AHEAD": "1",
+  "PGW_TRIP_LEASE_AHEAD": "1",
+  "PGW_LANE_WAIT_PREFETCH": "1",
+  "PGW_LANE_MULTI": "1",
+  "PGW_SYNC_MULTI": "1",
+  "PGW_TRIP_NATIVE_MULTI": "1",
+  "PGW_DECODE_NATIVE_MULTI": "1",
+  "PGW_SAMPLE_THREADS": "auto",
+  "PGW_FUSED2_SPLIT": "4"
+ }
+}
