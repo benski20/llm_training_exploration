@@ -854,6 +854,13 @@ first token after 258 s without them, 178 s with lane-sized blocks, 126 s with b
   tag is verified before any of its rows is used and a failure discards the whole read. The prime-field check of
   a block of at least 2^20 values runs over output-column ranges on the native pool (`PGW_PROMPT_CHECK_SPLIT`,
   default 4): exact sums mod p, the same verdict. Both were single-threaded parts of a prompt block.
+- **Limits and progress with the streamed prompt pass.** With it the client library reports the model's context, not the stock, as the longest prompt
+  (`mask_stock.prompt_tokens_max`, `prompt_stream`), and PGW Chat's document budget follows the context when no
+  budget is configured. A prompt pass reports its progress to the caller only (`SequenceInput.progress`: row-layers
+  done of total after each layer's last checked linear; the SDK's `stream.progress`, PGW Chat's `progress`
+  event): nothing is added to any trip. Prefix reuse (9.4b) composes with both settings: a reused prefix takes no
+  rows and no masks, and the pass over the new rows is chunked and streamed like any other when it is longer than
+  `c`.
 
 ### 9.5 Failure handling
 - Service unavailable: retry with backoff (wire client), then fail the request (`unavailable`). KV

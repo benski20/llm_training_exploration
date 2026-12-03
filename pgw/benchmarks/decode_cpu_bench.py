@@ -62,7 +62,7 @@ PRESETS: dict[str, dict[str, int]] = {
 }
 
 
-def build_pack(work: Path, preset: str, layers: int) -> Path:
+def build_pack(work: Path, preset: str, layers: int, max_pos: int = 2048) -> Path:
     from transformers import Qwen2Config, Qwen2ForCausalLM
 
     from pgw.modelpack import pack_checkpoint
@@ -72,6 +72,8 @@ def build_pack(work: Path, preset: str, layers: int) -> Path:
         p["vocab"] = int(os.environ["PGW_BENCH_VOCAB"])
         preset = f"{preset}-v{p['vocab']}"
     ck_root = Path(os.environ.get("PGW_BENCH_CKPT_DIR", str(work)))  # e.g. /dev/shm: the transient checkpoint
+    if max_pos != 2048:  # --context: a longer context window (its own pack)
+        preset = f"{preset}-p{max_pos}"
     ck, pk = ck_root / f"ckpt-{preset}-{layers}", work / f"pack-{preset}-{layers}"
     if (pk / "manifest.json").exists():
         return pk
@@ -81,7 +83,7 @@ def build_pack(work: Path, preset: str, layers: int) -> Path:
     cfg = Qwen2Config(
         vocab_size=p["vocab"], hidden_size=p["hidden_size"], intermediate_size=p["intermediate_size"],
         num_hidden_layers=layers, num_attention_heads=p["num_attention_heads"],
-        num_key_value_heads=p["num_key_value_heads"], max_position_embeddings=2048,
+        num_key_value_heads=p["num_key_value_heads"], max_position_embeddings=max_pos,
         tie_word_embeddings=False, torch_dtype="bfloat16",
     )
     torch.manual_seed(0)
@@ -168,7 +170,10 @@ async def run(args: argparse.Namespace) -> dict[str, Any]:
 
     work = Path(args.workdir or tempfile.mkdtemp(prefix="pgw-dec-"))
     work.mkdir(parents=True, exist_ok=True)
-    pack = ModelPack.open(build_pack(work, args.preset, args.layers))
+    context = max(0, int(args.context))
+    need_pos = context + int(args.prompt_len) + int(args.tokens) + 64
+    pack = ModelPack.open(build_pack(work, args.preset, args.layers,
+                                     2048 if need_pos <= 2048 else 1 << (need_pos - 1).bit_length()))
     if args.masked_head:  # the LM head as one more masked remote linear (weight-free gateway)
         from pgw.engine.masked_head import MaskedHeadPack
         from pgw.modelpack.loader import LinearWeights
@@ -327,7 +332,28 @@ async def run(args: argparse.Namespace) -> dict[str, Any]:
     gen = Generator(model, None, max_batch=8, session_factory=factory, **spec_kw)
     params = SamplingParams(max_tokens=args.tokens, temperature=args.temperature, seed=7, ignore_eos=True,
                             logprobs=args.logprobs)
-    prompt = [(3 * i) % (pack.arch.vocab_size - 1) + 1 for i in range(prompt_len)]
+    prompt = [(3 * i) % (pack.arch.vocab_size - 1) + 1 for i in range(context + prompt_len)]
+
+    def context_prefix() -> Any:
+        """``--context``: a KV cache of that many positions (synthetic keys and values, the same every time) handed
+        to the request as a reused conversation prefix, so the decode passes attend over a long context without
+        a prompt pass (and its masks) of that length."""
+        if not context:
+            return None
+        from pgw.engine.prefix_cache import PrefixHit
+
+        cache = model.new_cache(context + prompt_len + args.tokens + rows_per_pass + 8)
+        cache.reserve(cache.max_len)
+        g = torch.Generator().manual_seed(11)
+        shape = (cache.num_kv_heads, cache.head_dim)
+        base = torch.randn((min(context, 1024), *shape), generator=g, dtype=torch.float32)
+        for lay in range(cache.num_layers):
+            for lo in range(0, context, base.shape[0]):
+                n = min(base.shape[0], context - lo)
+                cache._k[lay, lo : lo + n] = base[:n].to(cache.dtype)
+                cache._v[lay, lo : lo + n] = base[:n].flip(0).to(cache.dtype)
+        cache._len = cache._hi = context
+        return PrefixHit(cache, context)
 
     # LM head + sampling alone (no layers), for the extrapolation
     if args.masked_head:  # one masked head trip (prepare, stub, finish, checks) + sampling
@@ -336,8 +362,9 @@ async def run(args: argparse.Namespace) -> dict[str, Any]:
         head_ms = _time_head(model, args.logprobs)
 
     async def once() -> tuple[float, float, Any]:
+        pre = context_prefix()
         c, t = _cpu_s(), time.perf_counter()
-        out = await gen.agenerate(prompt, params)
+        out = await gen.agenerate(prompt, params, prefix=pre)
         return time.perf_counter() - t, _cpu_s() - c, out
 
     timers = _install_timers(backend, model) if args.breakdown else None
@@ -439,8 +466,9 @@ async def run(args: argparse.Namespace) -> dict[str, Any]:
     for _ in range(3):
         if prof is not None and args.profile_prefill:
             prof.enable()
+        pre = context_prefix()
         t = time.perf_counter()
-        await gen.agenerate(prompt, pparams)
+        await gen.agenerate(prompt, pparams, prefix=pre)
         pre_rows.append(1e3 * (time.perf_counter() - t))
         if prof is not None and args.profile_prefill:
             prof.disable()
@@ -474,7 +502,7 @@ async def run(args: argparse.Namespace) -> dict[str, Any]:
         },
         "laps": laps_report,
         "outputs_repeat_identical": all(o == outs[0] for o in outs),
-        "prompt_len": prompt_len,
+        "prompt_len": prompt_len, "context": context,
         "rows": rows_per_pass, "spec_mode": args.spec_mode if rows_per_pass > 1 else "off",
         **({"pass_gap_ms": args.pass_gap_ms, "gap_prepare": not args.no_gap_prepare,
             "pass_ms_mean": round(1e3 * sum(pass_times) / len(pass_times), 3),
@@ -766,6 +794,9 @@ def main() -> None:
     ap.add_argument("--prime", action="store_true", help="prime-field check segments (p31) + prime_check")
     ap.add_argument("--decrypt-ahead", action="store_true", help="PGW_TRIP_DECRYPT_AHEAD (W r chunks ahead)")
     ap.add_argument("--prompt-len", type=int, default=8, help="prompt tokens (prefill_ms: prompt pass + 1 token)")
+    ap.add_argument("--context", type=int, default=0,
+                    help="positions already in the KV cache when the request starts (a synthetic reused prefix; "
+                         "needs --float-ops native): the decode passes attend over context + prompt + answer")
     ap.add_argument("--repeat", type=int, default=3)
     ap.add_argument("--ring", default="K32A12C27")
     ap.add_argument("--workdir", default=None)

@@ -299,6 +299,11 @@ class ActiveSession:
     prefix_sink: PrefixSink | None = None
     #: Prompt positions served from the conversation's cached KV prefix.
     prefix_reused: int = 0
+    #: Set to a dict before :meth:`run` / :meth:`stream` to follow the prompt pass (a long document takes
+    #: minutes): it receives ``prompt_rows`` (the rows the prompt pass runs: prompt tokens that are not reused),
+    #: ``prompt_rows_done`` (rows that are through every layer, pro rata while a pass is between layers) and
+    #: ``cached_tokens``. Counts the provider sees anyway; never content.
+    progress: dict[str, int] | None = None
     _closed: bool = False
     _outer: Any = None
     _outer_done: bool = False
@@ -324,6 +329,16 @@ class ActiveSession:
 
     def _prefix_kwargs(self) -> dict[str, Any]:
         kw: dict[str, Any] = {}
+        sink = self.progress
+        if sink is not None:
+            rows = max(0, len(self.prompt_ids) - self.prefix_reused)
+            sink.update(prompt_rows=rows, prompt_rows_done=0, cached_tokens=int(self.prefix_reused))
+
+            def report(done: int, total: int, sink: dict[str, int] = sink, rows: int = rows) -> None:
+                # from the pass's thread: one store of an int (row-layers done, as rows)
+                sink["prompt_rows_done"] = rows if total <= 0 else min(rows, rows * int(done) // int(total))
+
+            kw["progress"] = report
         if self.prefix is not None:
             kw["prefix"] = self.prefix
         if self.prefix_sink is not None:
@@ -1893,7 +1908,9 @@ class ModelRuntime:
                         "max_tokens, or retry when the mask factory has added more (the Masks page shows the stock)",
                         details={"needed": need, "entitled": entitled, "available": avail, "promised": held,
                                  "required": required, "prompt_rows": rows0, "admission":
-                                 "overcommit" if over else "entitled", "model": self.name},
+                                 "overcommit" if over else "entitled", "model": self.name,
+                                 # streamed prompt masks: the rows of the prompt's first sub-pass (0: not streamed)
+                                 "prompt_stream_rows": int(stream)},
                     )
                 res = await _reserve_shielded(self.mask_store, self.fingerprint, self.ring, first, rid,
                                               **self._reserve_kw())

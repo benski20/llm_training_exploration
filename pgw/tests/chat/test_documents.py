@@ -468,6 +468,65 @@ def test_the_budget_follows_what_the_mask_stock_can_hold(running: Running) -> No
     assert r["budget"] == 4000 and r["note"] is None and r["limit"]["by"] == "context"
 
 
+_STREAM = {**_STOCK, "admission": "overcommit", "prompt_stream": True, "prompt_stream_rows": 256,
+           "prompt_tokens_max": 32767}
+
+
+def test_with_streamed_prompt_masks_the_context_is_the_document_limit(running: Running) -> None:
+    """The same 2603-slot stock with ``PGW_PROMPT_STREAM=1``: the stock no longer bounds a prompt, so the budget
+    follows the model's context (half of what the answer leaves), not the stock and not the 4000-token default."""
+    running.backend.mask_stock = dict(_STREAM)
+    most = (32768 - 1024) // 2
+    lim = running.http.get("/api/info", headers=running.h()).json()["limits"]
+    assert lim["document_tokens"] == most == 15872
+    assert lim["document_limit"]["by"] == "context" and lim["document_limit"]["stream"] is True
+    pages = list(_PAGES)
+    pages[57] = "The zeppelin maintenance contract was awarded to Nordwind."
+    d = _upload(running, "handbook.pdf", make_pdf(pages)).json()
+    assert d["budget"] == most and d["limit"]["stream"] is True
+    if d["fits"]:  # a long document that goes in whole: the upload says that reading it takes minutes
+        assert d["document"]["tokens"] > 4000 and d["note"].startswith("This is a long document (about ")
+        assert "several minutes" in d["note"] and "progress is shown" in d["note"]
+    small = _upload(running, "small.txt", b"The liquidity coverage ratio was 142 percent.").json()
+    assert small["fits"] is True and small["note"] is None
+    ev = running.chat(message="Who got the zeppelin contract?", attachments=[d["document"]["id"]])
+    att = ev[0]["user_message"]["attachments"][0]
+    assert ev[-1]["type"] == "done" and att["used_tokens"] > 2603  # more than the whole stock holds
+    assert "Nordwind" in running.backend.last_messages[-1]["content"]
+    # a smaller model context bounds it; so does a budget the owner configured
+    running.backend.context = 8192
+    assert _upload(running, "b.pdf", make_pdf(pages)).json()["budget"] == (8192 - 1024) // 2
+    running.backend.context = 32768
+    running.server.doc_tokens = 3000
+    r = _upload(running, "c.pdf", make_pdf(pages)).json()
+    assert r["budget"] == 3000 and r["limit"]["configured"] == 3000
+    running.server.doc_tokens = None
+    # the first chunk's masks are not there yet: said in plain words, as without streaming
+    running.backend.mask_stock = {**_STREAM, "stock_slots": 40, "slots_per_s": None}
+    w = _upload(running, "d.pdf", make_pdf(pages)).json()
+    assert w["budget"] == 0 and w["note"].startswith("This server cannot read a document right now")
+    # without streaming nothing changes: the stock is the limit
+    running.backend.mask_stock = {**_STOCK, "admission": "overcommit"}
+    assert _upload(running, "e.pdf", make_pdf(pages)).json()["budget"] == 2587 - 96
+
+
+def test_a_long_prompt_pass_reports_its_progress(running: Running) -> None:
+    """While the model reads a long prompt the stream says how far it is: rows done of total, counts only."""
+    ev = running.chat(message="/read this")
+    kinds = [e["type"] for e in ev]
+    prog = [e for e in ev if e["type"] == "progress"]
+    assert prog and kinds.index("progress") < kinds.index("delta") and ev[-1]["type"] == "done"
+    assert all(set(e) == {"type", "phase", "done", "total"} and e["phase"] == "prompt" for e in prog)
+    assert all(e["total"] == 6000 and 0 <= e["done"] <= 6000 for e in prog)
+    assert [e["done"] for e in prog] == sorted({e["done"] for e in prog})  # only forward, never the same twice
+    last_delta = max(i for i, k in enumerate(kinds) if k == "delta")
+    assert max(i for i, k in enumerate(kinds) if k == "progress") < last_delta
+    # a short prompt pass (most messages) sends none
+    running.backend.read_rows = 100
+    assert "progress" not in [e["type"] for e in running.chat(message="/read this")]
+    assert "progress" not in [e["type"] for e in running.chat(message="/slow hello")]
+
+
 def test_while_the_stock_fills_the_chat_says_how_long_a_document_it_takes_right_now(running: Running) -> None:
     running.backend.mask_stock = {**_STOCK, "admission": "overcommit", "capacity_slots": 32896, "stock_slots": 300,
                                   "slots_per_s": 2.0}

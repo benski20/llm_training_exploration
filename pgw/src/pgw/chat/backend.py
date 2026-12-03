@@ -129,6 +129,12 @@ class _SDKStream:
                 if text:
                     yield text
 
+    def progress(self) -> dict[str, Any] | None:
+        """The library's account of the request before its first token (``stream.progress`` of
+        :mod:`pgw.sdk.client`: phase, prompt-pass rows done of total); ``None`` when it gives none."""
+        p = getattr(self._it, "progress", None)
+        return dict(p) if isinstance(p, dict) else None
+
     def close(self) -> None:
         with contextlib.suppress(Exception):
             self._it.close()

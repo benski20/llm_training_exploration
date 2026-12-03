@@ -46,6 +46,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(float_attend, m)?)?;
     m.add_function(wrap_pyfunction!(attn_isa_level, m)?)?;
     m.add_function(wrap_pyfunction!(attn_set_isa_cap, m)?)?;
+    m.add_function(wrap_pyfunction!(attn_set_split, m)?)?;
     m.add_function(wrap_pyfunction!(bf16_round, m)?)?;
     Ok(())
 }
@@ -558,76 +559,101 @@ mod simd {
             let ep = e.as_mut_ptr();
             for h in 0..groups {
                 let hq = g * groups + h;
-                let sp = s_t.as_ptr().add(hq * lmax + j0);
-                let eh = ep.add(h * n);
-                let mv = _mm512_set1_pd(m_t[hq]);
-                let n8 = n / 8 * 8;
-                let mut jj = 0;
-                while jj < n8 {
-                    let x = _mm512_sub_pd(_mm512_loadu_pd(sp.add(jj)), mv);
-                    _mm256_storeu_ps(eh.add(jj), _mm512_cvtpd_ps(exp8(x)));
-                    jj += 8;
-                }
-                for jj in n8..n {
-                    *eh.add(jj) = exp_f64(*sp.add(jj) - m_t[hq]) as f32;
-                }
+                exp_row_512(s_t.as_ptr().add(hq * lmax + j0), ep.add(h * n), n, m_t[hq]);
             }
-            // several heads of the group per pass over V (each V row loaded once for all of them): every
-            // head's accumulators and den see exactly the operations of a one-head pass, in the same order.
-            // The positions go in tiles of PV_TILE rows (the tile stays in cache for all head batches); the
-            // accumulators and dens are carried from tile to tile in memory (f32 / f64 stores and loads are
-            // exact), so each head still adds e_j v_j in j order from 0.
-            let vp = v.as_ptr().add(j0 * stride + g * hd);
-            let nc = hd / 16;
-            let hmax = if nc >= 8 { 2 } else { 4 };
-            let mut dens = [0f64; 64];
-            assert!(groups <= dens.len());
-            let mut t0 = 0;
-            while t0 < n {
-                let tn = (n - t0).min(super::PV_TILE);
-                let init = t0 == 0;
-                let mut h0 = 0;
-                while h0 < groups {
-                    let hn = (groups - h0).min(hmax);
-                    let mut den = [0f64; 4];
-                    den[..hn].copy_from_slice(&dens[h0..h0 + hn]);
-                    let mut outs = [std::ptr::null_mut::<f32>(); 4];
-                    for (i, o) in outs.iter_mut().enumerate().take(hn) {
-                        *o = acc_t.0.add(((g * groups + h0 + i) * nbmax + b) * hd);
-                    }
-                    let eh = ep.add(h0 * n + t0);
-                    let vt = vp.add(t0 * stride);
-                    let mut c = 0;
-                    while c < nc {
-                        let first = c == 0;
-                        let vo = vt.add(16 * c);
-                        macro_rules! pv {
-                            ($n:literal) => {
-                                match hn {
-                                    4 => pv_heads_512::<T, $n, 4>(eh, n, tn, vo, stride, &outs, 16 * c, &mut den, first, init),
-                                    3 => pv_heads_512::<T, $n, 3>(eh, n, tn, vo, stride, &outs, 16 * c, &mut den, first, init),
-                                    2 => pv_heads_512::<T, $n, 2>(eh, n, tn, vo, stride, &outs, 16 * c, &mut den, first, init),
-                                    _ => pv_heads_512::<T, $n, 1>(eh, n, tn, vo, stride, &outs, 16 * c, &mut den, first, init),
-                                }
-                            };
-                        }
-                        let step = match nc - c {
-                            r if r >= 8 => { pv!(8); 8 }
-                            r if r >= 4 => { pv!(4); 4 }
-                            r if r >= 2 => { pv!(2); 2 }
-                            _ => { pv!(1); 1 }
+            pv_group_512::<T>(ep, n, v, j0, j1, g, dm, 0, hd / 16, den_t, acc_t, b, nbmax);
+        });
+    }
+
+    /// `e_j = exp(s_j - m) as f32` for `n` scores: [`exp8`] on 8 lanes, then [`exp_f64`] for the rest (the same
+    /// bits per element whichever does it).
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx2")]
+    pub(super) unsafe fn exp_row_512(sp: *const f64, eh: *mut f32, n: usize, m: f64) {
+        let mv = _mm512_set1_pd(m);
+        let n8 = n / 8 * 8;
+        let mut jj = 0;
+        while jj < n8 {
+            let x = _mm512_sub_pd(_mm512_loadu_pd(sp.add(jj)), mv);
+            _mm256_storeu_ps(eh.add(jj), _mm512_cvtpd_ps(exp8(x)));
+            jj += 8;
+        }
+        for jj in n8..n {
+            *eh.add(jj) = exp_f64(*sp.add(jj) - m) as f32;
+        }
+    }
+
+    /// The value pass of KV head `g` over positions `[j0, j1)` for the 16-float column chunks `[c0, c1)` of
+    /// every head of the group: `acc_d = sum_j e_j v_jd` (float32, `j` order from 0) into `acc_t`, and, when the
+    /// range holds column 0, `den = sum_j e_j` (float64, `j` order) into `den_t`. `ep`: the group's `e` rows
+    /// (head `h` at `ep + h * es`, position `j0` first). Every `(head, d)` is its own chain of operations, so a
+    /// column range computes exactly the bits the whole-row pass computes for those columns.
+    ///
+    /// Several heads of the group per pass over V (each V row loaded once for all of them): every head's
+    /// accumulators and den see exactly the operations of a one-head pass, in the same order. The positions
+    /// go in tiles of PV_TILE rows (the tile stays in cache for all head batches); the accumulators and dens
+    /// are carried from tile to tile in memory (f32 / f64 stores and loads are exact), so each head still adds
+    /// e_j v_j in j order from 0.
+    #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx2")]
+    pub(super) unsafe fn pv_group_512<T: Kv>(ep: *const f32, es: usize, v: &[T], j0: usize, j1: usize, g: usize,
+                                             dm: Dims, c0: usize, c1: usize, den_t: P<f64>, acc_t: P<f32>, b: usize,
+                                             nbmax: usize) {
+        let Dims { nh, kvh, hd, .. } = dm;
+        let groups = nh / kvh;
+        let stride = kvh * hd;
+        let n = j1 - j0;
+        assert!(j1 * stride <= v.len() && (g + 1) * hd <= stride && c0 < c1 && c1 * 16 <= hd && es >= n);
+        let vp = v.as_ptr().add(j0 * stride + g * hd);
+        let hmax = if c1 - c0 >= 8 { 2 } else { 4 };
+        let mut dens = [0f64; 64];
+        assert!(groups <= dens.len());
+        let mut t0 = 0;
+        while t0 < n {
+            let tn = (n - t0).min(super::PV_TILE);
+            let init = t0 == 0;
+            let mut h0 = 0;
+            while h0 < groups {
+                let hn = (groups - h0).min(hmax);
+                let mut den = [0f64; 4];
+                den[..hn].copy_from_slice(&dens[h0..h0 + hn]);
+                let mut outs = [std::ptr::null_mut::<f32>(); 4];
+                for (i, o) in outs.iter_mut().enumerate().take(hn) {
+                    *o = acc_t.0.add(((g * groups + h0 + i) * nbmax + b) * hd);
+                }
+                let eh = ep.add(h0 * es + t0);
+                let vt = vp.add(t0 * stride);
+                let mut c = c0;
+                while c < c1 {
+                    let first = c == 0;
+                    let vo = vt.add(16 * c);
+                    macro_rules! pv {
+                        ($n:literal) => {
+                            match hn {
+                                4 => pv_heads_512::<T, $n, 4>(eh, es, tn, vo, stride, &outs, 16 * c, &mut den, first, init),
+                                3 => pv_heads_512::<T, $n, 3>(eh, es, tn, vo, stride, &outs, 16 * c, &mut den, first, init),
+                                2 => pv_heads_512::<T, $n, 2>(eh, es, tn, vo, stride, &outs, 16 * c, &mut den, first, init),
+                                _ => pv_heads_512::<T, $n, 1>(eh, es, tn, vo, stride, &outs, 16 * c, &mut den, first, init),
+                            }
                         };
-                        c += step;
                     }
-                    dens[h0..h0 + hn].copy_from_slice(&den[..hn]);
-                    h0 += hn;
+                    let step = match c1 - c {
+                        r if r >= 8 => { pv!(8); 8 }
+                        r if r >= 4 => { pv!(4); 4 }
+                        r if r >= 2 => { pv!(2); 2 }
+                        _ => { pv!(1); 1 }
+                    };
+                    c += step;
                 }
-                t0 += tn;
+                dens[h0..h0 + hn].copy_from_slice(&den[..hn]);
+                h0 += hn;
             }
+            t0 += tn;
+        }
+        if c0 == 0 {
             for (h, d) in dens.iter().enumerate().take(groups) {
                 *den_t.0.add((g * groups + h) * nbmax + b) = *d;
             }
-        });
+        }
     }
 
     /// `acc[0..N] += sum_j e_j * v_j[chunks]` over `tn` positions (`j` order; with `want`, also `den += sum_j e_j`
@@ -898,6 +924,10 @@ pub(crate) fn attend_rows_budget<T: Kv>(q: &[f32], k: &[T], v: &[T], rows: usize
         attend_fused(q, k, v, rows, start, dm, out, threads, block);
         return;
     }
+    if split_eligible(rows, start, dm, threads, block) {
+        attend_split(q, k, v, rows, start, dm, out, threads);
+        return;
+    }
     let tile = attn_tile_rows(rows, start, dm, block, budget);
     let (w, stride) = (dm.nh * dm.hd, dm.kvh * dm.hd);
     let mut r0 = 0;
@@ -1004,6 +1034,148 @@ fn attend_fused<T: Kv>(q: &[f32], k: &[T], v: &[T], rows: usize, start: usize, d
         });
     };
     run_units(pool, rows * kvh, &unit);
+}
+
+/// Positions per unit of the score and exp phases of [`attend_split`] (a multiple of 16; 256 KiB of float32
+/// keys at 7B, read once, in order, by one thread).
+const SPLIT_CHUNK: usize = 128;
+
+/// Context length from which [`attend_split`] is worth its three hand-offs.
+const SPLIT_MIN_LEN: usize = 1024;
+
+/// Rows per pass up to which [`attend_split`] is used (decode-sized passes; a row at a time).
+const SPLIT_MAX_ROWS: usize = 8;
+
+/// [`attend_split`] switch (tests and benches): 0 = automatic, 1 = whenever the kernels allow, 2 = never.
+static SPLIT_MODE: AtomicU8 = AtomicU8::new(0);
+
+/// Whether a v1 (`block = 0`) decode-sized pass runs as [`attend_split`]: the context is long and the pass has
+/// fewer (row, KV head) units than twice the threads, so whole-prefix units would leave threads idle (7B has 4
+/// KV heads: one row is 4 units whatever the context). AVX-512 kernels only (other CPUs keep the units).
+pub(crate) fn split_eligible(rows: usize, start: usize, dm: Dims, threads: usize, block: usize) -> bool {
+    let mode = SPLIT_MODE.load(Ordering::Relaxed);
+    if block != 0 || mode == 2 || rows == 0 || dm.hd % 16 != 0 || dm.nh % dm.kvh != 0 || !cfg!(target_arch = "x86_64")
+        || isa_level() < 2
+    {
+        return false;
+    }
+    if mode == 1 {
+        return true;
+    }
+    threads > 1 && rows <= SPLIT_MAX_ROWS && start + rows >= SPLIT_MIN_LEN && rows * dm.kvh < threads.saturating_mul(2)
+}
+
+thread_local! {
+    /// Per-calling-thread `e` of [`attend_split`]: `(nh, len)` float32.
+    static SPLIT_E: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The v1 formulation of a decode-sized pass over a long context, in units smaller than a KV head's whole
+/// prefix, so that more threads than KV heads share one row. Row by row, three phases:
+///
+/// 1. **scores**: units are chunks of [`SPLIT_CHUNK`] positions (all KV heads): `s_j` of every head and the
+///    chunk's maxima. Each score is computed alone, so any chunking gives its bits; the row maximum is the
+///    maximum of the chunk maxima by the same rule (exact; see `max_512` for signed zeros).
+/// 2. **exp**: the same chunks: `e_j = exp(s_j - m) as f32`, one element at a time.
+/// 3. **values**: units are (KV head, a range of 16-float columns): `acc_d = sum_j e_j v_jd` over the whole
+///    prefix in `j` order from 0, each `(head, d)` its own chain, exactly the v1 sum; the unit holding
+///    column 0 also sums `den` in `j` order. Then `o_d = (acc_d / den) as f32` as in [`attend_tile`].
+///
+/// Every float operation of [`attend_tile`] with one block happens here once, on the same operands in the same
+/// order per result, so the bits are identical for any thread count (tests compare with [`attend_row_ref`]).
+#[cfg(target_arch = "x86_64")]
+#[allow(clippy::too_many_arguments)]
+fn attend_split<T: Kv>(q: &[f32], k: &[T], v: &[T], rows: usize, start: usize, dm: Dims, out: &mut [f32],
+                       threads: usize) {
+    let Dims { nh, kvh, hd, .. } = dm;
+    let groups = nh / kvh;
+    let w = nh * hd;
+    let nc = hd / 16;
+    let pool = pool_for(threads);
+    // column chunks per value unit: about two units per thread over all KV heads
+    let col_units = nc.min((2 * threads.max(1)).div_ceil(kvh)).max(1);
+    let cols = nc.div_ceil(col_units);
+    let col_units = nc.div_ceil(cols);
+    CALL.with(|c| {
+        SPLIT_E.with(|e| {
+            let mut c = c.borrow_mut();
+            let mut e = e.borrow_mut();
+            let (s, bm, mx, pden, _) = &mut *c;
+            for t in 0..rows {
+                let len = start + t + 1;
+                let nch = len.div_ceil(SPLIT_CHUNK);
+                s.resize(nh * len, 0.0);
+                bm.resize(nh * nch, 0.0);
+                mx.resize(nh, 0.0);
+                pden.resize(nh, 0.0);
+                e.resize(nh * len, 0.0);
+                let qt = &q[t * w..(t + 1) * w];
+                let (sp, bmp) = (P(s.as_mut_ptr()), P(bm.as_mut_ptr()));
+                let unit = |b: usize| {
+                    let j0 = b * SPLIT_CHUNK;
+                    let j1 = (j0 + SPLIT_CHUNK).min(len);
+                    for g in 0..kvh {
+                        scores_unit::<T>(qt, k, j0, j1, g, dm, sp, len, bmp, b, nch);
+                    }
+                };
+                run_units(pool, nch, &unit);
+                for hq in 0..nh {
+                    let mut m = f64::NEG_INFINITY;
+                    for &x in &bm[hq * nch..(hq + 1) * nch] {
+                        m = if x > m { x } else { m };
+                    }
+                    mx[hq] = m;
+                }
+                let (sr, mr): (&[f64], &[f64]) = (s, mx);
+                let ep = P(e.as_mut_ptr());
+                let unit = |b: usize| {
+                    let j0 = b * SPLIT_CHUNK;
+                    let n = (j0 + SPLIT_CHUNK).min(len) - j0;
+                    for hq in 0..nh {
+                        // SAFETY: AVX-512 is present (split_eligible); (hq, j0..j0 + n) of `e` is this unit's,
+                        // in bounds of the (nh, len) buffers.
+                        unsafe { simd::exp_row_512(sr.as_ptr().add(hq * len + j0), ep.at(hq * len + j0).0, n, mr[hq]) };
+                    }
+                };
+                run_units(pool, nch, &unit);
+                let er: &[f32] = &e;
+                let o = &mut out[t * w..(t + 1) * w];
+                let (dp, ap) = (P(pden.as_mut_ptr()), P(o.as_mut_ptr()));
+                let unit = |i: usize| {
+                    let (g, cu) = (i / col_units, i % col_units);
+                    let (c0, c1) = (cu * cols, ((cu + 1) * cols).min(nc));
+                    // SAFETY: AVX-512 is present; the unit writes columns [16 c0, 16 c1) of the group's heads
+                    // in `out` (and their dens when c0 = 0), no other unit's; `e` rows are (nh, len).
+                    unsafe {
+                        simd::pv_group_512::<T>(er.as_ptr().add(g * groups * len), len, v, 0, len, g, dm, c0, c1, dp,
+                                                ap, 0, 1)
+                    };
+                };
+                run_units(pool, kvh * col_units, &unit);
+                for hq in 0..nh {
+                    let den = pden[hq];
+                    for od in o[hq * hd..(hq + 1) * hd].iter_mut() {
+                        *od = (*od as f64 / den) as f32;
+                    }
+                }
+            }
+        });
+    });
+    trim_scratch();
+    SPLIT_E.with(|e| {
+        let mut e = e.borrow_mut();
+        if e.capacity() * 4 > ATTN_SCRATCH_BYTES {
+            *e = Vec::new();
+        }
+    });
+}
+
+/// Other architectures have no split kernels ([`split_eligible`] is false there).
+#[cfg(not(target_arch = "x86_64"))]
+#[allow(clippy::too_many_arguments)]
+fn attend_split<T: Kv>(q: &[f32], k: &[T], v: &[T], rows: usize, start: usize, dm: Dims, out: &mut [f32],
+                       threads: usize) {
+    attend_tile(q, k, v, rows, start, dm, out, threads, 0);
 }
 
 /// Scratch budget of one attention call (bytes): row tiles are sized to stay within it.
@@ -1154,20 +1326,42 @@ fn attn_min_work() -> usize {
     std::env::var("PGW_ATTN_MIN_WORK").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(1 << 20)
 }
 
-/// [`auto_threads`] for the decode drivers, which know the model's dimensions: below the context rule a
-/// pass also uses the pool when its work (`rows x (start + rows) x nh x hd`) reaches [`attn_min_work`],
-/// with two threads at the threshold and one more for every half threshold of work (at most 8, half the
-/// CPUs and the pass's (row, KV head) units). Bits do not depend on it.
-pub(crate) fn auto_threads_work(rows: usize, start: usize, dm: Dims, threads: usize) -> usize {
-    let t = auto_threads(rows, start, threads);
-    if threads > 0 || t > 1 {
-        return t;
+/// [`auto_threads`] for the decode drivers, which know the model's dimensions and the formulation. Bits do
+/// not depend on it.
+///
+/// * Below the context rule a pass also uses the pool when its work (`rows x (start + rows) x nh x hd`)
+///   reaches [`attn_min_work`], with two threads at the threshold and one more for every half threshold of
+///   work, at most 8, the pass's units and half the CPUs (the decode thread's helpers and a co-located mask
+///   factory need the others: 4 shared vCPUs, 32B, 300 positions, per layer: one thread 426 us, two 250,
+///   three 324). From 8 thresholds of work on (7B: 2,340 positions) attention is most of a token's client
+///   time and every CPU may be used, as the context rule does.
+/// * A pass of at least 32 thresholds of work (7B: 9,400 positions) whose units allow it uses half the CPUs
+///   up to 16 instead of 8.
+///
+/// Units: (row, KV head) in the v1 formulation, unless [`attend_split`] takes the pass (then as many as the
+/// threads); (row, KV head, block) in v2.
+pub(crate) fn auto_threads_work(rows: usize, start: usize, dm: Dims, threads: usize, block: usize) -> usize {
+    if threads > 0 {
+        return threads;
     }
+    let t = auto_threads(rows, start, 0);
     let min = attn_min_work();
     let work = rows * (start + rows) * dm.nh * dm.hd;
-    // half the CPUs at most: the decode thread's helpers and a co-located mask factory need the others
-    // (4 shared vCPUs, 32B, 300 positions, per layer: one thread 426 us, two 250, three 324)
-    let cap = (cpus() / 2).min(8).min(rows * dm.kvh);
+    let units = if block > 0 {
+        rows * dm.kvh * (start + rows).div_ceil(block)
+    } else if split_eligible(rows, start, dm, usize::MAX, 0) {
+        usize::MAX
+    } else {
+        rows * dm.kvh
+    };
+    if t > 1 {
+        if min > 0 && work >= 32 * min && units > t {
+            return t.max((cpus() / 2).min(16)).min(units);
+        }
+        return t;
+    }
+    let cap_cpus = if min > 0 && work >= 8 * min { cpus() } else { cpus() / 2 };
+    let cap = cap_cpus.min(8).min(units);
     if min == 0 || work < min || cap < 2 {
         return 1;
     }
@@ -1336,6 +1530,13 @@ fn attn_isa_level() -> u8 {
 #[pyfunction]
 fn attn_set_isa_cap(level: u8) {
     ISA_CAP.store(level.min(2), Ordering::Relaxed);
+}
+
+/// The split engine of long-context decode passes ([`attend_split`]): 0 = automatic, 1 = whenever the kernels
+/// allow, 2 = never (tests and benches: the bits do not depend on it).
+#[pyfunction]
+fn attn_set_split(mode: u8) {
+    SPLIT_MODE.store(mode.min(2), Ordering::Relaxed);
 }
 
 /// float32 -> bfloat16 bit patterns (round to nearest even), as the bf16 cache stores them.
@@ -1612,6 +1813,90 @@ mod tests {
             let rot = if d < 32 { -x[d + 32] } else { x[d - 32] };
             assert_eq!(o[d], x[d] * c[d] + rot * s[d]);
         }
+    }
+
+    /// The split engine (long-context decode passes): the original kernel's bits for any thread count, row
+    /// count and context length (chunk and column-range borders included), float32 and bfloat16 caches.
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn split_matches_original_kernel() {
+        if isa_detected() < 2 {
+            return;
+        }
+        for (nh, kvh, hd) in [(28usize, 4usize, 128usize), (40, 8, 128), (14, 2, 64), (6, 2, 32), (4, 4, 16), (3, 1, 48)] {
+            let dm = Dims { nh, kvh, hd, scale: 1.0 / (hd as f64).sqrt() };
+            let st = kvh * hd;
+            for (len, rows) in [(1usize, 1usize), (17, 1), (128, 2), (129, 1), (300, 3), (777, 1), (1500, 2)] {
+                let q = data(rows * nh * hd, 21 + len as u64);
+                let k = data(len * st, 22);
+                let v = data(len * st, 23);
+                let start = len - rows;
+                let mut want = vec![0f32; rows * nh * hd];
+                for t in 0..rows {
+                    attend_row_ref(&q[t * nh * hd..(t + 1) * nh * hd], &k, &v, start + t + 1, dm,
+                                   &mut want[t * nh * hd..(t + 1) * nh * hd]);
+                }
+                let kb: Vec<u16> = k.iter().map(|&x| bf16_rne(x)).collect();
+                let vb: Vec<u16> = v.iter().map(|&x| bf16_rne(x)).collect();
+                let mut wantb = vec![0f32; rows * nh * hd];
+                attend_tile(&q, &kb, &vb, rows, start, dm, &mut wantb, 1, 0);
+                for threads in [1usize, 2, 3, 5, 8, 16] {
+                    let mut a = vec![0f32; rows * nh * hd];
+                    attend_split(&q, &k, &v, rows, start, dm, &mut a, threads);
+                    assert_eq!(a, want, "dims {nh}/{kvh}/{hd} len {len} rows {rows} threads {threads}");
+                    let mut a = vec![0f32; rows * nh * hd];
+                    attend_split(&q, &kb, &vb, rows, start, dm, &mut a, threads);
+                    assert_eq!(a, wantb, "bf16 dims {nh}/{kvh}/{hd} len {len} rows {rows} threads {threads}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn auto_threads_work_rules() {
+        let dm = Dims { nh: 28, kvh: 4, hd: 128, scale: 0.088 };
+        let c = cpus();
+        assert_eq!(auto_threads_work(1, 100, dm, 3, 0), 3); // an explicit count wins
+        assert_eq!(auto_threads_work(1, 10, dm, 0, 0), 1); // little work: the calling thread
+        let t = auto_threads_work(1, 3999, dm, 0, 0);
+        assert!(t >= 1 && t <= c.clamp(1, 8), "{t}");
+        let t = auto_threads_work(1, 15999, dm, 0, 0);
+        assert!(t >= 1 && t <= c.clamp(1, 16), "{t}");
+    }
+
+    /// `cargo test --release -p pgw-fast --lib attn_phases -- --ignored --nocapture`: where one decode row's
+    /// attention time goes at 7B head shapes (scores, exp + values), one thread.
+    #[test]
+    #[ignore]
+    fn attn_phases_7b() {
+        let dm = Dims { nh: 28, kvh: 4, hd: 128, scale: 0.088 };
+        let st = 4 * 128;
+        for (cap, len) in [(2u8, 512usize), (2, 4000), (2, 16000), (1, 512), (1, 4000)] {
+            ISA_CAP.store(cap, Ordering::Relaxed);
+            let q = data(28 * 128, 1);
+            let k = data(len * st, 2);
+            let v = data(len * st, 3);
+            let mut s = vec![0f64; 28 * len];
+            let mut bm = vec![0f64; 28];
+            let mut den = vec![0f64; 28];
+            let mut acc = vec![0f32; 28 * 128];
+            let (mut ta, mut tb) = (f64::MAX, f64::MAX);
+            for _ in 0..10 {
+                let t0 = std::time::Instant::now();
+                for g in 0..4 {
+                    scores_unit::<f32>(&q, &k, 0, len, g, dm, P(s.as_mut_ptr()), len, P(bm.as_mut_ptr()), 0, 1);
+                }
+                ta = ta.min(t0.elapsed().as_secs_f64());
+                let t0 = std::time::Instant::now();
+                for g in 0..4 {
+                    values_unit::<f32>(&v, &s, &bm, 0, len, g, dm, len, P(den.as_mut_ptr()), P(acc.as_mut_ptr()), 0, 1);
+                }
+                tb = tb.min(t0.elapsed().as_secs_f64());
+            }
+            println!("isa {cap} len {len}: scores {:.0} us ({:.2} ns per head-position), exp+values {:.0} us ({:.2} ns)",
+                     ta * 1e6, ta * 1e9 / (28 * len) as f64, tb * 1e6, tb * 1e9 / (28 * len) as f64);
+        }
+        ISA_CAP.store(2, Ordering::Relaxed);
     }
 
     /// `cargo test --release -p pgw-fast --lib attn_time -- --ignored --nocapture`

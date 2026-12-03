@@ -29,17 +29,34 @@ LONG = ("## Masking, in brief\n\nA one-time pad hides each activation: the provi
         "| mask | this computer |\n| matrix product | GPU |\n| check | this computer |\n")
 
 
+#: steps a pretend prompt pass takes (``/read`` and messages with long documents)
+READ_STEPS = 10
+
+
 class _Stream:
-    def __init__(self, text: str, delay: float, exc: BaseException | None):
+    def __init__(self, text: str, delay: float, exc: BaseException | None, read_rows: int = 0):
         self._text, self._delay, self._exc = text, delay, exc
         self.finish_reason: str | None = None
         self.usage: dict[str, Any] | None = None
         self.closed = threading.Event()
+        # a pretend prompt pass of this many rows before the first word (as the library's stream.progress)
+        self._read = int(read_rows)
+        self._progress: dict[str, Any] = {"phase": "queued"}
+
+    def progress(self) -> dict[str, Any]:
+        return dict(self._progress)
 
     def __iter__(self) -> Iterator[str]:
         if self._exc is not None:
             time.sleep(self._delay)
             raise self._exc
+        if self._read:
+            self._progress.update(phase="prompt", prompt_rows=self._read, prompt_rows_done=0, cached_tokens=0)
+            for step in range(1, READ_STEPS + 1):
+                if self.closed.wait(self._delay):
+                    return
+                self._progress["prompt_rows_done"] = self._read * step // READ_STEPS
+        self._progress["phase"] = "answer"
         words = self._text.split(" ")
         for i, w in enumerate(words):
             if self.closed.wait(self._delay):
@@ -124,6 +141,8 @@ class FakeBackend:
         #: the pretend library's ``mask_stock`` (``None``: no figures, as before the model is loaded)
         self.mask_stock: dict[str, Any] | None = None
         self.reuse = False
+        #: rows of the pretend prompt pass of a message that starts with ``/read`` (its progress is shown)
+        self.read_rows = 6000
 
     def mask_room(self, model: str, max_tokens: int) -> dict[str, Any] | None:
         from pgw.chat.status import mask_room
@@ -174,7 +193,10 @@ class FakeBackend:
             delay = max(delay, 0.4)
         elif last.startswith("/long"):
             text = LONG
-        st = _Stream(text, delay, exc)
+        read = self.read_rows if last.startswith("/read") else 0
+        if read:  # ten steps: about 4 s in the demo, half a second in tests
+            delay = max(delay * 20, 0.05)
+        st = _Stream(text, delay, exc, read)
         self.streams.append(st)
         if exc is None:
             self.verified += 1

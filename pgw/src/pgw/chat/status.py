@@ -40,6 +40,10 @@ def mask_room(stock: Any, max_tokens: int) -> dict[str, Any] | None:
                             plus what the factory makes in that time (at 80 % of its last measured rate)
         ready_in_s          until prompt_tokens_now reaches prompt_tokens_max (None: now, or no rate known)
         stock_slots, capacity_slots, slots_per_s, admission, waiting ({"needed", "available"} or None)
+        stream              the library streams prompt masks (``prompt_stream``): a prompt starts when the masks
+                            of its first chunk are in stock and takes the rest as they are made, so the stock's
+                            size is no limit (``prompt_tokens_max`` is then what the model's context allows) and
+                            ``prompt_tokens_now`` is all or nothing
     """
     if not isinstance(stock, dict) or not isinstance(stock.get("capacity_slots"), int | float):
         return None
@@ -48,6 +52,23 @@ def mask_room(stock: Any, max_tokens: int) -> dict[str, Any] | None:
     cap = int(stock["capacity_slots"])
     adm = "overcommit" if stock.get("admission") == "overcommit" else "entitled"
     chunk = int(stock.get("chunk_slots") or 8)
+    first = _num(stock.get("prompt_stream_rows")) if stock.get("prompt_stream") and adm == "overcommit" else None
+    if first:  # streamed prompt masks: the first chunk and two decode chunks must be in stock, nothing more
+        top = int(_num(stock.get("prompt_tokens_max")) or prompt_room(cap, adm, max_tokens, chunk))
+        need = int(first) + 2 * chunk
+        have = _num(stock.get("stock_slots"))
+        rate = _num(stock.get("slots_per_s"))
+        wait = _num(stock.get("wait_s")) or 0.0
+        now, ready = top, None
+        if have is not None and have + (rate * wait * RATE_SHARE if rate else 0.0) < need:
+            now = 0
+            ready = max(0.0, (need - have) / (rate * RATE_SHARE) - wait) if rate else None
+        w = stock.get("waiting")
+        return {"prompt_tokens_max": top, "prompt_tokens_now": now, "ready_in_s": ready,
+                "stock_slots": None if have is None else int(have), "capacity_slots": cap,
+                "slots_per_s": rate, "admission": adm, "stream": True,
+                "waiting": {"needed": int(w.get("needed") or 0), "available": int(w.get("available") or 0)}
+                if isinstance(w, dict) else None}
     top = prompt_room(cap, adm, max_tokens, chunk)
     beside = cap - top  # what a request needs in stock beside its prompt
     have = _num(stock.get("stock_slots"))
@@ -62,7 +83,7 @@ def mask_room(stock: Any, max_tokens: int) -> dict[str, Any] | None:
     w = stock.get("waiting")
     return {"prompt_tokens_max": int(top), "prompt_tokens_now": int(now), "ready_in_s": ready,
             "stock_slots": None if have is None else int(have), "capacity_slots": cap,
-            "slots_per_s": rate, "admission": adm,
+            "slots_per_s": rate, "admission": adm, "stream": False,
             "waiting": {"needed": int(w.get("needed") or 0), "available": int(w.get("available") or 0)}
             if isinstance(w, dict) else None}
 
@@ -101,6 +122,8 @@ def summarize(status: dict[str, Any], model: str, *, warming: bool = False,
         out["mask_stock"] = {
             "ready": _num(ms.get("stock_slots")), "capacity": _num(ms.get("capacity_slots")),
             "prompt_tokens_max": _num(ms.get("prompt_tokens_max")), "slots_per_s": _num(ms.get("slots_per_s")),
+            # streamed prompt masks: a long message takes its masks as they are made (the stock is no limit)
+            "stream": bool(ms.get("prompt_stream")),
             "waiting": {"needed": int(w.get("needed") or 0), "available": int(w.get("available") or 0)}
             if isinstance(w, dict) else None}
     state = h.get("state")

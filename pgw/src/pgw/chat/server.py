@@ -114,8 +114,14 @@ MAX_MESSAGE_CHARS = 32_000
 MAX_INSTRUCTIONS_CHARS = 8_000
 MAX_TOKENS_LIMIT = 8192
 #: tokens of attached documents one message may bring by default (``pgw sdk serve --chat-document-tokens``): every
-#: prompt token costs masked compute, so the default is well below the model's context
+#: prompt token costs masked compute, so the default is well below the model's context. When the client library
+#: streams prompt masks (``PGW_PROMPT_STREAM=1``: the mask stock no longer bounds a prompt) and no budget was
+#: configured, the model's context sets the budget instead (:meth:`ChatApp.doc_limits`)
 DEFAULT_DOC_TOKENS = 4000
+#: a prompt pass of fewer rows than this is over before a progress line could be read
+PROGRESS_MIN_ROWS = 256
+#: a document of more tokens than this takes minutes to read: the upload says so
+LONG_DOC_TOKENS = 4000
 #: prompt tokens kept free of documents when the mask stock sets the budget: the chat template's own tokens and a
 #: short question
 PROMPT_RESERVE_TOKENS = 96
@@ -158,7 +164,9 @@ class ChatApp:
         heartbeat_s: Interval of SSE keep-alive comments (they also detect a closed browser tab).
         history_dir: Shown on the privacy screen (where conversations are kept).
         demo: The backend gives canned answers (the page shows a banner).
-        doc_tokens: Tokens of attached documents one message may bring (see :func:`pgw.chat.documents.document_budget`).
+        doc_tokens: Tokens of attached documents one message may bring (see
+            :func:`pgw.chat.documents.document_budget`). ``None`` (default): :data:`DEFAULT_DOC_TOKENS`, or what
+            the model's context allows when the client library streams prompt masks.
         front_door: What stands in front of the app (:class:`pgw.sdk.serve_guard.FrontDoor`; ``pgw sdk serve``
             hands over its own, so the API's limits and the chat read a request the same way). It says which
             forwarded headers are believed: the scheme decides the cookie's ``Secure`` flag and what ``Origin``
@@ -172,7 +180,7 @@ class ChatApp:
                  token: str | None = None, auth: str = "bearer", mount: str = "", deployment: str = "local",
                  static_dir: Path | None = None, default_model: str | None = None, heartbeat_s: float = 1.0,
                  max_tokens: int = 1024, history_dir: Path | None = None, demo: bool = False,
-                 doc_tokens: int = DEFAULT_DOC_TOKENS, trusted_proxy: bool = False,
+                 doc_tokens: int | None = None, trusted_proxy: bool = False,
                  front_door: FrontDoor | None = None):
         if auth not in ("bearer", "cookie"):
             raise ValueError("auth must be 'bearer' or 'cookie'")
@@ -198,7 +206,8 @@ class ChatApp:
         self.max_tokens = max_tokens
         self.history_dir = history_dir
         self.demo = demo
-        self.doc_tokens = max(0, int(doc_tokens))
+        #: the configured document budget; ``None``: the default (see :meth:`doc_limits`)
+        self.doc_tokens: int | None = None if doc_tokens is None else max(0, int(doc_tokens))
         #: what stands in front: which forwarded headers of a request are believed (none by default)
         self.front_door = front_door if front_door is not None else FrontDoor("proxy" if trusted_proxy else "direct")
         self.sessions = Sessions()
@@ -322,11 +331,21 @@ class ChatApp:
         ``most``: that, capped by what the mask stock can ever hold. ``now``: that, capped by the encryption masks
         that are ready or will be within the library's wait (``used``: prompt tokens of this message that are not
         documents). ``by``: ``"masks"`` while the stock is what limits ``now``, ``"store"`` when its capacity
-        limits ``most``, else ``"context"``. ``ready_in_s``: until ``now`` reaches ``most``."""
-        base = docs.document_budget(self.context_tokens(model), max_tokens or self.max_tokens, self.doc_tokens)
+        limits ``most``, else ``"context"``. ``ready_in_s``: until ``now`` reaches ``most``.
+
+        ``stream``: the client library streams prompt masks, so a message takes its masks as they are made and
+        the stock's size is no limit; without a configured budget the model's context then sets it (half of
+        what the answer leaves, as always), instead of :data:`DEFAULT_DOC_TOKENS`."""
         room = self.mask_room(model, max_tokens)
+        ctx = self.context_tokens(model)
+        stream = bool(room and room.get("stream"))
+        if self.doc_tokens is not None:
+            configured = self.doc_tokens
+        else:
+            configured = int(ctx) if stream and ctx else DEFAULT_DOC_TOKENS
+        base = docs.document_budget(ctx, max_tokens or self.max_tokens, configured)
         out: dict[str, Any] = {"configured": base, "most": base, "now": base, "by": "context", "ready_in_s": None,
-                               "masks_ready": None, "masks_capacity": None}
+                               "masks_ready": None, "masks_capacity": None, "stream": stream}
         if room is None:
             return out
         spare = PROMPT_RESERVE_TOKENS + max(0, int(used))
@@ -354,6 +373,24 @@ class ChatApp:
         return {"have": max(0, min(need, int(w.get("available") or 0))), "need": need}
 
 
+def _prompt_progress(stream: Any) -> tuple[int, int] | None:
+    """``(rows done, rows in all)`` of a stream's prompt pass while it runs and is long enough to show
+    (:data:`PROGRESS_MIN_ROWS`), from the backend stream's ``progress()``; else ``None``."""
+    fn = getattr(stream, "progress", None)
+    if not callable(fn):
+        return None
+    try:
+        p = fn()
+    except Exception:  # a display must not fail an answer
+        return None
+    if not isinstance(p, dict) or p.get("phase") != "prompt":
+        return None
+    total, done = p.get("prompt_rows"), p.get("prompt_rows_done")
+    if not isinstance(total, int) or not isinstance(done, int) or total < PROGRESS_MIN_ROWS:
+        return None
+    return max(0, min(done, total)), total
+
+
 def _tokens_words(n: int) -> str:
     """``"about 1,200 tokens (roughly 900 words)"``."""
     return f"about {int(n):,} tokens (roughly {max(1, round(int(n) * 0.75 / 50) * 50):,} words)"
@@ -365,6 +402,11 @@ def document_note(tokens: int, lim: dict[str, Any]) -> str | None:
     from pgw.chat.status import wait_words
 
     now, most = int(lim["now"]), int(lim["most"])
+    if tokens <= now and lim.get("stream") and tokens > LONG_DOC_TOKENS:
+        # it fits, and it is long: the wait before the answer is minutes, not seconds
+        return (f"This is a long document ({_tokens_words(tokens)}). Every token is encrypted with a one-time mask "
+                "and every result is checked, so reading it takes several minutes before the answer starts; the "
+                "progress is shown while it is read.")
     if tokens <= now or lim["by"] == "context":
         return None
     if lim["by"] == "masks":
@@ -399,7 +441,7 @@ class ChatServer(ChatApp):
                  token: str | None = None, static_dir: Path | None = None, default_model: str | None = None,
                  heartbeat_s: float = 1.0, max_tokens: int = 1024, history_dir: Path | None = None,
                  demo: bool = False, documents: docs.DocumentStore | None = None,
-                 doc_tokens: int = DEFAULT_DOC_TOKENS):
+                 doc_tokens: int | None = None):
         if host != "127.0.0.1":
             raise ValueError("pgw chat binds to 127.0.0.1 only")
         super().__init__(backend, store, documents=documents, token=token, static_dir=static_dir,
@@ -1203,6 +1245,7 @@ class ChatHandler(BaseHTTPRequestHandler):
         pump: threading.Thread | None = None
         gone = False
         waiting: dict[str, int] | None = None
+        reading: tuple[int, int] | None = None
         try:
             start: dict[str, Any] = {"type": "start", "conversation_id": cid, "generation_id": gen.id, "model": model,
                                      "title": conv.get("title") or "", "user_message": user_msg}
@@ -1246,6 +1289,11 @@ class ChatHandler(BaseHTTPRequestHandler):
                             if wait != waiting and (wait is not None or waiting is not None):
                                 send({"type": "waiting", "for": "masks" if wait else None, **(wait or {})})
                             waiting = wait
+                            # the prompt pass of a long message: rows done of total (counts only)
+                            read = _prompt_progress(stream)
+                            if read is not None and read != reading:
+                                send({"type": "progress", "phase": "prompt", "done": read[0], "total": read[1]})
+                                reading = read
                     continue
                 if kind == "delta":
                     if ttft is None:

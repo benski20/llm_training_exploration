@@ -76,6 +76,9 @@ describe("privacy copy", () => {
     expect(f?.detail).toMatch(/about 32,880 tokens/);
     const w = facts(INFO, { ...ST, mask_stock: { ...stock, waiting: { needed: 5000, available: 1200 } } });
     expect(w.find((x) => x.id === "masks")?.detail).toMatch(/waiting for its masks now/);
+    const st = facts(INFO, { ...ST, mask_stock: { ...stock, stream: true } }).find((x) => x.id === "masks");
+    expect(st?.detail).toMatch(/takes its masks as they are made/);
+    expect(st?.detail).not.toMatch(/With a full stock/);
   });
   it("names the prefix-cache signal when it is on, and flags demo and failures", () => {
     const on = facts(INFO, { ...ST, prefix_cache: true });

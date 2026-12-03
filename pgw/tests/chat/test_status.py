@@ -116,12 +116,33 @@ def test_mask_room_says_how_long_a_prompt_can_be_now_and_at_most() -> None:
         "under a minute", "about a minute", "about 4 minutes", "a few minutes")
 
 
+def test_with_streamed_prompt_masks_the_stock_does_not_limit_a_prompt() -> None:
+    """``PGW_PROMPT_STREAM=1``: a prompt starts on its first chunk's masks and takes the rest as they are made, so
+    what a message can bring is what the model's context allows, whatever the stock holds."""
+    s = {**STOCK, "admission": "overcommit", "prompt_stream": True, "prompt_stream_rows": 256,
+         "prompt_tokens_max": 32767}
+    full = mask_room(s, 1024)
+    assert full is not None and full["stream"] is True and full["capacity_slots"] == 2603
+    assert full["prompt_tokens_max"] == full["prompt_tokens_now"] == 32767 and full["ready_in_s"] is None
+    # the first chunk and two decode chunks must be there (or be made within the wait), nothing more
+    assert mask_room({**s, "stock_slots": 272, "slots_per_s": None}, 1024)["prompt_tokens_now"] == 32767  # type: ignore[index]
+    low = mask_room({**s, "stock_slots": 100, "slots_per_s": None}, 1024)
+    assert low is not None and low["prompt_tokens_now"] == 0 and low["ready_in_s"] is None
+    slow = mask_room({**s, "stock_slots": 100, "slots_per_s": 1.0, "wait_s": 10.0}, 1024)
+    assert slow is not None and slow["prompt_tokens_now"] == 0 and round(slow["ready_in_s"]) == round(172 / 0.8 - 10)
+    assert mask_room({**s, "stock_slots": 100}, 1024)["prompt_tokens_now"] == 32767  # type: ignore[index]
+    # the entitled admission never streams, whatever the stock says; nor does a stock without the flag
+    assert mask_room({**s, "admission": "entitled"}, 1024)["stream"] is False  # type: ignore[index]
+    assert mask_room(STOCK, 1024)["stream"] is False  # type: ignore[index]
+
+
 def test_status_shows_the_stock_level_and_a_waiting_request() -> None:
     s = summarize(_st(state="ready", masks_available=1200, mask_stock={
         **STOCK, "stock_slots": 1200, "waiting": {"needed": 5557, "available": 1200, "since": 1.0}}), M)
     assert s["phase"] == "ready" and s["mask_stock"] == {
-        "ready": 1200.0, "capacity": 2603.0, "prompt_tokens_max": 2587.0, "slots_per_s": 18.0,
+        "ready": 1200.0, "capacity": 2603.0, "prompt_tokens_max": 2587.0, "slots_per_s": 18.0, "stream": False,
         "waiting": {"needed": 5557, "available": 1200}}
+    assert summarize(_st(state="ready", mask_stock={**STOCK, "prompt_stream": True}), M)["mask_stock"]["stream"]
     assert summarize(_st(state="ready", masks_available=900), M)["mask_stock"] is None
     p = summarize(_st(state="ready", masks_available=0, factory={"health": {"phase": "producing"}}), M)
     assert p["phase"] == "preparing" and p["title"] == "Preparing encryption masks"

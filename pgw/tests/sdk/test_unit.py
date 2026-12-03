@@ -50,6 +50,7 @@ def test_options_defaults_env_and_validation(monkeypatch: pytest.MonkeyPatch) ->
     from pgw.sdk.options import SDKOptions, default_mask_workers, physical_cores
 
     o = SDKOptions.from_env()
+    assert o.prefix_cache == "auto" and o.prefix_cache_mb == 1024.0 and o.prefix_cache_ttl_s == 600.0
     assert o.mask_scheme == "auto" and o.native and o.masked_head == "auto" and o.prefix_cache == "auto"
     # local masks by default (no provider, no hint): one process, a thread on every core but one
     assert o.scheme == "plain" and o.nice == 19 and o.workers == 1 and o.threads >= 1 and not o.mask_per_core

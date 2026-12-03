@@ -71,9 +71,12 @@ export function facts(info: Info, st: Status | null): Fact[] {
           : `Encryption masks ready: ${ms.ready.toLocaleString("en-US")} of ${ms.capacity.toLocaleString("en-US")}`,
       detail:
         "Every token of a prompt or an answer uses one one-time mask, and no mask is used twice. " +
-        (ms.prompt_tokens_max
-          ? `With a full stock one message can bring about ${ms.prompt_tokens_max.toLocaleString("en-US")} tokens. `
-          : "") +
+        (ms.stream
+          ? "A long message takes its masks as they are made, so the stock does not limit its length" +
+            (ms.prompt_tokens_max ? ` (the model reads up to ${ms.prompt_tokens_max.toLocaleString("en-US")} tokens). ` : ". ")
+          : ms.prompt_tokens_max
+            ? `With a full stock one message can bring about ${ms.prompt_tokens_max.toLocaleString("en-US")} tokens. `
+            : "") +
         `More are made ${onHere()} in the background whenever no answer is being written` +
         (ms.waiting ? "; a message is waiting for its masks now." : "."),
     });

@@ -10,6 +10,8 @@ layer from cache.
 * ``block``: 0 = the v1 formulation (one block; parallel over KV heads and rows only), 256 = v2 "blocked"
   (parallel over KV heads, rows and 256-position blocks; same bits for any thread count).
 * ``kv``: ``f32`` or ``bf16`` cache storage.
+* ``split`` (v1 only): 0 = automatic, 1 = always, 2 = never the split engine of long-context decode passes
+  (units smaller than a KV head's prefix, so that more threads than KV heads share a row; the same bits).
 * Reports per pass (the best of ``--reps``, since the box may be shared; also the median and process CPU
   time): microseconds per layer call, per row per pass (all layers), KV bytes/s
   (``2 ctx kvh hd elem`` per layer per pass, read once by the whole pass) and FLOP/s (``4 nh hd ctx`` per
@@ -17,7 +19,7 @@ layer from cache.
 
 Usage:
     PYTHONPATH=src python benchmarks/attn_cpu_bench.py [--models 0.5b,7b,32b,72b] [--ctx 512,2048,8192]
-        [--threads 1,2,4] [--block 0,256] [--kv f32,bf16] [--rows 1] [--reps 5] [--json out.json]
+        [--threads 1,2,4] [--block 0,256] [--kv f32,bf16] [--split 0] [--rows 1] [--reps 5] [--json out.json]
 """
 
 from __future__ import annotations
@@ -39,7 +41,7 @@ SHAPES = {
 
 
 def run(f: object, model: str, ctx: int, threads: int, block: int, kv: str, rows: int, reps: int,
-        max_gib: float) -> dict:
+        max_gib: float, split: int = 0) -> dict:
     nh, kvh, hd, layers = SHAPES[model]
     elem = 4 if kv == "f32" else 2
     per_layer = 2 * ctx * kvh * hd * elem
@@ -60,6 +62,8 @@ def run(f: object, model: str, ctx: int, threads: int, block: int, kv: str, rows
     call = f.float_rope_attend if kv == "f32" else f.float_rope_attend_bf16
     scale = hd ** -0.5
     start = ctx - rows
+    if hasattr(f, "attn_set_split"):
+        f.attn_set_split(split)
     walls, cpus = [], []
     for rep in range(reps + 1):
         t0, c0 = time.perf_counter(), time.process_time()
@@ -73,7 +77,7 @@ def run(f: object, model: str, ctx: int, threads: int, block: int, kv: str, rows
     best, med = min(walls), statistics.median(walls)
     flops = 4 * nh * hd * ctx * rows
     return {
-        "model": model, "ctx": ctx, "threads": threads, "block": block, "kv": kv, "rows": rows,
+        "model": model, "ctx": ctx, "threads": threads, "block": block, "kv": kv, "rows": rows, "split": split,
         "layers_buffered": nl, "us_per_layer_min": round(best * 1e6, 1), "us_per_layer_median": round(med * 1e6, 1),
         "cpu_us_per_layer": round(min(cpus) * 1e6, 1), "ms_per_row_pass": round(best * layers * 1e3 / rows, 2),
         "gb_per_s": round(per_layer / best / 1e9, 2), "gflop_per_s": round(flops / best / 1e9, 1),
@@ -87,6 +91,7 @@ def main() -> None:
     ap.add_argument("--threads", default="1,2,4")
     ap.add_argument("--block", default="0,256")
     ap.add_argument("--kv", default="f32,bf16")
+    ap.add_argument("--split", default="0", help="v1 split engine: 0 automatic, 1 always, 2 never (list)")
     ap.add_argument("--rows", type=int, default=1)
     ap.add_argument("--reps", type=int, default=5)
     ap.add_argument("--max-gib", type=float, default=1.5)
@@ -101,9 +106,12 @@ def main() -> None:
             for kv in a.kv.split(","):
                 for block in (int(b) for b in a.block.split(",")):
                     for threads in (int(t) for t in a.threads.split(",")):
-                        r = run(f, model, ctx, threads, block, kv, a.rows, a.reps, a.max_gib)
-                        res.append(r)
-                        print(json.dumps(r), flush=True)
+                        for split in (int(x) for x in a.split.split(",")):
+                            if split and block:
+                                continue
+                            r = run(f, model, ctx, threads, block, kv, a.rows, a.reps, a.max_gib, split)
+                            res.append(r)
+                            print(json.dumps(r), flush=True)
     if a.json:
         with open(a.json, "w") as fh:
             json.dump(res, fh, indent=1)

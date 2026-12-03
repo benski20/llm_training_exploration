@@ -32,6 +32,18 @@ major version is 0, minor versions may change interfaces, and such changes are l
   * Why it was needed: `pgw setup` sized the stock for two minutes of demand (2,603 slots at 7B on the
     endpoint), so a prompt of a few thousand tokens was refused. Not yet run on a real server.
 
+* **Long inputs in the SDK and in PGW Chat** ([chat](chat.md#documents), [prefix cache](configuration.md#prefix-cache)).
+  * `stream.progress` on a streaming chat completion: `phase` (`queued`, `prompt`, `answer`) and the prompt
+    pass's rows done of total, for a progress display while a long prompt is read. Counts only.
+  * With streamed prompt masks (`PGW_PROMPT_STREAM=1`, `mask_admission="overcommit"`, both opt-in) `mask_stock`
+    reports `prompt_stream` and the model's context as the longest prompt; PGW Chat's document budget follows the
+    context when `--chat-document-tokens` is not set, and the chat shows "Reading your document: 40%".
+  * `pgw sdk serve --prefix-cache auto|on|off` (`PGW_SERVE_PREFIX_CACHE`; default `auto`: unchanged) and
+    `PGW_PREFIX_CACHE_MB` / `PGW_PREFIX_CACHE_TTL_S`. Prefix reuse is tested together with streamed prompt masks
+    and lane prompt blocks: a follow-up runs only its new tokens, with the same answers.
+  * A decoded token's attention on a long context uses more threads on machines with more cores than the model
+    has KV heads (same results, bit for bit). Measured on 4 vCPUs only.
+
 * **`pgw sdk serve` is held to the standard of a public API**
   ([settings](configuration.md#the-openai-compatible-port-pgw-sdk-serve)).
   * Wrong tokens are limited: after 10 from one address a lockout that starts at 1 s and doubles up to 15

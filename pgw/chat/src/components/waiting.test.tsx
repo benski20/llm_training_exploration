@@ -13,6 +13,15 @@ describe("waiting for encryption masks", () => {
     expect(waitingLine({ ...LIVE, wait: null }, 0)).toBe("Computing on encrypted data");
     expect(waitingLine(LIVE, 5)).toBe("Waiting for the GPU");
   });
+  it("says how much of a long prompt is read, before anything else", () => {
+    const reading = { done: 2400, total: 6000 };
+    expect(waitingLine({ ...LIVE, reading }, 9, true)).toBe("Reading your document: 40%");
+    expect(waitingLine({ ...LIVE, reading }, 0)).toBe("Reading your message: 40%");
+    expect(waitingLine({ ...LIVE, reading: { done: 7000, total: 6000 } }, 0, true)).toBe("Reading your document: 100%");
+    expect(waitingLine({ ...LIVE, reading: null, wait: { have: 1, need: 2 } }, 0)).toBe(
+      "Preparing encryption masks: 1 of 2",
+    );
+  });
   it("shows the server's own words on a document the masks cut, instead of the usual note", () => {
     const note = "Right now a message can bring about 1,200 tokens (roughly 900 words) of documents.";
     render(<FileChip f={{ key: "f1", name: "report.pdf", state: "ready", fits: false, budget: 1200, note }} />);

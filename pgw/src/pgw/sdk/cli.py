@@ -122,7 +122,11 @@ def stock_line(m: dict[str, Any]) -> str | None:
         return None
     cap = int(st["capacity_slots"])
     why = f" ({st['target_reason']})" if st.get("target_reason") else ""
-    if st.get("admission") == "overcommit":
+    if st.get("prompt_stream"):
+        how = (f"a prompt starts when the masks of its first {int(st.get('prompt_stream_rows') or 0)} tokens are in "
+               "stock and takes the rest as they are made, so the model's context is the limit "
+               f"({int(st.get('prompt_tokens_max') or 0)} tokens; PGW_PROMPT_STREAM=1)")
+    elif st.get("admission") == "overcommit":
         how = (f"a prompt of up to {int(st.get('prompt_tokens_max') or 0)} tokens can start, its answer takes masks "
                "as they are made (mask_admission=overcommit)")
     else:
@@ -1050,8 +1054,15 @@ def _serve_guard(token_file: Path | None, limit_flags: dict[str, Any], trusted_p
               help="Serve PGW Chat (the web chat with document upload) under /chat on the same port; its sign-in "
               "takes the bearer token")
 @click.option("--chat-document-tokens", type=click.IntRange(min=0), default=None,
-              help="Tokens of attached documents one chat message may bring (default 4000, and never more than "
-              "half the model's context; larger documents are searched for the passages closest to the question)")
+              help="Tokens of attached documents one chat message may bring (default 4000, or with "
+              "PGW_PROMPT_STREAM=1 what the model's context allows; never more than half the context; larger "
+              "documents are searched for the passages closest to the question)")
+@click.option("--prefix-cache", type=click.Choice(["auto", "on", "off"]), default="auto", show_default=True,
+              envvar="PGW_SERVE_PREFIX_CACHE",
+              help="Reuse the earlier turns of a conversation (chat follow-ups, requests with a conversation_id): a "
+              "follow-up on a long document then runs only its new tokens. on: the provider can tell that a "
+              "request continued an earlier one and how many tokens were new. auto: the library's default "
+              "(reuse only for models without the encrypted output layer)")
 @click.option("--trusted-proxy", is_flag=True, envvar="PGW_SERVE_TRUSTED_PROXY",
               help="Every request comes through a reverse proxy of your own that ends TLS: believe its "
               "X-Forwarded-Proto, X-Forwarded-Host and X-Forwarded-For (the "
@@ -1076,7 +1087,7 @@ def _serve_guard(token_file: Path | None, limit_flags: dict[str, Any], trusted_p
 @_serve_limit_options
 def serve_cmd(model: str | None, host: str, port: int, api_key_file: Path | None, token_file: Path | None,
               cache_dir: Path | None, state_dir: Path | None, pins: tuple[str, ...], chat: bool,
-              chat_document_tokens: int | None, trusted_proxy: bool, front_door: str | None,
+              chat_document_tokens: int | None, prefix_cache: str, trusted_proxy: bool, front_door: str | None,
               origin_secret_file: Path | None, **limit_flags: Any) -> None:
     """Serve the client library on an OpenAI-compatible HTTP port (POST /v1/chat/completions, GET /v1/models,
     GET /healthz) for applications on this machine or in your network, and PGW Chat under /chat for people. Run
@@ -1105,7 +1116,11 @@ def serve_cmd(model: str | None, host: str, port: int, api_key_file: Path | None
         if not sep or not pinned.strip() or not fp.strip():
             raise click.BadParameter(f"--pin expects MODEL=FINGERPRINT, not {p!r}")
         fps[pinned.strip().lower()] = fp.strip().lower()
-    opts = SDKOptions.from_env(cache_dir=cache_dir, state_dir=state_dir, model_fingerprints=fps or None)
+    more: dict[str, Any] = {} if prefix_cache == "auto" else {"prefix_cache": prefix_cache == "on"}
+    try:
+        opts = SDKOptions.from_env(cache_dir=cache_dir, state_dir=state_dir, model_fingerprints=fps or None, **more)
+    except ValueError as exc:  # e.g. --prefix-cache on with PGW_SCHEDULE=fused
+        raise click.ClickException(str(exc)) from None
     try:
         if model is None:
             model = _only_model(key_text, opts)
