@@ -68,6 +68,10 @@ def test_unlocked_page_is_a_door_and_nothing_more() -> None:
     assert r.status_code == 200 and 'id="chat-open"' in html and 'id="chat-locked"' not in html
     assert "Your chat runs on your own server. What it sends to our GPUs is encrypted there; we never see your words." in html
     assert "ChatUrl" in html and "not sent to us" in html
+    # the limits a client must know are on the page, once, and the review status is within reach
+    for limit in ("No user accounts.", "One server only.", "Plain HTTP without a certificate.",
+                  "not had an independent security review"):
+        assert html.count(limit) == 1, limit
     main = html[html.index('<main id="main"'):html.index("</main>")]
     # the address field cannot be submitted: it has no name and no form around it (the page's only form is sign-out)
     field = re.search(r"<input[^>]*id=\"chat-address\"[^>]*>", main)

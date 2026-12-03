@@ -2,11 +2,13 @@
 # ruff: noqa: E501
 """Inline SVG diagrams of the developer platform (static, no customer data).
 
-Three drawings, each in a wide form and a tall form for narrow screens (CSS shows one):
+Five drawings, each in a wide form and a tall form for narrow screens (CSS shows one):
 
 * :func:`request_flow`: how one request travels (application, the customer's server, our GPUs and back);
 * :func:`visibility`: what stays with the customer and what the provider sees;
-* :func:`two_ways`: the two ways to start (a server the customer has, or one the customer starts).
+* :func:`two_ways`: the two ways to start (a server the customer has, or one the customer starts);
+* :func:`launch_flow`: the launch of a server in the customer's AWS account (key, AWS form, Outputs);
+* :func:`public_path`: the three hops of a public endpoint and how each one is protected.
 
 Rules: geometry in attributes only and colour by class (the content security policy allows no ``style``
 attribute; ``static/platform.css`` section 7 has the classes, for both themes); no external asset; every drawing has
@@ -18,7 +20,7 @@ from __future__ import annotations
 
 from pgw.platform.ui import e
 
-__all__ = ["request_flow", "two_ways", "visibility"]
+__all__ = ["launch_flow", "public_path", "request_flow", "two_ways", "visibility"]
 
 _LOCK = '<rect x="3" y="7" width="10" height="7" rx="1.5"/><path d="M5.2 7V5a2.8 2.8 0 0 1 5.6 0v2"/>'
 _EYE = '<path d="M1.5 8s2.4-4.5 6.5-4.5S14.5 8 14.5 8s-2.4 4.5-6.5 4.5S1.5 8 1.5 8z"/><circle cx="8" cy="8" r="1.9"/>'
@@ -192,3 +194,89 @@ def two_ways() -> str:
     return _figure("ways", _WAYS_TITLE, _WAYS_DESC, (600, 190, wide), (340, 350, tall),
                    "Either way, the machine that runs the PGW client library, encrypts your data and keeps the "
                    "keys is yours, and it is in the same data center as our GPUs.")
+
+
+# ---- (d) the launch in AWS: key, form, outputs ----------------------------------------------------------
+_LAUNCH_TITLE = "Launch in AWS: three actions"
+_LAUNCH_DESC = ("First, on the PGW platform, create an API key; it is shown once. Second, press Launch in AWS: in "
+                "the AWS form, paste the key, tick the box and press Create stack. Third, when the stack is "
+                "complete, open its Outputs tab: Connect, EndpointUrl and ChatUrl are there.")
+
+
+def launch_flow() -> str:
+    wide = (
+        _box(4, 4, 168, 142, "dgm-zone-plain", 6) + _text(16, 26, "PGW platform", "dgm-l")
+        + _box(196, 4, 400, 142, "dgm-zone", 6) + _text(208, 26, "Your AWS console", "dgm-l")
+        + _box(16, 44, 144, 86) + _step(34, 64, 1) + _text(50, 68.5, "Create API key", "dgm-t")
+        + _text(28, 92, "on this platform;") + _text(28, 108, "shown once")
+        + _arrow(160, 87, 208, 87)
+        + _box(208, 44, 150, 86) + _step(226, 64, 2) + _text(242, 68.5, "Launch in AWS", "dgm-t")
+        + _text(220, 90, "paste the key,") + _text(220, 105, "tick the box,") + _text(220, 120, "press Create stack")
+        + _arrow(358, 87, 436, 87) + _text(396, 79, "wait", "dgm-s", "middle")
+        + _box(436, 44, 148, 86) + _step(454, 64, 3) + _text(470, 68.5, "Open Outputs", "dgm-t")
+        + _text(448, 90, "Connect", "dgm-m") + _text(448, 105, "EndpointUrl", "dgm-m") + _text(448, 120, "ChatUrl", "dgm-m")
+    )
+    tall = (
+        _box(4, 4, 332, 92, "dgm-zone-plain", 6) + _text(16, 24, "PGW platform", "dgm-l")
+        + _box(16, 32, 308, 52) + _step(36, 51, 1) + _text(54, 55.5, "Create API key", "dgm-t")
+        + _text(28, 74, "on this platform; shown once")
+        + _box(4, 108, 332, 182, "dgm-zone", 6) + _text(16, 128, "Your AWS console", "dgm-l")
+        + _arrow(170, 84, 170, 140)
+        + _box(16, 140, 308, 52) + _step(36, 159, 2) + _text(54, 163.5, "Launch in AWS", "dgm-t")
+        + _text(28, 182, "paste the key, tick the box, Create stack")
+        + _arrow(170, 192, 170, 226) + _text(182, 213, "wait")
+        + _box(16, 226, 308, 52) + _step(36, 245, 3) + _text(54, 249.5, "Open Outputs", "dgm-t")
+        + _text(28, 268, "Connect · EndpointUrl · ChatUrl", "dgm-m")
+    )
+    return _figure("launch", _LAUNCH_TITLE, _LAUNCH_DESC, (600, 150, wide), (340, 294, tall),
+                   "The stack is complete when its status in the AWS console is CREATE_COMPLETE. That took 6 "
+                   "minutes in our launches.")
+
+
+# ---- (e) a public endpoint: three hops ------------------------------------------------------------------
+_PUBLIC_TITLE = "A public endpoint: three hops"
+_PUBLIC_DESC = ("Hop 1, from your application anywhere to Amazon CloudFront in your AWS account: HTTPS, TLS 1.2 or "
+                "newer, and every request carries your access token. Hop 2, from CloudFront to your server: plain "
+                "HTTP inside your VPC, not encrypted in transit. Hop 3, from your server to our GPUs: data "
+                "encrypted with one-time masks; we never hold the keys.")
+_HOPS = ("HTTPS (TLS 1.2 or newer). Every request carries your access token.",
+         "Plain HTTP inside your VPC. This hop is not encrypted in transit.",
+         "Encrypted with one-time masks. We never hold the keys.")
+
+
+def public_path() -> str:
+    wide = (
+        _text(4, 26, "Anywhere", "dgm-l")
+        + _box(150, 4, 300, 136, "dgm-zone", 6) + _text(162, 26, "Your AWS account", "dgm-l")
+        + _box(484, 4, 112, 136, "dgm-zone-plain", 6) + _text(496, 26, "PGW service", "dgm-l")
+        + _box(4, 56, 104, 60) + _text(56, 82, "Your", "dgm-t", "middle") + _text(56, 99, "application", "dgm-t", "middle")
+        + _box(162, 56, 112, 60) + _text(218, 82, "CloudFront", "dgm-t", "middle")
+        + _text(218, 99, "HTTPS address", "dgm-s", "middle")
+        + _box(326, 56, 112, 60) + _text(382, 82, "Your server", "dgm-t", "middle")
+        + _text(382, 99, "keeps the keys", "dgm-s", "middle")
+        + _box(496, 56, 88, 60) + _text(540, 91, "Our GPUs", "dgm-t", "middle")
+        + _arrow(108, 86, 162, 86) + _step(132, 66, 1)
+        + _arrow(274, 86, 326, 86, soft=True) + _step(298, 66, 2)
+        + _arrow(438, 86, 496, 86) + _step(465, 66, 3)
+        + "".join(_step(14, 168 + 26 * i, i + 1) + _text(32, 172 + 26 * i, hop) for i, hop in enumerate(_HOPS))
+    )
+    tall = (
+        _text(4, 16, "Anywhere", "dgm-l")
+        + _box(70, 24, 200, 44) + _text(170, 51, "Your application", "dgm-t", "middle")
+        + _box(4, 124, 332, 196, "dgm-zone", 6) + _text(16, 144, "Your AWS account", "dgm-l")
+        + _box(4, 372, 332, 84, "dgm-zone-plain", 6) + _text(16, 392, "PGW service", "dgm-l")
+        + _arrow(170, 68, 170, 152) + _step(150, 98, 1)
+        + _text(184, 94, "HTTPS, TLS 1.2 or newer,") + _text(184, 109, "with your access token")
+        + _box(70, 152, 200, 48) + _text(170, 173, "CloudFront", "dgm-t", "middle")
+        + _text(170, 190, "HTTPS address", "dgm-s", "middle")
+        + _arrow(170, 200, 170, 256, soft=True) + _step(150, 228, 2)
+        + _text(184, 224, "plain HTTP inside your") + _text(184, 239, "VPC: not encrypted")
+        + _box(70, 256, 200, 48) + _text(170, 277, "Your server", "dgm-t", "middle")
+        + _text(170, 294, "keeps the keys", "dgm-s", "middle")
+        + _arrow(170, 304, 170, 400) + _step(150, 346, 3)
+        + _text(184, 342, "encrypted with") + _text(184, 357, "one-time masks")
+        + _box(70, 400, 200, 44) + _text(170, 427, "Our GPUs", "dgm-t", "middle")
+    )
+    return _figure("public", _PUBLIC_TITLE, _PUBLIC_DESC, (600, 236, wide), (340, 460, tall),
+                   "A public endpoint. Hop 2 is the only one that is not encrypted in transit; your server has "
+                   "no public address. Answers return the same way.")
