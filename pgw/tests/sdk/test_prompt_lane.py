@@ -22,6 +22,17 @@ LONG = ("Here is a list of words to keep in mind while answering: alpha, bravo, 
         "golf, hotel, india, juliet. Now name a colour.")
 
 
+def _bench() -> Any:
+    import importlib.util
+
+    path = Path(__file__).resolve().parents[2] / "deploy" / "aws" / "he_masks_bench.py"
+    spec = importlib.util.spec_from_file_location("he_masks_bench_under_test", path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
 def _ask(c: Any, **kw: Any) -> list[list[Any]]:
     return _lp(c.chat.completions.create(model=MODEL, messages=[{"role": "user", "content": LONG}],
                                          temperature=0.8, seed=5, max_tokens=12, logprobs=True,
@@ -33,6 +44,7 @@ def test_prompt_blocks_on_the_lane_are_exact(provider: Provider, tmp_path: Path,
     key = provider.new_key("prompt-lane")
     got: dict[str, list[list[Any]]] = {}
     stats: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
+    monkeypatch.setenv("PGW_PREFILL_PROFILE", "1")  # client-local timings of the prompt pass
     for name, value in (("off", "0"), ("capacity", "1"), ("rows16", "16")):
         monkeypatch.setenv("PGW_PROMPT_LANE", value)
         c = _client(provider, key, tmp_path / name)
@@ -45,6 +57,10 @@ def test_prompt_blocks_on_the_lane_are_exact(provider: Provider, tmp_path: Path,
             rt = c._engine.models[MODEL].runtime
             assert int(rt.model.pipeline_lane) == int(value)
             assert rt.backend.prompt_lane_blocks()[0] >= 64  # the lane takes prompt blocks (multi calls on)
+            pp = _bench().prompt_pass(c, MODEL)  # what the AWS job records per configuration
+            assert pp["prompt_lane"] == int(value) and pp["lane"]["trips"] > 0
+            assert pp["profile"]["last"]["rows"] > 100 and pp["profile"]["last"]["pipelined_trips"] >= 8
+            assert (pp["profile"]["last"]["blocks"] > 4 * pp["profile"]["last"]["pipelined_trips"]) == (name == "rows16")
         finally:
             c.close()
     assert len(got["off"]) == 12

@@ -11,6 +11,10 @@
 # the stock is refused), REQ_TIMEOUT (3600 s per request, the wait for masks included), TIMEOUT (seconds for the
 # whole job: interrupted after that, what it measured is kept), EXTRA (more he_masks_bench.py arguments, e.g. --preview), DONE (optional: a peer object written at the
 # end, for a provider job's AFTER=); any PGW_* / OMP_* variable given with --var reaches the client process.
+# Long prompts (SPEC 9.4d; each result's cold.prompt_pass has the client's prompt-pass timings and the channel its
+# trips took): --var PGW_PROMPT_LANE=1 sends the prompt's trips in blocks the trip lane takes; --var
+# PGW_PROMPT_STREAM=1 with EXTRA="--opt mask_admission=overcommit" starts the prompt pass when the masks of its
+# first 256 rows exist. A/B: the same job with and without the variable, SCHEMES=plain.
 # The provider must serve maskgen wire v3 (PGW_SERVICE_MASKGEN_V3=true: the provider job's default here).
 # Disk: every configuration provisions the model into its own cache (7B: about 45 GB with its stock; removed after
 # the configuration unless EXTRA has --keep-stores). Memory: the stock lives in the page cache beside the model's
