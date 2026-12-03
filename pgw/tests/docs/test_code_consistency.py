@@ -124,6 +124,10 @@ _NON_FIELD_ENV = {
     "PGW_MASK_AUTOSCALE",  # SDKOptions.mask_autoscale (pgw.sdk.sizing: the run-time scaler)
     "PGW_MASK_YIELD",  # SDKOptions.mask_yield (pgw.sdk.maskyield: the factory yields to a running answer)
     "PGW_MASK_YIELD_RESERVE_SLOTS",  # SDKOptions.mask_yield_reserve_slots
+    "PGW_PROMPT_STREAM",  # read by pgw.sdk.engine (the streamed prompt pass: SPEC 9.4d), not a settings field
+    "PGW_PROMPT_STREAM_WAIT_S",  # read by pgw.sdk.engine (the gateway's mask_prompt_stream_wait_s)
+    "PGW_PROMPT_LANE",  # read by pgw.gateway.runtime (prompt trips in blocks the trip lane takes: SPEC 9.4d)
+    "PGW_MASK_READ_THREADS",  # read by pgw.maskstore.store (side-by-side W r reads of a prompt block)
     "PGW_PROFILE",  # the same-zone server profile (pgw.sdk.profile: auto / off / same-zone)
     "PGW_IDLE_HOLD",  # that profile's idle-state hold (pgw.sdk.profile, pgw.core.latency)
     "PGW_PIN",  # that profile's CPU pinning (pgw.sdk.profile)

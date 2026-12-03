@@ -194,6 +194,10 @@ together with conversation prefix reuse (the choices share the prompt among them
 | `PGW_ROUTING` | `off` | `routing` |
 | `PGW_SDK_LINK_RTT_MS` | unset | `schedule="auto"`: use this round-trip time (ms) instead of measuring the link (tests, or a link you know) |
 | `PGW_MASK_ADMISSION` | `entitled` | `mask_admission` |
+| `PGW_PROMPT_STREAM` | unset (on with `mask_admission="overcommit"`) | a long prompt whose masks are not all in stock starts when the masks of its first 256 tokens exist and takes the rest as the factory makes them; the prompt may then be longer than the stock holds. `0` turns it off (the prompt needs its masks in stock at once); `always` also runs a prompt whose masks are in stock in chunks |
+| `PGW_PROMPT_STREAM_WAIT_S` | `300` | how long a part of such a prompt waits for the mask factory before the request fails with a message that says so |
+| `PGW_PROMPT_LANE` | unset (on) | the trips of a prompt of more than 1,024 tokens travel on the provider's fast trip lane in blocks it takes; `0` sends them on the stream channel as before |
+| `PGW_MASK_READ_THREADS` | unset (a quarter of the CPUs, 2 to 6) | threads that read and decrypt a prompt block's masks from the stock side by side; `0`: one by one |
 | `PGW_FACTORY_STALL_S` | `120` | `factory_stall_s` |
 | `PGW_SDK_MASKGEN_STALL_S` | `30` | `maskgen_stall_s` (`0`: the maskgen watchdog is off) |
 | `PGW_SDK_PREVIEW_MODELS` | unset (off) | measurement-only preview: a comma list of pinned models outside the supported list (e.g. `qwen2.5-32b-instruct`) that the library then accepts; still verified against their baked pins ([Models](models.md#planned)) |
