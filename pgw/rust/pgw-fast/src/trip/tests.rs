@@ -372,6 +372,7 @@ fn old_finish(cs: &FinCase, y: &[u8], u: &[u64], bound: u64) -> Finished {
         k: cs.k,
         bound,
         m: cs.m,
+        prime: None,
     };
     finish_group_run(&g, 1)
 }

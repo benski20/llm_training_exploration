@@ -332,7 +332,7 @@ impl DecodeDriver {
                         tree_attend(tr, &p.y[..t * ycols], cos, sin, kl, vl, t, dm, &mut p.x[..t * nh * hd],
                                     cfg.attn_threads, cfg.attn_block);
                     } else {
-                        let threads = auto_threads_work(t, p.start, dm, cfg.attn_threads);
+                        let threads = auto_threads_work(t, p.start, dm, cfg.attn_threads, cfg.attn_block);
                         rope_attend(&p.y[..t * ycols], cos, sin, kl, vl, t, p.start, dm, &mut p.x[..t * nh * hd],
                                     threads, cfg.attn_block);
                     }
