@@ -14,22 +14,33 @@ model's shape):
 1. *Demand*: ``streams x rows x passes/s x 1.25``, where ``passes/s`` is what the link allows (:func:`pass_ms` plus
    the client's own work per pass) and ``rows`` is the mask rows per pass (1, or ``spec_rows`` with speculation). The
    1.25 covers prompts (one slot per prompt token).
-2. *CPU budget*: every CPU but one (but two from 8 CPUs) for the mask factory, at the lowest priority.
-3. *Plain supply*: ``threads x per-thread rate x (7B int8 weights / this model's int8 weights)``; per-thread rate at
-   7B: 7.8 slots/s with AMX, 6.0 with AVX-512 VNNI, 4.6 with AVX-VNNI, 4.0 with AVX2, 0.9 otherwise.
+2. *CPU budget*: every physical core but one (but two from 8 cores) for the mask factory, at the lowest priority;
+   under the same-zone profile the cores its thread split leaves beside the decode cores.
+3. *Plain supply* (:func:`plain_layout`): one single-thread factory process per budgeted core (threads inside one
+   process stop adding: 2.4x at 4 threads and by that measure 3.4x at 12, where processes add up; measured at 7B
+   shapes on 4 AMX cores: 82 slots/s from one process of 3 threads, 116 from 3 processes of one).
+   One process takes ``0.00314 ms x MB of int8 weights + 11.8 ms x million output elements`` per slot with AMX
+   (36.8 ms at 7B, 4.7 ms at 0.5B, 160 ms at 32B measured), the weight part slower in proportion without AMX;
+   several processes together reach 86 % of the sum. Fewer processes when memory does not hold them (a third of
+   what is left beside the model's files and the client is theirs, the rest the stock's; the spare cores then
+   become threads of the processes that fit) or when the stock's
+   disk takes fewer slots per second than they make (90 % of its measured write rate; the factory is then also
+   rate-limited to that, so that it never fills the page cache faster than the disk empties it).
 4. *Provider-assisted supply* (``pks-v3``): the smaller of the CPU bound (35 ms of one core per slot at 7B, scaled by
    the model's output elements) and the link bound (12.9 MB per slot at 7B, scaled the same way, on at most half of
    the measured throughput in each direction).
 5. *Choice*: plain when it covers the demand. Otherwise ``pks-v3`` only when it is allowed, the link's throughput
    was measured and it gives at least 1.5 times the plain supply. Otherwise plain, with a warning and the fix.
-6. *Workers and threads*: plain one worker per 16 threads; ``pks-v3`` one single-threaded worker per budgeted CPU
-   (at most 64).
+6. *Workers and threads*: plain as rule 3; ``pks-v3`` one single-threaded worker per budgeted CPU (at most 64).
+   While a request decodes, a plain factory that runs at all (the stock is short) keeps to the cores that are not
+   the decode's (:func:`reserved_cores`; ``decode_threads`` of the plan, applied through the yield directory of
+   :mod:`pgw.sdk.maskyield`).
 7. *Stock*: the target is four typical requests per stream (256 prompt + 256 answer tokens times ``rows``), at
    least two minutes of demand, at most 16384 slots and at most half of the free disk; the initial stock is one
    typical request.
 
 **The run-time scaler** (:class:`SupplyTracker`, :func:`scale_step`): when requests wait for masks, or consumption
-outruns production while the stock is below a quarter of its target, for 20 s, the factory is given every CPU; when
+outruns production while the stock is below a quarter of its target, for 20 s, the factory is given every core; when
 that is not enough and ``mask_assist="auto"`` and the measured link allow it, it switches to ``pks-v3``.
 """
 
@@ -41,14 +52,15 @@ import shutil
 import sys
 from collections import deque
 from collections.abc import Iterable
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
 __all__ = ["REF_7B", "LinkInfo", "MachineInfo", "MaskPlan", "ModelShape", "StockFit", "SupplyTracker",
-           "context_of_pack", "detect_machine", "on_disk_target", "pass_ms", "pks_slots_per_s", "plain_slots_per_s",
-           "plan_masks", "prompt_room", "same_zone_tok_s", "scale_step", "shape_from_pack", "stock_fit",
-           "supply_warning", "tok_s"]
+           "WorkerLayout", "context_of_pack", "detect_machine", "layout_line", "measure_disk_mbps", "on_disk_target",
+           "pass_ms", "pks_slots_per_s", "plain_layout", "plain_slots_per_s", "plan_masks", "prompt_room",
+           "reserved_cores", "same_zone_tok_s", "scale_step", "shape_from_pack", "stock_fit", "supply_warning",
+           "tok_s", "worker_ms_per_slot"]
 
 MB = 1e6
 #: H100 time per MB of int8 weights read by a trip (``benchmarks/scaling_model.py``, the measured 7B calibration).
@@ -69,6 +81,37 @@ SAME_ZONE_CLIENT_7B_MS_PER_ROW = 18.0
 #: laptop-masks-20261130``: 31.1 / 24.0 / 18.4 / 16.0 slots/s; without AVX2 the float64 path, 3.6).
 PLAIN_7B_SLOTS_PER_THREAD: dict[str, float] = {"amx": 7.8, "avx512_vnni": 6.0, "avx_vnni": 4.6, "avx2": 4.0,
                                                "none": 0.9}
+#: Plain masks from single-thread factory processes (``benchmarks/results/he-masks-20261203`` and
+#: ``mask-workers-20261203``, an AMX machine with 4 cores, the store in memory): one process takes per slot
+#: ``PLAIN_WORKER_MS_PER_WEIGHT_MB`` ms per MB of int8 weights (the products) plus ``PLAIN_WORKER_MS_PER_M_OUT`` ms
+#: per million output elements (drawing, sealing and writing the masks): 4.7 / 36.8 / 160 ms at 0.5B / 7B / 32B
+#: measured, 4.7 / 36.8 / 153 by this fit. Without AMX the weight part is slower by the ratio of
+#: :data:`PLAIN_7B_SLOTS_PER_THREAD` (an estimate: only AMX was measured with several processes).
+PLAIN_WORKER_MS_PER_WEIGHT_MB = 0.00314
+PLAIN_WORKER_MS_PER_M_OUT = 11.8
+#: One thread's time per slot without AMX, against AMX (whole 7B model, one thread, ``benchmarks/results/
+#: laptop-masks-20261130``: 12.1 slots/s with AMX, 9.3 AVX-512 VNNI, 5.3 AVX-VNNI, 4.7 AVX2; without AVX2 the
+#: float64 path at the old ratio of the per-thread rates).
+PLAIN_WORKER_SLOWDOWN: dict[str, float] = {"amx": 1.0, "avx512_vnni": 1.3, "avx_vnni": 2.3, "avx2": 2.6,
+                                           "none": 8.7}
+#: Several processes at once make this share of the sum of their single rates (4 processes on 4 cores: 92.8 of
+#: 4 x 26.9 slots/s at 7B shapes; 2 and 3 processes lost nothing). Not measured beyond 4 cores.
+WORKER_EFFICIENCY = 0.86
+#: What ``t`` threads inside one process give over one thread: ``1 / (s + (1 - s) / t)`` with this share ``s`` of
+#: a slot's work that stays on one thread (measured at 7B shapes: 2.1x at 3 threads, 2.4x at 4; so 3.4x at 12 and
+#: never 4.4x, where 12 processes give about 10x).
+THREAD_SERIAL_SHARE = 0.23
+#: Private memory of one plain factory process: the interpreter and kernels, plus the segment it is making
+#: (``WORKER_SEGMENT_SHARE`` of its bytes: the chunk being computed and sealed). Measured peaks (VmHWM, 128-slot
+#: segments): see ``benchmarks/results/mask-workers-20261203``.
+WORKER_BASE_BYTES = 700 << 20
+WORKER_SEGMENT_SHARE = 0.5
+#: The factory's processes may take this share of the memory left beside the model's files and the client; the
+#: rest is the mask stock's (kept in the page cache, :func:`stock_fit`).
+WORKER_MEM_SHARE = 0.34
+#: Share of the stock disk's measured write rate that new masks may take while the machine is idle (the rest:
+#: the store's own bookkeeping, and the zero-fill of consumed segments, which writes each consumed slot once more).
+DISK_WRITE_SHARE = 0.9
 #: pks-v3 at 7B: client CPU per slot on one core (1024-slot segments) and bytes on the wire per slot (up + down).
 PKS_7B_CLIENT_MS_PER_SLOT = 35.0
 PKS_7B_WIRE_UP_MB = 6.6
@@ -107,6 +150,8 @@ ON_DISK_DISK_SHARE = 0.9
 ON_DISK_MAX_SLOTS = 131072
 #: Slots of one mask chunk of the client library (its gateway's ``mask_chunk_slots``).
 CHUNK_SLOTS = 8
+#: Slots of a plain segment in steady state (the client library's default, ``PLAIN_SEGMENT_SLOTS`` there).
+PLAIN_SEGMENT_SLOTS = 128
 #: Most threads of one plain worker, most workers.
 PLAIN_THREADS_PER_WORKER = 16
 MAX_WORKERS = 64
@@ -212,6 +257,11 @@ class MachineInfo:
     mem_bytes: int | None = None
     disk_free_bytes: int | None = None
     features: tuple[str, ...] = ()
+    #: physical cores (``None``: not known; every CPU then counts as a core)
+    cores: int | None = None
+    #: sequential write rate of the disk under the mask stock in MB/s (:func:`measure_disk_mbps`; ``None``: not
+    #: measured, or not a disk)
+    disk_write_mbps: float | None = None
 
     def kernel_label(self) -> str:
         return {"amx": "AMX", "avx512_vnni": "AVX-512 VNNI", "avx_vnni": "AVX-VNNI", "avx2": "AVX2",
@@ -271,8 +321,67 @@ def detect_machine(disk_path: Path | None = None) -> MachineInfo:
         except OSError:
             free = None
     keep = ("amx_int8", "amx_tile", "avx512_vnni", "avx_vnni", "avx512f", "avx2", "asimd", "sve")
-    return MachineInfo(cpus=available_cpus() or 1, kernel=kernel_of(flags), mem_bytes=_memory_bytes(),
-                       disk_free_bytes=free, features=tuple(f for f in keep if f in flags))
+    cpus = available_cpus() or 1
+    cores = None
+    try:
+        from pgw.core.latency import cpu_cores
+
+        n = len(cpu_cores())
+        logical = sum(len(c) for c in cpu_cores())
+        # a container CPU quota below the CPU set scales the cores with it
+        cores = max(1, min(n, round(n * cpus / logical))) if n and logical else None
+    except Exception:  # sizing only: unknown topology means every CPU is a core
+        cores = None
+    return MachineInfo(cpus=cpus, kernel=kernel_of(flags), mem_bytes=_memory_bytes(),
+                       disk_free_bytes=free, features=tuple(f for f in keep if f in flags), cores=cores)
+
+
+def measure_disk_mbps(path: Path | str, *, size_mb: int = 512, max_s: float = 3.0, block_mb: int = 8
+                      ) -> float | None:
+    """Sequential write rate in MB/s of the disk under ``path`` (its nearest existing parent): up to ``size_mb``
+    MB (at most ``max_s`` seconds) written past the page cache (``O_DIRECT``) into a temporary file that is then
+    removed. ``None`` where that is not possible: a memory filesystem, no ``O_DIRECT``, no room (twice the file
+    must be free), any error. The bytes written are zeros and say nothing about the machine's data."""
+    import mmap
+    import time
+
+    direct = getattr(os, "O_DIRECT", 0)
+    if not direct:
+        return None
+    probe = Path(path).expanduser()
+    while not probe.exists() and probe != probe.parent:
+        probe = probe.parent
+    block = max(1, int(block_mb)) << 20
+    try:
+        if shutil.disk_usage(probe).free < 2 * (int(size_mb) << 20) + (1 << 30):
+            return None
+    except OSError:
+        return None
+    tmp = probe / f".pgw-disk-probe-{os.getpid()}"
+    fd = -1
+    buf = None
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | direct | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        buf = mmap.mmap(-1, block)  # page-aligned, as O_DIRECT needs
+        done, t0 = 0, time.perf_counter()
+        while done < (int(size_mb) << 20) and time.perf_counter() - t0 < max_s:
+            done += os.write(fd, buf)
+        os.fsync(fd)
+        dt = time.perf_counter() - t0
+        if done < 4 * block or dt <= 0:
+            return None
+        return round(done / 1e6 / dt, 1)
+    except OSError:  # EINVAL on tmpfs and some overlay filesystems: not a disk whose rate limits anything
+        return None
+    finally:
+        if buf is not None:
+            buf.close()
+        if fd >= 0:
+            os.close(fd)
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
 
 
 @dataclass(frozen=True)
@@ -352,10 +461,161 @@ def factory_threads(cpus: int) -> int:
     return max(1, cpus - (2 if cpus >= 8 else 1))
 
 
+def reserved_cores(cores: int) -> int:
+    """Physical cores kept for decoding (the decode thread, its check helper, the polling thread, the draft
+    model): 4 from 12 cores, 3 from 8, 2 from 4, else 1; never every core."""
+    want = 4 if cores >= 12 else 3 if cores >= 8 else 2 if cores >= 4 else 1
+    return max(0, min(want, cores - 1))
+
+
+def worker_ms_per_slot(shape: ModelShape, kernel: str, head: bool = True) -> float:
+    """Milliseconds one single-thread plain factory process takes per mask slot (the module constants)."""
+    amx = (PLAIN_WORKER_MS_PER_WEIGHT_MB * shape.weight_bytes(head) / MB
+           + PLAIN_WORKER_MS_PER_M_OUT * shape.out_elements(head) / 1e6)
+    return max(1e-6, amx * PLAIN_WORKER_SLOWDOWN.get(kernel, PLAIN_WORKER_SLOWDOWN["none"]))
+
+
+def _thread_gain(threads: int) -> float:
+    return 1.0 / (THREAD_SERIAL_SHARE + (1.0 - THREAD_SERIAL_SHARE) / max(1, int(threads)))
+
+
+def layout_slots_per_s(shape: ModelShape, kernel: str, workers: int, threads: int = 1, head: bool = True) -> float:
+    """Plain mask slots/s of ``workers`` factory processes of ``threads`` threads each (CPU side only)."""
+    w = max(1, int(workers))
+    one = 1e3 / worker_ms_per_slot(shape, kernel, head) * _thread_gain(threads)
+    return w * one * (WORKER_EFFICIENCY if w > 1 else 1.0)
+
+
 def plain_slots_per_s(shape: ModelShape, kernel: str, threads: int, head: bool = True) -> float:
-    """Plain (local) mask slots/s of ``threads`` factory threads."""
-    per = PLAIN_7B_SLOTS_PER_THREAD.get(kernel, PLAIN_7B_SLOTS_PER_THREAD["none"])
-    return threads * per * REF_7B.weight_bytes() / max(1, shape.weight_bytes(head))
+    """Plain (local) mask slots/s of ``threads`` cores: one single-thread factory process on each."""
+    return layout_slots_per_s(shape, kernel, threads, 1, head)
+
+
+def worker_bytes(shape: ModelShape, head: bool = True, segment_slots: int = PLAIN_SEGMENT_SLOTS, k: int = 32) -> int:
+    """Private memory of one plain factory process (the module constants)."""
+    return int(WORKER_BASE_BYTES + WORKER_SEGMENT_SHARE * segment_slots * shape.slot_bytes(head, k))
+
+
+@dataclass(frozen=True)
+class WorkerLayout:
+    """How a plain mask factory uses a machine (:func:`plain_layout`)."""
+
+    workers: int
+    threads: int
+    #: threads of the whole factory while a request decodes and the stock still needs the factory (the cores that
+    #: are not the decode's); equal to ``workers x threads`` when nothing is taken away
+    decode_threads: int
+    #: expected slots/s while the machine is idle (the CPU side, at most what the disk takes)
+    slots_per_s: float
+    cpu_slots_per_s: float
+    #: what the stock's disk takes (``None``: its write rate is not known)
+    disk_slots_per_s: float | None
+    #: the rate limit handed to the factory, slots/s (0: none)
+    max_slots_per_s: float
+    #: what set the number of processes: ``"cpu"``, ``"memory"`` or ``"disk"``
+    limit: str
+    reason: str
+    #: the cores for masks while the machine is idle, and while a request decodes
+    idle_cores: int = 1
+    decode_cores: int = 1
+
+    def as_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    def explicit(self, shape: ModelShape, kernel: str, workers: int | None, threads: int | None,
+                 head: bool = True) -> WorkerLayout:
+        """This layout with the processes and / or threads the user set (``mask_workers``, ``mask_threads``). One
+        of them alone: the other takes the rest of the idle cores (``mask_workers=1`` on 12 cores: 1 x 12;
+        ``mask_threads=2``: 6 x 2). The rate limit for the disk and the cores kept for decoding stay."""
+        if not workers and not threads:
+            return self
+        if workers and threads:
+            w, t = int(workers), int(threads)
+        elif workers:
+            w = int(workers)
+            t = max(1, min(PLAIN_THREADS_PER_WORKER, self.idle_cores // w))
+        else:
+            t = int(threads or 1)
+            w = max(1, min(MAX_WORKERS, self.idle_cores // t))
+        cpu = layout_slots_per_s(shape, kernel, w, t, head)
+        rate = min(cpu, self.disk_slots_per_s) if self.disk_slots_per_s else cpu
+        what = " and ".join(n for n, v in (("mask_workers", workers), ("mask_threads", threads)) if v)
+        return replace(self, workers=w, threads=t, decode_threads=max(1, min(w * t, self.decode_cores)),
+                       slots_per_s=round(rate, 2), cpu_slots_per_s=round(cpu, 2), limit="explicit",
+                       reason=f"{what} set explicitly")
+
+
+def plain_layout(shape: ModelShape, machine: MachineInfo, *, head: bool = True, budget: int | None = None,
+                 decode_budget: int | None = None, model_bytes: int | None = None,
+                 segment_slots: int = PLAIN_SEGMENT_SLOTS, k: int = 32, disk_mbps: float | None = None
+                 ) -> WorkerLayout:
+    """Processes and threads of a plain mask factory on ``machine`` (rule 3 of the module docstring).
+
+    Args:
+        budget: Cores for masks while the machine is idle (default: every physical core but one, but two from 8
+            cores; the same-zone profile passes the cores its thread split leaves).
+        decode_budget: Cores for masks while a request decodes (default: the cores :func:`reserved_cores` does not
+            keep, never more than ``budget``).
+        model_bytes: The model's files that stay in the page cache (default: its int8 weights).
+        disk_mbps: The stock disk's write rate (default: ``machine.disk_write_mbps``; ``0``: no limit).
+    """
+    cores = max(1, int(machine.cores or machine.cpus))
+    idle = max(1, int(budget)) if budget else max(1, cores - (2 if cores >= 8 else 1))
+    dec = max(1, int(decode_budget)) if decode_budget else max(1, cores - reserved_cores(cores))
+    dec = min(dec, idle)
+    workers, limit = min(MAX_WORKERS, idle), "cpu"
+    why = [f"{idle} of {cores} core(s) for masks"]
+    # memory: every process keeps the segment it is making
+    per = worker_bytes(shape, head, segment_slots, k)
+    if machine.mem_bytes:
+        files = int(model_bytes) if model_bytes is not None else shape.weight_bytes(head)
+        room = machine.mem_bytes * (1.0 - STOCK_MEM_MARGIN) - files - CLIENT_WORK_BYTES
+        fit = max(1, int(room * WORKER_MEM_SHARE // per))
+        if fit < workers:
+            workers, limit = fit, "memory"
+            why.append(f"memory holds {fit} mask process(es) of {per / 2**30:.1f} GiB beside the model and the "
+                       f"mask stock ({machine.mem_bytes / 2**30:.0f} GiB RAM)")
+    threads = 1 if limit != "memory" else max(1, min(PLAIN_THREADS_PER_WORKER, idle // workers))
+    cpu = layout_slots_per_s(shape, machine.kernel, workers, threads, head)
+    # the disk: never more processes than it takes slots, and a rate limit at what it takes
+    mbps = machine.disk_write_mbps if disk_mbps is None else float(disk_mbps)
+    disk = None
+    if mbps and mbps > 0:
+        disk = DISK_WRITE_SHARE * mbps * 1e6 / max(1, shape.slot_bytes(head, k))
+        if cpu > disk:
+            need = workers
+            while need > 1 and layout_slots_per_s(shape, machine.kernel, need - 1, threads, head) >= disk:
+                need -= 1
+            if need < workers:
+                workers, limit = need, "disk"
+            cpu = layout_slots_per_s(shape, machine.kernel, workers, threads, head)
+            why.append(f"the disk takes {_n(disk)} slots/s ({mbps:.0f} MB/s measured, {DISK_WRITE_SHARE:.0%} of "
+                       "it for new masks)")
+    total = workers * threads
+    return WorkerLayout(workers=workers, threads=threads, decode_threads=max(1, min(total, dec * threads)),
+                        slots_per_s=round(min(cpu, disk) if disk else cpu, 2), cpu_slots_per_s=round(cpu, 2),
+                        disk_slots_per_s=None if disk is None else round(disk, 2),
+                        max_slots_per_s=round(disk, 2) if disk else 0.0, limit=limit, reason="; ".join(why),
+                        idle_cores=idle, decode_cores=dec)
+
+
+def layout_line(workers: int, threads: int, *, slots_per_s: float | None = None, decode_threads: int | None = None,
+                max_slots_per_s: float | None = None, reason: str = "", explicit: bool = False) -> str:
+    """One line for ``pgw setup`` and the status view: the processes and threads of the mask factory, why, the
+    expected fill rate and what it keeps to while a request decodes."""
+    out = f"{workers} worker(s) x {threads} thread(s)"
+    if explicit:
+        out += " (set explicitly)"
+    elif reason:
+        out += f" ({reason})"
+    if slots_per_s:
+        out += f"; expected fill while idle about {_n(float(slots_per_s))} slots/s"
+    if max_slots_per_s:
+        out += f", never more than {_n(float(max_slots_per_s))} slots/s (the disk's rate)"
+    total = int(workers) * int(threads)
+    if decode_threads and int(decode_threads) < total:
+        out += f"; while a request decodes at most {int(decode_threads)} thread(s) make masks"
+    return out
 
 
 def pks_slots_per_s(shape: ModelShape, workers: int, link: LinkInfo | None, head: bool = True) -> float:
@@ -390,6 +650,14 @@ class MaskPlan:
     #: The stock target on disk (bytes) and what set it ("limited by memory: 61 GB RAM, 33 GB model", ...).
     target_bytes: int = 0
     target_reason: str = ""
+    #: Plain masks (:func:`plain_layout`): the factory's thread budget while a request decodes, its rate limit for
+    #: the stock's disk (slots/s; 0: none), the expected fill rate while idle, why this many processes, and the
+    #: measured write rate of the stock's disk (MB/s; ``None``: not measured).
+    decode_threads: int = 0
+    max_slots_per_s: float = 0.0
+    fill_slots_per_s: float = 0.0
+    layout_reason: str = ""
+    disk_write_mbps: float | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -424,18 +692,19 @@ class StockFit:
 
 def stock_fit(slot_bytes: int, *, mem_bytes: int | None = None, model_bytes: int = 0,
               disk_free_bytes: int | None = None, stock_bytes_on_disk: int = 0,
-              disk_share: float = STOCK_DISK_SHARE) -> StockFit:
+              disk_share: float = STOCK_DISK_SHARE, other_bytes: int = 0) -> StockFit:
     """The largest mask stock (slots of ``slot_bytes``) that fits this machine.
 
     Memory: ``model_bytes`` (the model files that must stay in the page cache), the client's working memory
-    (:data:`CLIENT_WORK_BYTES`) and the stock stay under ``mem_bytes`` less :data:`STOCK_MEM_MARGIN`. Disk: the
+    (:data:`CLIENT_WORK_BYTES`), ``other_bytes`` (the mask factory's own processes) and the stock stay under
+    ``mem_bytes`` less :data:`STOCK_MEM_MARGIN`. Disk: the
     stock takes at most ``disk_share`` (:data:`STOCK_DISK_SHARE`) of the disk that is free without it
     (``stock_bytes_on_disk``: the stock already there, so a full stock does not halve its own target at the next
     start)."""
     slot = max(1, int(slot_bytes))
     best: tuple[int, str, str] | None = None
     if mem_bytes:
-        room = mem_bytes * (1.0 - STOCK_MEM_MARGIN) - model_bytes - CLIENT_WORK_BYTES
+        room = mem_bytes * (1.0 - STOCK_MEM_MARGIN) - model_bytes - CLIENT_WORK_BYTES - max(0, int(other_bytes))
         best = (max(0, int(room / (slot * STOCK_HOT_SHARE))), "memory",
                 f"limited by memory: {mem_bytes / 2**30:.0f} GB RAM, {model_bytes / 2**30:.0f} GB model")
     if disk_free_bytes is not None:
@@ -500,15 +769,12 @@ def budget_set(options: Any, env: Any = None) -> bool:
         return False
 
 
-def _plain_layout(threads: int) -> tuple[int, int]:
-    workers = min(MAX_WORKERS, max(1, math.ceil(threads / PLAIN_THREADS_PER_WORKER)))
-    return workers, max(1, threads // workers)
-
-
 def plan_masks(shape: ModelShape, machine: MachineInfo, link: LinkInfo, *, rows: int = 1, tau: float = 1.0,
                streams: int = 1, allow_assist: bool = False, scheme: str = "auto", fused: bool = False,
                head: bool = True, threads_budget: int | None = None, cpus_for: Any = None,
-               same_zone: bool = False, model_bytes: int | None = None) -> MaskPlan:
+               same_zone: bool = False, model_bytes: int | None = None,
+               segment_slots: int = PLAIN_SEGMENT_SLOTS, workers: int | None = None, threads: int | None = None
+               ) -> MaskPlan:
     """The mask method and sizes for ``shape`` on ``machine`` over ``link`` (the rule of the module docstring).
 
     Args:
@@ -517,20 +783,26 @@ def plan_masks(shape: ModelShape, machine: MachineInfo, link: LinkInfo, *, rows:
         allow_assist: Whether provider-assisted ``pks-v3`` masks may be chosen.
         scheme: ``"auto"``, or a scheme the user fixed (sized, not replaced).
         fused: The fused schedule (model variants): its masks are ``pks-v3`` unless the user fixed a scheme.
-        threads_budget: The factory's CPU budget instead of rule 2 (the same-zone profile's thread split,
+        threads_budget: The factory's budget of cores instead of rule 2 (the same-zone profile's thread split,
             :mod:`pgw.sdk.profile`: the cores left after the decode cores). cpus_for: with it, the machine size
-            (CPUs) that gives a number of factory threads, for the warning's fix.
+            (CPUs) that gives a number of factory cores, for the warning's fix.
         same_zone: The same-zone server profile applies: the speed comes from :func:`same_zone_tok_s`.
         model_bytes: The model's files on disk that must stay in the page cache (default: the int8 weights). The
             stock target is kept under what memory leaves beside them (:func:`stock_fit`), never under one
             typical request.
+        workers, threads: Plain masks: ``mask_workers`` / ``mask_threads`` when the user set them
+            (:meth:`WorkerLayout.explicit`); the supply is then what that layout makes.
     """
     rows, streams = max(1, int(rows)), max(1, int(streams))
     link_tok = tok_s(shape, link, rows=rows, tau=tau, fused=fused, head=head, same_zone=same_zone)
     passes = link_tok / max(tau, 1e-9)
     demand = streams * rows * passes * DEMAND_HEADROOM
     budget = max(1, int(threads_budget)) if threads_budget else factory_threads(machine.cpus)
-    plain = plain_slots_per_s(shape, machine.kernel, budget, head)
+    # plain: processes and threads from the cores, the memory and the stock's disk (rule 3)
+    layout = plain_layout(shape, machine, head=head, budget=int(threads_budget) if threads_budget else None,
+                          model_bytes=model_bytes, segment_slots=segment_slots, k=56 if fused else 32)
+    layout = layout.explicit(shape, machine.kernel, workers, threads, head)
+    plain = layout.slots_per_s
     pks = pks_slots_per_s(shape, budget, link, head)
     warnings: list[str] = []
     if fused and scheme == "auto":
@@ -563,9 +835,9 @@ def plan_masks(shape: ModelShape, machine: MachineInfo, link: LinkInfo, *, rows:
             reason = (f"local masks give {_n(plain)} of {_n(demand)} slots/s needed; provider-assisted masks would "
                       f"give {_n(pks)} on this link, which is not enough of a gain")
     if chosen == "plain":
-        workers, threads = _plain_layout(budget)
+        workers, threads = layout.workers, layout.threads
     else:
-        workers, threads = min(MAX_WORKERS, budget), 1
+        workers, threads = int(workers or min(MAX_WORKERS, budget)), int(threads or 1)
     keeps_up = supply >= demand
     # one stream cannot run faster than the link; the masks bound the total over all streams
     sustained = min(link_tok, supply / (rows * DEMAND_HEADROOM * streams) * tau) if supply > 0 else 0.0
@@ -592,7 +864,10 @@ def plan_masks(shape: ModelShape, machine: MachineInfo, link: LinkInfo, *, rows:
                          f"{STOCK_DISK_SHARE:.0%} of it for masks")
     # memory: a stock larger than what is left beside the model files pushes them out of the page cache
     files = int(model_bytes) if model_bytes is not None else shape.weight_bytes(head)
-    mem_fit = stock_fit(slot, mem_bytes=machine.mem_bytes, model_bytes=files)
+    # and, plain, the factory's own processes beyond the first (each keeps the segment it is making; one process
+    # was always there and is part of the client's working memory)
+    extra = (workers - 1) * worker_bytes(shape, head, segment_slots, 56 if fused else 32) if chosen == "plain" else 0
+    mem_fit = stock_fit(slot, mem_bytes=machine.mem_bytes, model_bytes=files, other_bytes=extra)
     capped, why = mem_fit.cap(target, floor=typical)
     if why:
         if (mem_fit.slots or 0) < typical and machine.mem_bytes:
@@ -618,7 +893,11 @@ def plan_masks(shape: ModelShape, machine: MachineInfo, link: LinkInfo, *, rows:
                     sustained_tok_s=round(sustained, 2), keeps_up=keeps_up, reason=reason,
                     warnings=tuple(warnings),
                     alternatives={"plain": round(plain, 2), "pks-v3": round(pks, 2)},
-                    target_bytes=int(target) * slot, target_reason=target_reason)
+                    target_bytes=int(target) * slot, target_reason=target_reason,
+                    decode_threads=layout.decode_threads if chosen == "plain" else workers * threads,
+                    max_slots_per_s=layout.max_slots_per_s if chosen == "plain" else 0.0,
+                    fill_slots_per_s=round(supply, 2), layout_reason=layout.reason if chosen == "plain" else "",
+                    disk_write_mbps=machine.disk_write_mbps)
 
 
 def supply_warning(scheme: str, supply: float, demand: float, cpus: int, threads_total: int,
@@ -630,7 +909,7 @@ def supply_warning(scheme: str, supply: float, demand: float, cpus: int, threads
     if machine_cpus is not None:
         need, cpus = int(machine_cpus), 0
     elif threads_total < cpus:
-        fixes.append(f"give the mask factory every CPU: PGW_MASK_THREADS={cpus}")
+        fixes.append(f"give the mask factory every CPU: PGW_MASK_WORKERS={cpus}")
     if need > cpus:
         fixes.append(f"run on a machine with about {need} CPUs")
     fixes.append("or run extra mask workers beside the application: pgw maskbox serve --api-key-file KEYFILE "
@@ -691,12 +970,15 @@ class SupplyTracker:
 def scale_step(scheme: str, workers: int, threads: int, cpus: int, *, assist_ok: bool = False
                ) -> tuple[str, int, int, str] | None:
     """The next step of a factory that cannot keep up: ``(scheme, workers, threads, what changed)`` or ``None``
-    when the machine has nothing more to give. Plain: every CPU; then, with ``assist_ok``, ``pks-v3`` on every
-    CPU. Encrypted schemes: twice the workers, up to one per CPU. A step always gives the factory more than it
-    has: never the plan it already runs (a restart for nothing), never fewer threads (31 CPUs lay out as 2 x 15)."""
+    when the machine has nothing more to give. Plain: every CPU, as more threads in the processes it has (their
+    number was set by the cores, the memory or the disk: :func:`plain_layout`), and more processes only where 16
+    threads in each do not cover the CPUs; then, with ``assist_ok``, ``pks-v3`` on every CPU. Encrypted schemes:
+    twice the workers, up to one per CPU. A step always gives the factory more than it has: never the plan it
+    already runs (a restart for nothing), never fewer threads."""
     total = workers * threads
     if scheme == "plain":
-        w, t = _plain_layout(cpus)
+        w = max(1, int(workers), -(-cpus // PLAIN_THREADS_PER_WORKER))
+        t = max(1, min(PLAIN_THREADS_PER_WORKER, cpus // w))
         if total < cpus and w * t > total:
             return "plain", w, t, f"{workers} x {threads} -> {w} x {t} worker(s) x thread(s) (every CPU)"
         if assist_ok:
@@ -714,4 +996,4 @@ def assist_ok(shape: ModelShape, machine: MachineInfo, link: LinkInfo | None, he
     if link is None or not link.measured:
         return False
     return pks_slots_per_s(shape, machine.cpus, link, head) >= PKS_MIN_GAIN * plain_slots_per_s(
-        shape, machine.kernel, machine.cpus, head)
+        shape, machine.kernel, int(machine.cores or machine.cpus), head)

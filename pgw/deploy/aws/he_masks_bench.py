@@ -6,8 +6,10 @@ with an empty mask stock served faster when the provider computes ``W8 r`` on en
         --prompt-tokens 4000 --answer-tokens 256 --rate-seconds 150 --out results/he-masks
 
 ``--schemes`` is a list of configurations ``scheme[:workers[:threads]]`` (``plain:8:2``: plain masks from 8 factory
-processes of 2 threads each; without the numbers, the library's defaults for the scheme). For each configuration,
-in its own cache and state directory (so its stock starts empty; the model is provisioned once per configuration),
+processes of 2 threads each; without the numbers, the library's own choice for this machine: ``plain`` is the
+automatic layout of ``pgw.sdk.sizing.plain_layout``, ``plain:1:1`` one single-thread process, the base line).
+For each configuration, in its own cache
+and state directory (so its stock starts empty; the model is provisioned once per configuration),
 one process per configuration (``--one-scheme``; the native switches and the engine are process-wide):
 
 1. ``prepare``: ``pgw.sdk.prepare.prepare(model, stock_slots=0)``: enrollment, the packs and, with pks-v3, the
@@ -18,9 +20,22 @@ one process per configuration (``--one-scheme``; the native switches and the eng
    masks plus the prompt pass), seconds in all, answer tokens per second over the whole request and over the decode,
    the slots the request used, and over the request the client's CPU seconds (whole box, ``/proc/stat``) and the
    bytes of its network interfaces each way (``/proc/net/dev``: the trips' and, with pks-v3, the masks').
+   ``phases`` splits the time to the first token (``status()`` sampled twice a second while the request runs, and
+   the engine's own clock of the wait): ``start_s`` (the model is loaded, the prompt encoded), ``mask_wait_s`` (the
+   request waits for its masks: the factory's start and the fill), ``prefill_s`` (the prompt pass: its trips, the
+   client's and the GPU's work) and ``decode_s``; the stock's growth while it waited (``fill_slots_per_s``), the
+   factory layouts seen (a change is a restart by the run-time scaler), the seconds the factory spent in each
+   mode of the request-aware production per phase, and the decode's tokens/s by quarter of the answer.
 3. ``rate``: the same client, idle, for ``--rate-seconds``: the stock sampled every second, slots/s between its
-   first and last growth step (as ``mask_rate.py``), CPU seconds and network bytes per slot made.
-4. ``short``: a warm short answer (``--short-tokens``) against the stock made in 3.
+   first and last growth step (as ``mask_rate.py``), CPU seconds and network bytes per slot made. (After the cold
+   request the stock is close to its target: a short window. The idle rate over a long one is stage 6.)
+4. ``long_warm``: the long request again, now with its masks in stock (the same phases: no wait, so its time to
+   the first token is the prompt pass alone, and its decode runs beside a factory that refills the stock). Its
+   answer must equal the cold one bit for bit.
+5. ``busy``: at once a short answer (``--short-tokens``) while the factory refills what 4 took: tokens/s beside
+   a filling factory, with the modes it was in.
+6. ``refill``: idle until the stock is full again (at most ``--rate-seconds``): slots/s over that fill.
+7. ``short``: a warm short answer against the full stock, the factory at rest.
 
 The stock target is set explicitly (``mask_target_slots`` = ``--target-slots``, default the long request rounded up
 to whole 1024-slot segments): a target derived from ``mask_store_gb`` is capped by what the machine's memory holds
@@ -43,10 +58,12 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import itertools
 import json
 import os
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -135,6 +152,95 @@ def long_prompt(tokens: int, tokenizer_json: Path | None) -> tuple[str, str]:
     return text + QUESTION, how
 
 
+class Timeline:
+    """``status()`` of the model sampled every ``period`` seconds in a thread while a request runs: rows of
+    ``[seconds, state, requests waiting for masks, stock, production mode, its thread budget, factory workers,
+    factory threads]`` (counts and names only)."""
+
+    def __init__(self, c: Any, model: str, period: float = 0.5):
+        self.c, self.model, self.period = c, model, period
+        self.rows: list[list[Any]] = []
+        self._stop = threading.Event()
+        self._th = threading.Thread(target=self._run, daemon=True)
+
+    def __enter__(self) -> Timeline:
+        self.t0 = time.monotonic()
+        self._th.start()
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self._stop.set()
+        self._th.join(timeout=10)
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            t = time.monotonic() - self.t0
+            with contextlib.suppress(Exception):
+                st = self.c.status()["models"].get(self.model) or {}
+                y = st.get("mask_yield") if isinstance(st.get("mask_yield"), dict) else {}
+                f = st.get("factory") if isinstance(st.get("factory"), dict) else {}
+                self.rows.append([round(t, 2), st.get("state"), int(st.get("requests_waiting_for_masks") or 0),
+                                  st.get("masks_available"), y.get("mode"), y.get("threads"), f.get("workers"),
+                                  f.get("threads")])
+            self._stop.wait(self.period)
+
+
+def phases(rows: list[list[Any]], r: dict[str, Any], wait: dict[str, Any] | None, times: list[float]
+           ) -> dict[str, Any]:
+    """Where a request's time went (see the module docstring, stage 2). ``wait``: the engine's ``last_mask_wait``
+    read after the request; ``times``: seconds of every answer token since the request began."""
+    ttft, total = r.get("ttft_s"), float(r["seconds"])
+    out: dict[str, Any] = {"samples": len(rows)}
+    if ttft is None:
+        return out
+    waited = [x for x in rows if x[2] > 0]
+    mask_wait = float(wait["seconds"]) if isinstance(wait, dict) and wait.get("seconds") is not None else (
+        waited[-1][0] - waited[0][0] if waited else 0.0)
+    ready = next((x[0] for x in rows if x[1] == "ready"), 0.0)
+    start = waited[0][0] if waited else min(float(ready), float(ttft))
+    start = max(0.0, min(start, float(ttft) - mask_wait))
+    out.update(start_s=round(start, 2), mask_wait_s=round(mask_wait, 2), waited=bool(waited),
+               prefill_s=round(float(ttft) - start - mask_wait, 2), decode_s=round(total - float(ttft), 2))
+    grow = [(x[0], int(x[3])) for i, x in enumerate(waited) if x[3] is not None and (
+        i == 0 or waited[i - 1][3] is None or int(x[3]) > int(waited[i - 1][3]))]
+    if len(grow) >= 2 and grow[-1][0] > grow[0][0]:
+        out["fill_slots_per_s"] = round((grow[-1][1] - grow[0][1]) / (grow[-1][0] - grow[0][0]), 2)
+        out["first_masks_after_s"] = next((round(t - start, 2) for t, n in grow if n > 0), None)
+        out["stock_when_admitted"] = grow[-1][1]
+    lay: list[list[Any]] = []
+    for x in rows:
+        if x[6] is not None and (not lay or lay[-1][1:] != [x[6], x[7]]):
+            lay.append([x[0], x[6], x[7]])
+    out["factory_layouts"] = lay  # more than one: the run-time scaler restarted the factory at that second
+    t_admit = start + mask_wait
+    modes: dict[str, dict[str, float]] = {}
+    for a, b in itertools.pairwise(rows):
+        ph = ("start" if a[0] < start else "mask_wait" if a[0] < t_admit else "prefill" if a[0] < float(ttft)
+              else "decode")
+        m = modes.setdefault(ph, {})
+        key = f"{a[4] or 'none'}" + (f":{a[5]}" if a[5] is not None and a[4] in ("slow", "full", "decode") else "")
+        m[key] = round(m.get(key, 0.0) + (b[0] - a[0]), 2)
+    out["factory_mode_seconds"] = modes
+    if len(times) >= 8:
+        q = len(times) // 4
+        out["decode_tokens_per_s_by_quarter"] = [
+            round((min(len(times), (i + 1) * q) - 1 - i * q) / (times[min(len(times), (i + 1) * q) - 1] - times[i * q]),
+                  2) for i in range(4) if times[min(len(times), (i + 1) * q) - 1] > times[i * q]]
+    return out
+
+
+def timed(c: Any, model: str, content: str, tokens: int, timeout: float) -> dict[str, Any]:
+    """:func:`stream` with its timeline and phases."""
+    with Timeline(c, model) as tl:
+        r = stream(c, model, content, tokens, timeout)
+    wait = None
+    with contextlib.suppress(Exception):
+        wait = c.status()["models"][model].get("last_mask_wait")
+    r["phases"] = phases(tl.rows, r, wait, r.pop("token_times"))
+    r["timeline"] = tl.rows
+    return r
+
+
 def stream(c: Any, model: str, content: str, tokens: int, timeout: float) -> dict[str, Any]:
     t0 = time.monotonic()
     times: list[float] = []
@@ -152,7 +258,8 @@ def stream(c: Any, model: str, content: str, tokens: int, timeout: float) -> dic
     ttft = times[0] - t0 if times else None
     out: dict[str, Any] = {"answer_tokens": len(lp), "usage": usage, "seconds": round(total, 2),
                            "ttft_s": round(ttft, 2) if ttft is not None else None,
-                           "tokens_per_s_whole_request": round(len(lp) / total, 3) if total > 0 else None, "lp": lp}
+                           "tokens_per_s_whole_request": round(len(lp) / total, 3) if total > 0 else None, "lp": lp,
+                           "token_times": [round(t - t0, 3) for t in times]}
     if len(times) > 1:
         out["decode_tokens_per_s"] = round((len(times) - 1) / (times[-1] - times[0]), 2)
     return out
@@ -227,7 +334,7 @@ def run_scheme(args: argparse.Namespace) -> int:
         s0 = stock(c, args.model)
         log(f"{label}: cold request, {args.prompt_tokens} prompt + {args.answer_tokens} answer tokens, stock {s0}")
         m = Meter(loop)
-        r = stream(c, args.model, content, args.answer_tokens, args.timeout)
+        r = timed(c, args.model, content, args.answer_tokens, args.timeout)
         cold_lp = r.pop("lp")
         used = int(r["usage"].get("prompt_tokens") or 0) + r["answer_tokens"]
         res["cold"] = {**r, **m.read(), "stock_before": s0, "stock_after": stock(c, args.model), "slots_used": used,
@@ -236,7 +343,7 @@ def run_scheme(args: argparse.Namespace) -> int:
             # the prompt's slots were made (and the prompt pass run) before the first token
             res["cold"]["prompt_slots_per_s_until_first_token"] = round(
                 int(r["usage"].get("prompt_tokens") or 0) / r["ttft_s"], 2)
-        log(f"{label}: cold {json.dumps({k: v for k, v in res['cold'].items() if k != 'supply'})}")
+        log(f"{label}: cold {json.dumps({k: v for k, v in res['cold'].items() if k not in ('supply', 'timeline')})}")
         save()
 
         log(f"{label}: idle supply for {args.rate_seconds:.0f} s")
@@ -265,10 +372,58 @@ def run_scheme(args: argparse.Namespace) -> int:
         log(f"{label}: rate {json.dumps({k: v for k, v in rate.items() if k not in ('steps', 'supply')})}")
         save()
 
-        r = stream(c, args.model, "Write a short paragraph about why the sky is blue.", args.short_tokens,
-                   args.timeout)
+        short_q = "Write a short paragraph about why the sky is blue."
+        if not args.no_warm:
+            # the long request again, its masks in stock: the prompt pass alone, and a decode beside a refill
+            t0 = time.monotonic()
+            while stock(c, args.model) < used + 16 and time.monotonic() - t0 < args.rate_seconds:
+                time.sleep(1.0)
+            s0 = stock(c, args.model)
+            log(f"{label}: the long request again, stock {s0}")
+            m = Meter(loop)
+            r = timed(c, args.model, content, args.answer_tokens, args.timeout)
+            warm_lp = r.pop("lp")
+            res["long_warm"] = {**r, **m.read(), "stock_before": s0, "stock_after": stock(c, args.model),
+                                "same_answer_as_cold": warm_lp == cold_lp}
+            if warm_lp != cold_lp:
+                res["errors"].append("the long request's second answer differs from its first")
+            log(f"{label}: long_warm {json.dumps({k: v for k, v in res['long_warm'].items() if k != 'timeline'})}")
+            save()
+            # a short answer while the factory refills what the long request took
+            s0 = stock(c, args.model)
+            r = timed(c, args.model, short_q, args.short_tokens, args.timeout)
+            busy_lp = r.pop("lp")
+            res["busy"] = {**r, "stock_before": s0, "stock_after": stock(c, args.model),
+                           "target_slots": args.target_slots}
+            log(f"{label}: busy {json.dumps({k: v for k, v in res['busy'].items() if k != 'timeline'})}")
+            save()
+            # idle until the stock is full again: the fill rate over a long window
+            m = Meter(loop)
+            t0, n0 = time.monotonic(), stock(c, args.model)
+            steps, last = [], n0
+            while time.monotonic() - t0 < args.rate_seconds:
+                time.sleep(1.0)
+                n = stock(c, args.model)
+                if n > last:
+                    steps.append((round(time.monotonic() - t0, 1), n))
+                last = n
+                if n >= args.target_slots:
+                    break
+            refill: dict[str, Any] = {**m.read(), "stock_start": n0, "stock_end": last, "steps": steps,
+                                      "supply": supply(c, args.model)}
+            if len(steps) >= 2 and steps[-1][0] > steps[0][0]:
+                refill["slots_per_s"] = round((steps[-1][1] - steps[0][1]) / (steps[-1][0] - steps[0][0]), 2)
+            if last > n0:
+                refill["cpu_s_per_slot"] = round(refill["cpu_s"] / (last - n0), 4)
+            res["refill"] = refill
+            log(f"{label}: refill {json.dumps({k: v for k, v in refill.items() if k not in ('steps', 'supply')})}")
+            save()
+            time.sleep(3.0)  # the factory comes to rest
+        r = timed(c, args.model, short_q, args.short_tokens, args.timeout)
         short_lp = r.pop("lp")
         res["short"] = r
+        if not args.no_warm and busy_lp != short_lp:
+            res["errors"].append("the short answer beside a filling factory differs from the one at rest")
         res["answers"] = {"cold": cold_lp, "short": short_lp}
         save()
     except Exception as exc:
@@ -301,6 +456,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--opt", action="append", default=[], metavar="NAME=VALUE",
                     help="one more SDKOptions field for every configuration (JSON value or text), e.g. "
                          "mask_segment_slots=256 or masked_head=off; repeatable")
+    ap.add_argument("--no-warm", action="store_true",
+                    help="skip stages 4 to 6 (the long request again, the short answer beside a filling factory, "
+                         "the refill)")
     ap.add_argument("--preview", action="store_true", help="as sdk_bench.py: a pinned model not supported yet")
     ap.add_argument("--local-pack", default=None, help="CPU smoke test: serve this provider pack locally")
     ap.add_argument("--verbose", action="store_true")

@@ -86,6 +86,10 @@ def _size(n: float) -> str:
     return f"{n / 1e9:.2f} GB" if n >= 1e8 else f"{n / 1e6:.1f} MB"
 
 
+def _duration(seconds: float) -> str:
+    return f"{seconds:.0f} s" if seconds < 90 else f"{seconds / 60:.0f} min"
+
+
 def snippet(model: str) -> str:
     """The code a customer copies (the key stays in the environment)."""
     return ("from pgw import OpenAI\n"
@@ -354,6 +358,11 @@ def run_setup(model: str, *, api_key: str | None = None, options: Any = None, sa
                           "come from the box, so there is nothing to size here; 'pgw sdk prepare' fetches the model")
     # the free disk now, with the model's data already on it
     mach2 = sizing.detect_machine(lay.root) if machine is None else mach
+    # what the disk under the mask stock takes: a plain factory never makes masks faster than that
+    mbps = opts.mask_store_mbps
+    if mbps is None:
+        mbps = mach2.disk_write_mbps if machine is not None else sizing.measure_disk_mbps(lay.state)
+    mach2 = dataclasses.replace(mach2, disk_write_mbps=float(mbps) if mbps else None)
     # the same-zone profile keeps the decode cores free: the factory's budget is the rest, one thread per core
     sp = None
     if choice.same_zone:
@@ -365,9 +374,9 @@ def run_setup(model: str, *, api_key: str | None = None, options: Any = None, sa
     files = int(first.get("pack_bytes") or 0) + int(first.get("factory_pack_bytes") or 0)
     plan = sizing.plan_masks(shape, mach2, link, rows=rows, tau=tau, streams=streams, allow_assist=assist,
                              scheme=opts.mask_scheme, fused=fused, head=head, same_zone=choice.same_zone,
-                             model_bytes=files or None, **budget)
-    workers = opts.mask_workers if opts.mask_workers is not None else plan.workers
-    threads = opts.mask_threads if opts.mask_threads is not None else plan.threads
+                             model_bytes=files or None, segment_slots=opts.segment_slots_for("plain"),
+                             workers=opts.mask_workers, threads=opts.mask_threads, **budget)
+    workers, threads = plan.workers, plan.threads
     target, target_why = plan.target_slots, plan.target_reason
     slot_b = plan.target_bytes // max(1, plan.target_slots)
     if opts.mask_target_slots is not None:
@@ -390,8 +399,24 @@ def run_setup(model: str, *, api_key: str | None = None, options: Any = None, sa
                                stock_slots=min(plan.stock_slots, target))
     method = {"plain": "plain (made on this machine)", "pks-v3": "pks-v3 (provider-assisted, encrypted)"}.get(
         plan.scheme, plan.scheme)
-    step(4, f"masks: {method}, {workers} worker(s) x {threads} thread(s), stock target {target} slots "
-            f"({_size(target * slot_b)}; {target_why}); {plan.reason}")
+    if plan.scheme == "plain":
+        how = sizing.layout_line(workers, threads, slots_per_s=plan.fill_slots_per_s,
+                                 decode_threads=plan.decode_threads, max_slots_per_s=plan.max_slots_per_s,
+                                 reason=plan.layout_reason)
+    else:
+        how = f"{workers} worker(s) x {threads} thread(s)"
+    fill = (f", full after about {_duration(target / plan.fill_slots_per_s)}"
+            if plan.scheme == "plain" and plan.fill_slots_per_s > 0 else "")
+    step(4, f"masks: {method}, {how}, stock target {target} slots "
+            f"({_size(target * slot_b)}; {target_why}{fill}); {plan.reason}")
+    if plan.scheme == "plain":
+        if mach2.disk_write_mbps:
+            check(f"disk: writes {mach2.disk_write_mbps:.0f} MB/s under the mask stock "
+                  + ("(mask_store_mbps)" if opts.mask_store_mbps else f"(measured at {lay.state})")
+                  + f", {_size(slot_b)} per mask: new masks keep to {_num(plan.max_slots_per_s)} slots/s")
+        else:
+            check("disk: write rate under the mask stock not measured (a memory filesystem, or turned off): "
+                  "mask production is not limited to it")
     for w in plan.warnings:
         check(f"warning: {w}")
     # the CPU check: what the masks need now and with speculation, against what this machine makes
@@ -472,8 +497,8 @@ def run_setup(model: str, *, api_key: str | None = None, options: Any = None, sa
     record: dict[str, Any] = {
         "model": name, "decided_at": time.time(), "service_url": key.service_url, "fingerprint": first["fingerprint"],
         "schedule": "fused" if fused else "standard", "masked_head": head,
-        "machine": {"cpus": mach.cpus, "kernel": mach.kernel, "mem_bytes": mach.mem_bytes,
-                    "disk_free_bytes": mach2.disk_free_bytes},
+        "machine": {"cpus": mach.cpus, "cores": mach.cores, "kernel": mach.kernel, "mem_bytes": mach.mem_bytes,
+                    "disk_free_bytes": mach2.disk_free_bytes, "disk_write_mbps": mach2.disk_write_mbps},
         "link": {"rtt_ms": link.rtt_ms, "first_rtt_ms": first_rtt, "down_mbit": link.down_mbit,
                  "up_mbit": link.up_mbit},
         "plan": {**plan.as_dict(), "workers": workers, "threads": threads, "target_slots": target},

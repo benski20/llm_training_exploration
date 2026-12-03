@@ -5,8 +5,9 @@ Measured on AWS at Qwen2.5-7B (GPU host and a 16-core / 32-vCPU client in one av
 
 1. **Thread split.** The mask factory must not use every core: with it on every CPU a token took 65 % longer. The
    factory gets the physical cores that are left after :func:`reserved_cores` (4 from 12 cores) are kept for the
-   decode thread, its check helper, the connection's polling thread and the draft model; one factory thread per
-   core (12 on that client), its process pinned to those cores (both hyperthreads) where the OS allows.
+   decode thread, its check helper, the connection's polling thread and the draft model; one single-thread
+   factory process per core (12 on that client, fewer when memory or the stock's disk carry fewer:
+   :func:`pgw.sdk.sizing.plain_layout`), all pinned to those cores (both hyperthreads) where the OS allows.
 2. **Polling instead of sleeping** between the messages of a token: ``PGW_LANE_SPIN_AUTO_US=4000`` on the client
    (the provider's ``PGW_SERVICE_LANE_READ_SPIN_US=1000`` is set by the provider: :mod:`pgw.service.server`). Each
    costs a busy core while an answer is generated, which is why the profile is not applied on a slow link.
@@ -45,6 +46,7 @@ from pathlib import Path
 from typing import Any
 
 from pgw.core import latency, nettune
+from pgw.sdk.sizing import reserved_cores
 
 __all__ = ["FAST_LINK_MBIT", "LANE_SPIN_AUTO_US", "MIN_CPUS", "OTHER_ZONE_RTT_MS", "SAME_ZONE", "SAME_ZONE_RTT_MS",
            "STANDARD", "ProfileChoice", "ThreadSplit", "active", "apply", "aws_size_for", "choose_profile",
@@ -129,11 +131,9 @@ class ThreadSplit:
                 "decode_cpus": latency.cpu_list(self.decode_cpus), "cores": self.cores, "pinned": self.pinned}
 
 
-def reserved_cores(cores: int) -> int:
-    """Physical cores kept for decoding (the decode thread, its check helper, the polling thread, the draft
-    model): 4 from 12 cores, 3 from 8, 2 from 4, else 1; never every core."""
-    want = 4 if cores >= 12 else 3 if cores >= 8 else 2 if cores >= 4 else 1
-    return max(0, min(want, cores - 1))
+# Physical cores kept for decoding (the decode thread, its check helper, the polling thread, the draft model): 4
+# from 12 cores, 3 from 8, 2 from 4, else 1; never every core. Defined with the mask sizing, which uses the same
+# rule for the factory's budget while a request decodes on a machine without this profile.
 
 
 def thread_split(cores: Sequence[Sequence[int]], quota_cpus: int | None = None) -> ThreadSplit:

@@ -29,6 +29,15 @@ every ``tick_s`` while a request is in flight, from
     threads, at a rate just above consumption (the thread count follows the measured production), so the stock
     stops falling without the factory running at full blast beside the decode.
 
+**The decoding regime of a factory with several processes.** While the machine is idle a plain factory runs one
+process on every core it was given (:func:`pgw.sdk.sizing.plain_layout`); while a request decodes it keeps to the
+cores that are not the decode's (the plan's ``decode_threads``: with single-thread processes, that many of them
+go on and the others wait between two weight chunks). This cap is part of every mode above that lets the factory
+run (``full`` and ``slow``), and it is the one thing that also applies when the policy below is off for lack of
+the idle-state hold: it leaves most cores busy, so no core goes to sleep because of it. A request that *waits*
+for masks lifts it: the whole factory then runs (a request that cannot start has no decode to protect). Under the
+same-zone profile the factory is pinned beside the decode cores already and the cap takes nothing away.
+
 The directive goes to the factory through its ``yield_dir`` (a file per client process, refreshed every tick, obeyed
 for at most three seconds after its last refresh: a client that stops for any reason stops holding the factory
 back). When the last request of this process ends the file is removed at once and the factory runs at full rate.
@@ -83,9 +92,9 @@ OFF_NO_HOLD = "CPU idle states are not held on this machine"
 
 def decide(*, active: int, waiting: int, stock: int, need: int, rate: float | None, lead_s: float, reserve: int,
            slow_threads: int, margin: int = MARGIN_SLOTS, full_rate: float = 0.0,
-           headroom: float = HEADROOM) -> tuple[str, int | None]:
-    """``(mode, threads)`` for the factory: ``("idle", None)`` no request; ``("full", None)``; ``("pause", 0)``;
-    ``("slow", n)`` (see the module docstring).
+           headroom: float = HEADROOM, decode_threads: int | None = None) -> tuple[str, int | None]:
+    """``(mode, threads)`` for the factory: ``("idle", None)`` no request; ``("full", None)``, or ``("full", n)``
+    with the decoding regime's cap; ``("pause", 0)``; ``("slow", n)`` (see the module docstring).
 
     Args:
         active: Requests in flight in this process.
@@ -97,19 +106,23 @@ def decide(*, active: int, waiting: int, stock: int, need: int, rate: float | No
         reserve: Slots kept for the next request.
         slow_threads: The thread budget of ``slow`` mode.
         full_rate: The factory's speed in slots/s (``0``: unknown).
+        decode_threads: The factory's thread budget while a request decodes (``None``: all of its threads): the
+            cap of ``full`` and ``slow`` unless a request waits for masks.
     """
+    cap = None if decode_threads is None else max(1, int(decode_threads))
     if active <= 0:
         return "idle", None
     if waiting > 0:
-        return "full", None
+        return "full", None  # a request that cannot start: the whole factory, the decode cores included
     if rate is not None and full_rate > 0 and headroom * rate >= full_rate:
-        return "full", None  # the answers take what the factory can make: it has no time to give away
+        return "full", cap  # the answers take what the factory can make: it has no time to give away
     soon = need if rate is None else min(need, math.ceil(rate * lead_s) + margin)
     if stock < soon:
-        return "full", None
+        return "full", cap
     if stock >= soon + reserve:
         return "pause", 0
-    return "slow", max(1, int(slow_threads))
+    slow = max(1, int(slow_threads))
+    return "slow", slow if cap is None else min(slow, cap)
 
 
 def slow_threads_for(rate: float | None, full_rate: float, full_threads: int, headroom: float = HEADROOM) -> int:
@@ -300,11 +313,21 @@ class YieldController:
         d = self.directory
         if fac is None or rt is None or d is None or h.active <= 0:
             return
-        if not self.active()[0]:  # the cores of a quiet machine would go to sleep: the factory is not held back
-            if self.mode != "off":
-                clear_directive(d)
-            self.mode, self.threads = "off", None
+        cap = self._decode_cap(fac.plan)
+        if not self.active()[0]:  # the cores of a quiet machine would go to sleep: the factory is not paused
             self._reserved = {}
+            if cap is None or h.mask_waiters:
+                if self.mode != "off":
+                    clear_directive(d)
+                self.mode, self.threads = "off", None
+                return
+            # the decoding regime alone: the factory keeps to the cores that are not the decode's
+            self.mode, self.threads = "decode", cap
+            await asyncio.to_thread(write_directive, d, cap, ttl_s=max(DIRECTIVE_TTL_S, 4 * self.tick_s),
+                                    mode="decode", active=int(h.active))
+            if h.active <= 0:
+                clear_directive(d)
+                self._idle()
             return
         ledger = getattr(rt, "mask_ledger", None)
         if ledger is None or not getattr(rt, "started", True):
@@ -341,9 +364,11 @@ class YieldController:
             self._slow_at, self._made, self._made_ok = now, None, False
         mode, threads = decide(active=int(h.active), waiting=len(h.mask_waiters), stock=stock, need=need,
                                rate=self.rate, lead_s=lead_s, reserve=reserve, slow_threads=self._slow,
-                               margin=self.margin, full_rate=full_rate)
+                               margin=self.margin, full_rate=full_rate, decode_threads=cap)
         if mode == "slow":
             threads = self._follow(now, d, full_threads)
+            if cap is not None:
+                threads = min(threads, cap)
         if mode == "full" and self.mode in ("pause", "slow"):
             self.full_overrides += 1
         if mode in ("pause", "slow"):
@@ -359,6 +384,17 @@ class YieldController:
         if h.active <= 0:  # the last request left while the file was written: nothing holds the factory back
             clear_directive(d)
             self._idle()
+
+    @staticmethod
+    def _decode_cap(plan: Any) -> int | None:
+        """The factory's thread budget while a request decodes (the plan's ``decode_threads``), or ``None`` when it
+        takes nothing away (not set, or all of the factory's threads)."""
+        try:
+            cap = int(getattr(plan, "decode_threads", None) or 0)
+            total = max(1, int(plan.workers) * int(plan.threads))
+        except (TypeError, ValueError):
+            return None
+        return cap if 0 < cap < total else None
 
     def _follow(self, now: float, d: Path, full_threads: int) -> int:
         """``slow`` mode's thread budget, following the factory's measured production: one thread more while it makes
@@ -392,9 +428,11 @@ class YieldController:
         d = self.directory
         st = read_stats(d) if d is not None else {}
         on, why = self.active()
+        fac = self.h.factory
         return {
             "enabled": on, "setting": "on" if self.force else "auto", "why": why,
-            "mode": self.mode if on or self.mode == "idle" else "off", "threads": self.threads,
+            "mode": self.mode if on or self.mode in ("idle", "decode") else "off", "threads": self.threads,
+            "decode_threads": self._decode_cap(fac.plan) if fac is not None else None,
             "paused_s": round(float(st.get("paused_s") or 0.0), 1),
             "slowed_s": round(float(st.get("slowed_s") or 0.0), 1), "pauses": int(st.get("pauses") or 0),
             "slots_during_requests": round(float(st.get("slots_during_requests") or 0.0), 1),
@@ -414,11 +452,14 @@ def yield_line(y: dict[str, Any] | None) -> str | None:
     if not isinstance(y, dict):
         return None
     why = str(y.get("why") or "")
+    cap = y.get("decode_threads")
+    kept = (f"; while a request decodes it keeps to {int(cap)} thread(s), away from the decode's cores"
+            if isinstance(cap, int) and cap > 0 else "")
     if not y.get("enabled"):
         if y.get("setting") == "auto":
             return (f"request-aware production: off: {why or OFF_NO_HOLD} (the mask factory also produces while a "
                     "request decodes: pausing it would let the cores sleep between replies. 'sudo pgw sdk hold-idle "
-                    "--install' holds them; PGW_MASK_YIELD=1 forces it on)")
+                    f"--install' holds them; PGW_MASK_YIELD=1 forces it on){kept}")
         return ("request-aware production: off (PGW_MASK_YIELD=0): the mask factory also produces while a request "
                 "decodes")
     how = "PGW_MASK_YIELD=1" if y.get("setting") == "on" else f"automatic: {why}" if why else "automatic"
@@ -427,4 +468,4 @@ def yield_line(y: dict[str, Any] | None) -> str | None:
            f"made {float(y.get('slots_during_requests') or 0):.0f} slots while they ran")
     if y.get("stock_low_slots") is not None:
         out += f"; lowest stock during a request {int(y['stock_low_slots'])} slots"
-    return out
+    return out + kept

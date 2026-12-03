@@ -124,6 +124,7 @@ def test_scaler_never_restarts_for_the_same_plan_waits_for_the_segment_and_stops
     assert sizing.scale_step("plain", 1, 16, 17) is None  # 2 x 8 would be no more threads: no restart
 
     monkeypatch.setattr(E, "available_cpus", lambda: 31)
+    monkeypatch.setattr("pgw.sdk.options.physical_cores", lambda: 31)  # the scaler counts cores, not hyperthreads
     eng, h, fst, replans = _engine(tmp_path)
     h.factory.plan = replace(h.factory.plan, threads=12)  # type: ignore[union-attr]
     monkeypatch.setattr(eng, "_factory_plan", lambda hh, scheme=None, workers=None, threads=None: replace(
@@ -247,7 +248,7 @@ def test_status_lines_show_stock_rates_method_and_the_fix() -> None:
     from pgw.sdk.sizing import supply_warning
 
     warn = supply_warning("plain", 9.0, 15.0, 4, 3)
-    assert "PGW_MASK_THREADS=4" in warn and "pgw maskbox serve --api-key-file KEYFILE" in warn
+    assert "PGW_MASK_WORKERS=4" in warn and "pgw maskbox serve --api-key-file KEYFILE" in warn
     sup = {"scheme": "plain", "workers": 1, "threads": 3, "stock_slots": 120, "target_slots": 2000,
            "production_slots_per_s": 9.0, "demand_slots_per_s": 15.0, "segment_slots_per_s": 9.4, "short": True,
            "warning": warn, "updated_at": time.time(), "last_scale": "1 x 1 -> 1 x 3"}
@@ -414,9 +415,12 @@ def test_setup_lines_for_a_fast_and_a_slow_link(provider: Provider, tmp_path: Pa
     assert "placement: round trip 0.12 ms: same data centre as the service (this machine: zone use1-az4)" in text
     assert "profile: same-zone server" in text and "12 thread(s) on CPUs 0-11,16-27" in text
     assert "decoding on CPUs 12-15,28-31" in text and "4000 us" in text
-    assert "1 worker(s) x 12 thread(s)" in text  # the factory's plan is the split's, not every CPU
+    # the factory's plan is the split's 12 cores, not every CPU: a single-thread process on each
+    assert "12 worker(s) x 1 thread(s) (12 of 32 core(s) for masks); expected fill while idle about" in text
+    assert "write rate under the mask stock not measured" in text
     assert saved["profile"]["name"] == "same-zone" and saved["profile"]["factory_threads"] == 12
-    assert saved["plan"]["threads"] == 12 and saved["checks"] == {
+    assert (saved["plan"]["workers"], saved["plan"]["threads"], saved["plan"]["decode_threads"]) == (12, 1, 12)
+    assert saved["plan"]["layout_reason"] == "12 of 32 core(s) for masks" and saved["checks"] == {
         "placement": "same", "zone_id": "use1-az4", "idle_states": "held", "cpu_ok": True, "nic_coalesce": "on",
         "busy_poll": "on"}
     assert "      interrupt coalescing: can be turned off on ens5 (the client does it at start)" in full
@@ -449,7 +453,7 @@ def test_setup_lines_for_a_fast_and_a_slow_link(provider: Provider, tmp_path: Pa
     assert "network settings:" not in text
     assert "Fix: run 'sudo pgw sdk hold-idle --install' once" in text
     assert saved["profile"] == {"name": "standard", "reason": "round trip 18.30 ms is above 0.5 ms"}
-    assert saved["plan"]["threads"] == 15  # the standard rule
+    assert (saved["plan"]["workers"], saved["plan"]["threads"]) == (25, 1)  # the standard rule: a process per core
 
 
 def test_client_applies_the_same_zone_profile(provider: Provider, tmp_path: Path,

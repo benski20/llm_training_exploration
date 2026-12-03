@@ -158,6 +158,14 @@ def supply_lines(name: str, m: dict[str, Any], plan: dict[str, Any] | None = Non
                f"no client running (last seen {_age(sup.get('updated_at'))})")
             + (f"; a full segment runs at {float(sup['segment_slots_per_s']):.1f} slots/s"
                if sup.get("segment_slots_per_s") else ""))
+        if sup.get("scheme") == "plain" and (sup.get("layout_reason") or sup.get("fill_slots_per_s")):
+            from pgw.sdk.sizing import layout_line
+
+            out.append("mask factory: " + layout_line(
+                int(sup.get("workers") or 1), int(sup.get("threads") or 1),
+                slots_per_s=sup.get("fill_slots_per_s"), decode_threads=sup.get("decode_threads"),
+                max_slots_per_s=sup.get("max_slots_per_s"), reason=str(sup.get("layout_reason") or ""))
+                + "; PGW_MASK_WORKERS / PGW_MASK_THREADS / PGW_MASK_STORE_MBPS set them by hand")
         sl = stock_line(m)
         if sl is not None:
             out.append(sl)
@@ -462,11 +470,13 @@ def doctor_report(cache_dir: Path | None = None, state_dir: Path | None = None, 
     except ImportError:
         checks.append(_check("pks-v3 kernels", None, "pgw_ntt not installed (mask factory uses slower kernels)"))
     cpus = available_cpus() or 1
-    from pgw.sdk.options import default_mask_threads, default_mask_workers
+    from pgw.sdk.options import default_mask_threads, default_mask_workers, physical_cores
 
-    checks.append(_check("cpus", cpus >= 2, f"{cpus} CPU(s); default mask factory (plain) "
-                         f"{default_mask_workers(cpus, 'plain')} worker x {default_mask_threads('plain', cpus)} "
-                         "thread(s) at the lowest priority"))
+    cores = physical_cores()
+    checks.append(_check("cpus", cpus >= 2, f"{cpus} CPU(s), {cores} core(s); default mask factory (plain) up to "
+                         f"{default_mask_workers(cores, 'plain')} worker(s) x {default_mask_threads('plain', cpus)} "
+                         "thread(s) at the lowest priority (fewer when memory or the disk carry fewer: pgw setup "
+                         "says what was chosen)"))
     lay = _layout(cache_dir, state_dir)
     for label, d in (("cache dir", lay.root), ("state dir", lay.state)):
         if d.exists():

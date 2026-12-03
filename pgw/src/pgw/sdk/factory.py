@@ -133,6 +133,15 @@ class FactoryPlan:
     cold_above_slots: int | None = None
     #: what set ``target_slots``, in plain words (status displays)
     target_reason: str = ""
+    #: the most slots per second the factory may make (the stock disk's write rate, :func:`pgw.sdk.sizing
+    #: .plain_layout`); 0: no limit. Shared evenly by the workers.
+    max_slots_per_s: float = 0.0
+    #: threads of the whole factory while a request decodes and the stock still needs the factory (the cores that
+    #: are not the decode's; :mod:`pgw.sdk.maskyield`); ``None`` or ``workers x threads``: nothing is taken away
+    decode_threads: int | None = None
+    #: the expected fill rate while idle (slots/s) and what set the workers and threads, in plain words (status)
+    fill_slots_per_s: float = 0.0
+    layout_reason: str = ""
 
 
 #: pks-v3 encrypts in groups of 256 slots and amortises the upload's public NTTs over the groups of one request:
@@ -179,6 +188,10 @@ def factory_env(plan: FactoryPlan) -> dict[str, str]:
     }
     if plan.cold_above_slots is not None:
         env["PGW_MASKSTORE_COLD_ABOVE_SLOTS"] = str(int(plan.cold_above_slots))
+    if plan.max_slots_per_s and plan.max_slots_per_s > 0:
+        # the stock disk's rate: the factory sleeps between two weight chunks instead of filling the page cache
+        # faster than the disk empties it (pgw.factory.governor.Throttle)
+        env["PGW_FACTORY_MAX_SLOTS_PER_HOUR"] = f"{float(plan.max_slots_per_s) * 3600.0:.0f}"
     if plan.demand_file is not None:
         env["PGW_FACTORY_DEMAND_FILE"] = str(plan.demand_file)
     if plan.yield_dir is not None:
@@ -743,10 +756,7 @@ class FactoryProcess:
         now, wall = time.monotonic(), time.time()
         sd = self.plan.state_dir
         st = read_factory_state(sd)
-        try:
-            st_mtime = (sd / "factory-state.json").stat().st_mtime
-        except OSError:
-            st_mtime = 0.0
+        st_mtime = state_mtime(sd)
         err = st.get("last_error") if isinstance(st.get("last_error"), str) else None
         # a run error saved before this child started is an earlier child's (or an earlier process's)
         fresh_err = err is not None and running and st_mtime >= self._spawn_wall - 1.0
@@ -804,12 +814,14 @@ class FactoryProcess:
                     setup["scheme"] = self.plan.scheme
             tput: dict[str, Any] = st["throughput"] if isinstance(st.get("throughput"), dict) else {}
             rate = max((float(v) for v in tput.values() if isinstance(v, int | float)), default=0.0)
+            # several workers: `rate` is what they make together; one of them makes one segment
+            one = rate / max(1, int(st.get("workers_reporting") or 1))
             seg: dict[str, Any] | None = None
             if in_prog is not None:
                 slots = int(in_prog.get("slots") or 0)
                 run_s = max(0.0, wall - float(in_prog.get("started_at") or wall))
                 seg = {"slots": slots, "running_s": round(run_s, 1),
-                       "eta_s": round(max(0.0, slots / rate - run_s), 1) if rate > 0 else None}
+                       "eta_s": round(max(0.0, slots / one - run_s), 1) if one > 0 else None}
             if stalled and stalled is mg_why:
                 phase = "maskgen_stalled"
             elif stalled:
@@ -892,7 +904,11 @@ class FactoryProcess:
                                "target_slots": self.plan.target_slots, "low_water_slots": self.plan.low_water_slots,
                                "segment_slots": self.plan.segment_slots,
                                "target_reason": getattr(self.plan, "target_reason", "") or None,
-                               "cold_above_slots": getattr(self.plan, "cold_above_slots", None)}
+                               "cold_above_slots": getattr(self.plan, "cold_above_slots", None),
+                               "decode_threads": getattr(self.plan, "decode_threads", None),
+                               "max_slots_per_s": float(getattr(self.plan, "max_slots_per_s", 0.0) or 0.0) or None,
+                               "fill_slots_per_s": float(getattr(self.plan, "fill_slots_per_s", 0.0) or 0.0) or None,
+                               "layout_reason": getattr(self.plan, "layout_reason", "") or None}
         out.update(read_factory_state(self.plan.state_dir))
         out.pop("watch", None)
         out["nudges"] = self.nudges
@@ -938,21 +954,105 @@ def _last_error_line(log_file: Path, since: int = 0) -> str | None:
     return lines[-1][:500] if lines else None
 
 
+_STATE_KEYS = ("totals", "provider_integrity_failures", "last_run_at", "last_error", "halted", "throughput",
+               "disk_limited", "in_progress")
+
+
+def _worker_states(state_dir: Path) -> list[tuple[float, dict[str, Any]]]:
+    """``(modification time, state)`` of every fleet worker under ``<state_dir>/fleet/w*`` (several mask
+    workers: each keeps its own ``factory-state.json``)."""
+    out: list[tuple[float, dict[str, Any]]] = []
+    try:
+        files = sorted((state_dir / "fleet").glob("w*/factory-state.json"))
+    except OSError:
+        return out
+    for f in files:
+        try:
+            st = json.loads(f.read_text(encoding="utf-8"))
+            if isinstance(st, dict):
+                out.append((f.stat().st_mtime, st))
+        except (OSError, ValueError):
+            continue
+    return out
+
+
+def state_mtime(state_dir: Path) -> float:
+    """When the factory's state was last written: ``factory-state.json``, or the newest of its workers'."""
+    best = 0.0
+    with contextlib.suppress(OSError):
+        best = (state_dir / "factory-state.json").stat().st_mtime
+    return max([best] + [m for m, _ in _worker_states(state_dir)])
+
+
+def merge_worker_states(states: list[tuple[float, dict[str, Any]]]) -> dict[str, Any]:
+    """The states of a fleet's workers as one: slots, segments and seconds summed, the rates summed (what the
+    workers make together), the newest run and error, the segment begun first of those being made (with
+    ``workers_busy``: how many are making one), ``workers_reporting``."""
+    out: dict[str, Any] = {}
+    totals: dict[str, dict[str, float]] = {}
+    tput: dict[str, float] = {}
+    busy: list[dict[str, Any]] = []
+    err_at = -1.0
+    for mtime, st in states:
+        for key, t in (st.get("totals") or {}).items() if isinstance(st.get("totals"), dict) else ():
+            if isinstance(t, dict):
+                agg = totals.setdefault(str(key), {"segments": 0, "slots": 0, "seconds": 0.0})
+                for k in ("segments", "slots", "seconds"):
+                    with contextlib.suppress(TypeError, ValueError):
+                        agg[k] += type(agg[k])(t.get(k) or 0)
+        for key, v in (st.get("throughput") or {}).items() if isinstance(st.get("throughput"), dict) else ():
+            if isinstance(v, int | float):
+                tput[str(key)] = tput.get(str(key), 0.0) + float(v)
+        if isinstance(st.get("in_progress"), dict):
+            busy.append(st["in_progress"])
+        if isinstance(st.get("last_run_at"), int | float):
+            out["last_run_at"] = max(float(out.get("last_run_at") or 0.0), float(st["last_run_at"]))
+        if mtime > err_at:  # the worker that wrote last decides (a worker that produced since has no error)
+            err_at = mtime
+            out["last_error"] = st.get("last_error") if isinstance(st.get("last_error"), str) else None
+        if st.get("disk_limited"):
+            out["disk_limited"] = st["disk_limited"]
+        if st.get("halted"):
+            out["halted"] = True
+        pif = st.get("provider_integrity_failures")
+        if isinstance(pif, int | float):
+            out["provider_integrity_failures"] = max(int(out.get("provider_integrity_failures") or 0), int(pif))
+    out["totals"], out["throughput"] = totals, tput
+    out["in_progress"] = min(busy, key=lambda d: float(d.get("started_at") or 0.0)) if busy else None
+    out["workers_busy"], out["workers_reporting"] = len(busy), len(states)
+    return out
+
+
 def read_factory_state(state_dir: Path) -> dict[str, Any]:
-    """Public fields of a factory state directory (``factory-state.json``, ``factory-halted.json``)."""
+    """Public fields of a factory state directory (``factory-state.json``, ``factory-halted.json``); with several
+    mask workers, their states as one (:func:`merge_worker_states`)."""
     out: dict[str, Any] = {}
     try:
         st = json.loads((state_dir / "factory-state.json").read_text(encoding="utf-8"))
-        for k in ("totals", "provider_integrity_failures", "last_run_at", "last_error", "halted", "throughput",
-                  "disk_limited", "in_progress"):
+        for k in _STATE_KEYS:
             if k in st:
                 out[k] = st[k]
     except (OSError, ValueError):
         pass
+    workers = _worker_states(state_dir)
+    if workers:
+        single_at = 0.0
+        with contextlib.suppress(OSError):
+            single_at = (state_dir / "factory-state.json").stat().st_mtime
+        if max(m for m, _ in workers) >= single_at:  # the factory runs as a fleet now (else: an earlier layout's)
+            merged = merge_worker_states(workers)
+            # slots made before the fleet (one process then) stay in the totals: the supply watch reads growth
+            for key, t in (out.get("totals") or {}).items() if isinstance(out.get("totals"), dict) else ():
+                agg = merged["totals"].setdefault(str(key), {"segments": 0, "slots": 0, "seconds": 0.0})
+                for k in ("segments", "slots", "seconds"):
+                    with contextlib.suppress(TypeError, ValueError, AttributeError):
+                        agg[k] += type(agg[k])(t.get(k) or 0)
+            out.update(merged)
     watch = read_watch(state_dir)
     if watch:
         out["watch"] = watch
-    out["halted"] = bool(out.get("halted")) or (state_dir / "factory-halted.json").exists()
+    out["halted"] = (bool(out.get("halted")) or (state_dir / "factory-halted.json").exists()
+                     or (state_dir / "fleet" / "factory-halted.json").exists())
     stock = check_stock_state(state_dir)
     if stock:
         out["check_stock"] = stock

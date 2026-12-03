@@ -24,17 +24,25 @@ pytestmark = pytest.mark.timeout(1200)
 
 # ---- unit ------------------------------------------------------------------------------------------------------
 def test_auto_scheme_resolves_to_plain_except_weight_free() -> None:
-    from pgw.sdk.options import SDKOptions, default_mask_threads, resolve_mask_scheme, starter_stock_slots
+    from pgw.sdk.options import (
+        SDKOptions,
+        default_mask_threads,
+        default_mask_workers,
+        physical_cores,
+        resolve_mask_scheme,
+        starter_stock_slots,
+    )
 
     assert resolve_mask_scheme("auto") == "plain" and resolve_mask_scheme("auto", "stream") == "pks-v3"
     for s in ("plain", "pks-v3", "mlwe"):
         assert resolve_mask_scheme(s) == s
     o = SDKOptions()
     assert (o.mask_scheme, o.scheme, o.workers, o.nice, o.segment_slots, o.first_segment_slots) == (
-        "auto", "plain", 1, 19, 128, 32)
-    assert o.threads == default_mask_threads("plain") >= 1
-    assert default_mask_threads("plain", 4) == 3 and default_mask_threads("plain", 1) == 1
-    assert default_mask_threads("plain", 64) == 16 and default_mask_threads("pks-v3", 64) == 1
+        "auto", "plain", default_mask_workers(physical_cores(), "plain"), 19, 128, 32)
+    # a mask process per core, one thread in each (threads inside one process share a serial part)
+    assert o.threads == default_mask_threads("plain") == 1
+    assert default_mask_threads("plain", 64) == 1 and default_mask_threads("pks-v3", 64) == 1
+    assert default_mask_workers(4, "plain") == 3 and default_mask_workers(16, "plain") == 14
     assert SDKOptions(factory_weights="stream").scheme == "pks-v3"  # no int8 weights at rest: encrypted
     # the fused schedule keeps pks-v3 under "auto" (the local K56 generator does not fit a laptop at 7B yet); an
     # explicit plain is honoured there
@@ -101,10 +109,12 @@ def _plan_for(tmp_path: Path, **opts: Any) -> Any:
 
 def test_factory_plan_for_local_masks(tmp_path: Path) -> None:
     from pgw.sdk.factory import factory_env
-    from pgw.sdk.options import default_mask_threads
+    from pgw.sdk.options import default_mask_workers, physical_cores
 
-    p = _plan_for(tmp_path / "a", mask_target_slots=1000)
-    assert (p.scheme, p.workers, p.threads, p.nice) == ("plain", 1, default_mask_threads("plain"), 19)
+    p = _plan_for(tmp_path / "a", mask_target_slots=1000, mask_workers=1, mask_threads=2)
+    assert (p.scheme, p.workers, p.threads, p.nice) == ("plain", 1, 2, 19)
+    auto = _plan_for(tmp_path / "auto", mask_target_slots=1000)  # no pack to size from: the options' defaults
+    assert (auto.workers, auto.threads) == (default_mask_workers(physical_cores(), "plain"), 1)
     assert (p.segment_slots, p.first_segment_slots, p.target_slots, p.low_water_slots) == (128, 32, 1000, 872)
     assert p.hint_key_file is None and p.hint_work == ()
     env = factory_env(p)
@@ -182,7 +192,8 @@ def test_prepare_makes_a_ready_stock_and_defaults_answer_from_it(provider: Provi
         assert st["mask_scheme"] == "plain"
         ms = st["models"][MODEL]
         fac = ms["factory"]
-        assert fac["scheme"] == "plain" and fac["workers"] == 1 and fac["low_water_slots"] == 800 - 128
+        assert fac["scheme"] == "plain" and fac["workers"] >= 1 and fac["low_water_slots"] == 800 - 128
+        assert fac["threads"] == 1 or fac["workers"] == 1  # a single-thread process per core where memory allows
         assert ms["provisioned"]["hint_dir"] is None and ms["integrity_failures"] == 0
         # the stock is topped up again in the background (low water is one segment under the target)
         deadline = time.monotonic() + 120

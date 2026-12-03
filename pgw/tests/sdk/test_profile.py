@@ -303,9 +303,9 @@ def test_plan_uses_the_split_budget_and_names_a_machine() -> None:
     link = sizing.LinkInfo(0.12, 9000.0, 9000.0)
     mach = sizing.MachineInfo(cpus=32, kernel="amx", mem_bytes=64 << 30, disk_free_bytes=500 << 30)
     plan = sizing.plan_masks(sizing.REF_7B, mach, link, threads_budget=12)
-    assert (plan.workers, plan.threads) == (1, 12) and plan.keeps_up
-    assert plan.supply_slots_per_s == pytest.approx(12 * 7.8, rel=1e-3)
-    # 7B with speculation needs about 50 slots/s: 12 threads cover it, the 2 threads of a 4-core machine do not,
+    assert (plan.workers, plan.threads) == (12, 1) and plan.keeps_up  # a single-thread process on each core
+    assert plan.supply_slots_per_s == pytest.approx(255.4, abs=0.1)  # 12 x 24.75 x 0.86
+    # 7B with speculation needs about 50 slots/s: 12 cores cover it, the 2 cores of a 4-core machine do not,
     # and the fix names a machine size instead of "every CPU"
     spec = sizing.plan_masks(sizing.REF_7B, mach, link, rows=4, tau=2.8, threads_budget=12)
     assert 40 < spec.demand_slots_per_s < 60 and spec.keeps_up
@@ -315,7 +315,8 @@ def test_plan_uses_the_split_budget_and_names_a_machine() -> None:
     warn = next(w for w in small.warnings if w.startswith("mask demand"))
     assert "PGW_MASK_THREADS" not in warn and "run on a machine with about" in warn
     # without the profile nothing changes
-    assert sizing.plan_masks(sizing.REF_7B, mach, link).threads == 15
+    free = sizing.plan_masks(sizing.REF_7B, mach, link)
+    assert free.workers * free.threads == 28 and "30 of 32 core(s) for masks" in free.layout_reason
 
 
 # ---- the provider -------------------------------------------------------------------------------------------------

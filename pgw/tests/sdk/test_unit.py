@@ -47,14 +47,19 @@ def test_unsupported_models_are_refused_clearly(name: str) -> None:
 
 
 def test_options_defaults_env_and_validation(monkeypatch: pytest.MonkeyPatch) -> None:
-    from pgw.sdk.options import SDKOptions, default_mask_workers
+    from pgw.sdk.options import SDKOptions, default_mask_workers, physical_cores
 
     o = SDKOptions.from_env()
     assert o.mask_scheme == "auto" and o.native and o.masked_head == "auto" and o.prefix_cache == "auto"
-    assert o.scheme == "plain" and o.nice == 19 and o.workers == 1  # local masks by default: no provider, no hint
+    # local masks by default (no provider, no hint): a single-thread process on every core but one
+    assert o.scheme == "plain" and o.nice == 19 and o.threads == 1
+    assert o.workers == default_mask_workers(physical_cores(), "plain") >= 1
+    assert o.mask_store_mbps is None and SDKOptions.from_env(mask_store_mbps=0).mask_store_mbps == 0
+    with pytest.raises(ValueError, match="mask_store_mbps"):
+        SDKOptions.from_env(mask_store_mbps=-1)
     assert o.lane == "auto" and o.factory and o.mask_nice is None and o.log_level is None
     assert default_mask_workers(1) == 1 and default_mask_workers(16) == 4 and default_mask_workers(128) == 8
-    assert default_mask_workers(16, "plain") == 1
+    assert [default_mask_workers(c, "plain") for c in (1, 2, 4, 8, 16)] == [1, 1, 3, 6, 14]
     pks = SDKOptions.from_env(mask_scheme="pks-v3")
     assert pks.scheme == "pks-v3" and pks.nice == 10 and pks.threads == 1 and pks.segment_slots == 1024
     assert pks.workers == default_mask_workers() and 1 <= pks.workers <= 8

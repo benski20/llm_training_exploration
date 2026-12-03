@@ -272,6 +272,9 @@ class ModelHandle:
     #: what the request at the head of that queue waits for: ``{"needed", "available", "since"}`` (slots that must
     #: be in stock for it to start, slots in stock at its last look); ``None`` while nothing waits
     mask_wait: dict[str, Any] | None = None
+    #: the last admitted request's wait for masks: ``{"seconds", "waited", "at"}`` (seconds from the first look at
+    #: the stock to the reservation; ``waited``: the stock was short at least once); timing only, no content
+    last_mask_wait: dict[str, Any] | None = None
     #: requests that failed before reaching the provider, by error code (status only; never reported, S12)
     local_errors: dict[str, int] = field(default_factory=dict)
     #: the persisted integrity halt of this (key, model) (:mod:`pgw.sdk.halt`), as last read
@@ -315,6 +318,7 @@ class ModelHandle:
                                "integrity_failures": self.integrity_failures,
                                "requests_waiting_for_masks": len(self.mask_waiters),
                                "mask_wait": dict(self.mask_wait) if self.mask_wait else None,
+                               "last_mask_wait": dict(self.last_mask_wait) if self.last_mask_wait else None,
                                "gate": self.gate.public(),
                                "last_integrity_check_ok_at": self.last_verified_at,
                                "last_integrity_failure_at": self.last_integrity_failure_at}
@@ -1498,6 +1502,10 @@ class Engine:
         short = bool(tracker.short)
         supply: dict[str, Any] = {
             "scheme": plan.scheme, "workers": plan.workers, "threads": plan.threads,
+            "decode_threads": getattr(plan, "decode_threads", None),
+            "max_slots_per_s": float(getattr(plan, "max_slots_per_s", 0.0) or 0.0) or None,
+            "fill_slots_per_s": float(getattr(plan, "fill_slots_per_s", 0.0) or 0.0) or None,
+            "layout_reason": getattr(plan, "layout_reason", "") or None,
             "stock_slots": avail, "target_slots": int(plan.target_slots),
             "production_slots_per_s": round(made, 2), "demand_slots_per_s": round(demand, 2),
             "segment_slots_per_s": round(seg_rate, 2) or None,
@@ -1565,6 +1573,13 @@ class Engine:
         pinned = _profile_factory_cpus(1)
         if pinned:  # the same-zone profile: the factory grows over its own cores, never onto the decode cores
             cpus = len(pinned)
+        if plan.scheme == "plain":
+            # cores, not hyperthreads: a second mask thread on a core that already runs one makes next to nothing,
+            # and the step costs the factory's restart (its start and the segment in progress) in the middle of
+            # the fill a request waits for
+            from pgw.sdk.options import physical_cores
+
+            cpus = max(1, cpus * physical_cores() // max(1, available_cpus() or 1))
         ok = False
         if self.options.mask_assist == "auto" and plan.scheme == "plain" and plan.schedule == "standard" \
                 and plan.factory_weights == "pack":
@@ -1594,12 +1609,7 @@ class Engine:
         fused = h.schedule == "fused"
         scheme = scheme or o.scheme_for(fused)
         saved = self._saved_plan(h, scheme, fused)
-        if workers is None:
-            workers = o.mask_workers if o.mask_workers is not None else int(
-                saved.get("workers") or o.workers_for(scheme))
-        if threads is None:
-            threads = o.mask_threads if o.mask_threads is not None else int(
-                saved.get("threads") or _profile_threads(scheme) or o.threads_for(scheme))
+        workers, threads, lay = self._mask_layout(h, scheme, fused, saved, workers, threads)
         target, low = self._mask_levels(rt, scheme, saved_target=saved.get("target_slots"))
         seg = max(16, min(o.segment_slots_for(scheme), target))
         note = getattr(self, "_stock_note", None)
@@ -1649,7 +1659,66 @@ class Engine:
             # one private set per worker start and per failed or aborted segment
             check_stock_private=max(8, 2 * int(workers) + 2),
             cpus=_profile_factory_cpus(max(1, int(workers)) * max(1, int(threads))),
-            cold_above_slots=self._cold_above(rt, target), target_reason=target_why)
+            cold_above_slots=self._cold_above(rt, target), target_reason=target_why,
+            max_slots_per_s=float(lay.get("max_slots_per_s") or 0.0),
+            decode_threads=lay.get("decode_threads"), fill_slots_per_s=float(lay.get("fill_slots_per_s") or 0.0),
+            layout_reason=str(lay.get("layout_reason") or ""))
+
+    def _mask_layout(self, h: ModelHandle, scheme: str, fused: bool, saved: dict[str, Any], workers: int | None,
+                     threads: int | None) -> tuple[int, int, dict[str, Any]]:
+        """``(workers, threads, the rest of the layout)`` of a model's factory: what was passed (the run-time
+        scaler), else ``mask_workers`` / ``mask_threads``, else what ``pgw setup`` saved, else (plain) the
+        automatic layout for this machine (:func:`pgw.sdk.sizing.plain_layout`: one single-thread process per
+        core for masks, fewer when memory or the stock's disk carry fewer). The rest: ``decode_threads`` (the
+        factory's thread budget while a request decodes), ``max_slots_per_s`` (the disk's rate),
+        ``fill_slots_per_s`` (expected) and ``layout_reason``."""
+        o = self.options
+        if scheme != "plain":
+            w = workers if workers is not None else o.mask_workers if o.mask_workers is not None else int(
+                saved.get("workers") or o.workers_for(scheme))
+            t = threads if threads is not None else o.mask_threads if o.mask_threads is not None else int(
+                saved.get("threads") or o.threads_for(scheme))
+            return int(w), int(t), {}
+        from pgw.sdk import sizing
+
+        ew = workers if workers is not None else o.mask_workers
+        et = threads if threads is not None else o.mask_threads
+        scaled = workers is not None or threads is not None
+        rt = h.runtime
+        lay: Any = None
+        try:
+            specs = [(str(s.id.key), int(s.out_features), int(s.in_features)) for s in rt.pack.linear_specs()]
+            shape = sizing.ModelShape.from_linears(h.name, specs)
+            head = bool(shape.head_m)
+            mach = self.__dict__.get("_machine_info")
+            if mach is None:
+                mach = self.__dict__["_machine_info"] = sizing.detect_machine()
+            mbps = o.mask_store_mbps if o.mask_store_mbps is not None else saved.get("disk_write_mbps")
+            mach = dataclasses.replace(mach, disk_write_mbps=float(mbps) if mbps else None)
+            lay = sizing.plain_layout(shape, mach, head=head, budget=_profile_threads(scheme),
+                                      segment_slots=o.segment_slots_for(scheme), k=int(rt.ring.k))
+            if not scaled and ew is None and et is None and saved.get("layout_reason") and saved.get("workers"):
+                # what pgw setup chose on this machine (with the model's files and the disk it measured)
+                w, t = int(saved["workers"]), int(saved.get("threads") or 1)
+                cap = 0.0 if o.mask_store_mbps == 0 else float(
+                    lay.max_slots_per_s if o.mask_store_mbps else saved.get("max_slots_per_s") or 0.0)
+                return w, t, {"decode_threads": int(saved.get("decode_threads") or 0) or None,
+                              "max_slots_per_s": cap,
+                              "fill_slots_per_s": float(saved.get("fill_slots_per_s") or 0.0),
+                              "layout_reason": str(saved["layout_reason"])}
+            lay = lay.explicit(shape, mach.kernel, ew, et, head)
+            self.__dict__["_mask_workers_extra"] = (int(lay.workers) - 1) * sizing.worker_bytes(
+                shape, head, o.segment_slots_for(scheme), int(rt.ring.k))
+        except Exception:  # sizing only: an unreadable pack or machine means the plain defaults
+            log.debug("automatic mask layout not available", exc_info=True)
+        if lay is None:
+            w = int(ew if ew is not None else saved.get("workers") or o.workers_for(scheme))
+            t = int(et if et is not None else saved.get("threads") or o.threads_for(scheme))
+            return w, t, {}
+        return int(lay.workers), int(lay.threads), {
+            "decode_threads": int(lay.decode_threads), "max_slots_per_s": float(lay.max_slots_per_s),
+            "fill_slots_per_s": float(lay.slots_per_s),
+            "layout_reason": "scaled at run time" if scaled else str(lay.reason)}
 
     def _saved_plan(self, h: ModelHandle, scheme: str, fused: bool) -> dict[str, Any]:
         """What ``pgw setup`` sized for this model on this machine (workers, threads, stock target), when it was
@@ -1746,8 +1815,10 @@ class Engine:
         from pgw.sdk import sizing
 
         cache: dict[Any, Any] = self.__dict__.setdefault("_stock_fits", {})
-        if (slot, on_disk) in cache:
-            return cache[(slot, on_disk)]
+        # the private memory of the mask factory's processes beyond the first (pgw.sdk.sizing.worker_bytes)
+        extra = int(self.__dict__.get("_mask_workers_extra", 0) or 0)
+        if (slot, on_disk, extra) in cache:
+            return cache[(slot, on_disk, extra)]
         model = free = None
         stock_on_disk = 0
         try:
@@ -1763,14 +1834,15 @@ class Engine:
             log.debug("free disk unknown for the stock guard", exc_info=True)
         mem = sizing._memory_bytes() if model is not None else None
         if on_disk:
-            cache[(slot, True)] = (
+            cache[(slot, True, extra)] = (
                 sizing.stock_fit(slot, disk_free_bytes=free, stock_bytes_on_disk=stock_on_disk,
                                  disk_share=sizing.ON_DISK_DISK_SHARE),
-                sizing.stock_fit(slot, mem_bytes=mem, model_bytes=model or 0))
+                sizing.stock_fit(slot, mem_bytes=mem, model_bytes=model or 0, other_bytes=extra))
         else:
-            cache[(slot, False)] = sizing.stock_fit(slot, mem_bytes=mem, model_bytes=model or 0,
-                                                    disk_free_bytes=free, stock_bytes_on_disk=stock_on_disk)
-        return cache[(slot, on_disk)]
+            cache[(slot, False, extra)] = sizing.stock_fit(
+                slot, mem_bytes=mem, model_bytes=model or 0, disk_free_bytes=free,
+                stock_bytes_on_disk=stock_on_disk, other_bytes=extra)
+        return cache[(slot, on_disk, extra)]
 
     def _tables_dir(self, prov: Any) -> Path | None:
         """The fused tables' shared, memory-mapped cache (:mod:`pgw.modelpack.table_cache`): the gateway and every
@@ -1987,10 +2059,14 @@ class Engine:
                     if prompts is not None:
                         many = await rt.open_sessions(prompts, params, request_id=rid)
                         h.masks_seen = True
+                        h.last_mask_wait = {"seconds": round(time.monotonic() - t_open, 3),
+                                            "waited": ticket is not None, "at": time.time()}
                         return many
                     sess = (await rt.open_sessions([ids], params, request_id=rid, prefix_key=prefix_key,
                                                    conversation=conversation))[0]
                     h.masks_seen = True
+                    h.last_mask_wait = {"seconds": round(time.monotonic() - t_open, 3),
+                                        "waited": ticket is not None, "at": time.time()}
                     return sess
                 except MaskExhaustedError as exc:
                     self._never_fits(h, exc, rid)

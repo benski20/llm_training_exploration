@@ -4,8 +4,13 @@
 # + TOKENS answer tokens: seconds to the first token, tokens/s over the whole request), then the idle supply in
 # slots/s with the client's CPU and network bytes per slot, then a short warm answer; at the end the answers of all
 # configurations are compared bit for bit (the job fails when they differ).
+# Each long request's time to the first token is split into start, wait for masks, prompt pass and decode
+# (phases); after the cold request the long request runs again with its masks in stock (the prompt pass alone), a
+# short answer runs while the factory refills (tokens/s beside a filling factory) and the refill is timed (idle
+# slots/s over a long window); EXTRA=--no-warm skips those three.
 # Vars: PEER, MODEL, NAME; SCHEMES (plain,pks-v3: a comma list of scheme[:workers[:threads]], e.g.
-# plain,pks-v3,plain:8:2,pks-v3:16), PROMPT_TOKENS (4000), TOKENS (256), SECONDS_ (150: the idle supply window),
+# plain,pks-v3,plain:8:2,pks-v3:16; plain alone is the library's automatic layout for this machine, plain:1:1 one
+# single-thread mask process, the base line), PROMPT_TOKENS (4000), TOKENS (256), SECONDS_ (150: the idle supply window),
 # TARGET_SLOTS (0: the long request rounded up to whole 1024-slot segments, 5,120 slots = 31.7 GB of masks at 7B;
 # set explicitly because a stock sized by a GB budget is capped by the machine's memory and a request larger than
 # the stock is refused), REQ_TIMEOUT (3600 s per request, the wait for masks included), TIMEOUT (seconds for the
@@ -53,6 +58,23 @@ for name, d in (r.get("schemes") or {}).items():
           f"tok/s, {c.get('slots_used')} slots | idle supply {q.get('slots_per_s')} slots/s, CPU "
           f"{q.get('cpu_s_per_slot')} s/slot, net up/down {q.get('net_up_mb_per_slot')}/"
           f"{q.get('net_down_mb_per_slot')} MB/slot | errors {d.get('errors')}")
+    ms = ((c.get("supply") or {}).get("mask_supply") or {})
+    print(f"{'':14s} factory {ms.get('workers')} x {ms.get('threads')} ({ms.get('layout_reason')}; expected fill "
+          f"{ms.get('fill_slots_per_s')} slots/s, limit {ms.get('max_slots_per_s')}, decode threads "
+          f"{ms.get('decode_threads')}; last scale {ms.get('last_scale')})")
+    for part in ("cold", "long_warm", "busy", "short"):
+        x = d.get(part) or {}
+        ph = x.get("phases") or {}
+        if ph:
+            print(f"{'':14s} {part}: start {ph.get('start_s')} s, wait for masks {ph.get('mask_wait_s')} s (fill "
+                  f"{ph.get('fill_slots_per_s')} slots/s, first masks after {ph.get('first_masks_after_s')} s), "
+                  f"prompt pass {ph.get('prefill_s')} s, decode {ph.get('decode_s')} s at "
+                  f"{x.get('decode_tokens_per_s')} tok/s (by quarter {ph.get('decode_tokens_per_s_by_quarter')}); "
+                  f"factory layouts {ph.get('factory_layouts')}; factory modes {ph.get('factory_mode_seconds')}")
+    f = d.get("refill") or {}
+    if f:
+        print(f"{'':14s} refill: {f.get('stock_start')} -> {f.get('stock_end')} slots at {f.get('slots_per_s')} "
+              f"slots/s, CPU {f.get('cpu_s_per_slot')} s/slot")
 print("identity:", json.dumps(r.get("identity")))
 print("errors:", r.get("errors"))
 EOF

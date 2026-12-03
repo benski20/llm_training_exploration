@@ -20,8 +20,14 @@ SAME_DC = LinkInfo(0.2, 25_000, 25_000)
 GB = 1 << 30
 
 
-def _machine(cpus: int, kernel: str = "amx", disk_gb: float = 500.0, mem_gb: float = 64.0) -> MachineInfo:
-    return MachineInfo(cpus, kernel, int(mem_gb * GB), int(disk_gb * GB))
+def _machine(cpus: int, kernel: str = "amx", disk_gb: float = 500.0, mem_gb: float = 64.0,
+             **kw: Any) -> MachineInfo:
+    return MachineInfo(cpus, kernel, int(mem_gb * GB), int(disk_gb * GB), **kw)
+
+
+#: one single-thread plain factory process at 7B with AMX: 0.00314 ms x 7,070 MB of weights + 11.8 ms x 1.543
+#: million output elements = 40.4 ms per slot, 24.75 slots/s
+W7 = 1e3 / (0.00314 * S7.weight_bytes() / 1e6 + 11.8 * S7.out_elements() / 1e6)
 
 
 def test_shapes_come_from_the_linears_not_the_name() -> None:
@@ -62,22 +68,30 @@ def test_kernel_detection() -> None:
 
 def test_plain_when_local_masks_cover_the_demand() -> None:
     p = z.plan_masks(S7, _machine(4, "amx"), SAME_DC)
-    # 3 threads x 7.8 = 23.4 slots/s; demand 16.9 passes/s x 1.25 = 21.2
-    assert p.scheme == "plain" and (p.workers, p.threads) == (1, 3) and p.keeps_up
-    assert p.supply_slots_per_s == pytest.approx(23.4, abs=0.1) and 21 < p.demand_slots_per_s < 23
+    # 3 processes x 24.75 x 0.86 = 63.9 slots/s; demand 16.9 passes/s x 1.25 = 21.2
+    assert 24.7 < W7 < 24.8 and z.worker_ms_per_slot(S7, "amx") == pytest.approx(40.4, abs=0.05)
+    assert p.scheme == "plain" and (p.workers, p.threads) == (3, 1) and p.keeps_up
+    assert p.supply_slots_per_s == pytest.approx(3 * W7 * 0.86, abs=0.01) == pytest.approx(63.9, abs=0.1)
+    assert 21 < p.demand_slots_per_s < 23 and p.fill_slots_per_s == p.supply_slots_per_s
     assert p.sustained_tok_s == p.link_tok_s and not p.warnings
     assert p.stock_slots == 528 and p.target_slots == max(4 * 528, round(p.demand_slots_per_s * 120 + 0.5))
-    assert p.options() == {"mask_scheme": "plain", "mask_workers": 1, "mask_threads": 3,
+    assert p.options() == {"mask_scheme": "plain", "mask_workers": 3, "mask_threads": 1,
                            "mask_target_slots": p.target_slots}
+    # while a request decodes: 2 of the 4 cores stay the decode's, so 2 of the 3 processes go on
+    assert p.decode_threads == 2 and p.max_slots_per_s == 0 and p.layout_reason == "3 of 4 core(s) for masks"
 
 
 def test_short_cpu_budget_keeps_plain_unless_assist_is_allowed_and_the_link_is_fast() -> None:
-    weak = _machine(4, "avx2")  # 3 x 4.0 = 12 slots/s of 22 needed
+    # AVX2 alone covers one stream now: 3 processes x 24.75 / 2.6 x 0.86 = 24.6 slots/s of 21.2 needed
+    assert z.plan_masks(S7, _machine(4, "avx2"), SAME_DC).supply_slots_per_s == pytest.approx(24.6, abs=0.1)
+    weak = _machine(4, "none")  # no AVX2: 3 x 24.75 / 8.7 x 0.86 = 7.3 slots/s of 21.2 needed
     p = z.plan_masks(S7, weak, SAME_DC)
     assert p.scheme == "plain" and not p.keeps_up and "are not allowed" in p.reason
-    assert p.sustained_tok_s == pytest.approx(12.0 / 1.25, abs=0.1)  # the masks bound the answer
+    assert p.supply_slots_per_s == pytest.approx(7.34, abs=0.02)
+    assert p.sustained_tok_s == pytest.approx(7.34 / 1.25, abs=0.1)  # the masks bound the answer
     (w,) = [x for x in p.warnings if x.startswith("mask demand")]
     assert "pgw maskbox serve" in w and "PGW_MASK_ASSIST=auto" in w and "machine with about" in w
+    assert "PGW_MASK_WORKERS=4" in w
     a = z.plan_masks(S7, weak, SAME_DC, allow_assist=True)
     # pks-v3: 3 cores / 35 ms = 85.7 slots/s; the link (25 Gbit/s) is not the bound
     assert a.scheme == "pks-v3" and (a.workers, a.threads) == (3, 1) and a.keeps_up
@@ -86,16 +100,21 @@ def test_short_cpu_budget_keeps_plain_unless_assist_is_allowed_and_the_link_is_f
     slow = z.plan_masks(S7, weak, LinkInfo(0.2, 100, 100), allow_assist=True)
     assert slow.scheme == "plain" and slow.alternatives["pks-v3"] == pytest.approx(0.95, abs=0.01)
     # an unmeasured link never justifies provider-assisted masks
-    blind = z.plan_masks(S7, _machine(2, "avx2"), LinkInfo(0.2), allow_assist=True)
+    blind = z.plan_masks(S7, _machine(2, "none"), LinkInfo(0.2), allow_assist=True)
     assert blind.scheme == "plain" and "not measured" in blind.reason
 
 
 def test_sizes_follow_the_model_32b() -> None:
     m = _machine(16, "amx")
     p7, p32 = z.plan_masks(S7, m, SAME_DC), z.plan_masks(S32, m, SAME_DC)
-    assert p7.scheme == "plain" and (p7.workers, p7.threads) == (1, 14)
-    # 32B: 14 threads x 7.8 x 7.07 / 32.0 = 24.1 slots/s; the link allows 6.6 passes/s -> 8.3 slots/s needed
-    assert p32.supply_slots_per_s == pytest.approx(14 * 7.8 * S7.weight_bytes() / S32.weight_bytes(), abs=0.01)
+    assert p7.scheme == "plain" and (p7.workers, p7.threads) == (14, 1)
+    assert p7.supply_slots_per_s == pytest.approx(14 * W7 * 0.86, abs=0.01) and p7.decode_threads == 12
+    # 32B: 157 ms per slot and process (measured 160); 64 GiB hold 3 processes of 1.8 GiB beside the 30 GiB of
+    # weights and the stock, so the 14 cores become 3 processes x 4 threads: 3 x 6.36 x 2.37 x 0.86 = 38.9 slots/s;
+    # the link allows 6.3 passes/s -> 7.9 slots/s needed
+    assert z.worker_ms_per_slot(S32, "amx") == pytest.approx(157.1, abs=0.1)
+    assert (p32.workers, p32.threads) == (3, 4) and "memory holds 3 mask process(es)" in p32.layout_reason
+    assert p32.supply_slots_per_s == pytest.approx(3 * (1e3 / 157.13) / (0.23 + 0.77 / 4) * 0.86, abs=0.05)
     assert p32.keeps_up and 6 < p32.link_tok_s < 7.5 and p32.link_tok_s < p7.link_tok_s / 2
     # the disk bounds the stock by the model's own slot size (19.2 MB at 32B)
     small = z.plan_masks(S32, _machine(16, "amx", disk_gb=20), SAME_DC)
@@ -104,9 +123,10 @@ def test_sizes_follow_the_model_32b() -> None:
     # memory: the int8 weights must fit beside the client
     tight = z.plan_masks(S32, _machine(16, "amx", mem_gb=16), SAME_DC)
     assert any("memory" in w for w in tight.warnings)
-    # big machines: one plain worker per 16 threads
+    # big machines: a process per core where memory holds them, never more than 16 threads in one
     big = z.plan_masks(S32, _machine(66, "avx512_vnni"), SAME_DC)
-    assert (big.workers, big.threads) == (4, 16)
+    assert (big.workers, big.threads) == (3, 16)
+    assert z.plan_masks(S32, _machine(66, "avx512_vnni", mem_gb=512), SAME_DC).workers == 64
 
 
 def test_speculation_streams_and_fixed_schemes() -> None:
@@ -149,10 +169,14 @@ def test_supply_tracker_and_scale_steps() -> None:
     assert z.scale_step("plain", 1, 3, 4) == ("plain", 1, 4, "1 x 3 -> 1 x 4 worker(s) x thread(s) (every CPU)")
     assert z.scale_step("plain", 1, 4, 4) is None
     assert z.scale_step("plain", 1, 4, 4, assist_ok=True)[:3] == ("pks-v3", 4, 1)
+    # every CPU as threads of the processes it has (their number was set by the cores, the memory or the disk)
+    assert z.scale_step("plain", 12, 1, 24)[:3] == ("plain", 12, 2) and z.scale_step("plain", 3, 1, 4) is None
+    assert z.scale_step("plain", 1, 12, 16)[:3] == ("plain", 1, 16)
+    assert z.scale_step("plain", 1, 12, 31)[:3] == ("plain", 2, 15)  # 16 threads in one do not cover 31 CPUs
     assert z.scale_step("plain", 1, 16, 40)[:3] == ("plain", 3, 13)
     assert z.scale_step("pks-v3", 1, 1, 8)[:3] == ("pks-v3", 2, 1)
     assert z.scale_step("pks-v3", 8, 1, 8) is None
-    assert z.assist_ok(S7, _machine(4, "avx2"), SAME_DC) and not z.assist_ok(S7, _machine(4, "avx2"), LinkInfo(0.2))
+    assert z.assist_ok(S7, _machine(4, "none"), SAME_DC) and not z.assist_ok(S7, _machine(4, "none"), LinkInfo(0.2))
     assert not z.assist_ok(S7, _machine(4, "amx"), LinkInfo(0.2, 100, 100))
 
 
@@ -172,7 +196,7 @@ def test_same_zone_speed_matches_what_aws_measured() -> None:
     assert z.tok_s(S7, LinkInfo(0.10, 5000, 5000)) != at  # the network model stays what it was elsewhere
     p = z.plan_masks(S7, _machine(32, "amx"), LinkInfo(0.10, 4000, 4900), threads_budget=12, same_zone=True)
     assert p.link_tok_s == pytest.approx(at, abs=0.01) and p.sustained_tok_s == p.link_tok_s and p.keeps_up
-    assert (p.workers, p.threads) == (1, 12)
+    assert (p.workers, p.threads) == (12, 1) and p.decode_threads == 12  # the split's 12 cores, a process on each
 
 
 # ---- the stock must fit the machine -------------------------------------------------------------------------------
@@ -183,11 +207,15 @@ def test_stock_target_fits_memory_beside_the_model_files() -> None:
     link = LinkInfo(0.12, 9000, 9000)
     kw: dict[str, Any] = {"threads_budget": 12, "same_zone": True, "model_bytes": 33 * GB}
     live = z.plan_masks(S32, _machine(32, "amx", disk_gb=400, mem_gb=61), link, **kw)
-    assert live.target_slots == 829 and live.target_bytes == 829 * S32.slot_bytes()
-    assert 15.5e9 < live.target_bytes < 16.5e9
+    # memory holds two mask processes there (a third of the 14.9 GiB left; 1.8 GiB each): 2 x 6 threads, and the
+    # second one's memory comes off the stock: 829 slots (the 16 GB that ran well) less 102
+    assert (live.workers, live.threads) == (2, 6) and z.worker_bytes(S32) == pytest.approx(1.83 * GB, rel=0.01)
+    assert live.target_slots == 727 and live.target_bytes == 727 * S32.slot_bytes()
+    assert 13.5e9 < live.target_bytes < 16.5e9
     assert live.target_reason == "limited by memory: 61 GB RAM, 33 GB model"
-    # 33 (model) + 4 (client) + the stock stay under 85 % of the memory
-    assert 33 * GB + z.CLIENT_WORK_BYTES + live.target_bytes <= 61 * GB * (1 - z.STOCK_MEM_MARGIN)
+    # 33 (model) + 4 (client) + the second mask process + the stock stay under 85 % of the memory
+    assert 33 * GB + z.CLIENT_WORK_BYTES + z.worker_bytes(S32) + live.target_bytes <= 61 * GB * (
+        1 - z.STOCK_MEM_MARGIN)
     assert live.stock_slots == 528 and not any("memory" in w for w in live.warnings)  # still several requests
     # a machine with room keeps the size the demand asks for, and says so
     big = z.plan_masks(S32, _machine(32, "amx", disk_gb=400, mem_gb=256), link, **kw)

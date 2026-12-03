@@ -11,6 +11,7 @@ are not proven exact and safe stay off.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import re
 from collections.abc import Sequence
@@ -160,13 +161,26 @@ def resolve_mask_scheme(scheme: str, factory_weights: str = "pack", fused: bool 
 
 
 def default_mask_threads(scheme: str, cpus: int | None = None) -> int:
-    """Threads of the factory: plain uses every core but one (one worker, so a segment lands as soon as possible;
-    at the lowest priority, so the gateway is never slowed: it mostly waits on network round trips anyway); the
-    encrypted schemes 1 per worker (as before)."""
-    if scheme != "plain":
-        return 1
-    n = cpus if cpus is not None else (available_cpus() or 2)
-    return max(1, min(16, n - 1))
+    """Threads per factory worker: 1 (plain masks scale with processes, not with threads inside one:
+    :func:`default_mask_workers`; the client sizes a model's factory from its shape, the memory and the disk with
+    :func:`pgw.sdk.sizing.plain_layout`, which gives threads to a process only when memory holds fewer processes
+    than there are cores). ``cpus`` is accepted for callers of earlier releases."""
+    return 1
+
+
+def physical_cores() -> int:
+    """Physical cores this process may use (its CPU set, scaled down by a container CPU quota); every CPU is its
+    own core where the topology is not known."""
+    cpus = available_cpus() or 2
+    cores: list[tuple[int, ...]] = []
+    with contextlib.suppress(Exception):  # sizing only: unknown topology means every CPU is a core
+        from pgw.core.latency import cpu_cores
+
+        cores = cpu_cores()
+    logical = sum(len(c) for c in cores)
+    if cores and logical:
+        return max(1, min(len(cores), round(len(cores) * cpus / logical)))
+    return max(1, cpus)
 
 
 def starter_stock_slots(spec_rows: int = 1) -> int:
@@ -226,10 +240,13 @@ def canonical_model(name: str) -> str:
 
 
 def default_mask_workers(cpus: int | None = None, scheme: str = "pks-v3") -> int:
-    """Background mask workers: plain 1 (with :func:`default_mask_threads` threads); the encrypted schemes a quarter
-    of the CPUs, at least 1, at most 8 (each at low priority)."""
+    """Background mask workers. Plain: one single-thread process per physical core but one (but two from 8 cores),
+    at the lowest priority (``cpus``: that many cores instead of this machine's; the client then lowers the number
+    to what memory and the stock's disk carry: :func:`pgw.sdk.sizing.plain_layout`). The encrypted schemes: a
+    quarter of the CPUs, at least 1, at most 8 (each at low priority)."""
     if scheme == "plain":
-        return 1
+        c = int(cpus) if cpus is not None else physical_cores()
+        return max(1, min(64, c - (2 if c >= 8 else 1)))
     n = cpus if cpus is not None else (available_cpus() or 2)
     return max(1, min(8, n // 4))
 
@@ -263,10 +280,16 @@ class SDKOptions:
             the provider computes ``W8 r`` on encrypted ``r``; about 13 MB of network per mask slot at 7B and a
             one-time hint) or ``"mlwe"`` (module-LWE; internal review only; large hint). With a mask box none runs
             (the box makes the masks) unless ``mask_box_fallback="local"`` starts the local factory.
-        mask_workers: Factory worker processes per model [``PGW_MASK_WORKERS``] (default: plain 1; encrypted CPUs / 4,
-            1..8).
-        mask_threads: Threads per factory worker [``PGW_MASK_THREADS``] (default: plain every CPU but one, at most
-            16; encrypted 1).
+        mask_workers: Factory worker processes per model [``PGW_MASK_WORKERS``] (default: plain automatic, one
+            single-thread process per physical core but one (but two from 8 cores; under the same-zone profile the
+            cores beside the decode cores), fewer when memory or the stock's disk carry fewer; encrypted CPUs / 4,
+            1..8). ``pgw setup`` and ``pgw sdk status`` say what was chosen and why.
+        mask_threads: Threads per factory worker [``PGW_MASK_THREADS``] (default: 1; plain: more only where memory
+            holds fewer processes than there are cores).
+        mask_store_mbps: [``PGW_MASK_STORE_MBPS``] Megabytes per second the stock's disk takes: a plain factory
+            never makes more masks than 90 % of it (it is rate-limited, and runs no more processes than that
+            needs). ``None`` (default): what ``pgw setup`` measured on this machine (nothing is limited before a
+            setup); ``0``: no limit.
         mask_nice: Niceness increment of the factory processes (default: plain 19, the lowest priority, so the
             gateway's own work always runs first; encrypted 10).
         mask_autoscale: [``PGW_MASK_AUTOSCALE``] ``True`` (default): when requests wait for masks, or consumption
@@ -512,6 +535,7 @@ class SDKOptions:
     mask_scheme: Literal["auto", "pks-v3", "mlwe", "plain"] = "auto"
     mask_workers: int | None = None
     mask_threads: int | None = None
+    mask_store_mbps: float | None = None
     mask_nice: int | None = None
     mask_autoscale: bool = True
     mask_yield: bool | None = None
@@ -584,6 +608,9 @@ class SDKOptions:
         t = _env_int("PGW_MASK_THREADS", None)
         if t is not None:
             base["mask_threads"] = t
+        mbps = os.environ.get("PGW_MASK_STORE_MBPS", "").strip()
+        if mbps:
+            base["mask_store_mbps"] = float(mbps)
         base["mask_store_gb"] = _env_float("PGW_MASK_STORE_GB", cls.mask_store_gb)
         on_disk = os.environ.get("PGW_MASK_STORE_ON_DISK", "").strip().lower()
         if on_disk:
@@ -724,6 +751,8 @@ class SDKOptions:
             raise ValueError("mask_nice must be between 0 and 19")
         if self.mask_threads is not None and not 1 <= self.mask_threads <= 256:
             raise ValueError("mask_threads must be between 1 and 256")
+        if self.mask_store_mbps is not None and not 0 <= self.mask_store_mbps <= 1e6:
+            raise ValueError("mask_store_mbps must be 0 (no limit) or the disk's megabytes per second")
         if self.mask_segment_slots is not None and not 16 <= self.mask_segment_slots <= 1 << 20:
             raise ValueError("mask_segment_slots must be between 16 and 1048576")
         if self.speculation not in SPECULATION_MODES:
