@@ -5,6 +5,19 @@ major version is 0, minor versions may change interfaces, and such changes are l
 
 ## Unreleased: automatic machine settings, a short setup, an AWS launch template
 
+* **Long prompts start sooner and run faster** (measured once, 7B, a prompt of 3,999 tokens, a c7i.8xlarge
+  client beside an L40S provider, empty stock: first token after 126 s instead of 258 s).
+  * The trips of a prompt of more than 1,024 tokens now travel on the provider's trip lane in blocks it takes
+    (prompt pass 179 s -> 99 s). `PGW_PROMPT_LANE=0` turns it off.
+  * With `mask_admission="overcommit"` a long prompt whose masks are not all in stock starts when the masks of
+    its first 256 tokens exist and takes the rest as the factory makes them (wait for masks 71 s -> 10 s); the
+    prompt may be longer than the stock holds. A prompt whose masks are in stock runs as before. If the factory
+    stops supplying masks in the middle, the request ends with a message that says so and nothing of it is
+    reused. `PGW_PROMPT_STREAM=0` turns it off. `client.status()` shows `mask_stock.prompt_stream`.
+  * A prompt block's masks are read and decrypted from the stock on several threads, and its check runs on the
+    native pool (not yet measured on a server).
+  * Answers are bit-identical with every one of these on or off; every check is as before.
+
 * **Long prompts and documents: a mask stock on disk, and requests that start with what is in stock**
   ([Scaling](scaling.md#a-stock-on-disk-for-long-prompts-mask_store_on_disk)).
   * New option `mask_store_on_disk` (`PGW_MASK_STORE_ON_DISK`): the stock holds one request of the model's whole

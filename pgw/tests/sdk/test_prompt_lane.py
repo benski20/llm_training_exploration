@@ -45,8 +45,13 @@ def test_prompt_blocks_on_the_lane_are_exact(provider: Provider, tmp_path: Path,
     got: dict[str, list[list[Any]]] = {}
     stats: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
     monkeypatch.setenv("PGW_PREFILL_PROFILE", "1")  # client-local timings of the prompt pass
-    for name, value in (("off", "0"), ("capacity", "1"), ("rows16", "16")):
-        monkeypatch.setenv("PGW_PROMPT_LANE", value)
+    digests = {}
+    for name, value in (("off", "0"), ("default", ""), ("capacity", "1"), ("rows16", "16")):
+        if value:
+            monkeypatch.setenv("PGW_PROMPT_LANE", value)
+        else:
+            monkeypatch.delenv("PGW_PROMPT_LANE", raising=False)
+            value = "1"  # on by default: blocks of the lane's capacity
         c = _client(provider, key, tmp_path / name)
         try:
             s0 = _stats(c)
@@ -61,10 +66,16 @@ def test_prompt_blocks_on_the_lane_are_exact(provider: Provider, tmp_path: Path,
             assert pp["prompt_lane"] == int(value) and pp["lane"]["trips"] > 0
             assert pp["profile"]["last"]["rows"] > 100 and pp["profile"]["last"]["pipelined_trips"] >= 8
             assert (pp["profile"]["last"]["blocks"] > 4 * pp["profile"]["last"]["pipelined_trips"]) == (name == "rows16")
+            # what separate jobs compare: digests of the prompt and of the answer (tokens, log-probabilities)
+            digests[name] = _bench().digest(LONG, [(r[0], r[1]) for r in got[name]], {"prompt_tokens": 170})
         finally:
             c.close()
     assert len(got["off"]) == 12
-    assert got["capacity"] == got["off"] and got["rows16"] == got["off"]
+    assert got["capacity"] == got["off"] and got["rows16"] == got["off"] and got["default"] == got["off"]
+    assert all(d == digests["off"] for d in digests.values()) and len(digests["off"]["answer_tokens_sha256"]) == 64
+    other = _bench().digest(LONG, [(r[0], r[1] - 1e-9) for r in got["off"]], {"prompt_tokens": 170})
+    assert other["answer_tokens_sha256"] == digests["off"]["answer_tokens_sha256"]
+    assert other["answer_logprobs_sha256"] != digests["off"]["answer_logprobs_sha256"]
 
     def multi(name: str) -> int:
         return int(stats[name][1]["multi_trips"]) - int(stats[name][0]["multi_trips"])
@@ -72,6 +83,6 @@ def test_prompt_blocks_on_the_lane_are_exact(provider: Provider, tmp_path: Path,
     for name in stats:
         assert not stats[name][1]["reasons"].get("ineligible:rows", 0), name
     # a prompt of this length fits the lane in the usual blocks: the capacity setting changes nothing for it
-    assert multi("capacity") == multi("off") > 0
+    assert multi("capacity") == multi("off") == multi("default") > 0
     # with a cap of 16 rows a trip of the ~170-row prompt takes ~11 multi calls instead of 4
     assert multi("rows16") > 2 * multi("off"), stats

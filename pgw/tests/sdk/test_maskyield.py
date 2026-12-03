@@ -49,6 +49,56 @@ def test_decide() -> None:
     assert decide(active=1, waiting=0, stock=84, need=262, rate=7.5, **{**kw, "reserve": 0}) == ("pause", 0)
 
 
+def test_decide_with_a_streamed_prompt_pass() -> None:
+    kw: dict[str, Any] = {"lead_s": 9.0, "reserve": 300, "slow_threads": 5, "margin": 16}
+    # a running prompt pass will take more masks than the stock holds: not held back (on its own cores)
+    assert decide(active=1, waiting=0, stock=500, need=10, rate=1.0, prompt_left=600, **kw) == ("full", None)
+    assert decide(active=1, waiting=0, stock=500, need=10, rate=1.0, prompt_left=600, decode_threads=6,
+                  **kw) == ("full", 6)
+    assert decide(active=1, waiting=0, stock=500, need=10, rate=1.0, prompt_left=485, **kw) == ("full", None)
+    # the stock covers the rest of the prompt: the usual policy
+    assert decide(active=1, waiting=0, stock=500, need=10, rate=1.0, prompt_left=484, **kw) == ("pause", 0)
+    # a chunk that waits for masks counts as a waiting request: the whole factory
+    assert decide(active=1, waiting=1, stock=0, need=10, rate=1.0, prompt_left=600, decode_threads=6,
+                  **kw) == ("full", None)
+
+
+def test_a_streamed_prompt_pass_keeps_the_factory_running_until_its_masks_exist(tmp_path: Path) -> None:
+    sim = Sim(tmp_path, stock=300, target=5120, full_rate=60.0)
+    state = {"wait": 0, "left": 3744, "taken": 0}
+    sim.h.runtime.prompt_stream_state = lambda: (state["wait"], state["left"], state["taken"])
+    seen: list[tuple[str, int | None, int, int]] = []
+
+    async def go() -> None:
+        s = sim.open(prompt=256, max_tokens=256, tok_s=0.0)  # the first chunk; the answer has not begun
+        for n in range(400):
+            await sim.ctl.tick()
+            seen.append((sim.ctl.mode, sim.ctl.threads, int(sim.stock), state["left"]))
+            sim._factory(0.5)
+            sim.t += 0.5
+            state["wait"] = 0
+            if state["left"] > 0 and n % 13 == 12:  # a chunk of the prompt pass starts (about 40 rows/s)
+                if sim.stock >= 256:
+                    sim.stock -= 256
+                    s["reserved"] += 256
+                    state["left"] -= 256
+                    state["taken"] += 256
+                else:
+                    state["wait"] = 1
+        sim.sessions.clear()
+        sim.h.active = 0
+        sim.ctl.leave()
+
+    asyncio.run(go())
+    short = [x for x in seen if x[3] > 0 and x[2] < x[3] + 16]
+    assert len(short) > 20 and all(m == "full" for m, _, _, _ in short)  # never held back while short
+    assert all(t is None or t <= 12 for _, t, _, _ in seen)  # the thread budget is a thread count
+    covered = [x for x in seen if x[3] == 0 or x[2] >= x[3] + 16]
+    assert covered and any(m in ("pause", "slow") for m, _, _, _ in covered)  # and yields once they exist
+    # the prompt's chunks are steps, not the answers' rate: nothing was consumed otherwise
+    assert sim.ctl.rate is not None and sim.ctl.rate < 1.0
+
+
 def test_slow_threads_and_full_rate(tmp_path: Path) -> None:
     assert slow_threads_for(7.5, 18.6, 12) == 7  # 12 x 1.25 x 7.5 / 18.6 = 6.05 -> 7
     assert slow_threads_for(1.0, 18.6, 12) == 1 and slow_threads_for(40.0, 18.6, 12) == 12

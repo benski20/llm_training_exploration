@@ -244,6 +244,23 @@ def timed(c: Any, model: str, content: str, tokens: int, timeout: float) -> dict
     return r
 
 
+def digest(content: str, lp: list[tuple[str, float]], usage: dict[str, Any] | None = None) -> dict[str, Any]:
+    """SHA-256 digests of a request and its answer, for comparing separate jobs: the prompt's text, the answer's
+    tokens in order, and the tokens with their log-probabilities (each float in its exact hex form)."""
+    import hashlib
+
+    def h(parts: Any) -> str:
+        d = hashlib.sha256()
+        for part in parts:
+            b = part.encode()
+            d.update(len(b).to_bytes(8, "little") + b)
+        return d.hexdigest()
+
+    return {"prompt_sha256": h([content]), "prompt_tokens": int((usage or {}).get("prompt_tokens") or 0),
+            "answer_tokens": len(lp), "answer_tokens_sha256": h(t for t, _ in lp),
+            "answer_logprobs_sha256": h(f"{t}\x00{float(x).hex()}" for t, x in lp)}
+
+
 def stream(c: Any, model: str, content: str, tokens: int, timeout: float) -> dict[str, Any]:
     t0 = time.monotonic()
     times: list[float] = []
@@ -295,7 +312,15 @@ def prompt_pass(c: Any, model: str) -> dict[str, Any]:
         rt = c._engine.models[model].runtime
         out: dict[str, Any] = {"prompt_lane": int(getattr(rt.model, "pipeline_lane", 0) or 0),
                                "prefill_chunk_rows": int(getattr(rt.model, "prefill_chunk_rows", 0) or 0),
-                               "pipeline_blocks": int(getattr(rt.model, "pipeline_blocks", 0) or 0)}
+                               "pipeline_blocks": int(getattr(rt.model, "pipeline_blocks", 0) or 0),
+                               "prompt_stream": bool(getattr(rt.settings, "mask_prompt_stream", False)),
+                               "chunk_on_demand": bool(getattr(rt.model, "prefill_chunk_demand", False)),
+                               "prompt_stream_slots": int(getattr(rt, "prompt_stream_taken", 0) or 0),
+                               "check_split": int(getattr(rt.backend, "prompt_check_split", 0) or 0)}
+        with contextlib.suppress(Exception):
+            from pgw.maskstore import store as _store
+
+            out["mask_read_threads"] = int(_store._read_threads())
         prof = getattr(rt.model, "prefill_profile", None)
         if isinstance(prof, dict):
             out["profile"] = {k: prof.get(k) for k in ("last", "last_open_ms", "last_timings_ms", "passes")}
@@ -365,7 +390,7 @@ def run_scheme(args: argparse.Namespace) -> int:
         used = int(r["usage"].get("prompt_tokens") or 0) + r["answer_tokens"]
         res["cold"] = {**r, **m.read(), "stock_before": s0, "stock_after": stock(c, args.model), "slots_used": used,
                        "prompt_sized": how, "supply": supply(c, args.model),
-                       "prompt_pass": prompt_pass(c, args.model)}
+                       "prompt_pass": prompt_pass(c, args.model), "digest": digest(content, cold_lp, r["usage"])}
         if r["ttft_s"]:
             # the prompt's slots were made (and the prompt pass run) before the first token
             res["cold"]["prompt_slots_per_s_until_first_token"] = round(
@@ -411,7 +436,9 @@ def run_scheme(args: argparse.Namespace) -> int:
             r = timed(c, args.model, content, args.answer_tokens, args.timeout)
             warm_lp = r.pop("lp")
             res["long_warm"] = {**r, **m.read(), "stock_before": s0, "stock_after": stock(c, args.model),
-                                "same_answer_as_cold": warm_lp == cold_lp}
+                                "same_answer_as_cold": warm_lp == cold_lp,
+                                "prompt_pass": prompt_pass(c, args.model),
+                                "digest": digest(content, warm_lp, r["usage"])}
             if warm_lp != cold_lp:
                 res["errors"].append("the long request's second answer differs from its first")
             log(f"{label}: long_warm {json.dumps({k: v for k, v in res['long_warm'].items() if k != 'timeline'})}")
@@ -451,6 +478,7 @@ def run_scheme(args: argparse.Namespace) -> int:
         res["short"] = r
         if not args.no_warm and busy_lp != short_lp:
             res["errors"].append("the short answer beside a filling factory differs from the one at rest")
+        res["short_digest"] = digest(short_q, short_lp, r["usage"])
         res["answers"] = {"cold": cold_lp, "short": short_lp}
         save()
     except Exception as exc:
@@ -497,7 +525,12 @@ def main(argv: list[str] | None = None) -> int:
     need = args.prompt_tokens + args.answer_tokens + 16
     if not args.target_slots:
         args.target_slots = -(-need // 1024) * 1024
-    if args.target_slots < need and os.environ.get("PGW_PROMPT_STREAM", "") not in ("1", "true"):
+    # a streamed prompt pass (mask_admission=overcommit, PGW_PROMPT_STREAM not 0) takes its masks chunk by chunk:
+    # the stock need not hold the request
+    streamed = (any(o.replace(" ", "") in ("mask_admission=overcommit", 'mask_admission="overcommit"')
+                    for o in args.opt) or os.environ.get("PGW_MASK_ADMISSION", "") == "overcommit") and (
+        os.environ.get("PGW_PROMPT_STREAM", "").strip().lower() not in ("0", "false", "no", "off"))
+    if args.target_slots < need and not streamed:
         raise SystemExit(f"--target-slots {args.target_slots} cannot hold the long request ({need} slots)")
     if args.preview:
         from pgw.sdk.options import PREVIEW_ENV
@@ -571,6 +604,9 @@ def main(argv: list[str] | None = None) -> int:
                 R["errors"].append("the answers differ between the mask schemes")
         else:
             ident["bit_identical"] = None
+        # for comparing separate jobs (one configuration each): the digests of each configuration's answers
+        ident["digests"] = {s: {"cold": (R["schemes"][s].get("cold") or {}).get("digest"),
+                                "short": R["schemes"][s].get("short_digest")} for s in R["schemes"]}
         R["identity"] = ident
         log(f"identity: {json.dumps(ident)}")
     finally:

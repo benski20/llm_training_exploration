@@ -640,9 +640,12 @@ class Engine:
             # process's promised masks, so a running answer's extensions never find its stock taken by another
             mask_ledger_dir=self.layout.session_dir(self.key.key_id_hex) / "mask-ledger",
             mask_admission=self.options.mask_admission,
-            # PGW_PROMPT_STREAM=1 (off by default; needs mask_admission="overcommit"): a long prompt starts when the
-            # masks of its first chunk exist and takes the rest as the factory makes them (_prompt_stream)
+            # with mask_admission="overcommit" (PGW_PROMPT_STREAM=0 turns it off): a long prompt whose masks are not
+            # all in stock starts when the masks of its first chunk exist and takes the rest as the factory makes
+            # them (_prompt_stream); a prompt whose masks are in stock runs as one pass, as always
             mask_prompt_stream=self._prompt_stream(),
+            mask_prompt_stream_on_demand=self._prompt_stream_on_demand(),
+            mask_prompt_stream_wait_s=self._prompt_stream_wait(),
             drain_timeout_s=2.0,  # close() cancels the requests still running first
             default_max_tokens=512, max_tokens_limit=32768, maskstore_gc_interval_s=0,
             dashboard_enabled=False, console_enabled=False, setup_mode=False,
@@ -1327,18 +1330,37 @@ class Engine:
         return GatewayModelConfig(**kw)
 
     def _prompt_stream(self) -> bool:
-        """``PGW_PROMPT_STREAM=1`` with ``mask_admission="overcommit"``: a prompt longer than one chunk of the
-        prompt pass (``PGW_PREFILL_CHUNK_ROWS``, default here 256 rows) starts when the stock covers its first
-        chunk and reserves each later chunk's masks when that chunk starts, waiting for the factory when the
-        stock is short. Off by default: the chunked prompt pass changes the pattern of the prompt's trips (public
-        sizes: SPEC 9.4d)."""
-        on = os.environ.get("PGW_PROMPT_STREAM", "").strip().lower() in ("1", "true", "yes", "on")
-        if on and self.options.mask_admission != "overcommit":
-            if not self.__dict__.get("_prompt_stream_warned"):
-                self.__dict__["_prompt_stream_warned"] = True
-                log.warning("PGW_PROMPT_STREAM=1 needs mask_admission='overcommit'; prompts are not streamed")
+        """The streamed prompt pass: on whenever ``mask_admission="overcommit"`` (``PGW_PROMPT_STREAM=0`` turns
+        it off; ``1`` or ``always`` without overcommit admission warns and stays off). A prompt longer than one
+        chunk of the prompt pass (``PGW_PREFILL_CHUNK_ROWS``, default here 256 rows) whose masks the stock does
+        not hold starts when the stock covers its first chunk and reserves each later chunk's masks when that
+        chunk starts, waiting for the factory when the stock is short. The chunked prompt pass changes the
+        pattern of the prompt's trips (public sizes: SPEC 9.4d). Live, 7B, 3,999 prompt rows, an empty stock,
+        2026-12-03: first token after 126 s instead of 258 s."""
+        raw = os.environ.get("PGW_PROMPT_STREAM", "").strip().lower()
+        if raw in ("0", "false", "no", "off"):
             return False
-        return on
+        over = self.options.mask_admission == "overcommit"
+        if raw in ("1", "true", "yes", "on", "always") and not over and not self.__dict__.get("_prompt_stream_warned"):
+            self.__dict__["_prompt_stream_warned"] = True
+            log.warning("PGW_PROMPT_STREAM=%s needs mask_admission='overcommit'; prompts are not streamed", raw)
+        return over
+
+    @staticmethod
+    def _prompt_stream_on_demand() -> bool:
+        """Chunk only the prompts whose masks are not in stock at admission (the default: a prompt in stock runs
+        as one pass, which is faster). ``PGW_PROMPT_STREAM=always`` chunks every long prompt pass."""
+        return os.environ.get("PGW_PROMPT_STREAM", "").strip().lower() != "always"
+
+    @staticmethod
+    def _prompt_stream_wait() -> float:
+        """``PGW_PROMPT_STREAM_WAIT_S``: how long a prompt chunk waits for the mask factory before the request
+        fails (the gateway's ``mask_prompt_stream_wait_s``, 300 s when not set)."""
+        raw = os.environ.get("PGW_PROMPT_STREAM_WAIT_S", "").strip()
+        try:
+            return min(3600.0, max(0.0, float(raw))) if raw else 300.0
+        except ValueError:
+            return 300.0
 
     def _prompt_mask_wait(self, h: ModelHandle, loop: asyncio.AbstractEventLoop, slots: int) -> None:
         """A streamed prompt pass waits for ``slots`` more masks (called from the event loop or from a worker
@@ -2435,6 +2457,9 @@ class Engine:
                 "cold_above_slots": getattr(plan, "cold_above_slots", None),
                 "admission": adm, "chunk_slots": sizing.CHUNK_SLOTS,
                 "prompt_tokens_max": sizing.prompt_room(target + seg, "overcommit"),
+                # True: a prompt longer than the stock still runs (its masks are taken chunk by chunk as the
+                # factory makes them, _prompt_stream), so prompt_tokens_max is no limit, only what starts at once
+                "prompt_stream": self._prompt_stream(),
                 "slots_per_s": float(rate) if isinstance(rate, int | float) else None,
                 "wait_s": float(self.options.mask_wait_s),
                 "waiting": dict(h.mask_wait) if h.mask_wait else None}
