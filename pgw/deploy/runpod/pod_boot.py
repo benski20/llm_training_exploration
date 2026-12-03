@@ -640,7 +640,10 @@ def provider_main(env: dict[str, str]) -> int:
         return 0
     relocate_if_no_chown(data, uid)
     _prepare_dirs(data, uid)
-    pki = ensure_pki(data / "pki", [host, "localhost", "127.0.0.1"], service_uid=uid)
+    # PGW_RUNPOD_EXTRA_HOSTS: further names of this machine (comma list), e.g. its private address when keys carry
+    # the public one, so that keys issued for either address keep verifying the server certificate
+    more_hosts = [h.strip() for h in os.environ.get("PGW_RUNPOD_EXTRA_HOSTS", "").split(",") if h.strip()]
+    pki = ensure_pki(data / "pki", [host, *more_hosts, "localhost", "127.0.0.1"], service_uid=uid)
     bases, variants = split_models(models)
     packs = [ensure_pack(m, data / "packs", data / "hf", uid=uid) for m in bases]
     vdirs = [ensure_variant(v, data, variant_tables(v, env), uid=uid) for v in variants]

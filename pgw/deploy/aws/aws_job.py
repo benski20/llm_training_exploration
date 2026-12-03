@@ -104,7 +104,8 @@ def cmd_provider(args: argparse.Namespace) -> int:
     env.update(PGW_RUNPOD_MODELS=args.model, PGW_RUNPOD_DATA=str(DATA), PGW_RUNPOD_KEY_ENV="test",
                PGW_RUNPOD_ADMIN_TOKEN_SHA256=hashlib.sha256(admin.encode()).hexdigest(),
                PGW_RUNPOD_SERVICE_ENV=args.service_env or "{}", PGW_RUNPOD_PACKER="shardwise",
-               PGW_RUNPOD_PUBLIC_HOST=ip, RUNPOD_TCP_PORT_8443="8443", RUNPOD_TCP_PORT_8444="8444",
+               PGW_RUNPOD_PUBLIC_HOST=args.public_host or ip, PGW_RUNPOD_EXTRA_HOSTS=ip if args.public_host else "",
+               RUNPOD_TCP_PORT_8443="8443", RUNPOD_TCP_PORT_8444="8444",
                RUNPOD_TCP_PORT_8442="8442",
                PGW_RUNPOD_VARIANT_TABLES="/opt/pgw-blobs", PATH="/opt/pgw/bin:" + os.environ.get("PATH", ""))
     env.pop("PGW_RUNPOD_STOP_AT", None)  # the instance's own shutdown watchdog is the TTL
@@ -198,6 +199,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--model", default="qwen2.5-7b-instruct")
     p.add_argument("--peer", required=True)
     p.add_argument("--service-env", default="")
+    p.add_argument("--public-host", default="", help="the address keys carry (default: the private address)")
     p.add_argument("--netprobe-port", type=int, default=8445)
     p.add_argument("--signup-peer", default="", help="also create one sign-up link and put it in this peer object")
     p.add_argument("--signup-url", default="", help="the address written into that link (default: the service's "
