@@ -4886,6 +4886,22 @@ class MaskedBackend(LinearBackend):
         """Synchronous local half of a round trip (quantize, mask, pack). Wipe with :meth:`discard`."""
         return self._prepare(calls)
 
+    def prompt_lane_blocks(self) -> tuple[int, int]:
+        """``(rows, connections)``: the most rows of one prompt block the client's trip lane takes in one call
+        (the ticket's ``max_multi_rows``, at most :attr:`max_rows_per_item`) and how many such calls it carries
+        at once (its connection pool); ``(0, 0)`` without a lane that takes them (no lane open, multi calls off
+        or not offered, a row split). Public capacities (``TransformerModel.pipeline_lane``)."""
+        client = self.client
+        rows_of = getattr(client, "multi_item_rows", None)
+        if not callable(rows_of):
+            return 0, 0
+        try:
+            rows = min(int(rows_of()), int(self.max_rows_per_item))
+            flight = int(getattr(client, "lane_connections", lambda: 0)())
+        except (TypeError, ValueError):
+            return 0, 0
+        return (rows, flight) if rows >= 2 and flight >= 1 else (0, 0)
+
     async def send_prepared(self, prep: _Prepared) -> tuple[Any, float]:
         """Network half: send ``prep.request``; returns ``(response, remote_seconds)``.
 

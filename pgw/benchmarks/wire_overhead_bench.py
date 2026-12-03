@@ -78,7 +78,9 @@ class StubKernel:
 
         self.spec = spec
         self.device = torch.device("cpu")
-        self._out = torch.zeros((64, spec.out_features), dtype=torch.int32)
+        # PGW_BENCH_STUB_ROWS: the most rows one call may carry (long_prompt_wire_bench.py sends prompt blocks)
+        self._out = torch.zeros((int(os.environ.get("PGW_BENCH_STUB_ROWS", "64")), spec.out_features),
+                                dtype=torch.int32)
 
     @property
     def linear(self) -> str:

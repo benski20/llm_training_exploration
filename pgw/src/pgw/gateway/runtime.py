@@ -1322,6 +1322,11 @@ class ModelRuntime:
                 self.model.pipeline_min_rows = 0
             else:
                 self.model.pipeline_blocks = int(pb)
+        pl = os.environ.get("PGW_PROMPT_LANE", "").strip().lower()
+        if pl in ("true", "yes", "on") or (pl.isdigit() and int(pl) >= 1):
+            # long prompt trips in blocks the trip lane takes (a public, fixed setting; the same rows and bytes):
+            # 1 = blocks of the lane's capacity, a larger number = blocks of at most that many rows
+            self.model.pipeline_lane = int(pl) if pl.isdigit() else 1
         if c.lane != "off" and os.environ.get("PGW_SYNC_DECODE", "").strip() == "":
             # decode passes on the plaintext thread when the backend says a trip is fast (lane + TripEngine)
             self.model.sync_decode = True

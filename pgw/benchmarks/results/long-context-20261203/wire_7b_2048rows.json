@@ -1,0 +1,30 @@
+{
+  "rows": 2048,
+  "layers": 2,
+  "shapes": "7b",
+  "host_cpus": 4,
+  "lane_rows": 256,
+  "stream_blocks": {
+    "blocks_per_trip": 4,
+    "rows_per_block": 512,
+    "s_per_layer": 1.548,
+    "mb_per_s": 420.0,
+    "client_cpu_s_per_gb": 1.777,
+    "provider_cpu_s_per_gb": 1.454,
+    "lane_trips": 0,
+    "lane_fallbacks": 32,
+    "mb_per_layer": 650.1
+  },
+  "lane_blocks": {
+    "blocks_per_trip": 8,
+    "rows_per_block": 256,
+    "s_per_layer": 0.5394,
+    "mb_per_s": 1205.2,
+    "client_cpu_s_per_gb": 0.815,
+    "provider_cpu_s_per_gb": 1.046,
+    "lane_trips": 64,
+    "lane_fallbacks": 0,
+    "mb_per_layer": 650.1
+  },
+  "speedup": 2.87
+}

@@ -1940,6 +1940,19 @@ class TransformerModel:
     pipeline_min_rows = 16
     #: Blocks per pipelined round trip (2: halves, as before; 4: quarters for long prompts).
     pipeline_blocks = 2
+    #: Long prompt trips on the provider's trip lane (``PGW_PROMPT_LANE=1``, off by default). The lane takes a
+    #: block of at most its ticket's ``max_multi_rows`` rows (256) in one multi call; a block of more rows goes on
+    #: the asyncio stream channel (msgpack and WebSocket frames on both ends' event loops). With this on, a
+    #: pipelined round trip whose blocks would be larger is split in as many blocks as it takes for each to fit a
+    #: lane call (``backend.prompt_lane_blocks()``: a public capacity), and at most as many blocks as the lane has
+    #: connections are in flight at once (the others are prepared and sent as earlier ones are checked, which also
+    #: bounds the gateway's working set). Rows are independent and masks are taken in row order, so every row's
+    #: bytes, mask, checks and result are those of the unsplit trip. Provider-visible: the same rows and bytes
+    #: per linear, in ``ceil(rows / lane rows)`` calls on the lane instead of ``pipeline_blocks`` on the stream
+    #: channel: a function of the public prompt length and public settings. A prompt short enough for
+    #: ``pipeline_blocks`` blocks to fit the lane is not affected (it already travels there). 0 = off; 1 = blocks
+    #: of the lane's capacity; a larger number = blocks of at most that many rows (never above the capacity).
+    pipeline_lane = 0
 
     #: Round trips of at most this many rows (decode) run their local half (finish the previous
     #: calls, the plaintext step, prepare the next calls) directly on the event loop when the
@@ -2009,6 +2022,34 @@ class TransformerModel:
                 where[j].append(i)
         keep = [j for j in range(blocks) if parts[j]]
         return [parts[j] for j in keep], [where[j] for j in keep]
+
+    def _prompt_blocks(self, backend: Any, calls: Sequence[LinearCall], nblocks: int) -> tuple[int, int]:
+        """``(blocks, blocks in flight)`` of a pipelined round trip: ``(nblocks, 0)`` (every block in flight, as
+        always) unless :attr:`pipeline_lane` is on, the backend's lane takes blocks of several rows and
+        ``nblocks`` blocks would not fit it; then the fewest blocks whose rows each fit one lane call, and the
+        lane's connections."""
+        want = int(self.pipeline_lane or 0)
+        if want < 1:
+            return nblocks, 0
+        plan = getattr(backend, "prompt_lane_blocks", None)
+        cap, flight = plan() if callable(plan) else (0, 0)
+        if want >= 2:
+            cap = min(int(cap), want)
+        wire = [_wire_rows(c) for c in calls]
+        split = [n for n in wire if n >= 2]
+        room = int(cap) - (len(wire) - len(split))  # the 1-row calls travel whole in block 0
+        if flight < 1 or not split or room < len(split):
+            return nblocks, 0
+
+        def fits(nb: int) -> bool:  # block j of a call of n rows holds at most ceil(n / nb) of them
+            return sum(-(-n // nb) for n in split) <= room
+
+        if fits(nblocks):
+            return nblocks, 0
+        nb = max(nblocks, -(-sum(split) // room))
+        while not fits(nb):
+            nb += 1
+        return nb, int(flight)
 
     def _prompt_prefetch_plan(self, backend: Any, pass_rows: int, total_rows: int) -> dict[Any, Any] | None:
         """For a prompt pass with ``backend.prompt_prefetch``: ``{remote linear: next remote linear}`` in pass
@@ -2152,27 +2193,38 @@ class TransformerModel:
             while not finished:
                 if isinstance(out, tuple):  # pipelined blocks
                     calls = out[1]
-                    parts, where = self._split_blocks(calls, nblocks)
+                    nb, flight = self._prompt_blocks(backend, calls, nblocks)
+                    parts, where = self._split_blocks(calls, nb)
                     preps: list[Any] = []
                     tasks: list[asyncio.Future[Any]] = []
+                    got: list[list[torch.Tensor]] = [[] for _ in calls]
+
+                    async def check_block(j: int, preps: list[Any] = preps, tasks: list[asyncio.Future[Any]] = tasks,
+                                          got: list[list[torch.Tensor]] = got,
+                                          where: list[list[int]] = where) -> None:
+                        ts = time.perf_counter()  # verify block j while later blocks compute
+                        r, s = await tasks[j]
+                        acc("block_wait_ms", ts)
+                        ts = time.perf_counter()
+                        y = await self.run_plain(finish, preps[j], r, s)
+                        acc("hop_ms", ts)
+                        for pos, part in zip(where[j], y, strict=True):
+                            got[pos].append(part)
+
                     try:
-                        for blk in parts:  # mask block j+1 while the service computes block j
+                        checked = 0
+                        for j, blk in enumerate(parts):  # mask block j+1 while the service computes block j
+                            while flight and j - checked >= flight:  # the lane's connections are all busy
+                                await check_block(checked)
+                                checked += 1
                             ts = time.perf_counter()
                             p = await self.run_plain(prepare, blk)
                             acc("hop_ms", ts)
                             preps.append(p)
                             tasks.append(asyncio.ensure_future(backend.send_prepared(p)))
                         self._prompt_prefetch_kick(backend, plan, calls)  # after this linear's last take
-                        got: list[list[torch.Tensor]] = [[] for _ in calls]
-                        for j in range(len(parts) - 1):  # verify block j while later blocks compute
-                            ts = time.perf_counter()
-                            r, s = await tasks[j]
-                            acc("block_wait_ms", ts)
-                            ts = time.perf_counter()
-                            y = await self.run_plain(finish, preps[j], r, s)
-                            acc("hop_ms", ts)
-                            for pos, part in zip(where[j], y, strict=True):
-                                got[pos].append(part)
+                        for j in range(checked, len(parts) - 1):
+                            await check_block(j)
                         ts = time.perf_counter()
                         rl, sl = await tasks[-1]
                         acc("send_wait_ms", ts)
@@ -2184,6 +2236,7 @@ class TransformerModel:
                     if prof is not None:
                         prof["trips"] = prof.get("trips", 0.0) + 1
                         prof["pipelined_trips"] = prof.get("pipelined_trips", 0.0) + 1
+                        prof["blocks"] = prof.get("blocks", 0.0) + len(parts)
                     ts = time.perf_counter()
                     finished, out = await self.run_plain(hop, preps[-1], rl, sl, (got, where[-1]))
                     acc("hop_ms", ts)
