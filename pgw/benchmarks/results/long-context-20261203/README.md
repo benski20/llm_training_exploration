@@ -419,3 +419,21 @@ same line with the old behaviour, for an A/B on the same day:
 
     ... --var NAME=lc3-8k-old --var PGW_ATTN_ROWBLOCK=0 --var PGW_ATTN_PROMPT_THREADS=8 \
         --var PGW_FLOAT_ROW_PAR=0 --var PGW_MASK_YIELD_PROMPT_FOLLOW=0
+
+## Fourth round confirmed on AWS (one run, 2026-12-03)
+
+`aws/lc3-8k.json`: 7,993 prompt tokens + 256, a fresh c7i.8xlarge client, the same L40S provider, stock capped at
+5,120 slots and started empty, the fourth round's defaults.
+
+| | third round (`lc2-8k`) | fourth round (`lc3-8k`) |
+|---|---|---|
+| first token, cold | 260.1 s | 241.7 s |
+| prompt pass, cold / second request | 243.3 / 229.7 s | 223.4 / 218.7 s |
+| `step` (client attention) in the cold pass | 88.3 s | 65.8 s |
+| `prepare` in the cold pass | 88.3 s | 90.8 s |
+| decode after the prompt | 9.3 tok/s | 8.8 tok/s |
+| short answer afterwards | 16.8 tok/s | 17.6 tok/s |
+
+The answer-token and log-probability digests equal those of `lc2-8k`. The gain is smaller than projected (186-216 s
+for the pass): `step` fell by a quarter, not by half or more, and `prepare` (serial, 91 s, of which 41 s reading
+42 GB of masks back from the stock) is now the largest part of the pass.
