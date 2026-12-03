@@ -134,6 +134,11 @@ class SequenceInput:
             same size: each new row is attended on its own after a fixed number of ancestor-slot copies
             (``nodes - 1`` per row), so the time between two round trips does not tell a chain from a
             star. Same results as without it, bit for bit.
+        progress: Called as ``progress(done, total)`` while a pass of more than :data:`PROGRESS_MIN_ROWS` new
+            rows of this sequence runs (a prompt pass): ``total = rows x layers``, ``done`` the row-layers
+            finished so far (each call after a layer's last linear was checked; a chunked pass counts chunk by
+            chunk). Counts only; called on the thread that runs the pass, so it must be quick and must not
+            raise (an exception is ignored). ``None`` (default): nothing is reported.
     """
 
     input_ids: torch.Tensor | Sequence[int]
@@ -149,6 +154,23 @@ class SequenceInput:
     tree_parents: Sequence[int] | None = None
     tree_base: int = -1
     tree_uniform: bool = False
+    progress: Callable[[int, int], None] | None = None
+
+
+#: A pass reports progress (``SequenceInput.progress``) only for sequences with more new rows than this.
+PROGRESS_MIN_ROWS = 8
+
+
+def _report_progress(seqs: Sequence[Any], rows: Sequence[int], done: Sequence[int], layers: int) -> None:
+    """``SequenceInput.progress`` of every sequence of a prompt-sized pass: ``done[i]`` row-layers of
+    ``rows[i] * layers``."""
+    for s, n, d in zip(seqs, rows, done, strict=True):
+        cb = getattr(s, "progress", None)
+        if cb is not None and n > PROGRESS_MIN_ROWS:
+            try:
+                cb(int(d), int(n) * layers)
+            except Exception:  # a display must never fail a pass
+                log.debug("pass progress callback failed", exc_info=True)
 
 
 @dataclass
@@ -1298,6 +1320,10 @@ class TransformerModel:
         chunk = self._prefill_chunk(st, pads) if first_layer == 0 else 0
         if chunk:
             yield from self._chunked_layers(st, chunk, capture)
+        # prompt-sized passes only: a decode pass pays nothing for it
+        report = any(getattr(s, "progress", None) is not None and int(t.numel()) > PROGRESS_MIN_ROWS
+                     for s, t in zip(seqs, ids, strict=True))
+        nrows = [int(t.numel()) for t in ids] if report else []
         for layer in range(first_layer if not chunk else self.num_layers, self.num_layers):
             if pads is not None:
                 yield from self._padded(self._layer_standard(layer, st), pads)
@@ -1307,6 +1333,8 @@ class TransformerModel:
                 yield from sched.layer(self, layer, st)
             if capture:
                 self._capture(capture, st, layer)
+            if report:
+                _report_progress(seqs, nrows, [n * (layer + 1) for n in nrows], self.num_layers)
         for si, (_want, got) in capture.items():
             seqs[si].hidden = got
         for t, c in zip(ids, caches, strict=True):
@@ -1347,6 +1375,7 @@ class TransformerModel:
         that has them; its rows attend to the cache prefix that earlier sub-passes wrote in every layer.
         Leaves ``st.hs`` (and captured hidden states) as the whole pass would."""
         n = [int(t.numel()) for t in st.ids]
+        report = any(getattr(s, "progress", None) is not None for s in st.seqs)
         hs_parts: list[list[torch.Tensor]] = [[] for _ in n]
         cap_parts: dict[int, dict[int, list[torch.Tensor]]] = {si: {} for si in capture}
         for c0 in range(0, max(n), chunk):
@@ -1362,6 +1391,10 @@ class TransformerModel:
                 yield from self._layer_standard(layer, sub)
                 if subcap:
                     self._capture(subcap, sub, layer)
+                if report:
+                    _report_progress([st.seqs[si] for si in act], [n[si] for si in act],
+                                     [c0 * self.num_layers + (min(c1, n[si]) - c0) * (layer + 1) for si in act],
+                                     self.num_layers)
             for j, si in enumerate(act):
                 hs_parts[si].append(sub.hs[j])
                 if j in subcap:

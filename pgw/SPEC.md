@@ -832,6 +832,13 @@ path (`tests/engine/test_prompt_lane_blocks.py`, `tests/sdk/test_prompt_lane.py`
   pass (sub-passes of `c` rows: public sizes, already an opt-in), whose sub-passes may now be spaced by the
   client's mask production (with provider-assisted masks the provider already sees that production); a request
   that fails for lack of masks stops after a whole number of sub-passes. No token, activation or mask information.
+  With it the client library reports the model's context, not the stock, as the longest prompt
+  (`mask_stock.prompt_tokens_max`, `prompt_stream`), and PGW Chat's document budget follows the context when no
+  budget is configured. A prompt pass reports its progress to the caller only (`SequenceInput.progress`: row-layers
+  done of total after each layer's last checked linear; the SDK's `stream.progress`, PGW Chat's `progress`
+  event): nothing is added to any trip. Prefix reuse (9.4b) composes with both settings: a reused prefix takes no
+  rows and no masks, and the pass over the new rows is chunked and streamed like any other when it is longer than
+  `c`.
 
 ### 9.5 Failure handling
 - Service unavailable: retry with backoff (wire client), then fail the request (`unavailable`). KV

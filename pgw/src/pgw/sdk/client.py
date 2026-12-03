@@ -260,8 +260,20 @@ class _SyncStream:
         self._q: queue.Queue[Any] = queue.Queue()
         self._timeout_s = timeout_s
         self._done = False
-        self._fut = engine.submit(_pump(engine, req, conversation, request_timeout_s, self._q.put, self._END, opts))
+        self._progress: dict[str, Any] = {}
+        self._fut = engine.submit(_pump(engine, req, conversation, request_timeout_s, self._q.put, self._END,
+                                        {**(opts or {}), "progress": self._progress}))
         self._finalizer = weakref.finalize(self, _cancel, self._fut)
+
+    @property
+    def progress(self) -> dict[str, Any]:
+        """Where the request is before its first token, for a progress display (a copy; counts only, nothing of
+        the content): ``phase`` (``"queued"``: waiting for the model, its turn or its encryption masks;
+        ``"prompt"``: the prompt pass runs; ``"answer"``: tokens are arriving), and from ``"prompt"`` on
+        ``prompt_rows`` (prompt tokens the pass runs: those not reused from an earlier turn),
+        ``prompt_rows_done`` and ``cached_tokens``. A long document's prompt pass takes minutes; poll this from
+        another thread while the iterator waits. Empty for ``n > 1``."""
+        return dict(self._progress)
 
     def __iter__(self) -> Iterator[T.ChatCompletionChunk]:
         return self
@@ -452,6 +464,13 @@ class _AsyncStream:
         self._fut: Any = None
         self._finalizer: Any = None
         self._done = False
+        self._progress: dict[str, Any] = {}
+
+    @property
+    def progress(self) -> dict[str, Any]:
+        """As the blocking stream's ``progress``: phase and prompt-pass rows done of total (a copy; counts
+        only)."""
+        return dict(self._progress)
 
     def _start(self) -> None:
         caller = asyncio.get_running_loop()
@@ -463,7 +482,7 @@ class _AsyncStream:
                 caller.call_soon_threadsafe(q.put_nowait, item)
 
         self._fut = self._engine.submit(_pump(self._engine, self._req, self._conv, self._rto, put, self._END,
-                                                 self._opts))
+                                                 {**(self._opts or {}), "progress": self._progress}))
         self._finalizer = weakref.finalize(self, _cancel, self._fut)
 
     def _stop(self) -> None:

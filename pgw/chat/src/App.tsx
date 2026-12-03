@@ -318,6 +318,9 @@ export function App() {
       } else if (e.type === "waiting") {
         const wait = e.for === "masks" && e.need ? { have: e.have ?? 0, need: e.need } : null;
         setLive((l) => (l ? { ...l, wait } : l));
+      } else if (e.type === "progress") {
+        const reading = e.total > 0 ? { done: e.done, total: e.total } : null;
+        setLive((l) => (l ? { ...l, reading } : l));
       } else if (e.type === "done" || e.type === "error") {
         setMessages((ms) => [...ms, e.message]);
         setLive(null);

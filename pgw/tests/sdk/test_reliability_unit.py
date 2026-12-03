@@ -46,7 +46,8 @@ class _StubEngine:
     def closed_error(self) -> Any:
         return self._engine.closed_error()
 
-    async def chat_stream(self, req: Any, *, conversation: Any = None, timeout_s: Any = None) -> AsyncIterator[int]:
+    async def chat_stream(self, req: Any, *, conversation: Any = None, timeout_s: Any = None,
+                          progress: Any = None) -> AsyncIterator[int]:
         self.started.set()
         try:
             while True:

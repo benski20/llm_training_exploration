@@ -209,6 +209,23 @@ compute, so a message brings at most 4,000 tokens of documents by default (`pgw 
 attachment shows its size in tokens (the model's own tokenizer once the model is loaded, an estimate marked
 "about" before).
 
+With streamed prompt masks (`PGW_PROMPT_STREAM=1` and `mask_admission="overcommit"`, opt-in:
+[Scaling](scaling.md)) a long message takes its masks as they are made, so the stock of masks no longer limits
+its length. Without `--chat-document-tokens` the limit is then what the model's context allows: half of what the
+answer leaves (about 15,800 tokens at 7B with a 1,024-token answer), the other half being for the conversation.
+A number you set with `--chat-document-tokens` still wins. A document of more than 4,000 tokens that goes in
+whole says so when it is uploaded ("This is a long document ... reading it takes several minutes before the
+answer starts"), and while the model reads it the place of the answer shows **"Reading your document: 40%"**
+with the tokens read so far (`progress` events of the chat's stream: rows done of total, counts only).
+
+Follow-up questions on a long document re-read the whole conversation unless prefix reuse is on (`pgw sdk serve
+--prefix-cache on`, or `PGW_SERVE_PREFIX_CACHE=on`; default `auto`, the library's default). With it a follow-up
+runs only its new tokens. It changes what our service can tell about a request (that it continued an earlier
+one): see [Prefix cache](configuration.md#prefix-cache) before turning it on. A 7B conversation keeps about
+115 KB of memory per token on the server (460 MB at 4,000 tokens); set `PGW_PREFIX_CACHE_MB` above the
+default 1024 for documents beyond about 9,000 tokens, and `PGW_PREFIX_CACHE_TTL_S` above the default 600 if
+people take longer than ten minutes between questions.
+
 * Documents that fit are sent whole.
 * Larger ones are cut into passages of about 220 tokens and the passages closest to your message are sent, in
   reading order. "Closest" is lexical (BM25: shared words, rare words count more); there is no embedding model.
@@ -232,6 +249,8 @@ The chat budgets documents by that stock as well as by the model's context:
   the same way, with the advice to start a new one.
 * A message that was admitted and waits for masks shows "Preparing encryption masks: N of M" where the answer
   will appear.
+* With streamed prompt masks only the first 256 tokens' masks have to be ready for a message to start; the
+  limits above then follow the model's context, and `limits.document_limit.stream` is `true`.
 * `GET /chat/api/info` (`limits.document_limit`) carries the longest document a message can bring now and at
   most, and why.
 

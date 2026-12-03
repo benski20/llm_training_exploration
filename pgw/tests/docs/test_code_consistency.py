@@ -254,6 +254,10 @@ _NON_FIELD_ENV = {
     # what stands in front of pgw sdk serve and the secret it adds (click options' envvars, pgw.sdk.cli;
     # pgw.sdk.serve_guard.FrontDoor)
     "PGW_SERVE_FRONT_DOOR", "PGW_SERVE_ORIGIN_SECRET_FILE",
+    "PGW_SERVE_PREFIX_CACHE",  # pgw sdk serve --prefix-cache (a click option's envvar, pgw.sdk.cli)
+    "PGW_PREFIX_CACHE_MB", "PGW_PREFIX_CACHE_TTL_S",  # SDKOptions.prefix_cache_mb / prefix_cache_ttl_s (from_env)
+    # long prompts (SPEC 9.4d): streamed prompt masks (pgw.sdk.engine) and lane prompt blocks (pgw.gateway.runtime)
+    "PGW_PROMPT_STREAM", "PGW_PROMPT_LANE", "PGW_PREFILL_CHUNK_ROWS",
 }
 
 

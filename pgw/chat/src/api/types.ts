@@ -164,6 +164,8 @@ export interface MaskStock {
   prompt_tokens_max: number | null;
   slots_per_s: number | null;
   waiting: { needed: number; available: number } | null;
+  /** A long message takes its masks as they are made: the stock's size does not limit a prompt. */
+  stream?: boolean;
 }
 
 export interface Usage {
@@ -229,5 +231,7 @@ export type ChatEvent =
   | { type: "delta"; text: string; index?: number }
   /** Sent while the request waits for one-time encryption masks (`for: null`: it no longer waits). */
   | { type: "waiting"; for: "masks" | null; have?: number; need?: number }
+  /** Sent while the model reads a long prompt before the answer starts: tokens read of all (counts only). */
+  | { type: "progress"; phase: "prompt"; done: number; total: number }
   | { type: "done"; message: Message; error: null }
   | { type: "error"; message: Message; error: ErrorView };

@@ -693,4 +693,5 @@ def test_serve_command_has_the_off_switch() -> None:
 
     out = CliRunner().invoke(sdk_group, ["serve", "--help"]).output
     assert "--no-chat" in out and "--chat-document-tokens" in out and "/chat" in out
+    assert "--prefix-cache [auto|on|off]" in out and "[default: auto]" in out  # reuse stays the library's default
     assert "--trusted-proxy" in out and "PGW_SERVE_TRUSTED_PROXY" in out

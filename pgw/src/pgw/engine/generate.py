@@ -139,6 +139,8 @@ class _SeqState:
     # conversation prefix reuse (pgw.engine.prefix_cache)
     reused: int = 0  # prompt positions whose KV rows came from an earlier turn (no prompt-pass row, no mask)
     sink: Any = None  # PrefixSink: where the KV cache goes when the request ends cleanly
+    #: ``progress(done, total)`` of the prompt pass (``SequenceInput.progress``); counts only
+    progress: Callable[[int, int], None] | None = None
     keep_cache: bool = False  # the cache was handed to the sink (not cleared by _release_local)
 
     @property
@@ -1624,6 +1626,7 @@ class Generator:
         own_session: bool = False,
         prefix: PrefixHit | None = None,
         prefix_sink: PrefixSink | None = None,
+        progress: Callable[[int, int], None] | None = None,
     ) -> _SeqState:
         """Validate a request and build its state.
 
@@ -1702,6 +1705,7 @@ class Generator:
                 ctx=prompt[:reused],
                 reused=reused,
                 sink=prefix_sink,
+                progress=progress,
             )
             prefix = prefix_sink = None  # the state owns them now
             built = st
@@ -2257,7 +2261,8 @@ class Generator:
             return [self._input_fixed(st) for st in batch]
         return [SequenceInput(st.pending + st.drafts, st.cache, st.session, last_logits=len(st.drafts) + 1,
                               serial_tail=len(st.drafts))
-                if st.drafts else SequenceInput(st.pending, st.cache, st.session) for st in batch]
+                if st.drafts else SequenceInput(st.pending, st.cache, st.session, progress=st.progress)
+                for st in batch]
 
     # ---- fixed-row speculation (spec_rows) and strict-pass mode -----------------------------------
     def _owes(self, st: _SeqState) -> bool:
@@ -2407,7 +2412,7 @@ class Generator:
                 return SequenceInput(st.pending, st.cache, st.session, pad_rows=st.pad, fixed_item=True)
             if st.pad:
                 return SequenceInput(st.pending, st.cache, st.session, pad_rows=st.pad)
-            return SequenceInput(st.pending, st.cache, st.session)
+            return SequenceInput(st.pending, st.cache, st.session, progress=st.progress)
         ids = st.pending + st.drafts + st.fill
         n = len(ids)
         tree = list(self.spec_tree.parents) if self.spec_tree is not None and n == self.spec_tree.size else None
@@ -2666,6 +2671,7 @@ class Generator:
         conversation: str | None = None,
         prefix: PrefixHit | None = None,
         prefix_sink: PrefixSink | None = None,
+        progress: Callable[[int, int], None] | None = None,
     ) -> AsyncIterator[TokenEvent]:
         """Async token stream (used by the gateway SSE endpoint); cancellation stops generation.
 
@@ -2673,8 +2679,10 @@ class Generator:
         point: never while a batched step that uses it is in flight. ``conversation``: in strict mode a
         request waits until the previous request of the same conversation has finished its dummy passes.
         ``prefix`` / ``prefix_sink``: conversation KV-prefix reuse (:mod:`pgw.engine.prefix_cache`).
+        ``progress``: called as ``progress(done, total)`` in row-layers while the prompt pass runs
+        (``SequenceInput.progress``; counts only, from the pass's thread).
         """
-        st = self._new_state(prompt_ids, params, session, own_session, prefix, prefix_sink)
+        st = self._new_state(prompt_ids, params, session, own_session, prefix, prefix_sink, progress)
         st.conv = conversation if self.spec_strict else None
         inner = self._astream_state(st)
         try:
@@ -2693,13 +2701,14 @@ class Generator:
         conversation: str | None = None,
         prefix: PrefixHit | None = None,
         prefix_sink: PrefixSink | None = None,
+        progress: Callable[[int, int], None] | None = None,
     ) -> GenerationResult:
         """Async full generation (batched with other concurrent requests; see :meth:`astream`).
 
         In strict mode the result is returned with the answer; the dummy passes still due run in the
         background (:meth:`wait_drained`).
         """
-        st = self._new_state(prompt_ids, params, session, own_session, prefix, prefix_sink)
+        st = self._new_state(prompt_ids, params, session, own_session, prefix, prefix_sink, progress)
         st.conv = conversation if self.spec_strict else None
         inner = self._astream_state(st)
         try:

@@ -2353,6 +2353,16 @@ class Engine:
                    "admission": "overcommit" if over else "entitled", "reason": "mask_stock_capacity",
                    "prompt_tokens": rows if isinstance(rows, int) else None,
                    "prompt_tokens_max": sizing.prompt_room(cap, "overcommit")}
+        first = d.get("prompt_stream_rows")
+        if over and isinstance(first, int) and first > 0:
+            # streamed prompt masks: the prompt's length is not what fails here, the stock is smaller than one
+            # sub-pass of the prompt pass
+            details["prompt_tokens_max"] = None
+            raise BadRequestError(
+                f"this request needs {required} mask slots in stock to start (the first {first} prompt tokens and "
+                "two chunks for the answer; the rest of the prompt takes its masks as they are made), more than "
+                f"the {cap} the mask stock of model {h.name!r} can hold; raise mask_store_gb (docs/sdk/scaling.md)",
+                code=str(ErrorCode.PAYLOAD_TOO_LARGE), request_id=rid, details=details) from exc
         if over:
             raise BadRequestError(
                 f"this request's prompt takes {required} mask slots at once (one per prompt token that is not "
@@ -2397,10 +2407,12 @@ class Engine:
         # the prompt that could start now: the stock less what running answers are promised and less what this
         # request needs beyond its prompt
         now_fits = max(0, avail - promised - (required - int(rows))) if isinstance(rows, int) else None
+        streamed = int(d.get("prompt_stream_rows") or 0) > 0  # then the prompt's length is not what it waits for
+        hint = "Retry then" if streamed else "Retry then, or send a shorter prompt now"
         raise NotReadyError(
             f"this request needs {need} mask slots in stock to start and {avail} are there; the mask factory of "
             f"model {h.name!r} makes the rest in about {_minutes(eta)}, longer than this request may wait "
-            f"({max(0.0, left):.0f}s). Retry then, or send a shorter prompt now (pgw sdk status shows the stock)",
+            f"({max(0.0, left):.0f}s). {hint} (pgw sdk status shows the stock)",
             code=str(exc.code), request_id=rid,
             details={"reason": "mask_stock_filling", "needed": need, "available": avail,
                      "eta_s": round(float(eta), 1), "prompt_tokens": rows if isinstance(rows, int) else None,
@@ -2410,7 +2422,12 @@ class Engine:
         """The model's mask stock for status displays and for callers that size a prompt before sending it (PGW
         Chat): slots in stock, the target and what set it, the most the stock can hold, the admission mode, the
         longest prompt it can ever admit, the factory's rate and what the request at the head of the mask queue
-        waits for. ``None`` without a local factory. Public counts only."""
+        waits for. ``None`` without a local factory. Public counts only.
+
+        With streamed prompt masks (``PGW_PROMPT_STREAM=1`` and ``mask_admission="overcommit"``, on a loaded model
+        that runs its prompt pass in chunks) the stock no longer bounds a prompt: ``prompt_stream`` is true,
+        ``prompt_stream_rows`` is the chunk a request needs in stock to start, and ``prompt_tokens_max`` is what
+        the model's context allows."""
         from pgw.sdk import sizing
 
         fac = h.factory
@@ -2428,13 +2445,22 @@ class Engine:
                     rate = round(seg / float(full), 2)
         if available is None:
             available = sup.get("stock_slots")
+        top = sizing.prompt_room(target + seg, "overcommit")
+        stream_rows, rt = 0, h.runtime
+        if rt is not None and adm == "overcommit":
+            with contextlib.suppress(Exception):  # a display must not fail on a runtime that is being replaced
+                stream_rows = int(rt._prompt_stream_rows(1 << 30))
+        if stream_rows:  # the stock is not the limit any more: the model's context is
+            ctx = int(getattr(rt, "max_context", 0) or 0)
+            top = max(top, ctx - 1) if ctx > 1 else top
         return {"stock_slots": int(available) if isinstance(available, int | float) else None,
                 "target_slots": target, "capacity_slots": target + seg,
                 "target_reason": getattr(plan, "target_reason", "") or None,
                 "on_disk": bool(self.options.mask_store_on_disk),
                 "cold_above_slots": getattr(plan, "cold_above_slots", None),
                 "admission": adm, "chunk_slots": sizing.CHUNK_SLOTS,
-                "prompt_tokens_max": sizing.prompt_room(target + seg, "overcommit"),
+                "prompt_tokens_max": top,
+                "prompt_stream": bool(stream_rows), "prompt_stream_rows": stream_rows or None,
                 "slots_per_s": float(rate) if isinstance(rate, int | float) else None,
                 "wait_s": float(self.options.mask_wait_s),
                 "waiting": dict(h.mask_wait) if h.mask_wait else None}
@@ -2592,7 +2618,15 @@ class Engine:
                 meta["opened"] = True  # a session is open: its trips reach the provider (reported, S12)
                 meta["prompt_tokens"] = len(sess.prompt_ids)
                 meta["cached_tokens"] = int(sess.prefix_reused)
+                prog = meta.get("progress")
+                if isinstance(prog, dict):  # the stream's progress (pgw.sdk.client: stream.progress)
+                    prog["phase"] = "prompt"
+                    sess.progress = prog
                 async for ev in sess.stream():
+                    if produced == 0 and isinstance(prog, dict):
+                        prog["phase"] = "answer"
+                        if "prompt_rows" in prog:
+                            prog["prompt_rows_done"] = prog["prompt_rows"]
                     produced += 1
                     meta["completion_tokens"] = produced
                     yield h, ev
@@ -2800,10 +2834,15 @@ class Engine:
 
     async def chat_stream(self, req: Any, *, conversation: str | None = None,
                           timeout_s: float | None = None, n: int = 1,
-                          pad_to_budget: bool = False) -> AsyncIterator[T.ChatCompletionChunk]:
+                          pad_to_budget: bool = False,
+                          progress: dict[str, Any] | None = None) -> AsyncIterator[T.ChatCompletionChunk]:
         """Streaming chat completion (chunks as the gateway's SSE stream sends them; ``n > 1``: every chunk carries
-        one choice, by ``index``)."""
+        one choice, by ``index``). ``progress``: a dict that receives the request's progress before its first
+        token (``phase``, ``prompt_rows``, ``prompt_rows_done``, ``cached_tokens``; ``n = 1`` only)."""
         meta: dict[str, Any] = {"stream": True}
+        if progress is not None and n == 1:
+            progress["phase"] = "queued"
+            meta["progress"] = progress
         created = int(time.time())
 
         def chunk(choices: list[dict[str, Any]], **extra: Any) -> T.ChatCompletionChunk:

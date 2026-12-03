@@ -698,6 +698,14 @@ class SDKOptions:
         res = _env_int("PGW_MASK_YIELD_RESERVE_SLOTS", None)
         if res is not None:
             base["mask_yield_reserve_slots"] = res
+        # the prefix cache's own memory and lifetime (whether it is on is prefix_cache, never an env default):
+        # a long document's KV state is large (about 115 KB per token at 7B)
+        pmb = os.environ.get("PGW_PREFIX_CACHE_MB", "").strip()
+        if pmb:
+            base["prefix_cache_mb"] = float(pmb)
+        pttl = os.environ.get("PGW_PREFIX_CACHE_TTL_S", "").strip()
+        if pttl:
+            base["prefix_cache_ttl_s"] = float(pttl)
         assist = os.environ.get("PGW_MASK_ASSIST", "").strip()
         if assist:
             base["mask_assist"] = assist

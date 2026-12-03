@@ -287,7 +287,6 @@ def make_chat(client: Any, *, token: str, model: str | None, state_dir: Any, his
 
     from pgw.chat.backend import SDKBackend
     from pgw.chat.documents import DiskDocuments, MemoryDocuments
-    from pgw.chat.server import DEFAULT_DOC_TOKENS
     from pgw.chat.store import DiskStore, MemoryStore
     from pgw.sdk.cache import ensure_private_dir
 
@@ -299,7 +298,7 @@ def make_chat(client: Any, *, token: str, model: str | None, state_dir: Any, his
                    documents=DiskDocuments(root / "documents") if history else MemoryDocuments(),
                    token=token, auth="cookie", mount=CHAT_MOUNT, deployment="endpoint", default_model=model,
                    max_tokens=max_tokens, history_dir=root / "conversations" if history else None,
-                   doc_tokens=DEFAULT_DOC_TOKENS if doc_tokens is None else doc_tokens, front_door=front_door)
+                   doc_tokens=doc_tokens, front_door=front_door)
 
 
 def make_server(client: Any, host: str = "127.0.0.1", port: int = 8000, *, model: str | None = None,

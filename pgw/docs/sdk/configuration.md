@@ -109,6 +109,12 @@ many prompt tokens came from the cache, and `client.status()["models"][model]["p
   the response time whether another user's prompt started with the same tokens: keep `"user"` if your users are
   untrusted.
 * **Memory.** About 25 KB per cached token at 0.5B and 115 KB at 7B (1 GiB holds about 43,000 / 9,300 tokens).
+  A request whose KV state is larger than `prefix_cache_mb` is not kept at all (`refused` in the counters): for
+  follow-ups on a 16,000-token document at 7B set `prefix_cache_mb` to 2048 or more per conversation you expect
+  at once.
+* **Long prompts.** Works with streamed prompt masks (`PGW_PROMPT_STREAM=1`) and lane prompt blocks
+  (`PGW_PROMPT_LANE=1`): a follow-up's prompt pass covers its new tokens only, in chunks when they are many
+  (`tests/sdk/test_long_context_followup.py`).
 * **Several worker processes** each keep their own cache: route a conversation (or a `user`) to the same worker
   for hits.
 * Everything cached is wiped on an integrity failure, a model reload and when the client closes.
@@ -131,6 +137,7 @@ users and several worker processes, see [Scaling](scaling.md).
 | `presence_penalty`, `frequency_penalty` | -2 to 2 (default 0) | |
 | `stream` | `true` or `false` | streaming yields OpenAI-style chunks |
 | `stream_options` | `{"include_usage": true}` | a final chunk with token counts |
+| (stream object) `stream.progress` | | where a streaming request is before its first token, for a progress display: `{"phase": "queued" / "prompt" / "answer", "prompt_rows", "prompt_rows_done", "cached_tokens"}` (a copy; poll it from another thread or task). A long prompt's pass takes minutes; `prompt_rows` counts the prompt tokens that are not reused. Counts our service sees anyway, nothing of the content |
 | `logprobs`, `top_logprobs` | `true`/`false`, 0 to 20 | |
 | `n` | 1 to 8 (default 1) | alternative answers of the same prompt, decoded together: see [Alternatives](#alternatives-n) |
 | `user` | string | accepted and ignored (with `speculation`, requests of one `user` are ordered behind the previous one's remaining rounds) |
@@ -194,6 +201,8 @@ together with conversation prefix reuse (the choices share the prompt among them
 | `PGW_ROUTING` | `off` | `routing` |
 | `PGW_SDK_LINK_RTT_MS` | unset | `schedule="auto"`: use this round-trip time (ms) instead of measuring the link (tests, or a link you know) |
 | `PGW_MASK_ADMISSION` | `entitled` | `mask_admission` |
+| `PGW_PREFIX_CACHE_MB` | `1024` | `prefix_cache_mb` (memory of the prefix cache; whether it is on is `prefix_cache`, which has no environment default) |
+| `PGW_PREFIX_CACHE_TTL_S` | `600` | `prefix_cache_ttl_s` |
 | `PGW_FACTORY_STALL_S` | `120` | `factory_stall_s` |
 | `PGW_SDK_MASKGEN_STALL_S` | `30` | `maskgen_stall_s` (`0`: the maskgen watchdog is off) |
 | `PGW_SDK_PREVIEW_MODELS` | unset (off) | measurement-only preview: a comma list of pinned models outside the supported list (e.g. `qwen2.5-32b-instruct`) that the library then accepts; still verified against their baked pins ([Models](models.md#planned)) |

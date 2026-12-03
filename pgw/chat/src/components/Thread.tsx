@@ -18,10 +18,16 @@ export interface Live {
   view?: number;
   /** The request waits for one-time encryption masks: how many of those it needs are ready. */
   wait?: { have: number; need: number } | null;
+  /** The model reads a long prompt before it answers: tokens read of all. */
+  reading?: { done: number; total: number } | null;
 }
 
-/** What the answer is doing before its first token. */
-export function waitingLine(live: Live, waitingFor: number): string {
+/** What the answer is doing before its first token (`document`: the message brought a document). */
+export function waitingLine(live: Live, waitingFor: number, document = false): string {
+  if (live.reading && live.reading.total > 0) {
+    const pct = Math.min(100, Math.max(0, Math.floor((100 * live.reading.done) / live.reading.total)));
+    return `Reading your ${document ? "document" : "message"}: ${pct}%`;
+  }
   if (live.wait) return `Preparing encryption masks: ${count(live.wait.have)} of ${count(live.wait.need)}`;
   return waitingFor > 3 ? "Waiting for the GPU" : "Computing on encrypted data";
 }
@@ -205,7 +211,9 @@ export function Thread({ messages, live, now, tripsPerToken, onRetry, failure, a
                 <i />
                 <i />
               </span>
-              <span data-testid="waiting-line">{waitingLine(live, waitingFor)}</span>
+              <span data-testid="waiting-line">
+                {waitingLine(live, waitingFor, Boolean(lastUser?.attachments?.length))}
+              </span>
             </div>
           )}
           <div className="msg-meta">
@@ -218,7 +226,13 @@ export function Thread({ messages, live, now, tripsPerToken, onRetry, failure, a
             </span>
             {live.rate ? <span className="meta-item">{tokensPerSecond(live.rate)}</span> : null}
           </div>
-          {live.wait ? (
+          {live.reading && !live.text ? (
+            <p className="slow-hint" data-testid="reading-hint">
+              {count(live.reading.done)} of {count(live.reading.total)} tokens read. Every token is encrypted with
+              its own one-time mask and every result is checked before it is used, so a long text takes a while;
+              the answer starts when all of it is read.
+            </p>
+          ) : live.wait ? (
             <p className="slow-hint">
               Every word sent to the model is protected by a one-time encryption mask. The masks for this message
               are being made on this server; the answer starts when they are ready.
