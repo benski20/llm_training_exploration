@@ -1,0 +1,65 @@
+
+Running kernel seems to be up-to-date.
+
+No services need to be restarted.
+
+No containers need to be restarted.
+
+No user sessions are running outdated binaries.
+
+No VM guests are running outdated hypervisor (qemu) binaries on this host.
+CPU(s):                                  32
+Model name:                              Intel(R) Xeon(R) Platinum 8488C
+BIOS Model name:                         Intel(R) Xeon(R) Platinum 8488C  CPU @ 2.4GHz
+Thread(s) per core:                      2
+Core(s) per socket:                      16
+               total        used        free      shared  buff/cache   available
+Mem:              61           1          59           0           1          60
+59b716523f1ba73be12a9f0f51eb4c072b7fa523
+CMAKE_BUILD_TYPE=Release
+CMake Warning at vendor/cpp-httplib/CMakeLists.txt:154 (message):
+  OpenSSL not found, HTTPS support disabled
+
+
+[100%] Linking CXX executable ../../bin/llama-bench
+[100%] Built target llama-bench
+Qwen2.5-7B-Instruct-Q8_0.gguf downloaded in 39 s, 7.6G
+Qwen2.5-7B-Instruct-Q8_0.gguf rc 0
+"n_threads": 16	"n_prompt": 512	"n_gen": 0	"avg_ts": 311.854438
+"n_threads": 16	"n_prompt": 0	"n_gen": 128	"avg_ts": 18.788050
+"n_threads": 32	"n_prompt": 512	"n_gen": 0	"avg_ts": 382.807746
+"n_threads": 32	"n_prompt": 0	"n_gen": 128	"avg_ts": 18.932012
+long prompt rc 0
+"n_threads": 16	"n_prompt": 4096	"avg_ts": 245.558157
+"n_threads": 32	"n_prompt": 4096	"avg_ts": 293.455663
+Qwen2.5-7B-Instruct-Q4_K_M.gguf downloaded in 12 s, 4.4G
+Qwen2.5-7B-Instruct-Q4_K_M.gguf rc 0
+"n_threads": 16	"n_prompt": 512	"n_gen": 0	"avg_ts": 289.199256
+"n_threads": 16	"n_prompt": 0	"n_gen": 128	"avg_ts": 19.992709
+"n_threads": 32	"n_prompt": 512	"n_gen": 0	"avg_ts": 378.735339
+"n_threads": 32	"n_prompt": 0	"n_gen": 128	"avg_ts": 21.934717
+Qwen2.5-14B-Instruct-Q8_0.gguf downloaded in 79 s, 15G
+Qwen2.5-14B-Instruct-Q8_0.gguf rc 0
+"n_threads": 16	"n_prompt": 512	"n_gen": 0	"avg_ts": 148.202200
+"n_threads": 16	"n_prompt": 0	"n_gen": 128	"avg_ts": 9.771049
+"n_threads": 32	"n_prompt": 512	"n_gen": 0	"avg_ts": 177.033679
+"n_threads": 32	"n_prompt": 0	"n_gen": 128	"avg_ts": 9.501317
+Qwen2.5-14B-Instruct-Q4_K_M.gguf downloaded in 24 s, 8.4G
+Qwen2.5-14B-Instruct-Q4_K_M.gguf rc 0
+"n_threads": 16	"n_prompt": 512	"n_gen": 0	"avg_ts": 145.729841
+"n_threads": 16	"n_prompt": 0	"n_gen": 128	"avg_ts": 10.945632
+"n_threads": 32	"n_prompt": 512	"n_gen": 0	"avg_ts": 190.509900
+"n_threads": 32	"n_prompt": 0	"n_gen": 128	"avg_ts": 11.762417
+Qwen2.5-32B-Instruct-Q8_0.gguf downloaded in 215 s, 33G
+Qwen2.5-32B-Instruct-Q8_0.gguf rc 0
+"n_threads": 16	"n_prompt": 512	"n_gen": 0	"avg_ts": 62.061064
+"n_threads": 16	"n_prompt": 0	"n_gen": 128	"avg_ts": 4.393536
+"n_threads": 32	"n_prompt": 512	"n_gen": 0	"avg_ts": 74.039680
+"n_threads": 32	"n_prompt": 0	"n_gen": 128	"avg_ts": 4.204786
+Qwen2.5-32B-Instruct-Q4_K_M.gguf downloaded in 59 s, 19G
+Qwen2.5-32B-Instruct-Q4_K_M.gguf rc 0
+"n_threads": 16	"n_prompt": 512	"n_gen": 0	"avg_ts": 61.650125
+"n_threads": 16	"n_prompt": 0	"n_gen": 128	"avg_ts": 4.996903
+"n_threads": 32	"n_prompt": 512	"n_gen": 0	"avg_ts": 83.583982
+"n_threads": 32	"n_prompt": 0	"n_gen": 128	"avg_ts": 5.341689
+baseline complete

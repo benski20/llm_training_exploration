@@ -1,0 +1,7 @@
+CPU(s):                                  32
+Model name:                              Intel(R) Xeon(R) Platinum 8488C
+BIOS Model name:                         Intel(R) Xeon(R) Platinum 8488C  CPU @ 2.4GHz
+Thread(s) per core:                      2
+Core(s) per socket:                      16
+               total        used        free      shared  buff/cache   available
+Mem:              61           1          59           0           1          60
