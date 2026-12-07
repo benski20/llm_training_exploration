@@ -174,10 +174,10 @@ const scenarios = {
     const t0 = Date.now();
     await signup(page, 'stream@example.com');
     const st = await waitReady(page);
-    check('streaming path: model ready from OPFS', !!st.ready && st.ready.mode === 'streaming', st.errors.map((e) => e.message).join(' | '));
+    check('streaming path: model ready from OPFS, local linears in workers', !!st.ready && st.ready.mode === 'streaming' && st.ready.local === 11 && st.ready.trips_per_token === st.ready.stats.layers && st.ready.local_workers > 0, st.errors.map((e) => e.message).join(' | '));
     if (!st.ready) return;
     const first = { startup_s: r1((Date.now() - t0) / 1e3), download_MB: r1((srv.stats.asset_bytes - b0) / 1e6), wasm_memory_MB: Math.round(st.ready.stats.wasm_memory_bytes / 1e6),
-      derive_head_s: r1(st.ready.stats.t.derive_head_ms / 1e3), check_values_s: r1(st.ready.stats.t.check_values_ms / 1e3), mask_workers: st.ready.mask_workers };
+      derive_head_s: r1(st.ready.stats.t.derive_head_ms / 1e3), check_values_s: r1(st.ready.stats.t.check_values_ms / 1e3), mask_workers: st.ready.mask_workers, local_workers: st.ready.local_workers, trips_per_token: st.ready.trips_per_token };
     let ok = true, last = null;
     const texts = [];
     for (const ci of [0, 1, 2]) {
@@ -199,7 +199,7 @@ const scenarios = {
     const r = await ask(page, REF.cases[1].turns[0].user);
     check('streaming path: exact after reload', r.turn && sameAsRef(r.turn, REF.cases[1].turns[0]).tokens);
     report.streaming = { first_visit: first, return_visit_s: r1((Date.now() - t1) / 1e3),
-      tok_per_s: last ? r1(last.decode.tok_per_s * 10) / 10 : null, wasm_memory_MB: r.turn ? Math.round(r.turn.wasm_memory_bytes / 1e6) : null,
+      tok_per_s: last ? r1(last.decode.tok_per_s * 10) / 10 : null, local_ms_per_token: last ? r1(last.decode.local_ms_per_token) : null, head_ms_per_token: last ? r1(last.decode.head_ms_per_token) : null, wasm_memory_MB: r.turn ? Math.round(r.turn.wasm_memory_bytes / 1e6) : null,
       mask_batches: r.turn ? r.turn.mask_batches.slice(0, 4) : null, mask_wait_ms: r.turn ? Math.round(r.turn.mask_wait_ms) : null };
     const pr = await problems(page);
     check('streaming path: no CSP violations or console errors', pr.length === 0, pr.join(' | '));

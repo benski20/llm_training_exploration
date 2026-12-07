@@ -22,7 +22,7 @@ const crypto = require('crypto');
 
 const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8',
   '.json': 'application/json', '.wasm': 'application/wasm', '.svg': 'image/svg+xml', '.bin': 'application/octet-stream' };
-const PAGE_FILES = ['index.html', 'app.js', 'worker.js', 'maskworker.js', 'store.js', 'client.js', 'tokenizer.js', 'style.css', 'favicon.svg', 'pgw_web_core.wasm'];
+const PAGE_FILES = ['index.html', 'app.js', 'worker.js', 'maskworker.js', 'localworker.js', 'store.js', 'client.js', 'tokenizer.js', 'style.css', 'favicon.svg', 'pgw_web_core.wasm'];
 const CSP = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self'; " +
   "style-src 'self'; img-src 'self'; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 const SECURITY = {

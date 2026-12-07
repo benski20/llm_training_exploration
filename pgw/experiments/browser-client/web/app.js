@@ -3,7 +3,7 @@
 const $ = (id) => document.getElementById(id);
 const BASE = new URL('./', location.href).href;          // the page lives at <origin>/c/
 const TOKEN_KEY = 'pgw.session';
-const BUNDLE = ['app.js', 'client.js', 'favicon.svg', 'index.html', 'maskworker.js', 'pgw_web_core.wasm', 'store.js', 'style.css', 'tokenizer.js', 'worker.js'];
+const BUNDLE = ['app.js', 'client.js', 'favicon.svg', 'index.html', 'localworker.js', 'maskworker.js', 'pgw_web_core.wasm', 'store.js', 'style.css', 'tokenizer.js', 'worker.js'];
 const MODEL_KEY = 'pgw.model';
 const LARGE = 1.5e9;   // model files above this are kept on disk and streamed (see client.js)
 const q = new URLSearchParams(location.search);
@@ -268,7 +268,7 @@ function startChat(token) {
   worker.onerror = (e) => onError({ code: 'internal', during: info ? 'chat' : 'init',
     message: 'This browser could not run the page (' + (e.message || 'worker error') + '). A recent Chrome, Edge, Firefox or Safari is needed.' });
   worker.postMessage({ type: 'init', token, base: BASE, torchvec: num('torchvec'), model: chosenModel || q.get('model'),
-    stream: q.has('stream') ? q.get('stream') === '1' : undefined, workers: num('workers'), local: num('local') });
+    stream: q.has('stream') ? q.get('stream') === '1' : undefined, workers: num('workers'), lworkers: num('lworkers'), local: num('local') });
 }
 
 async function bundleHash() {

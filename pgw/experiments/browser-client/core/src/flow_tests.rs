@@ -266,3 +266,68 @@ fn local_linears_give_the_same_tokens_with_fewer_trips() {
     assert_eq!(b.trip_finish(&y), ERR_FREIVALDS);
     assert_eq!(b.trip_prepare(), ERR_POISONED);
 }
+
+/// Local linears with the weights outside the module (large models): the page's local-linear workers compute
+/// `W8 xq` on ranges of output rows; the tokens and logits are the same.
+#[test]
+fn external_local_linears_equal_in_module_ones() {
+    let mut a = tiny_local(11);
+    make(&mut a, 5);
+    let t1 = run_pass(&mut a, &[1, 2, 3]);
+    let t2 = run_pass(&mut a, &[t1 as u32]);
+
+    let mut b = tiny_local(11);
+    let weights = std::mem::take(&mut b.weights);
+    let embed = std::mem::take(&mut b.embed);
+    let h = b.cfg.hidden;
+    b.head_begin();
+    assert_eq!(b.head_rows(0, &embed), 0);
+    assert_eq!(b.head_end(), 0);
+    let mut gen = MaskGen::new(&[5u8; 32], 4);
+    let (m, n, off) = (b.lins[2].m, b.lins[2].n, b.lins[2].w_off);
+    assert_eq!(b.make_checks_with(2, &weights[off..off + m * n]), 0);
+    let (mut r, mut wr) = (vec![0u32; 5 * n], vec![0u32; 5 * m]);
+    assert_eq!(gen.make(2, 5, m, n, &weights[off..off + m * n], &mut r, &mut wr), 0);
+    assert_eq!(b.import_masks(2, 5, &r, &wr), 5);
+    let pass = |b: &mut State, ids: &[u32]| -> i32 {
+        let rows: Vec<u16> = ids.iter().flat_map(|&i| embed[i as usize * h..(i as usize + 1) * h].to_vec()).collect();
+        assert_eq!(b.pass_begin_with(ids, Some(&rows)), 0);
+        loop {
+            let li = b.trip_prepare();
+            assert!(li >= 0);
+            let li = li as usize;
+            if li >= b.lins.len() {
+                break;
+            }
+            let (m, n, off) = (b.lins[li].m, b.lins[li].n, b.lins[li].w_off);
+            let w = &weights[off..off + m * n];
+            if b.pending_local {
+                assert_ne!(li, 2);
+                assert_eq!(b.trip_prepare(), ERR_SHAPE, "one step at a time");
+                assert_eq!(b.trip_finish(&[]), ERR_SHAPE);
+                let xq: Vec<i16> = b.out.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect();
+                // two "workers", each with a range of the output rows
+                let cut = m / 3;
+                let mut yq = vec![0i32; ids.len() * m];
+                for t in 0..ids.len() {
+                    local::w8_xq(&w[..cut * n], cut, n, &xq[t * n..(t + 1) * n], &mut yq[t * m..t * m + cut]);
+                    local::w8_xq(&w[cut * n..], m - cut, n, &xq[t * n..(t + 1) * n], &mut yq[t * m + cut..(t + 1) * m]);
+                }
+                assert_eq!(b.local_finish_ext(&yq[1..]), ERR_SHAPE);
+                assert_eq!(b.local_finish_ext(&yq), 0);
+            } else {
+                assert_eq!(li, 2);
+                let x: Vec<u32> = b.out.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+                let mut y = vec![0u32; ids.len() * m];
+                wr_u32(w, m, n, &x, ids.len(), &mut y);
+                let y: Vec<u8> = y.iter().flat_map(|v| v.to_le_bytes()).collect();
+                assert_eq!(b.local_finish_ext(&[]), ERR_SHAPE);
+                assert_eq!(b.trip_finish(&y), 0);
+            }
+        }
+        b.head()
+    };
+    assert_eq!(pass(&mut b, &[1, 2, 3]), t1);
+    assert_eq!(pass(&mut b, &[t1 as u32]), t2);
+    assert_eq!(a.logits, b.logits);
+}
