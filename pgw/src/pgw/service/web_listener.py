@@ -91,10 +91,14 @@ class WebSurface:
         api_url: The service's public address, named in the refusal so a misdirected client is told where to go.
     """
 
-    def __init__(self, app: Any, prefix: str, *, identity_headers: Iterable[str | None] = (),
-                 api_url: str | None = None):
+    def __init__(self, app: Any, prefix: str | None, *, identity_headers: Iterable[str | None] = (),
+                 api_url: str | None = None, browser: Any = None):
         self.app = app
-        self.prefix = "/" + prefix.strip("/")
+        #: ``None``: the platform is not mounted (the listener then runs for the browser client alone)
+        self.prefix = "/" + prefix.strip("/") if prefix else None
+        #: :class:`pgw.service.browser_channel.BrowserChannel` (``PGW_BROWSER_CLIENT=1``) or ``None``: its paths
+        #: (``/c/...``) are answered by it and never reach ``app``; without it they are refused like any other
+        self.browser = browser
         self._drop = frozenset(h.lower().encode("latin-1") for h in identity_headers if h)
         where = f" The API is at {api_url}." if api_url else ""
         self._refusal = json.dumps({"error": {
@@ -107,7 +111,7 @@ class WebSurface:
 
     def allowed(self, path: str) -> bool:
         """True for the platform's own paths (no ``..`` segment, no empty segment in front of the mount)."""
-        if path != self.prefix and not path.startswith(self.prefix + "/"):
+        if self.prefix is None or (path != self.prefix and not path.startswith(self.prefix + "/")):
             return False
         return ".." not in path.split("/")
 
@@ -129,12 +133,22 @@ class WebSurface:
                 elif msg["type"] == "lifespan.shutdown":
                     await send({"type": "lifespan.shutdown.complete"})
                     return
+        path = str(scope.get("path", ""))
+        if self.browser is not None and kind in ("http", "websocket") and self.browser.handles(path):
+            # the browser client (off by default): its own paths only, with no client identity of any kind
+            inner = dict(scope)
+            ext = dict(inner.get("extensions") or {})
+            ext.pop("tls", None)
+            inner["extensions"] = ext
+            if self._drop:
+                inner["headers"] = [(k, v) for k, v in scope.get("headers") or () if k.lower() not in self._drop]
+            await self.browser(inner, receive, send)
+            return
         if kind == "websocket":
             await send({"type": "websocket.close", "code": 1008})  # before accept: the handshake is refused
             return
         if kind != "http":
             return
-        path = str(scope.get("path", ""))
         if not self.allowed(path):
             # A small request body is read first so the connection stays usable (a keep-alive client would
             # otherwise see it closed); a larger one is not read at all: the server closes after the answer.
@@ -146,8 +160,10 @@ class WebSurface:
                 got += len(msg.get("body") or b"")
                 if not msg.get("more_body"):
                     break
-            if path == "/" and scope.get("method") in ("GET", "HEAD"):
-                await self._respond(send, 308, b"", b"text/plain", [(b"location", (self.prefix + "/").encode())])
+            if path == "/" and scope.get("method") in ("GET", "HEAD") and (
+                    self.prefix is not None or self.browser is not None):
+                home = self.prefix if self.prefix is not None else "/c"
+                await self._respond(send, 308, b"", b"text/plain", [(b"location", (home + "/").encode())])
             elif path == "/healthz" and scope.get("method") in ("GET", "HEAD"):
                 await self._respond(send, 200, b"ok", b"text/plain; charset=utf-8")
             else:

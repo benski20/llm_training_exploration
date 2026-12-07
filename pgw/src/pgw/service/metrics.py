@@ -40,6 +40,12 @@ class _Noop:
         return None
 
 
+def _label(tenant: str) -> str:
+    """The tenant label of a series. Browser sessions (``web:<account id>``, :mod:`pgw.service.browser_channel`)
+    are one series, ``web``: anyone may make an account there, and a series per account would have no bound."""
+    return "web" if tenant.startswith("web:") else tenant
+
+
 class ServiceMetrics:
     """Collectors used by the compute service.
 
@@ -131,18 +137,20 @@ class ServiceMetrics:
         """Count one finished compute request and its latency."""
         if not self.enabled:
             return
+        tenant = _label(tenant)
         self._child("pgw_service_requests_total", tenant, code).inc()
         self._child("pgw_service_request_seconds", tenant).observe(max(0.0, seconds))
 
     def rows(self, tenant: str, kind: str, rows: int) -> None:
         """Count rows computed for a tenant."""
         if self.enabled:
-            self._child("pgw_service_rows_total", tenant, kind).inc(rows)
+            self._child("pgw_service_rows_total", _label(tenant), kind).inc(rows)
 
     def bytes_io(self, tenant: str, bytes_in: int, bytes_out: int) -> None:
         """Count payload bytes."""
         if not self.enabled:
             return
+        tenant = _label(tenant)
         self._child("pgw_service_bytes_in_total", tenant).inc(bytes_in)
         self._child("pgw_service_bytes_out_total", tenant).inc(bytes_out)
 

@@ -204,7 +204,9 @@ slot 1.93 + 1.37 MB at 0.5B and 6.60 + 6.26 MB at 7B (R) unless made while idle.
 
 1. Provider: anonymous browser channel on the web listener (session token without an account, WebSocket route,
    Origin check, per-address rate / concurrency / token caps, static files with COOP/COEP and immutable caching),
-   public TLS certificate. About 4 h.
+   public TLS certificate. About 4 h. The provider's part is built: `pgw.service.browser_channel`
+   (`PGW_BROWSER_CLIENT=1`, paths under `/c/` on the web listener, sign-up with an e-mail address instead of no
+   account at all; `docs/operations/browser-client.md`). The public certificate is the front's (nginx, CloudFront).
 2. Page: pinned SHA-256 of every model file, Cache API / OPFS caching, a Web Worker around the core, multi-turn
    chat on the kept KV cache, sampling beyond greedy, masks made while the visitor types. About 4 h.
 3. End-to-end tests in headless Chromium in CI (`tools/run.js`): tokens, tamper, two tabs, reload. About 2 h.
