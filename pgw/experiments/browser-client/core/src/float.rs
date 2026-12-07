@@ -157,8 +157,11 @@ pub fn rope_head(x: &[f32], cos: &[f32], sin: &[f32], out: &mut [f32]) {
     }
 }
 
-/// torch's float32 `sum` of a contiguous row (`aten/src/ATen/native/cpu/SumKernel.cpp`, `cascade_sum`):
-/// vectors of `vec` lanes, four interleaved vector accumulators with cascade levels, then the lanes.
+/// torch's float32 `sum` of a contiguous row (`aten/src/ATen/native/cpu/SumKernel.cpp`, `cascade_sum` ->
+/// `vectorized_inner_sum`): vectors of `vec` lanes summed by four interleaved vector accumulators with cascade
+/// levels; then one scalar accumulator takes the elements after the last whole vector, then the lanes, in
+/// order. Checked against torch 2.15 (8 lanes, also on a CPU with AVX-512) for lengths 8 to 18944, with and
+/// without a remainder (`tools/check_final_norm.py`).
 fn torch_sum_f32(x: &[f32], vec: usize) -> f32 {
     fn multi_row<const N: usize>(get: &dyn Fn(usize, usize) -> f32, size: usize) -> [f32; N] {
         let ceil_log2 = |v: usize| -> usize { if v <= 1 { 0 } else { (usize::BITS - (v - 1).leading_zeros()) as usize } };
@@ -209,22 +212,19 @@ fn torch_sum_f32(x: &[f32], vec: usize) -> f32 {
         }
         lanes[l] = ((p[0] + p[1]) + p[2]) + p[3];
     }
-    // row_sum over the lanes
-    let ilp = vec / 4;
-    let get = |i: usize, k: usize| lanes[i * 4 + k];
-    let mut p = multi_row::<4>(&get, ilp);
-    for i in ilp * 4..vec {
-        p[0] += lanes[i];
-    }
-    let mut total = ((p[0] + p[1]) + p[2]) + p[3];
+    // the scalar accumulator: the elements after the last whole vector first, then the lanes in order
+    let mut total = 0f32;
     for &v in &x[nvec * vec..] {
         total += v;
+    }
+    for &l in &lanes {
+        total += l;
     }
     total
 }
 
-/// `weight * (x * rsqrt(mean(x^2) + eps))` as torch computes it on one float32 row (`vec` = 16 on an AVX-512
-/// CPU, 8 on AVX2).
+/// `weight * (x * rsqrt(mean(x^2) + eps))` as torch computes it on one float32 row (`vec`: the float32 lanes
+/// of torch's sum kernel, 8 in the builds measured).
 pub fn torch_rms_norm_row(x: &[f32], w: &[f32], eps: f64, vec: usize, out: &mut [f32]) {
     let sq: Vec<f32> = x.iter().map(|&v| v * v).collect();
     let var = torch_sum_f32(&sq, vec) / x.len() as f32;

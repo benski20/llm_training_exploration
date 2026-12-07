@@ -372,3 +372,29 @@ fn an_untied_head_is_used_instead_of_the_embeddings() {
     }
     assert_ne!(a.logits, c.logits);
 }
+
+/// The final norm against torch itself: `tools/check_final_norm.py` writes rows, weights and torch's
+/// `rms_norm` of them (several lengths, with and without a remainder) and runs this test with
+/// `PGW_NORM_VECTORS=<file>` and `PGW_NORM_LANES` (default 8). Without the variable there is nothing to check.
+#[test]
+fn final_norm_equals_torch_on_recorded_rows() {
+    let Ok(path) = std::env::var("PGW_NORM_VECTORS") else { return };
+    let vec: usize = std::env::var("PGW_NORM_LANES").ok().and_then(|v| v.parse().ok()).unwrap_or(8);
+    let b = std::fs::read(&path).expect("vectors file");
+    let f = |s: &[u8]| -> Vec<f32> { s.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect() };
+    let (mut at, mut rows, mut bad) = (0, 0u32, Vec::new());
+    while at < b.len() {
+        let n = u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]) as usize;
+        at += 4;
+        let (x, w, y) = (f(&b[at..at + 4 * n]), f(&b[at + 4 * n..at + 8 * n]), f(&b[at + 8 * n..at + 12 * n]));
+        at += 12 * n;
+        let mut o = vec![0f32; n];
+        crate::float::torch_rms_norm_row(&x, &w, 1e-6, vec, &mut o);
+        rows += 1;
+        if o.iter().zip(&y).any(|(a, b)| a.to_bits() != b.to_bits()) {
+            bad.push(n);
+        }
+    }
+    println!("final norm: {rows} rows checked with {vec} lanes, {} differ", bad.len());
+    assert!(rows > 0 && bad.is_empty(), "rows of these lengths differ from torch: {bad:?}");
+}

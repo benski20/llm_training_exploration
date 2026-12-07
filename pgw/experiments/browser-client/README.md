@@ -25,7 +25,14 @@ repository's docs or code, **A** arithmetic from R and M figures.
   check values built by streaming; masks made by background workers, each with its own seed from
   `crypto.getRandomValues`; local linears in workers that each hold a range of output rows). `?stream=1` forces
   streaming; the tests run 0.5B through it and it is exact (M). A synthetic model with 7B layer shapes (6 of 28
-  layers, 2.5 GB) loads through it (M, `tools/run_synth.js`). **Real 7B has not been run**: see "7B".
+  layers, 2.5 GB) loads through it (M, `tools/run_synth.js`).
+* **Real 7B runs and is exact on one prompt** (measured by the coordinator on a cloud machine against a GPU
+  provider, `tools/run_public.js`, not here): tokens and first logits equal the native reference, 1.93
+  tokens/s at 8.5 ms per trip, first token 5.5 s, browser 5.3 GB. Its first run gave wrong tokens: see
+  "The LM head and the final norm".
+* **Structures 0.5B does not have are tested** with small random packs against the native reference
+  (`tools/run_structure.sh`, M): a head of its own, head_dim 128, other ratios of heads to key/value heads,
+  sizes that are not multiples of 16.
 
 Measured, localhost, 0.5B (M): 5.5 tokens/s (4.4-5.6 across runs), 0.09 MB up and 0.94 MB down per token, first
 token 1.1-2.0 s, first visit 636.9 MB and ready in 7.5-9.4 s, return visit ready in 5-6 s with no model bytes
@@ -37,13 +44,15 @@ Away from localhost the speed is about `1 / (24 x round-trip time)`: `SPEED.md` 
 
 | path | what |
 |---|---|
-| `core/` | `pgw-web-core`: the client as one wasm module (C ABI, no wasm-bindgen). Reuses `rust/pgw-core-rs` (seed expansion, ring, Freivalds). `cargo test --release`: 10 flow tests |
+| `core/` | `pgw-web-core`: the client as one wasm module (C ABI, no wasm-bindgen). Reuses `rust/pgw-core-rs` (seed expansion, ring, Freivalds). `cargo test --release`: 12 tests |
 | `web/` | the page: `index.html`, `style.css`, `favicon.svg`, `app.js` (screens), `worker.js` + `client.js` (the client, in a Web Worker), `store.js` (verified files), `maskworker.js`, `localworker.js`, `tokenizer.js`, `pgw_web_core.wasm` (committed; `BUILD.md` has the build command and hashes). No inline script, no third-party host |
 | `tools/export_assets.py` | pack -> public model files in 16 MB pieces + `manifest.json` (file, bytes, SHA-256, model, ring, pack fingerprint) |
 | `tools/reference.py` | native reference tokens and logits hashes (gateway engine, `PlainBackend`) |
 | `tools/devserver.js` | development server with the `/c/` contract (sign-up, config, assets, WebSocket relay to a compute service) |
 | `tools/run.js` | headless Chromium checks against the dev server; `tools/run_public.js`: the same comparison against a deployed URL |
 | `tools/synth_assets.py`, `tools/run_synth.js`, `tools/bench_shapes.js` | load test and kernel timings at a large model's shapes, no pack needed |
+| `tools/synth_pack.py`, `tools/run_structure.sh` | exactness on other model structures: small random packs (real pack format, real tokenizer) run by the native engine, a CPU provider and the page; tokens and first logits must be equal |
+| `tools/check_final_norm.py` | the core's final norm against torch on this machine, bit for bit |
 | `SPEED.md`, `speed/` | the round-trip study that led to local linears |
 
 ## Reproduce
@@ -62,6 +71,8 @@ python tools/reference.py --pack $PACK --tokens 24 --out /dev/shm/bc/ref.json \
 tools/build.sh                                   # only after a change in core/
 node tools/run.js --assets /dev/shm/bc/assets --ref /dev/shm/bc/ref.json \
   --upstream ws://127.0.0.1:18571/pgw/v1/stream  # [--only main,reload,stream,two_tabs,tamper,limits,corrupt_asset,picker,phone]
+tools/run_structure.sh                           # other model structures (own provider on --port, 4 small packs, a few minutes)
+python tools/check_final_norm.py                 # the final norm against this machine's torch
 ```
 
 The page takes test options in the URL: `temperature, top_p, top_k, max_tokens, chunk, logits=1, torchvec,
@@ -83,16 +94,35 @@ Asked of the contract, all optional: `limits` keys `max_prompt_tokens`, `max_new
 `"models":[{"model","ring","manifest"},...]` to offer more than one model (the first is the default); the
 provider writes it when `PGW_BROWSER_MODELS` is set (`docs/operations/browser-client.md`, "Several models").
 
+## The LM head and the final norm (what the first 7B run found)
+
+* **LM head.** The page used to derive the int8 head from the embedding table. That is the model's head only
+  when `tie_word_embeddings` is true (0.5B, 1.5B). Qwen2.5-7B has an `lm_head` tensor of its own, so the first
+  real 7B run gave garbage with everything else right (prompt ids equal, no failed check, the same text with
+  every `?local`). Now `export_assets.py` writes the engine's int8 head (`quantize_head` of the pack's
+  `lm_head`) as a `head` blob (vocab x hidden bytes: 545 MB at 7B) with its scales and `arch.tied_head`; the
+  core takes it with `pgw_head_rows_i8` / `pgw_head_scale` and computes the row norm itself. A manifest that
+  says untied without a `head` blob is refused; a manifest without `tied_head` (exported before this) is
+  treated as tied, so **assets of an untied model must be exported again**.
+* **Final norm.** The reference leaves the final RMSNorm to torch. The core's emulation of torch's float32
+  sum reduced the lanes in the wrong order and assumed 16 lanes; about one row in five differed from torch in
+  the last bit of the logits (never in the token in any test; real 0.5B rows happened to agree). It now
+  follows torch (elements after the last whole vector, then the lanes in order) and the default is 8 lanes:
+  480 random rows of 12 lengths have torch's bits (M, torch 2.15, a CPU with AVX-512;
+  `tools/check_final_norm.py`). Another torch build may use another lane count: `?torchvec=`.
+* Nothing else in the page is taken from 0.5B: every shape comes from the manifest (R, code read; M for the
+  structures of `tools/run_structure.sh`).
+
 ## 7B
 
-Not run: there is no 7B pack or provider here. What exists is the code path (streaming, exact on 0.5B) and a
-load at 7B shapes. Hard limits a browser sets: one wasm memory is 32-bit (4 GB), so weights can never sit in one
-memory beyond about 3B: hence OPFS files, an int8 head (545 MB at 7B) and local-linear weights split across
+There is no 7B pack or provider here; the real run was made elsewhere (see "State"). Here: the code path
+(streaming, exact on 0.5B and on the synthetic structures) and a load at 7B shapes. Hard limits a browser sets: one wasm memory is 32-bit (4 GB), so weights can never sit in one
+memory beyond about 3B: hence OPFS files, an int8 head (545 MB at 7B, a file of its own there) and local-linear weights split across
 workers; storage quota (Chromium grants up to about 60 % of the disk; the picker reads
 `navigator.storage.estimate()` and refuses a model that does not fit); phones are out for 7B (memory).
 
 ```bash
-# (a) public files of a 7B pack, into the same flat directory as the 0.5B files (about 7.6 GB, a few minutes)
+# (a) public files of a 7B pack, into the same flat directory as the 0.5B files (about 8.2 GB, a few minutes)
 python tools/export_assets.py --pack <7B pack> --out <assets dir> --manifest-name manifest.qwen2.5-7b-instruct.json
 #     then list it in /c/config: "models":[{0.5B entry},{"model":"qwen2.5-7b-instruct","ring":"K32A12C27",
 #     "manifest":"/c/assets/manifest.qwen2.5-7b-instruct.json"}]; the provider must serve the 7B pack on that ring
@@ -100,11 +130,12 @@ python tools/export_assets.py --pack <7B pack> --out <assets dir> --manifest-nam
 python tools/reference.py --pack <7B pack> --tokens 8 --case "What is the capital of France? Answer in one word." --out ref7b.json
 # (c) headless run against the public link; exit code 0 only if prompt ids and tokens equal the reference
 node tools/run_public.js --url https://HOST/c/ --email you@example.com --model qwen2.5-7b-instruct \
-  --ref ref7b.json --profile /data/pgw-profile --torchvec 16     # 8 if ref7b.json was made on a CPU without AVX-512
+  --ref ref7b.json --profile /data/pgw-profile                   # --torchvec N only if check_final_norm.py asks for it
 ```
 
-(d) Test machine: 8 cores, 16 GB memory, 20 GB free disk for the browser profile (the files take 7.6 GB), Node
-with Playwright's Chromium. Expect (A from M at these shapes, one mask worker and two local-linear workers):
+(d) Test machine: 8 cores, 16 GB memory, 20 GB free disk for the browser profile (the files take 8.2 GB), Node
+with Playwright's Chromium. Expectations written before the real run (A from M at these shapes, one mask
+worker and two local-linear workers; the download is 0.55 GB larger since the head has its own file):
 
 | | 7B expectation | from |
 |---|---|---|
@@ -118,8 +149,8 @@ with Playwright's Chromium. Expect (A from M at these shapes, one mask worker an
 | tokens/s, 20/100 Mbit/s line | RTT 5 ms: 0.9; 20 ms: 0.65; 50 ms: 0.4 | A |
 
 One mask worker makes a token's masks in 0.58 s, so above about 1.7 tokens/s a second worker is needed
-(`?workers=2`). What remains for 7B: a pack, a provider serving it, and one run of (c). Untested risks: OPFS
-throughput and quota on real disks, memory pressure with 5-6 GB in one browser, the final norm's `torchvec`.
+(`?workers=2`). Not tested at 7B: more than one prompt, multi-turn, sampling, a return visit, other
+browsers, OPFS quota on small disks.
 
 ## Remaining risks for a public link
 

@@ -184,7 +184,7 @@ export class Client {
     crypto.getRandomValues(new Uint8Array(mem.buffer, seedPtr, 32));
     this.maxPos = Math.min(maxPos || meta.max_pos, meta.max_pos);
     ex.pgw_init(a.layers, a.hidden, a.inter, a.heads, a.kv_heads, a.head_dim, a.vocab, this.maxPos, a.eps,
-      Number(ring[2]), Number(ring[3] || 0), 7, torchVec || 16, seedPtr);
+      Number(ring[2]), Number(ring[3] || 0), 7, torchVec || 8, seedPtr);
     ex.pgw_free(seedPtr, 32);
     this.eos = new Set(a.eos);
     this.system = (meta.chat && meta.chat.system) || '';

@@ -3,12 +3,12 @@
 //
 //   node tools/run_public.js --url https://HOST/c/ --email you@example.com --ref ref.json
 //        [--model qwen2.5-7b-instruct] [--profile /data/chromium-profile] [--timeout-min 240]
-//        [--torchvec 16|8] [--stream 1] [--local 11] [--workers N] [--lworkers N] [--shots DIR] [--headed]
+//        [--torchvec N] [--stream 1] [--local 11] [--workers N] [--lworkers N] [--shots DIR] [--headed]
 //
 // --profile: a directory on a disk with room for the model files (the browser stores them in its profile:
 //            8.5 GB for a 7B model). A second run with the same profile is a return visit (no download).
-// --torchvec: float32 lanes of torch's sum on the machine that made ref.json (16: AVX-512, 8: AVX2); the final
-//            norm of the native reference is torch's and depends on it (README, "What the client needs").
+// --torchvec: float32 lanes of torch's sum on the machine that made ref.json (default 8; tools/check_final_norm.py
+//            tells whether that holds there); the final norm of the native reference is torch's (README).
 // ref.json: python tools/reference.py --pack PACK --tokens 8 --case "..." --out ref.json  (same ring as the page)
 // Exit code 0 only if prompt ids and tokens equal the reference.
 const fs = require('fs');

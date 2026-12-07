@@ -35,7 +35,7 @@ async function init(m) {
     config, assetsBase, wasmUrl: base + 'pgw_web_core.wasm',
     maxPos: session.limits.max_context_tokens || 0,
     stream: m.stream, workers: m.workers, localWorkers: m.lworkers, local: m.local,
-    torchVec: m.torchvec,   // float32 lanes of the native reference's final norm (16: AVX-512 build of torch, 8: AVX2)
+    torchVec: m.torchvec,   // float32 lanes of torch's sum in the native reference's final norm (default 8, as measured)
     onProgress: (p) => {
       const now = performance.now();
       if (p.phase === 'files' && p.done < p.total && now - last < 100) return;
