@@ -31,6 +31,10 @@
 #   PGW_PLATFORM_URL    the PGW platform's address: the chat shows the platform's navigation as links to it
 #   PGW_CONVERSATION_REUSE   on (default) | off: reuse of a conversation's earlier turns (pgw sdk serve
 #                       --prefix-cache; with it the PGW service can tell that a request continued an earlier one)
+#   PGW_CHAT_PREVIEW    1: the chat is a public preview (the service's --chat-preview): each browser session has its
+#                       own conversations, in memory only; the page says that the client runs on this server; fair
+#                       use limits apply. Empty or 0 (default): off. Its limits (PGW_CHAT_PREVIEW_MAX_TOKENS,
+#                       _PROMPT_TOKENS, _RATE_PER_MIN, ...: docs/sdk/configuration.md) are passed on when set
 set -Euo pipefail
 # whatever the caller's umask: the settings below must be readable by the service user; every file that holds a
 # secret is created with its own mode by pgw-fetch-key
@@ -51,6 +55,15 @@ case "$PGW_PUBLIC_URL" in *[!A-Za-z0-9.:/_~-]*) echo "WARNING: PGW_PUBLIC_URL is
 case "$PGW_PLATFORM_URL" in *[!A-Za-z0-9.:/_~-]*) echo "WARNING: PGW_PLATFORM_URL is not a plain address; ignored"; PGW_PLATFORM_URL="" ;; esac
 case "$PGW_CONVERSATION_REUSE" in on) REUSE=auto ;; off) REUSE=off ;; *) echo "WARNING: PGW_CONVERSATION_REUSE is on or off; using on"; REUSE=auto ;; esac
 REGISTER=1; [ "$PGW_LIST_ON_PLATFORM" = no ] && REGISTER=0
+# PUBLIC PREVIEW: on only when asked for by 1 / true / yes / on; its limits go on as they are when they are numbers
+: "${PGW_CHAT_PREVIEW:=}"
+case "$(printf '%s' "$PGW_CHAT_PREVIEW" | tr 'A-Z' 'a-z')" in 1|true|yes|on) CHAT_PREVIEW=1 ;; ""|0|false|no|off) CHAT_PREVIEW="" ;; *) echo "WARNING: PGW_CHAT_PREVIEW is 1 or 0; the public preview stays off"; CHAT_PREVIEW="" ;; esac
+PREVIEW_ENV=""
+if [ -n "$CHAT_PREVIEW" ]; then
+  for v in $(compgen -v PGW_CHAT_PREVIEW_ || true); do
+    case "${!v}" in ""|*[!0-9.]*) echo "WARNING: $v is not a number; ignored" ;; *) PREVIEW_ENV="$PREVIEW_ENV$v=${!v}"$'\n' ;; esac
+  done
+fi
 ENDPOINT_NAME=$(printf '%s' "${PGW_CFN_STACK:-$(hostname -s)}" | tr -c 'A-Za-z0-9._-' '-' | cut -c1-64)
 install -d -m 0755 /etc/pgw /var/log/pgw
 [ -n "${PGW_BOOTSTRAP_LOGGED:-}" ] || exec > >(tee -a /var/log/pgw/bootstrap.log) 2>&1  # stage 1 opened the log
@@ -124,6 +137,8 @@ PGW_SERVE_REGISTER=$REGISTER
 PGW_SERVE_NAME=$ENDPOINT_NAME
 ${PGW_PUBLIC_URL:+PGW_SERVE_PUBLIC_URL=$PGW_PUBLIC_URL}
 ${PGW_PLATFORM_URL:+PGW_SERVE_PLATFORM_URL=$PGW_PLATFORM_URL}
+${CHAT_PREVIEW:+PGW_CHAT_PREVIEW=1}
+$PREVIEW_ENV
 ENV
 # MASK STOCK: sized to one request of the model's whole context and kept on disk (memory does not limit it), and a
 # request starts as soon as its prompt's masks are in stock. `pgw setup` below and the service both read this

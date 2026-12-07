@@ -750,6 +750,28 @@ def test_bootstrap_stub_run_as_a_plain_launch(tmp_path: Path) -> None:
 
 
 @pytest.mark.skipif(shutil.which("bash") is None or not Path("/usr/bin/install").exists(), reason="needs bash")
+def test_bootstrap_passes_the_chat_s_public_preview_mode_on_only_when_asked(tmp_path: Path) -> None:
+    """PGW_CHAT_PREVIEW=1 (and its numeric limits) reach the service's environment; by default nothing does."""
+    base = {"PGW_KEY_SOURCE": "secretsmanager:k", "PGW_PREINSTALLED": "1", "PGW_REGION": "us-east-2"}
+    rc, out, _, root = _stub_run(tmp_path / "off", base, preinstalled=True)
+    assert rc == 0, out
+    assert "PGW_CHAT_PREVIEW" not in (root / "etc/pgw/endpoint.env").read_text()
+    rc, out, _, root = _stub_run(tmp_path / "on", {
+        **base, "PGW_CHAT_PREVIEW": "1", "PGW_CHAT_PREVIEW_RATE_PER_MIN": "3", "PGW_CHAT_PREVIEW_SESSION_MB": "2.5",
+        "PGW_CHAT_PREVIEW_MAX_TOKENS": "256; rm -rf /"}, preinstalled=True)
+    assert rc == 0, out
+    env = (root / "etc/pgw/endpoint.env").read_text().splitlines()
+    assert "PGW_CHAT_PREVIEW=1" in env and "PGW_CHAT_PREVIEW_RATE_PER_MIN=3" in env
+    assert "PGW_CHAT_PREVIEW_SESSION_MB=2.5" in env
+    assert not any(ln.startswith("PGW_CHAT_PREVIEW_MAX_TOKENS") for ln in env)  # only numbers go into the file
+    assert "WARNING: PGW_CHAT_PREVIEW_MAX_TOKENS is not a number; ignored" in out
+    rc, out, _, root = _stub_run(tmp_path / "typo", {**base, "PGW_CHAT_PREVIEW": "maybe",
+                                                     "PGW_CHAT_PREVIEW_RATE_PER_MIN": "3"}, preinstalled=True)
+    assert rc == 0 and "the public preview stays off" in out
+    assert "PGW_CHAT_PREVIEW" not in (root / "etc/pgw/endpoint.env").read_text()
+
+
+@pytest.mark.skipif(shutil.which("bash") is None or not Path("/usr/bin/install").exists(), reason="needs bash")
 def test_the_servers_logs_are_rotated_by_size_so_that_a_busy_endpoint_cannot_fill_the_disk(tmp_path: Path) -> None:
     """endpoint.log gets a line per request (refused ones too) and used to grow without limit. Stage 2 installs a
     size-based rotation of its own, run every five minutes: 50 MB, five compressed generations, the file emptied in

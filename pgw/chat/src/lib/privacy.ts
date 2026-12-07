@@ -5,7 +5,7 @@
 // is not the encryption of a messenger) and we name what the provider does see (metadata).
 
 import type { Info, Status } from "../api/types";
-import { here, isEndpoint, onHere, program } from "./place";
+import { here, isEndpoint, isPreview, onHere, program } from "./place";
 
 export type Tone = "ok" | "info" | "warn" | "bad";
 
@@ -25,7 +25,11 @@ export function indicator(info: Info | null, st: Status | null): { tone: Tone; l
   return {
     tone: "ok",
     label: "Encrypted",
-    detail: n > 0 ? `${n} answer${n === 1 ? "" : "s"} verified this session` : `Encrypted ${onHere()}; plaintext stays here`,
+    detail: isPreview()
+      ? "The GPU computes on encrypted data; this preview\u2019s client server sees your text"
+      : n > 0
+        ? `${n} answer${n === 1 ? "" : "s"} verified this session`
+        : `Encrypted ${onHere()}; plaintext stays here`,
   };
 }
 
@@ -39,7 +43,17 @@ export function facts(info: Info, st: Status | null): Fact[] {
       title: "Demo mode",
       detail: "Answers are canned text from this app. No model runs and nothing is sent to a GPU.",
     });
-  out.push({
+  if (isPreview())
+    out.push({
+      id: "device",
+      tone: "warn",
+      title: "This preview\u2019s client server sees your text",
+      detail:
+        "This is a public preview: the client for it runs on our server, not on your machine. Prompts, answers and " +
+        "attached documents are plaintext on that server and in this browser tab, so use test data only. In a real " +
+        "deployment the client runs on your own machine and holds the keys, and no server of ours receives your text.",
+    });
+  else out.push({
     id: "device",
     tone: "ok",
     title: isEndpoint() ? "Your words stay on your own server" : "Your words stay on this computer",
@@ -58,7 +72,8 @@ export function facts(info: Info, st: Status | null): Fact[] {
       `Every layer's input is encrypted with a fresh one-time mask before it leaves ${here()}` +
       (s.mask_scheme ? ` (mask scheme ${s.mask_scheme})` : "") +
       ". The masks are the keys, and the GPU service never holds them. It computes on the encrypted values and " +
-      "cannot recover your text from them.",
+      "cannot recover your text from them." +
+      (isPreview() ? " In this preview the masks are held by the preview\u2019s client server, not by you." : ""),
   });
   const ms = st?.mask_stock;
   if (ms && ms.capacity)
@@ -123,7 +138,18 @@ export function facts(info: Info, st: Status | null): Fact[] {
         `A small draft model ${onHere()} guesses several tokens; the GPU checks them in one pass. Answers are ` +
         "identical, and the GPU service sees the same number of passes whatever the guesses.",
     });
-  out.push({
+  if (isPreview())
+    out.push({
+      id: "history",
+      tone: "info",
+      title: "History is kept in memory for this browser session only",
+      detail:
+        "Conversations and the text of attached documents are kept in the memory of the preview\u2019s client server, " +
+        "separately for each browser session, and are never written to its disk. Other visitors cannot list or open " +
+        "them. They are dropped when you sign out, when the session ends or when the server restarts. The original " +
+        "files are never kept.",
+    });
+  else out.push({
     id: "history",
     tone: "info",
     title: info.history.persistent ? `History is saved ${onHere()}` : "History is not saved",

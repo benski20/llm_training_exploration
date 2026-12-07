@@ -1087,6 +1087,13 @@ def _serve_options(prefix_cache: str, chat: bool, model: str | None, **kw: Any) 
               help="Tokens of attached documents one chat message may bring (default 4000, or with "
               "PGW_PROMPT_STREAM=1 what the model's context allows; never more than half the context; larger "
               "documents are searched for the passages closest to the question)")
+@click.option("--chat-preview", is_flag=True, envvar="PGW_CHAT_PREVIEW",
+              help="Public preview mode of the chat, for a link that anyone may open: every browser session has "
+              "its own conversations and documents, in memory only; the page says that the client for the "
+              "preview runs on this server (which sees the visitors' text); answers, prompts and requests per "
+              "client address are limited (PGW_CHAT_PREVIEW_MAX_TOKENS 512, _PROMPT_TOKENS 4000, _RATE_PER_MIN 6; "
+              "the full list is in docs/sdk/configuration.md). The API on this port is unchanged "
+              "[PGW_CHAT_PREVIEW=1]")
 @click.option("--prefix-cache", type=click.Choice(["auto", "on", "off"]), default="auto", show_default=True,
               envvar="PGW_SERVE_PREFIX_CACHE",
               help="Reuse the earlier turns of a conversation: a follow-up on a long document then runs only its "
@@ -1134,7 +1141,8 @@ def _serve_options(prefix_cache: str, chat: bool, model: str | None, **kw: Any) 
 @_serve_limit_options
 def serve_cmd(model: str | None, host: str, port: int, api_key_file: Path | None, token_file: Path | None,
               cache_dir: Path | None, state_dir: Path | None, pins: tuple[str, ...], chat: bool,
-              chat_document_tokens: int | None, prefix_cache: str, trusted_proxy: bool, front_door: str | None,
+              chat_document_tokens: int | None, chat_preview: bool, prefix_cache: str, trusted_proxy: bool,
+              front_door: str | None,
               origin_secret_file: Path | None, public_url: str | None, endpoint_name: str | None, register: bool,
               platform_url: str | None, **limit_flags: Any) -> None:
     """Serve the client library on an OpenAI-compatible HTTP port (POST /v1/chat/completions, GET /v1/models,
@@ -1153,6 +1161,14 @@ def serve_cmd(model: str | None, host: str, port: int, api_key_file: Path | None
     apply_malloc_tuning()
     keep_memory_private()  # the key and the token are in this process: no other process of this user may read it
     chat_url = platform = None
+    preview = None
+    if chat and chat_preview:
+        from pgw.chat.preview import PreviewLimits
+
+        try:
+            preview = PreviewLimits.from_env()
+        except ValueError as exc:
+            raise click.ClickException(str(exc)) from None
     try:
         if (public_url or "").strip():
             from pgw.sdk.presence import chat_address
@@ -1228,7 +1244,7 @@ def serve_cmd(model: str | None, host: str, port: int, api_key_file: Path | None
             try:
                 chat_app = make_chat(client, token=chat_token, model=name, state_dir=state,
                                      doc_tokens=chat_document_tokens, front_door=guard.front_door,
-                                     platform_url=platform)
+                                     platform_url=platform, preview=preview)
             except Exception as exc:  # the API must not fail to start because of the chat
                 click.echo(f"note: the chat under /chat is off ({type(exc).__name__})", err=True)
     srv = make_server(client, host, port, model=name, token=token, chat=chat_app, guard=guard)
@@ -1259,6 +1275,17 @@ def serve_cmd(model: str | None, host: str, port: int, api_key_file: Path | None
         if chat_app is not None:
             click.echo(f"chat:  http://{host}:{srv.server_address[1]}/chat/{chat_note or '; sign in with the token'}",
                        err=True)
+            if chat_app.preview is not None:
+                p = chat_app.preview
+                click.echo("chat preview: on. Each browser session has its own conversations, in memory only. This "
+                           "server sees the visitors' text and the page tells them so. Limits: answers of "
+                           f"{p.max_tokens} tokens, prompts of {p.prompt_tokens}, {p.rate_per_min} messages per "
+                           f"minute per client address, {p.max_answers} answers at once.", err=True)
+                if guard.front_door.hops == 0 and not local:
+                    click.echo("note: no forwarded header is believed (--front-door), so the preview counts "
+                               "requests per connection address: behind a proxy or a CDN that is one address "
+                               "for every visitor. State what stands in front with --front-door and "
+                               "--forwarded-hops.", err=True)
         srv.serve_forever()
     except KeyboardInterrupt:
         pass

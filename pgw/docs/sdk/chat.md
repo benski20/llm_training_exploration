@@ -14,7 +14,8 @@ There are two ways to run it:
 
 **Limits to know first**, for the chat on an endpoint:
 
-- **No user accounts.** The chat has one access token. Everyone who signs in sees the same conversations.
+- **No user accounts.** The chat has one access token. Everyone who signs in sees the same conversations
+  (except in [public preview mode](#public-preview-mode), which keeps them per browser session).
 - **One server only.** With more than one server behind the load balancer, a browser can lose its session and its
   conversations.
 - **Plain HTTP without a certificate.** A private endpoint without a certificate sends the token and your text
@@ -210,6 +211,65 @@ no-transform` and `X-Accel-Buffering: no`; a proxy that buffers responses must h
 **One server.** Conversations, documents and sessions are kept by the server that received them. With more than
 one server behind the load balancer (`Servers` above 1) a browser may reach a different one and find itself
 signed out or without its conversations: use the chat with one server.
+
+## Public preview mode
+
+`pgw sdk serve --chat-preview` (or `PGW_CHAT_PREVIEW=1`; off by default) is for one purpose: a link that anyone
+may open to try the chat with no setup, `https://<host>/chat/#token=<access token>`. The page reads the token from
+the fragment, signs in and removes it from the address, as described above.
+
+**What a preview does not do: it does not hide a visitor's text from whoever runs the preview's client server.**
+In a real deployment the client library runs on your own machine, which alone sees plaintext and holds the keys.
+In a preview the client runs on the server of whoever published the link, for every visitor. That server sees
+every prompt, answer and uploaded document in plaintext. The GPU service still computes on encrypted data and
+never sees the text, and every GPU result is still integrity-checked; the protocol is unchanged. Use test data
+only, and say so to the people you give the link to.
+
+What preview mode changes, and nothing else:
+
+* **A notice on every screen.** The page shows one line at the top that cannot be dismissed: "Public preview: the
+  client for this preview runs on our server, so use test data only. In a real deployment the client runs on your
+  own machine and holds the keys." The sentences that say where plaintext lives are replaced by ones that stay
+  true: the GPU computed on encrypted data and never saw the text; the preview's client server did.
+* **Conversations and documents per browser session.** All visitors share one access token, so the chat's one
+  store would show them each other's conversations. In preview mode each signed-in browser session has its own
+  conversations and documents. A session cannot list, read, continue, rename or delete another session's, and
+  another session's id answers `404` like an id that does not exist. The same holds for answers in progress.
+* **Memory only.** Nothing of a preview's chats is written to disk. A session's data is dropped when the visitor
+  signs out, when the session ends (2 hours without use, or 12 hours) or when the service restarts. The cookie
+  is a cookie of the browser session. The page calls this "kept in memory for this browser session only".
+* **Fair use limits**, per client address as the front door reports it (so state what stands in front with
+  `--front-door` and `--forwarded-hops`; behind CloudFront and one proxy of your own that is `--front-door proxy
+  --forwarded-hops 2`). A refusal says what the limit is and when to try again. There is no queue: when every
+  answer slot is taken the page says the preview is busy.
+* **Less of the server is shown and reachable.** One model (the one the service runs); no machine figures, no
+  service address and no path in the page's data; no connection check; no alternatives; the free text of a failed
+  start is left out of the status.
+
+| variable | default | meaning |
+|---|---|---|
+| `PGW_CHAT_PREVIEW` (`--chat-preview`) | off | `1` turns preview mode on |
+| `PGW_CHAT_PREVIEW_MAX_TOKENS` | 512 | the longest answer, tokens (a request for more gets this many) |
+| `PGW_CHAT_PREVIEW_PROMPT_TOKENS` | 4000 | the longest prompt, tokens: the conversation, the message and what is used of its documents. A longer one is refused with "too long" before anything is sent |
+| `PGW_CHAT_PREVIEW_RATE_PER_MIN` | 6 | chat requests per minute from one client address (`429` with `Retry-After`) |
+| `PGW_CHAT_PREVIEW_UPLOADS_PER_MIN` | 12 | file uploads per minute from one client address |
+| `PGW_CHAT_PREVIEW_SIGN_INS_PER_MIN` | 10 | sign-ins (new sessions) per minute from one client address |
+| `PGW_CHAT_PREVIEW_MAX_ANSWERS` | 4 | answers in progress over all visitors (`503`, "the preview is busy") |
+| `PGW_CHAT_PREVIEW_MAX_ANSWERS_PER_CLIENT` | 2 | answers in progress from one client address |
+| `PGW_CHAT_PREVIEW_MAX_SESSIONS` | 500 | browser sessions kept; one more ends the session idle longest |
+| `PGW_CHAT_PREVIEW_MAX_CONVERSATIONS` | 20 | conversations one session may hold |
+| `PGW_CHAT_PREVIEW_SESSION_MB` | 4 | megabytes of conversations and document text one session may hold |
+| `PGW_CHAT_PREVIEW_TOTAL_MB` | 512 | megabytes over all sessions; beyond it the sessions idle longest are ended |
+| `PGW_CHAT_PREVIEW_UPLOAD_MB` | 5 | megabytes of one uploaded file |
+| `PGW_CHAT_PREVIEW_SESSION_IDLE_MIN` | 120 | minutes without use after which a session and its data end |
+| `PGW_CHAT_PREVIEW_SESSION_MAX_AGE_MIN` | 720 | minutes after sign-in at which every session ends |
+
+`0` turns a rate or an in-progress limit off. The OpenAI-compatible API on the same port is unchanged: the
+holder of the token calls it as before, under the port's own limits ([Configuration](configuration.md)). Since
+the link carries that token, everyone who has the link can call the API too; a preview's token should be one
+that is used for nothing else. On a [managed endpoint](managed-endpoint.md) set `PGW_CHAT_PREVIEW=1` (and any of
+the limits) in `/etc/pgw/endpoint.conf` or the environment of the instance bootstrap, which passes them on to
+the service.
 
 ## Documents
 

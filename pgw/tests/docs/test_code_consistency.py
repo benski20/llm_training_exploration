@@ -266,6 +266,13 @@ _NON_FIELD_ENV = {
     "PGW_SERVE_PREFIX_CACHE",  # pgw sdk serve --prefix-cache (a click option's envvar, pgw.sdk.cli)
     # pgw sdk serve: where the chat is reached and the platform's address (click options' envvars, pgw.sdk.cli)
     "PGW_SERVE_PUBLIC_URL", "PGW_SERVE_NAME", "PGW_SERVE_REGISTER", "PGW_SERVE_PLATFORM_URL",
+    # pgw sdk serve --chat-preview and the preview's limits (pgw.chat.preview.PreviewLimits.from_env;
+    # tests/chat/test_preview.py checks the documented table against its fields and defaults)
+    "PGW_CHAT_PREVIEW", "PGW_CHAT_PREVIEW_MAX_TOKENS", "PGW_CHAT_PREVIEW_PROMPT_TOKENS",
+    "PGW_CHAT_PREVIEW_RATE_PER_MIN", "PGW_CHAT_PREVIEW_UPLOADS_PER_MIN", "PGW_CHAT_PREVIEW_SIGN_INS_PER_MIN",
+    "PGW_CHAT_PREVIEW_MAX_ANSWERS", "PGW_CHAT_PREVIEW_MAX_ANSWERS_PER_CLIENT", "PGW_CHAT_PREVIEW_MAX_SESSIONS",
+    "PGW_CHAT_PREVIEW_MAX_CONVERSATIONS", "PGW_CHAT_PREVIEW_SESSION_MB", "PGW_CHAT_PREVIEW_TOTAL_MB",
+    "PGW_CHAT_PREVIEW_UPLOAD_MB", "PGW_CHAT_PREVIEW_SESSION_IDLE_MIN", "PGW_CHAT_PREVIEW_SESSION_MAX_AGE_MIN",
     "PGW_PREFIX_CACHE_MB", "PGW_PREFIX_CACHE_TTL_S",  # SDKOptions.prefix_cache_mb / prefix_cache_ttl_s (from_env)
     "PGW_PREFILL_CHUNK_ROWS",  # read by pgw.engine.model (the chunk of a chunked prompt pass: SPEC 9.4d)
 }

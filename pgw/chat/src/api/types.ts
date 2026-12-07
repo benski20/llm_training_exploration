@@ -34,6 +34,9 @@ export interface SessionInfo {
   csrf?: string;
   /** An endpoint that knows the PGW platform's address: the page shows the platform's navigation as links to it. */
   platform?: string;
+  /** A public preview (`pgw sdk serve --chat-preview`): the client runs on the operator's server, which sees the
+   * visitors' text; the page shows a banner and words its privacy statements accordingly. */
+  preview?: boolean;
 }
 
 /** local: `pgw chat` on the user's own computer; endpoint: a server in the customer's own account. */
@@ -71,12 +74,16 @@ export interface Info {
   deployment: Deployment;
   auth?: "bearer" | "cookie";
   demo: boolean;
+  /** A public preview: see SessionInfo.preview. */
+  preview?: boolean;
   default_model: string;
   recommended_model: string;
   models: ModelInfo[];
-  device: { cpus: number; memory_gb: number | null; free_disk_gb: number | null };
+  /** A public preview tells nothing about its machine: every figure is null. */
+  device: { cpus: number | null; memory_gb: number | null; free_disk_gb: number | null };
   settings: Settings;
-  history: { persistent: boolean; location: string | null };
+  /** scope "session" (a public preview): kept in memory for this browser session only. */
+  history: { persistent: boolean; location: string | null; scope?: "session" };
   limits: {
     max_message_chars: number;
     max_tokens: number;
@@ -88,6 +95,10 @@ export interface Info {
     /** Tokens of attached documents one message may bring. */
     document_tokens?: number;
     context_tokens?: number | null;
+    /** A public preview: the longest prompt, and chat requests per minute from one client address. */
+    prompt_tokens?: number;
+    requests_per_min?: number;
+    max_conversations?: number;
   };
   /** File name extensions the server reads. */
   documents?: { extensions: string[]; pdf: boolean };

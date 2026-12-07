@@ -2,7 +2,7 @@ import { useState } from "react";
 import type { ErrorView, Message } from "../api/types";
 import { count, documentFigures, duration, tokensPerSecond } from "../lib/format";
 import { Markdown } from "../lib/markdown";
-import { here } from "../lib/place";
+import { PREVIEW_TRUTH, here, isPreview } from "../lib/place";
 import { slowHint } from "../lib/privacy";
 import { IconCheck, IconCopy, IconEdit, IconFile, IconLayers, IconLeft, IconRetry, IconRight, IconWarn } from "./Icons";
 
@@ -115,7 +115,9 @@ function Meta({ m, last, onRetry, alternatives, onAlternatives, onSelect }: {
         <VariantSwitch index={m.selected ?? 0} count={alts.length} onPick={(i) => onSelect?.(m, i)} disabled={!onSelect} />
       ) : null}
       {m.verified ? (
-        <span className="private-tag" title={`The GPU computed on encrypted data. Plaintext never left ${here()}; every GPU result passed its integrity check there before use.`}>
+        <span className="private-tag" title={isPreview()
+          ? `${PREVIEW_TRUTH} Every GPU result passed its integrity check there before use.`
+          : `The GPU computed on encrypted data. Plaintext never left ${here()}; every GPU result passed its integrity check there before use.`}>
           <IconCheck />
           Computed on encrypted data
         </span>

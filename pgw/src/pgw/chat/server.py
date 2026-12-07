@@ -43,6 +43,11 @@ Both deployments:
 * Nothing is sent anywhere by this module: prompts go to the client library only, which masks them before they
   leave the process. Uploaded documents are read on this machine (:mod:`pgw.chat.documents`).
 
+**A public preview** (``pgw sdk serve --chat-preview``, :mod:`pgw.chat.preview`; off by default): an endpoint whose
+link, access token included, is given to anyone. Every browser session then has conversations and documents of its
+own, in memory only (:meth:`ChatHandler._space`); requests are limited per client address; the page is told
+``preview: true`` and words its privacy statements for a client that runs on the operator's server.
+
 API (JSON, relative to the mount; ``api/chat`` answers with Server-Sent Events, ``data:`` lines of ``{"type": ...}``):
 ``GET api/session``, ``POST api/login {token, secure?}``, ``POST api/logout``,
 ``GET api/info``, ``GET api/status?model=``, ``POST api/warmup {model}``, ``GET api/conversations[?q=]``,
@@ -80,6 +85,7 @@ from pgw.chat import documents as docs
 from pgw.chat.auth import COOKIE, RateLimiter, Session, Sessions, token_matches
 from pgw.chat.backend import Backend, device_profile, recommended_model
 from pgw.chat.extract import TEXT_EXTENSIONS, ExtractError
+from pgw.chat.preview import PreviewGates, PreviewLimits, Spaces, document_bytes
 from pgw.chat.status import error_view
 from pgw.chat.store import ConversationStore, valid_id
 from pgw.sdk.serve_guard import Arrival, FrontDoor
@@ -158,9 +164,11 @@ def platform_address(raw: str) -> str:
 
 
 class _Generation:
-    def __init__(self, gid: str, conversation_id: str):
+    def __init__(self, gid: str, conversation_id: str, owner: str | None = None):
         self.id = gid
         self.conversation_id = conversation_id
+        #: the session this answer belongs to (a public preview; ``None``: the app has one shared store)
+        self.owner = owner
         self.stop = threading.Event()
 
 
@@ -197,6 +205,10 @@ class ChatApp:
             this server).
         trusted_proxy: Short for ``front_door=FrontDoor("proxy")``: one reverse proxy of the operator's own that
             ends TLS and sets ``X-Forwarded-Proto``, ``X-Forwarded-Host`` and ``X-Forwarded-For`` itself.
+        preview: The limits of a public preview (:class:`pgw.chat.preview.PreviewLimits`), which turns preview
+            mode on (``auth="cookie"`` only): every browser session has its own conversations and documents, in
+            memory only (``store`` and ``documents`` are then not used), requests are limited per client address,
+            and the page says that the client runs on the operator's server. ``None`` (default): off.
     """
 
     def __init__(self, backend: Backend, store: ConversationStore, *, documents: docs.DocumentStore | None = None,
@@ -204,9 +216,13 @@ class ChatApp:
                  static_dir: Path | None = None, default_model: str | None = None, heartbeat_s: float = 1.0,
                  max_tokens: int = 1024, history_dir: Path | None = None, demo: bool = False,
                  doc_tokens: int | None = None, trusted_proxy: bool = False,
-                 front_door: FrontDoor | None = None, platform_url: str | None = None):
+                 front_door: FrontDoor | None = None, platform_url: str | None = None,
+                 preview: PreviewLimits | None = None):
         if auth not in ("bearer", "cookie"):
             raise ValueError("auth must be 'bearer' or 'cookie'")
+        if preview is not None and auth != "cookie":
+            raise ValueError("preview mode is for an endpoint's chat (auth='cookie'): its sessions are what "
+                             "keeps visitors apart")
         if auth == "cookie" and not token:
             raise ValueError("an endpoint's chat needs the access token its sign-in asks for")
         if mount and (not mount.startswith("/") or mount.endswith("/") or not re.fullmatch(r"(/[a-z0-9_-]+)+", mount)):
@@ -228,14 +244,21 @@ class ChatApp:
         #: no --model: the status's default follows the recommendation (a served shipped variant included)
         self.auto_default = default_model is None
         self.heartbeat_s = heartbeat_s
-        self.max_tokens = max_tokens
-        self.history_dir = history_dir
+        self.max_tokens = max_tokens if preview is None else min(max_tokens, preview.max_tokens)
+        self.history_dir = history_dir if preview is None else None
         self.demo = demo
         #: the configured document budget; ``None``: the default (see :meth:`doc_limits`)
         self.doc_tokens: int | None = None if doc_tokens is None else max(0, int(doc_tokens))
         #: what stands in front: which forwarded headers of a request are believed (none by default)
         self.front_door = front_door if front_door is not None else FrontDoor("proxy" if trusted_proxy else "direct")
-        self.sessions = Sessions()
+        #: the limits of a public preview; ``None``: preview mode is off
+        self.preview = preview
+        self.sessions = Sessions() if preview is None else Sessions(
+            idle_s=preview.session_idle_min * 60.0, max_age_s=preview.session_max_age_min * 60.0,
+            max_sessions=preview.max_sessions)
+        #: a preview's per-session conversations and documents, and its limits per client address
+        self.spaces = Spaces(self.sessions, preview) if preview is not None else None
+        self.preview_gates = PreviewGates(preview) if preview is not None else None
         self.limiter = RateLimiter()
         #: ``Host`` values accepted (``None``: any well-formed one; an endpoint does not know its public name)
         self.allowed_hosts: set[str] | None = None
@@ -284,16 +307,19 @@ class ChatApp:
         return None
 
     # ---- generation registry ------------------------------------------------------------------------
-    def stop_all(self) -> None:
+    # ``owner``: the session a request belongs to in a public preview, where answers are a session's own; ``None``
+    # (always, outside a preview): every answer of the app
+    def stop_all(self, owner: str | None = None) -> None:
         with self._gmu:
             for g in self._gens.values():
-                g.stop.set()
+                if owner is None or g.owner == owner:
+                    g.stop.set()
 
-    def _begin(self, cid: str) -> _Generation | None:
+    def _begin(self, cid: str, owner: str | None = None) -> _Generation | None:
         with self._gmu:
             if any(g.conversation_id == cid for g in self._gens.values()):
                 return None
-            g = _Generation("g_" + secrets.token_hex(8), cid)
+            g = _Generation("g_" + secrets.token_hex(8), cid, owner)
             self._gens[g.id] = g
             return g
 
@@ -301,10 +327,10 @@ class ChatApp:
         with self._gmu:
             self._gens.pop(g.id, None)
 
-    def _stop(self, gid: str) -> bool:
+    def _stop(self, gid: str, owner: str | None = None) -> bool:
         with self._gmu:
             g = self._gens.get(gid)
-        if g is None:
+        if g is None or (owner is not None and g.owner != owner):
             return False
         g.stop.set()
         return True
@@ -315,9 +341,9 @@ class ChatApp:
                 if g.conversation_id == cid:
                     g.stop.set()
 
-    def active(self) -> list[str]:
+    def active(self, owner: str | None = None) -> list[str]:
         with self._gmu:
-            return [g.conversation_id for g in self._gens.values()]
+            return [g.conversation_id for g in self._gens.values() if owner is None or g.owner == owner]
 
     # ---- documents ----------------------------------------------------------------------------------
     def token_counter(self, model: str) -> tuple[Any, bool]:
@@ -658,9 +684,27 @@ class ChatHandler(BaseHTTPRequestHandler):
         if unsafe and not token_matches(self.headers.get("X-PGW-CSRF"), sess.csrf):
             self._error(403, "bad_csrf", "the page's session token did not match: reload the page")
             return False
+        self._sess = sess
         self._g_token = sess.token  # for the host's access log: which access token this session came from
         self._work_key = "chat-" + hashlib.sha256(sess.id.encode()).hexdigest()[:12]
         return True
+
+    def _space(self) -> Any:
+        """Where this request's conversations and documents live (``.store``, ``.documents``): the app's shared
+        stores, or in a public preview the space of this request's own session and nothing else. Every route
+        reads and writes through here, so in a preview another session's ids are unknown ids."""
+        app = self.app
+        if app.spaces is None:
+            return app
+        sess = getattr(self, "_sess", None)
+        if sess is None:  # no route reaches its data without a session; never fall back to shared stores
+            raise PermissionError("no session")
+        return app.spaces.of(sess)
+
+    def _owner(self) -> str | None:
+        """The session whose answers this request may see and stop (a public preview), else ``None``: all."""
+        sess = getattr(self, "_sess", None)
+        return sess.id if self.app.spaces is not None and sess is not None else None
 
     def _discard_body(self, limit: int = 65536) -> None:
         """After a refusal: take a small body off the connection (closing with unread data resets the connection
@@ -680,7 +724,12 @@ class ChatHandler(BaseHTTPRequestHandler):
                 self.connection.settimeout(2.0)
             self.rfile.read(n)
 
-    def _read_body(self, limit: int = MAX_BODY) -> bool:
+    def _upload_limit(self) -> int:
+        """Bytes one uploaded file may have (a public preview takes smaller ones)."""
+        p = self.app.preview
+        return docs.MAX_UPLOAD_BYTES if p is None else min(docs.MAX_UPLOAD_BYTES, p.upload_bytes)
+
+    def _read_body(self, limit: int = MAX_BODY, file: bool = False) -> bool:
         """Read the whole request body now (an unread body would be parsed as the next request on this
         connection); refuses one above ``limit``."""
         self._raw = b""
@@ -689,8 +738,8 @@ class ChatHandler(BaseHTTPRequestHandler):
         except ValueError:
             n = -1
         if n < 0 or n > limit:
-            self._error(413, "payload_too_large", "request body too large" if limit == MAX_BODY else
-                        f"a file may have at most {limit >> 20} MB")
+            self._error(413, "payload_too_large", "request body too large" if not file else
+                        f"a file may have at most {max(1, limit >> 20)} MB")
             return False
         if self.headers.get("Transfer-Encoding"):
             self._error(411, "length_required", "send a Content-Length")
@@ -739,14 +788,26 @@ class ChatHandler(BaseHTTPRequestHandler):
             # who is asking comes first: a body (an upload may have 20 MB) is read only for a caller who is
             # signed in, and an answer or an upload only within the host's limits on work
             self._work_key = ""
+            self._sess = None
             if not self._api_guard(self.command in ("POST", "DELETE", "PUT", "PATCH"), parts):
                 self.close_connection = True
                 self._discard_body()
                 return
             work = self._work_key if self.command == "POST" and parts in (["chat"], ["documents"]) else ""
+            # a public preview: this caller's address has its own requests per minute and answers in progress
+            gates = app.preview_gates if work else None
+            fair = (parts[0], self._client()) if gates is not None else ("", "")
+            if gates is not None:
+                status, wait, code, why = gates.enter(*fair)
+                if status:
+                    self._error(status, code, why, {"Retry-After": str(int(wait) + 1)})
+                    self._discard_body()
+                    return
             if work:
                 status, wait, why = app.work_enter(work)
                 if status:
+                    if gates is not None:
+                        gates.leave(*fair)
                     self._error(status, "rate_limited" if status == 429 else "busy", why,
                                 {"Retry-After": str(int(wait) + 1)})
                     self._discard_body()
@@ -759,7 +820,7 @@ class ChatHandler(BaseHTTPRequestHandler):
                         self._error(429, "busy", "other files are being read: try again in a moment",
                                     {"Retry-After": "5"})
                         return
-                if not self._read_body(docs.MAX_UPLOAD_BYTES if upload else MAX_BODY):
+                if not self._read_body(self._upload_limit() if upload else MAX_BODY, file=upload):
                     return
                 self._api(parts)
             except (_ClientGoneError, BrokenPipeError, ConnectionResetError):
@@ -769,6 +830,8 @@ class ChatHandler(BaseHTTPRequestHandler):
                     app._uploads.release()
                 if work:
                     app.work_leave(work)
+                if gates is not None:
+                    gates.leave(*fair)
             return
         if not self._read_body(MAX_BODY):
             return
@@ -839,8 +902,10 @@ class ChatHandler(BaseHTTPRequestHandler):
             self.wfile.write(data)
 
     # ---- sign-in (an endpoint) -------------------------------------------------------------------------
-    def _cookie(self, value: str, max_age: int, secure: bool) -> str:
-        return (f"{COOKIE}={value}; Path={self.app.mount or '/'}; Max-Age={max_age}; HttpOnly; SameSite=Strict"
+    def _cookie(self, value: str, max_age: int | None, secure: bool) -> str:
+        """``max_age`` ``None``: a cookie of the browser session (it goes when the browser is closed)."""
+        return (f"{COOKIE}={value}; Path={self.app.mount or '/'}"
+                + (f"; Max-Age={max_age}" if max_age is not None else "") + "; HttpOnly; SameSite=Strict"
                 + ("; Secure" if secure else ""))
 
     def _over_tls(self, body: dict[str, Any] | None = None) -> bool:
@@ -866,6 +931,8 @@ class ChatHandler(BaseHTTPRequestHandler):
                                "signed_in": sess is not None}
         if app.platform_url:  # public, and needed before sign-in: the sign-in page carries the navigation too
             out["platform"] = app.platform_url
+        if app.preview is not None:  # needed before sign-in too: the page's banner and wording follow it
+            out["preview"] = True
         if sess is not None:
             out["csrf"] = sess.csrf
         return out
@@ -875,6 +942,12 @@ class ChatHandler(BaseHTTPRequestHandler):
         body = self._body()
         if body is None:
             return
+        if app.preview_gates is not None:  # a public preview: one address cannot open sessions without end
+            status, wait, code, why = app.preview_gates.enter("login", self._client())
+            if status:
+                self._error(status, code, why, {"Retry-After": str(int(wait) + 1)})
+                return
+            app.preview_gates.leave("login", self._client())
         status, wait, token_name = app.sign_in(body.get("token"), self._client())
         if status == 429:
             self._error(429, "too_many_attempts", "too many wrong tokens: wait and try again",
@@ -885,13 +958,16 @@ class ChatHandler(BaseHTTPRequestHandler):
                         {"Retry-After": str(int(wait) + 1)} if wait > 0 else None)
             return
         sess = app.sessions.create(token_name)
-        self._json(200, self._session_view(sess), {
-            "Set-Cookie": self._cookie(sess.id, int(app.sessions.max_age_s), self._over_tls(body))})
+        # a preview's cookie lasts as long as the browser session: its conversations are kept for that session only
+        age = int(app.sessions.max_age_s) if app.preview is None else None
+        self._json(200, self._session_view(sess), {"Set-Cookie": self._cookie(sess.id, age, self._over_tls(body))})
 
     def _logout(self) -> None:
         if self._body() is None:
             return
         sess = self._session()
+        if sess is not None and self.app.spaces is not None:
+            self.app.stop_all(sess.id)  # a preview: the session's answers end with it, like its conversations
         self.app.sessions.drop(sess.id if sess else None)
         self._json(200, {"signed_in": False}, {"Set-Cookie": self._cookie("", 0, self._over_tls())})
 
@@ -910,13 +986,13 @@ class ChatHandler(BaseHTTPRequestHandler):
             q = parse_qs(urlsplit(self.path).query)
             model = (q.get("model") or [app.default_model])[0]
             if self._model_ok(model):
-                self._json(200, app.backend.status(model))
+                self._json(200, self._status_view(app.backend.status(model)))
         elif parts == ["linecheck"] and m == "POST":
             # local line check (pgw.sdk.netcheck), only on the user's click: probe traffic to the provider only,
             # the result stays on this machine; one at a time (it saturates the link for a few seconds)
             if self._body() is None:
                 return
-            fn = getattr(app.backend, "line_check", None)
+            fn = getattr(app.backend, "line_check", None) if app.preview is None else None
             if fn is None:
                 self._error(404, "not_found", "this backend has no line check")
             elif not app._linecheck.acquire(blocking=False):
@@ -935,14 +1011,15 @@ class ChatHandler(BaseHTTPRequestHandler):
                 self._json(202, {"ok": True})
         elif parts == ["conversations"] and m == "GET":
             needle = (parse_qs(urlsplit(self.path).query).get("q") or [""])[0].strip()[:200]
-            self._json(200, {"conversations": app.store.summaries(needle or None), "active": app.active()})
+            self._json(200, {"conversations": self._space().store.summaries(needle or None),
+                             "active": app.active(self._owner())})
         elif parts == ["conversations"] and m == "DELETE":
-            app.stop_all()
-            n = app.store.delete_all()
-            self._json(200, {"deleted": n, "documents": app.documents.delete_all()})
+            app.stop_all(self._owner())
+            n = self._space().store.delete_all()
+            self._json(200, {"deleted": n, "documents": self._space().documents.delete_all()})
         elif len(parts) == 2 and parts[0] == "conversations" and m in ("GET", "DELETE", "POST"):
             cid = parts[1]
-            conv = app.store.get(cid) if valid_id(cid) else None
+            conv = self._space().store.get(cid) if valid_id(cid) else None
             if conv is None:
                 self._error(404, "not_found", "no such conversation")
             elif m == "GET":
@@ -952,24 +1029,24 @@ class ChatHandler(BaseHTTPRequestHandler):
                 self._update(cid)
             else:
                 app._stop_conversation(cid)
-                app.documents.delete_conversation(cid)
-                self._json(200, {"deleted": app.store.delete(cid)})
+                self._space().documents.delete_conversation(cid)
+                self._json(200, {"deleted": self._space().store.delete(cid)})
         elif len(parts) == 3 and parts[0] == "conversations" and parts[2] == "select" and m == "POST":
             self._select(parts[1])
         elif parts == ["documents"] and m == "POST":
             self._upload()
         elif len(parts) == 2 and parts[0] == "documents" and m in ("GET", "DELETE"):
-            doc = app.documents.get(parts[1])
+            doc = self._space().documents.get(parts[1])
             if doc is None:
                 self._error(404, "not_found", "no such document")
             elif m == "GET":
                 self._json(200, {"document": docs.public(doc)})
             else:
-                self._json(200, {"deleted": app.documents.delete(parts[1])})
+                self._json(200, {"deleted": self._space().documents.delete(parts[1])})
         elif parts == ["chat"] and m == "POST":
             self._chat()
         elif len(parts) == 3 and parts[0] == "chat" and parts[2] == "stop" and m == "POST":
-            ok = bool(_GEN_RE.fullmatch(parts[1])) and app._stop(parts[1])
+            ok = bool(_GEN_RE.fullmatch(parts[1])) and app._stop(parts[1], self._owner())
             self._json(200 if ok else 404, {"stopped": ok})
         else:
             self._error(404, "not_found", "no such endpoint")
@@ -980,7 +1057,21 @@ class ChatHandler(BaseHTTPRequestHandler):
         if not isinstance(model, str) or model not in SUPPORTED_MODELS:
             self._error(400, "unsupported_model", "pick one of the supported models")
             return False
+        if self.app.preview is not None and model != self.app.default_model:
+            # a visitor must not be able to make the preview's server download and set up another model
+            self._error(400, "unsupported_model", "this preview serves one model")
+            return False
         return True
+
+    def _status_view(self, st: dict[str, Any]) -> dict[str, Any]:
+        """A model's status as the page gets it. In a public preview the free text of a failure (the library's
+        own words, which may name hosts or paths of the server) is left out; the phase and the title remain."""
+        if self.app.preview is None or st.get("phase") not in ("stalled", "failed"):
+            return st
+        err = st.get("error")
+        return {**st, "detail": None,
+                "error": {k: err[k] for k in ("kind", "title", "retryable") if k in err}
+                if isinstance(err, dict) else None}
 
     def _info(self) -> dict[str, Any]:
         import importlib.util
@@ -996,7 +1087,7 @@ class ChatHandler(BaseHTTPRequestHandler):
         rec = recommended_model(app.device, free, served={m["id"] for m in models})  # variants: only when served
         default = rec if app.auto_default else app.default_model
         pdf = importlib.util.find_spec("pypdf") is not None
-        return {"app": "PGW Chat", "version": __version__, "deployment": app.deployment, "auth": app.auth,
+        info = {"app": "PGW Chat", "version": __version__, "deployment": app.deployment, "auth": app.auth,
                 "demo": app.demo, "default_model": default, "models": models,
                 "device": {**app.device, "free_disk_gb": free},
                 "recommended_model": rec,
@@ -1012,11 +1103,33 @@ class ChatHandler(BaseHTTPRequestHandler):
                 "documents": {"extensions": sorted({*TEXT_EXTENSIONS, "docx", *(["pdf"] if pdf else [])}), "pdf": pdf},
                 "features": {"line_check": callable(getattr(app.backend, "line_check", None)),
                              "alternatives": self._alternatives_ok(), "documents": True}}
+        p = app.preview
+        if p is None:
+            return info
+        # A public preview. The page words itself by ``preview``; and a visitor is told nothing about the server
+        # that a visitor does not need: one model, no machine figures, no service address, no location on disk.
+        one = app.default_model
+        doc_tokens = min(app.doc_budget(one), p.prompt_tokens)
+        info.update(
+            preview=True, default_model=one, recommended_model=one,
+            models=[m for m in models if m.get("id") == one] or [{"id": one, "label": one}],
+            device={"cpus": None, "memory_gb": None, "free_disk_gb": None},
+            settings={**info["settings"], "service_url": None},
+            history={"persistent": False, "location": None, "scope": "session"})
+        info["limits"].update(
+            max_tokens=app.max_tokens, max_tokens_limit=p.max_tokens, max_upload_bytes=self._upload_limit(),
+            document_tokens=doc_tokens, context_tokens=app.context_tokens(one),
+            document_limit={**app.doc_limits(one), "now": doc_tokens},
+            prompt_tokens=p.prompt_tokens, requests_per_min=p.rate_per_min, max_conversations=p.max_conversations)
+        info["features"].update(line_check=False, alternatives=False)
+        return info
 
     def _alternatives_ok(self) -> bool:
-        """Alternatives need the backend's n-choice stream and a client without speculation."""
+        """Alternatives need the backend's n-choice stream and a client without speculation; a public preview
+        has none (each is a whole answer's compute)."""
         b = self.app.backend
-        return callable(getattr(b, "stream_alternatives", None)) and b.settings().get("speculation", "off") == "off"
+        return (self.app.preview is None and callable(getattr(b, "stream_alternatives", None))
+                and b.settings().get("speculation", "off") == "off")
 
     def _update(self, cid: str) -> None:
         """Rename a conversation and / or set its instructions (the system prompt)."""
@@ -1034,7 +1147,7 @@ class ChatHandler(BaseHTTPRequestHandler):
         if instructions is not None and cid in self.app.active():
             self._error(409, "busy", "this conversation is answering")
             return
-        conv = self.app.store.update(cid, title=title, instructions=instructions)
+        conv = self._space().store.update(cid, title=title, instructions=instructions)
         if conv is None:
             self._error(404, "not_found", "no such conversation")
             return
@@ -1055,12 +1168,17 @@ class ChatHandler(BaseHTTPRequestHandler):
             return
         try:  # _dispatch holds one of the MAX_CONCURRENT_UPLOADS places for this request
             counter, exact = app.token_counter(model)
-            doc = app.documents.add(docs.ingest(name, self._raw, counter, exact=exact))
+            doc = docs.ingest(name, self._raw, counter, exact=exact)
+            if app.spaces is not None and not app.spaces.room(self._sess, document_bytes(doc)):
+                raise ExtractError("too_many", self._full_words())
+            doc = self._space().documents.add(doc)
         except ExtractError as exc:
             status = {"too_large": 413, "unsupported_type": 415, "too_many": 507}.get(exc.code, 422)
             self._error(status, exc.code, exc.message)
             return
         lim = app.doc_limits(model)
+        if app.preview is not None:  # a preview's prompt limit bounds what a message can bring of documents
+            lim = {**lim, "now": min(int(lim["now"]), app.preview.prompt_tokens)}
         budget = int(lim["now"])
         # "fits" is a forecast for the chip: the lines that name a document in the prompt take a little too
         frame = counter(f'[Document: {doc["name"]}]\n[End of document]\n\n') + 4
@@ -1073,7 +1191,7 @@ class ChatHandler(BaseHTTPRequestHandler):
         if body is None:
             return
         mid, index = body.get("message_id"), body.get("index")
-        if not valid_id(cid) or self.app.store.get(cid) is None:
+        if not valid_id(cid) or self._space().store.get(cid) is None:
             self._error(404, "not_found", "no such conversation")
             return
         if not isinstance(mid, str) or not isinstance(index, int) or isinstance(index, bool):
@@ -1082,7 +1200,7 @@ class ChatHandler(BaseHTTPRequestHandler):
         if cid in self.app.active():
             self._error(409, "busy", "this conversation is answering")
             return
-        msg = self.app.store.select_alternative(cid, mid, index)
+        msg = self._space().store.select_alternative(cid, mid, index)
         if msg is None:
             self._error(404, "not_found", "no such answer variant")
             return
@@ -1102,6 +1220,8 @@ class ChatHandler(BaseHTTPRequestHandler):
                 self._error(400, "bad_request", f"max_tokens must be between 1 and {MAX_TOKENS_LIMIT}")
                 return None
             p["max_tokens"] = mt
+        if self.app.preview is not None:  # a preview's answers have a fixed upper length
+            p["max_tokens"] = min(int(p["max_tokens"]), self.app.preview.max_tokens)
         seed = body.get("seed")
         if seed is not None:
             if not isinstance(seed, int) or isinstance(seed, bool):
@@ -1119,7 +1239,7 @@ class ChatHandler(BaseHTTPRequestHandler):
                 or not all(docs.valid_doc_id(i) for i in ids)):
             self._error(400, "bad_request", f"attachments: at most {docs.MAX_ATTACHMENTS} document ids")
             return None
-        found = [self.app.documents.get(i) for i in ids]
+        found = [self._space().documents.get(i) for i in ids]
         if any(d is None for d in found):
             self._error(404, "not_found", "an attached document no longer exists: attach it again")
             return None
@@ -1165,28 +1285,54 @@ class ChatHandler(BaseHTTPRequestHandler):
                 self._error(400, "unsupported", "alternatives are not available with this client's settings")
                 return
         n = int(alts or 1)
+        store = self._space().store
         cid = body.get("conversation_id")
+        created = False
         if cid is None:
             if regenerate or edit:
                 self._error(400, "bad_request", "regenerate and edit need a conversation")
                 return
-            cid = app.store.create(str(model))["id"]
-        elif not valid_id(cid) or app.store.get(cid) is None:
+            if app.preview is not None and store.count() >= app.preview.max_conversations:
+                self._error(507, "preview_full", f"This preview keeps {app.preview.max_conversations} conversations "
+                            "per browser session: delete one to start another.")
+                return
+        elif not valid_id(cid) or store.get(cid) is None:
             self._error(404, "not_found", "no such conversation")
             return
-        gen = app._begin(cid)
+        if app.spaces is not None and app.preview is not None:
+            # what this request can add at most: the message, its documents' text and the answer
+            need = 4 * (len(text or "") + len(instructions or "")) + 16 * (app.preview.prompt_tokens
+                                                                            + int(params["max_tokens"]))
+            if not app.spaces.room(self._sess, need):
+                self._error(507, "preview_full", self._full_words())
+                return
+        if cid is None:
+            cid = store.create(str(model))["id"]
+            created = True
+        gen = app._begin(cid, self._owner())
         if gen is None:
             self._error(409, "busy", "this conversation is already answering")
             return
         try:
             if instructions is not None:
-                app.store.update(cid, instructions=instructions)
+                store.update(cid, instructions=instructions)
             self._run_chat(gen, cid, str(model), None if regenerate else text, params, n, attached, edit=edit)
         finally:
             app._end(gen)
+            if created and app.preview is not None:
+                # a first message that was refused leaves no empty conversation behind (they are counted)
+                conv = store.get(cid)
+                if conv is not None and not conv["messages"]:
+                    store.delete(cid)
+
+    def _full_words(self) -> str:
+        p = self.app.preview
+        assert p is not None
+        return (f"This preview keeps {p.session_mb:g} MB of conversations and documents per browser session, and "
+                "this session is at that limit: delete a conversation to go on.")
 
     def _history(self, cid: str) -> list[dict[str, str]]:
-        conv = self.app.store.get(cid) or {"messages": []}
+        conv = self._space().store.get(cid) or {"messages": []}
         out = []
         system = conv.get("instructions")
         if isinstance(system, str) and system.strip():
@@ -1203,8 +1349,27 @@ class ChatHandler(BaseHTTPRequestHandler):
     def _run_chat(self, gen: _Generation, cid: str, model: str, text: str | None, params: dict[str, Any],
                   n: int = 1, attached: list[dict[str, Any]] | None = None, edit: bool = False) -> None:
         app = self.app
+        store, documents = self._space().store, self._space().documents
+        room: int | None = None  # a public preview: prompt tokens left for documents under its prompt limit
+        if app.preview is not None:
+            cap = app.preview.prompt_tokens
+            count = app.token_counter(model)[0]
+            before = self._history(cid)
+            if edit or text is None:  # the turn that is replaced or answered again: its answers do not count
+                while before and before[-1]["role"] != "user":
+                    before.pop()
+                if edit and before:
+                    before.pop()
+            size = sum(count(m["content"]) + 4 for m in before) + (count(text) + 4 if text is not None else 0)
+            if size > cap:
+                # the existing refusal of a prompt that is too long, before anything is stored or sent
+                self._error(413, "too_long", f"This preview takes prompts of up to {cap:,} tokens, and this "
+                            f"conversation with your message has about {size:,}. Send a shorter message or start "
+                            "a new conversation.")
+                return
+            room = cap - size
         if text is None:
-            app.store.truncate_to_last_user(cid)
+            store.truncate_to_last_user(cid)
             user_msg = None
         else:
             record: dict[str, Any] = {"role": "user", "content": text}
@@ -1218,6 +1383,12 @@ class ChatHandler(BaseHTTPRequestHandler):
                 if not (callable(reuse) and reuse(model)):
                     used += sum(counter(m["content"]) + 4 for m in self._history(cid))
                 lim = app.doc_limits(model, used=used, max_tokens=params.get("max_tokens"))
+                if room is not None and room < int(lim["now"]):
+                    if room < MIN_DOC_TOKENS:
+                        self._error(413, "too_long", "This conversation leaves no room for a document under this "
+                                    "preview's prompt limit. Start a new conversation for the document.")
+                        return
+                    lim = {**lim, "now": room, "by": "context", "preview": True}
                 if lim["by"] != "context" and lim["now"] < MIN_DOC_TOKENS:
                     # nothing of a document could be read: say so now, before anything is stored or sent
                     note = document_note(MIN_DOC_TOKENS, lim) or "The documents cannot be read right now."
@@ -1230,7 +1401,7 @@ class ChatHandler(BaseHTTPRequestHandler):
                                 "masks_preparing" if lim["by"] == "masks" else "too_long", note)
                     return
             if edit:  # only now: a refused message leaves the conversation as it was
-                app.store.drop_last_turn(cid)
+                store.drop_last_turn(cid)
             if attached and lim is not None:
                 context, atts = docs.build_context(attached, text, int(lim["now"]), counter)
                 if lim["by"] != "context":  # say what cut the documents, next to what was used of them
@@ -1241,10 +1412,15 @@ class ChatHandler(BaseHTTPRequestHandler):
                                 ": the whole document does not fit the model's context", "")
                             a["notice"] = ". ".join(x for x in (said, document_note(
                                 int(a.get("tokens") or 0) + 1 + int(lim["now"]), lim)) if x) or None
+                elif lim.get("preview"):  # the preview's prompt limit cut them, not the model's context
+                    for a in atts:
+                        if a.get("mode") != "whole" and a.get("notice"):
+                            a["notice"] = str(a["notice"]).replace("the model's context",
+                                                                   "this preview's prompt limit")
                 record.update(attachments=atts, context=context)
                 for d in attached:
-                    app.documents.attach(d["id"], cid)
-            user_msg = _public_message(app.store.append(cid, record, model=model))
+                    documents.attach(d["id"], cid)
+            user_msg = _public_message(store.append(cid, record, model=model))
         messages = self._history(cid)
         if not messages or messages[-1]["role"] != "user":
             self._error(400, "bad_request", "nothing to answer")
@@ -1262,7 +1438,7 @@ class ChatHandler(BaseHTTPRequestHandler):
             except OSError as exc:
                 raise _ClientGoneError from exc
 
-        conv = app.store.get(cid) or {}
+        conv = store.get(cid) or {}
         t0 = time.monotonic()
         parts: list[str] = []
         variants: list[list[str]] = [[] for _ in range(n)]
@@ -1367,7 +1543,7 @@ class ChatHandler(BaseHTTPRequestHandler):
             saved = None
             if content or err is not None or (n > 1 and any(variants)):
                 with contextlib.suppress(KeyError):
-                    saved = app.store.append(cid, answer, model=model)
+                    saved = store.append(cid, answer, model=model)
             if not gone:
                 with contextlib.suppress(_ClientGoneError):
                     send({"type": "error" if err else "done", "message": saved or answer, "error": err})

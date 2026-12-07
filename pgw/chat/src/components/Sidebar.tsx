@@ -9,6 +9,8 @@ interface Props {
   conversations: ConversationSummary[];
   current: string | null;
   persistent: boolean;
+  /** A public preview: chats are kept in memory for this browser session only. */
+  preview?: boolean;
   theme: ThemePref;
   /** The search box's text ("" lists everything). */
   query: string;
@@ -74,7 +76,7 @@ export function Sidebar(p: Props) {
       <nav className="conv-list">
         {p.conversations.length === 0 ? (
           <p className="conv-empty">
-            {searching ? "No chat contains that." : p.persistent ? "Your conversations will appear here." : "History is off: chats are not saved."}
+            {searching ? "No chat contains that." : p.persistent ? "Your conversations will appear here." : p.preview ? "Chats are kept in memory for this browser session only." : "History is off: chats are not saved."}
           </p>
         ) : null}
         {groups.map(([g, items]) => (

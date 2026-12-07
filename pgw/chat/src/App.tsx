@@ -10,11 +10,11 @@ import { PrivacyPanel } from "./components/PrivacyPanel";
 import { SettingsPanel } from "./components/SettingsPanel";
 import { SetupCard, isSettingUp } from "./components/SetupCard";
 import { Sidebar } from "./components/Sidebar";
-import { InsecureBanner, SignIn } from "./components/SignIn";
+import { InsecureBanner, PreviewBanner, SignIn } from "./components/SignIn";
 import { type Live, Thread } from "./components/Thread";
 import { download, fileName, toJSON, toMarkdown } from "./lib/export";
 import { liveRate } from "./lib/format";
-import { here, onHere, setDeployment } from "./lib/place";
+import { PREVIEW_TRUTH, here, onHere, setDeployment } from "./lib/place";
 import { platformBase } from "./lib/platformNav";
 import { indicator } from "./lib/privacy";
 import { takeEarlyToken } from "./lib/early";
@@ -53,6 +53,11 @@ function apiErrorView(e: unknown): ErrorView {
     if (e.status === 401)
       return { kind: "auth", title: "This tab is not connected", message: "Open PGW Chat from the link pgw chat printed (or run it again).", retryable: false };
     if (e.code === "busy") return { kind: "busy", title: "Still answering", message: e.message, retryable: true };
+    // a public preview's fair-use limits: said plainly, and the message can be sent again
+    if (e.code === "preview_busy") return { kind: e.code, title: "The preview is busy", message: e.message, retryable: true };
+    if (e.code === "rate_limited") return { kind: e.code, title: "One moment", message: e.message, retryable: true };
+    if (e.code === "preview_full") return { kind: e.code, title: "This session is full", message: e.message, retryable: false };
+    if (e.code === "too_long") return { kind: e.code, title: "Too long", message: e.message, retryable: false };
     return { kind: e.code, title: "Request not accepted", message: e.message, retryable: e.status >= 500 };
   }
   if (e instanceof DOMException && e.name === "AbortError") return { kind: "aborted", title: "Stopped", message: "", retryable: true };
@@ -109,7 +114,7 @@ export function App() {
 
   setToken(token);
   setSession(session);
-  setDeployment(session?.deployment);
+  setDeployment(session?.deployment, session?.preview === true);
 
   useEffect(() => applyTheme(theme), [theme]);
 
@@ -148,14 +153,27 @@ export function App() {
   useEffect(() => {
     document.documentElement.classList.toggle("platform", platform !== null);
   }, [platform]);
-  const frame = (node: ReactNode) =>
-    platform ? (
-      <div className="with-platform">
-        <PlatformRail base={platform} />
-        <div className="platform-main">{node}</div>
+  // a public preview: one quiet line above everything, on every screen, that cannot be dismissed
+  const preview = session?.preview === true;
+  const shell = (node: ReactNode) =>
+    preview ? (
+      <div className="preview-shell">
+        <PreviewBanner />
+        {node}
       </div>
     ) : (
       node
+    );
+  const frame = (node: ReactNode) =>
+    shell(
+      platform ? (
+        <div className="with-platform">
+          <PlatformRail base={platform} />
+          <div className="platform-main">{node}</div>
+        </div>
+      ) : (
+        node
+      ),
     );
 
   // boot
@@ -552,7 +570,7 @@ export function App() {
     if (session.auth !== "cookie") return <NoToken />;
     // the hand-off is on its way: no sign-in form in between
     if (token && handoff !== "failed") return frame(<div className="gate is-loading" aria-busy="true" />);
-    return frame(<SignIn onSignedIn={setSess} handedOver={handoff === "failed"} />);
+    return frame(<SignIn onSignedIn={setSess} handedOver={handoff === "failed"} preview={preview} />);
   }
   if (!info) return frame(<div className="gate is-loading" aria-busy="true" />);
 
@@ -580,7 +598,7 @@ export function App() {
   return frame(
     <div className={`app${sidebar ? " has-sidebar" : ""}`}>
       {info.demo ? <div className="demo-banner">Demo mode: canned answers, no model and no GPU.</div> : null}
-      <Sidebar open={sidebar} conversations={convs} current={current} persistent={info.history.persistent}
+      <Sidebar open={sidebar} conversations={convs} current={current} persistent={info.history.persistent} preview={preview}
         theme={theme} query={query} onQuery={setQuery} onTheme={setTheme} onNew={() => go(null)} onOpen={go}
         onRename={rename} onDelete={remove} onDeleteAll={removeAll}
         onClose={() => setSidebar(false)} onPrivacy={() => setPrivacy(true)} onSettings={() => setSettings(true)}
@@ -615,7 +633,11 @@ export function App() {
           {empty ? (
             <div className="welcome">
               <h1 className="welcome-title">What&rsquo;s on your mind?</h1>
-              <p className="welcome-sub">Your words stay {onHere()}. Our GPUs compute on encrypted data and never hold the keys.</p>
+              <p className="welcome-sub">
+                {preview
+                  ? "Our GPUs compute on encrypted data and never see your text. In this preview the client runs on our server, which does: use test data only."
+                  : `Your words stay ${onHere()}. Our GPUs compute on encrypted data and never hold the keys.`}
+              </p>
               <SetupCard info={info} status={status} onRetry={() => void api.warmup(model)} />
               <div className="welcome-composer">{composer}</div>
               {docsOn ? <p className="welcome-hint">Attach a PDF, a Word document or a text file to ask about it. Files are read {onHere()}.</p> : null}
@@ -636,7 +658,7 @@ export function App() {
         {!empty ? (
           <div className="dock">
             {composer}
-            <p className="dock-note">Answers can be wrong. Plaintext never leaves {here()}.</p>
+            <p className="dock-note">Answers can be wrong. {preview ? PREVIEW_TRUTH : `Plaintext never leaves ${here()}.`}</p>
           </div>
         ) : null}
         {dragging ? (

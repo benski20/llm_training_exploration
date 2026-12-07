@@ -105,9 +105,21 @@ export function installMock(win: Window & typeof globalThis = window): void {
     features: { line_check: true, alternatives: true, documents: true },
   };
   // `?state=signin`: an endpoint whose sign-in has not happened yet (any token of 8+ characters is accepted)
+  // `?preview=1`: a public preview (an endpoint whose client runs on our server; `&state=signin`: before sign-in)
+  const preview = params.get("preview") === "1";
   let signedIn = state !== "signin";
-  const endpoint = state === "signin" || params.get("deployment") === "endpoint";
+  const endpoint = preview || state === "signin" || params.get("deployment") === "endpoint";
   if (endpoint) info.deployment = "endpoint";
+  if (preview) {
+    info.preview = true;
+    info.models = MODELS.filter((m) => m.id === info.default_model);
+    info.device = { cpus: null, memory_gb: null, free_disk_gb: null };
+    info.settings = { ...info.settings, service_url: null };
+    info.history = { persistent: false, location: null, scope: "session" };
+    info.limits = { ...info.limits, max_tokens: 512, max_tokens_limit: 512, max_upload_bytes: 5 * 1024 * 1024, prompt_tokens: 4000, requests_per_min: 6 };
+    info.features = { line_check: false, alternatives: false, documents: true };
+    if (params.get("chats") !== "seed") convs.clear();
+  }
   const docs = new Map<string, DocumentInfo>();
 
   const status = (model: string): Status => {
@@ -161,12 +173,12 @@ export function installMock(win: Window & typeof globalThis = window): void {
     const body = typeof init?.body === "string" ? JSON.parse(init.body) : {};
     const p = url.pathname.slice(at);
     if (p === "/api/session")
-      return json({ app: "PGW Chat", auth: endpoint ? "cookie" : "bearer", deployment: info.deployment, signed_in: endpoint ? signedIn : !!(init?.headers as Record<string, string> | undefined)?.Authorization, ...(endpoint && signedIn ? { csrf: "mock-csrf" } : {}) });
+      return json({ app: "PGW Chat", auth: endpoint ? "cookie" : "bearer", deployment: info.deployment, signed_in: endpoint ? signedIn : !!(init?.headers as Record<string, string> | undefined)?.Authorization, ...(endpoint && signedIn ? { csrf: "mock-csrf" } : {}), ...(preview ? { preview: true } : {}) });
     if (p === "/api/login" && method === "POST") {
       await sleep(200);
       if (String(body.token ?? "").length < 8) return json({ error: { code: "wrong_token", message: "that is not the access token of this endpoint" } }, 401);
       signedIn = true;
-      return json({ app: "PGW Chat", auth: "cookie", deployment: info.deployment, signed_in: true, csrf: "mock-csrf" });
+      return json({ app: "PGW Chat", auth: "cookie", deployment: info.deployment, signed_in: true, csrf: "mock-csrf", ...(preview ? { preview: true } : {}) });
     }
     if (p === "/api/logout") {
       signedIn = false;

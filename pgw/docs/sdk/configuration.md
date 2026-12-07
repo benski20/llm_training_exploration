@@ -622,6 +622,24 @@ the others wait their turn as before; the limit only stops an unbounded pile of 
 count `/v1` requests. The chat under `/chat` has its own sign-in limit and is covered by the connection cap,
 the size limits and the timeouts.
 
+**Public preview of the chat.** `pgw sdk serve --chat-preview` (`PGW_CHAT_PREVIEW=1`; off by default) serves the
+chat for a link that anyone may open: every browser session has its own conversations and documents, in memory
+only, the page says that the client for the preview runs on this server (which sees the visitors' text), and
+answers, prompts and requests per client address are limited. The API's routes and limits above do not change.
+What it is for, what it does not hide, and its limits:
+[PGW Chat, Public preview mode](chat.md#public-preview-mode).
+
+| variable | flag | default | meaning |
+|---|---|---|---|
+| `PGW_CHAT_PREVIEW` | `--chat-preview` | off | `1`: public preview mode of the chat |
+| `PGW_CHAT_PREVIEW_MAX_TOKENS` | | 512 | the longest answer of the preview's chat, tokens |
+| `PGW_CHAT_PREVIEW_PROMPT_TOKENS` | | 4000 | the longest prompt of the preview's chat, tokens |
+| `PGW_CHAT_PREVIEW_RATE_PER_MIN` | | 6 | chat requests per minute from one client address; the address is read as `PGW_SERVE_FRONT_DOOR` and `PGW_SERVE_FORWARDED_HOPS` say |
+
+The other `PGW_CHAT_PREVIEW_*` limits (uploads and sign-ins per minute, answers in progress, sessions,
+conversations and megabytes per session and in all, session lifetimes) are listed with their defaults in
+[Public preview mode](chat.md#public-preview-mode).
+
 **Rotating the token.** The token file is looked at when a request arrives, at most once a second, and read
 again when it has changed (`kill -HUP` makes the server read it at once). From then on the new token is
 accepted, and the previous one for `PGW_SERVE_TOKEN_GRACE_MIN` more minutes, so callers switch without an

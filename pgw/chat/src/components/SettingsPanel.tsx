@@ -113,7 +113,7 @@ export function SettingsPanel({ info, alternatives, onAlternatives, onClose }: P
             <IconClose />
           </button>
         </div>
-        <LineCheck available={info.features?.line_check ?? false} />
+        {info.preview ? null : <LineCheck available={info.features?.line_check ?? false} />}
         <section className="settings-section" aria-labelledby="alternatives-title">
           <h3 id="alternatives-title">Answers</h3>
           <label className="settings-toggle">
@@ -126,7 +126,11 @@ export function SettingsPanel({ info, alternatives, onAlternatives, onClose }: P
             them. The versions are computed together: on a fast connection that takes little longer than one answer.
             The GPU service sees how many versions you asked for.
           </p>
-          {!altOk ? <p className="settings-text">Not available with this app&rsquo;s current settings.</p> : null}
+          {!altOk ? (
+            <p className="settings-text">
+              {info.preview ? "Not available in the public preview." : "Not available with this app\u2019s current settings."}
+            </p>
+          ) : null}
           {alternatives > 1 ? (
             <div className="segmented" role="radiogroup" aria-label="Number of versions">
               {counts.map((n) => (

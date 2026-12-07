@@ -1,6 +1,6 @@
 import type { Info, Status } from "../api/types";
 import { duration } from "../lib/format";
-import { onHere, program } from "../lib/place";
+import { isPreview, onHere, program } from "../lib/place";
 import { IconWarn } from "./Icons";
 
 const BUSY = new Set(["starting", "enrolling", "provisioning", "connecting", "setup", "preparing", "idle"]);
@@ -25,8 +25,8 @@ export function SetupCard({ info, status, onRetry }: { info: Info; status: Statu
         {status.detail ? <p className="setup-detail">{status.detail}</p> : null}
         {status.phase === "stalled" ? (
           <p className="setup-note">
-            Your conversations are safe {onHere()}. The app keeps retrying and resumes by itself when the GPU
-            service answers again.
+            {isPreview() ? "" : `Your conversations are safe ${onHere()}. `}The app keeps retrying and resumes by itself
+            when the GPU service answers again.
           </p>
         ) : null}
         {status.phase === "failed" && (status.error?.retryable ?? true) ? (
@@ -58,14 +58,18 @@ export function SetupCard({ info, status, onRetry }: { info: Info; status: Statu
         <span>{pct !== null ? `${Math.round(pct)}%` : "Working"}</span>
         <span>{status.eta_s ? `about ${duration(status.eta_s)} left` : ""}</span>
       </div>
-      {status.phase !== "preparing" ? (
+      {status.phase === "preparing" ? null : isPreview() ? (
+        <p className="setup-note">
+          The preview&rsquo;s client server is still preparing this model. You can close this tab and come back later.
+        </p>
+      ) : (
         <p className="setup-note">
           Once per model and computer: about {m?.download_gb ?? "?"} GB of public model files are downloaded and
           checked against a pinned fingerprint, then the one-time mask setup is built on your CPU (in the background,
           at low priority). It needs about {stream ? m?.stream_disk_gb : m?.disk_gb} GB of disk. You can close this
           tab: setup continues while {program()} runs, and resumes where it stopped if interrupted.
         </p>
-      ) : null}
+      )}
     </section>
   );
 }

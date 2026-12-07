@@ -25,7 +25,8 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from typing import Any
 
 __all__ = ["COOKIE", "RateLimiter", "Session", "Sessions", "token_matches"]
 
@@ -91,6 +92,9 @@ class Session:
     seen: float
     #: a name of the access token this session was opened with (a hash prefix; ``"-"``: the app has one fixed token)
     token: str = "-"  # noqa: S105 - "-" is "no rotation", not a secret
+    #: what belongs to this session alone and ends with it (a public preview keeps the session's conversations and
+    #: documents here, :mod:`pgw.chat.preview`); ``None`` otherwise
+    space: Any = field(default=None, repr=False, compare=False)
 
 
 class Sessions:
@@ -132,6 +136,14 @@ class Sessions:
                 return None
             s.seen = now
             return s
+
+    def live(self) -> list[Session]:
+        """Every live session (the ended ones are forgotten first)."""
+        now = self.clock()
+        with self._mu:
+            for k in [k for k, v in self._s.items() if not self._alive(v, now)]:
+                del self._s[k]
+            return list(self._s.values())
 
     def drop(self, sid: str | None) -> None:
         with self._mu:

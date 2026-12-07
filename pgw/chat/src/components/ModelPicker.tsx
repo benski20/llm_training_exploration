@@ -11,7 +11,7 @@ interface Props {
 
 export function fitsDevice(m: ModelInfo, info: Info): boolean {
   const d = info.device;
-  return (d.memory_gb === null || (m.memory_gb ?? 0) <= d.memory_gb) && (m.cpus ?? 0) <= d.cpus;
+  return (d.memory_gb === null || (m.memory_gb ?? 0) <= d.memory_gb) && (d.cpus === null || (m.cpus ?? 0) <= d.cpus);
 }
 
 export function ModelPicker({ info, model, onSelect, disabled }: Props) {
@@ -56,19 +56,28 @@ export function ModelPicker({ info, model, onSelect, disabled }: Props) {
                     {m.id === info.recommended_model ? <span className="tag">Recommended here</span> : null}
                   </span>
                   <span className="picker-note">{m.note}</span>
-                  <span className={`picker-res${fits ? "" : " is-warn"}`}>
-                    {fits ? "" : "Above this computer's size · "}
-                    {m.memory_gb} GB memory · about {disk} GB disk · {m.download_gb} GB first download
-                  </span>
+                  {info.preview ? null : (
+                    <span className={`picker-res${fits ? "" : " is-warn"}`}>
+                      {fits ? "" : "Above this computer's size · "}
+                      {m.memory_gb} GB memory · about {disk} GB disk · {m.download_gb} GB first download
+                    </span>
+                  )}
                 </span>
                 {m.id === model ? <IconCheck /> : null}
               </button>
             );
           })}
-          <p className="picker-foot">
-            Models run their non-linear steps on this computer and their large matrix products on our GPUs, on encrypted data.
-            Bigger models answer better but take more disk, memory and setup time.
-          </p>
+          {info.preview ? (
+            <p className="picker-foot">
+              This preview serves one model. Its non-linear steps run on the preview&rsquo;s client server and its large
+              matrix products on our GPUs, on encrypted data.
+            </p>
+          ) : (
+            <p className="picker-foot">
+              Models run their non-linear steps on this computer and their large matrix products on our GPUs, on encrypted data.
+              Bigger models answer better but take more disk, memory and setup time.
+            </p>
+          )}
         </div>
       ) : null}
     </div>

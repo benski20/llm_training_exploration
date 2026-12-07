@@ -286,7 +286,10 @@ class RequestGate:
             self._recent_total.append(now)
             self._active[tid] = self._active.get(tid, 0) + 1
             self._active_total += 1
-            for k in [k for k, v in self._recent.items() if not v and not self._active.get(k)]:
+            # forget keys with nothing in the last minute and nothing in progress (a key per caller must not
+            # accumulate: PGW Chat's public preview counts per client address)
+            for k in [k for k, v in self._recent.items()
+                      if (not v or now - v[-1] >= 60.0) and not self._active.get(k)]:
                 del self._recent[k]
         return 0, 0.0, ""
 

@@ -5,6 +5,12 @@ major version is 0, minor versions may change interfaces, and such changes are l
 
 ## Unreleased: automatic machine settings, a short setup, an AWS launch template
 
+* **Public preview mode of the chat** (`pgw sdk serve --chat-preview`, `PGW_CHAT_PREVIEW=1`; off by default), for
+  a link that anyone may open. Every browser session has its own conversations and documents, in memory only;
+  the page says on every screen that the client for the preview runs on the operator's server, which sees the
+  visitors' text; answers (512 tokens), prompts (4,000 tokens) and chat requests per client address (6 per
+  minute) are limited (`PGW_CHAT_PREVIEW_*`). It does not hide visitors' text from whoever runs the preview's
+  client server. The API on the port is unchanged ([PGW Chat](chat.md#public-preview-mode)).
 * **Chat is part of the platform.** The platform's Chat page lists your organisation's endpoints and opens one in
   the same tab; the chat, still served by your own server, shows the platform's navigation beside itself as links
   back. For the list, `pgw sdk serve --public-url URL` (set by a launched stack) tells our service the address of

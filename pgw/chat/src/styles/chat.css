@@ -1871,3 +1871,34 @@ textarea.field {
     height: 2px;
   }
 }
+
+/* ---- public preview: one quiet line above everything (pgw sdk serve --chat-preview) --------- */
+.preview-shell {
+  display: flex;
+  flex-direction: column;
+  height: 100dvh;
+  overflow: hidden;
+}
+.preview-shell > .app,
+.preview-shell > .gate,
+.preview-shell > .with-platform {
+  flex: 1;
+  min-height: 0;
+  height: auto;
+}
+.preview-banner {
+  flex: none;
+  background: var(--surface);
+  color: var(--fg-muted);
+  border-bottom: 1px solid var(--border);
+  padding: 5px 16px;
+  font-size: 12.5px;
+  line-height: 1.45;
+  text-align: center;
+}
+.preview-shell .gate {
+  position: relative;
+}
+.preview-shell .gate .insecure-banner {
+  position: absolute;
+}
