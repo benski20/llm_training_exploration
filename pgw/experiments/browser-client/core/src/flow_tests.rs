@@ -331,3 +331,44 @@ fn external_local_linears_equal_in_module_ones() {
     assert_eq!(pass(&mut b, &[t1 as u32]), t2);
     assert_eq!(a.logits, b.logits);
 }
+
+/// A model whose LM head is not its embedding table: the head comes as int8 rows with its scales. Handing over
+/// the derived head that way changes nothing; a different head gives that head's logits, not the embeddings'.
+#[test]
+fn an_untied_head_is_used_instead_of_the_embeddings() {
+    let mut a = tiny();
+    make(&mut a, 5);
+    let ta = run_pass(&mut a, &[1, 2, 3]);
+    let (v, h) = (a.cfg.vocab, a.cfg.hidden);
+    let hand_over = |w8: &[i8], scale: &[f32]| -> State {
+        let mut b = tiny();
+        make(&mut b, 5);
+        let off = b.small.len();
+        b.small.extend_from_slice(scale);
+        let bytes: Vec<u8> = w8.iter().map(|&q| q as u8).collect();
+        b.head_begin();
+        assert_eq!(b.head_rows_i8(0, &bytes[..7 * h]), 0);
+        assert_eq!(b.head_rows(7, &vec![0u16; h]), ERR_SHAPE, "one kind of head per model");
+        assert_eq!(b.head_rows_i8(7, &bytes[7 * h..]), 0);
+        assert_eq!(b.head_end(), ERR_SHAPE, "the scales are needed");
+        assert_eq!(b.head_scale_from_small(off + 1), ERR_SHAPE);
+        assert_eq!(b.head_scale_from_small(off), 0);
+        assert_eq!(b.head_end(), 0);
+        b
+    };
+    let mut b = hand_over(&a.head_w8, &a.head_scale);
+    assert_eq!(b.head_wnorm, a.head_wnorm);
+    assert_eq!(run_pass(&mut b, &[1, 2, 3]), ta);
+    assert_eq!(a.logits, b.logits);
+
+    // a head of its own: row j is the embeddings' row v-1-j, with other scales
+    let w8: Vec<i8> = (0..v).rev().flat_map(|j| a.head_w8[j * h..(j + 1) * h].to_vec()).collect();
+    let scale: Vec<f32> = (0..v).map(|j| 0.5 + j as f32).collect();
+    let mut c = hand_over(&w8, &scale);
+    run_pass(&mut c, &[1, 2, 3]);
+    for j in 0..v {
+        let want = (a.logits[v - 1 - j] as f64 / a.head_scale[v - 1 - j] as f64 * scale[j] as f64) as f32;
+        assert!((c.logits[j] - want).abs() <= want.abs() * 1e-5, "row {j}: {} vs {want}", c.logits[j]);
+    }
+    assert_ne!(a.logits, c.logits);
+}

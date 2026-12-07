@@ -103,7 +103,7 @@ const scenarios = {
       const r = await ask(page, ref.user);
       const same = r.turn ? sameAsRef(r.turn, ref) : {};
       ok = ok && same.ids && same.tokens && same.logits && r.turn.feed_rows === ref.feed_ids.length;
-      texts.push(r.turn ? r.turn.text : r.error.message);
+      texts.push(r.turn ? r.turn.text + ' ' + JSON.stringify(same) + ' rows ' + r.turn.feed_rows : r.error.message);
     }
     check('two-turn conversation on the kept cache equals the native reference', ok, JSON.stringify(texts));
     // the same conversation with the prompt fed in passes of 5 rows: same tokens
@@ -186,7 +186,7 @@ const scenarios = {
         const r = await ask(page, ref.user);
         const same = r.turn ? sameAsRef(r.turn, ref) : {};
         ok = ok && same.ids && same.tokens && same.logits;
-        texts.push(r.turn ? r.turn.text : r.error.message);
+        texts.push(r.turn ? r.turn.text + ' ' + JSON.stringify(same) + ' rows ' + r.turn.feed_rows : r.error.message);
         if (r.turn && r.turn.decode && (!last || r.turn.decode.tokens > last.decode.tokens)) last = r.turn;
       }
     }
@@ -339,7 +339,7 @@ const scenarios = {
 };
 
 (async () => {
-  const srv = await startServer({ assets: ASSETS, upstream: arg('upstream'), wasm: arg('wasm'), testHooks: true });
+  const srv = await startServer({ assets: ASSETS, upstream: arg('upstream'), wasm: arg('wasm'), web: arg('web'), testHooks: true });
   const browser = await chromium.launch({ headless: true });
   for (const [name, fn] of Object.entries(scenarios)) {
     if (ONLY && !ONLY.includes(name)) continue;

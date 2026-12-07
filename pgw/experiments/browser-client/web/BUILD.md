@@ -20,8 +20,8 @@ version: compare hashes only between builds made with the same toolchain.
 
 | what | SHA-256 |
 |---|---|
-| `pgw_web_core.wasm` (135478 bytes) | `ed4631a5bfff0e9d0b131c10f8fedda0d60a37677a72e76e93b8ef121a037b86` |
-| page bundle (the value the page shows under "About this preview") | `913dafaa4f4b9a8e147c966f8aee6270fa619aa98c72d66d2927a8521a6395b9` |
+| `pgw_web_core.wasm` (136528 bytes) | `9f6c0884b4777138702ce2e929db6dfe2f6fe994c790634a535aaca6f2f10596` |
+| page bundle (the value the page shows under "About this preview") | `5bb7730a35d8a5e7872e446d17f6a6fc70f0bf0a18ca3e3e7af167dc698d2e70` |
 
 The bundle value is the SHA-256 of the `sha256sum` lines of the page's files in name order:
 

@@ -11,6 +11,7 @@ its content hash and can be cached forever)::
     <fp8>-weights-000-<sha12>.bin ...       int8 weights of every masked linear, concatenated in manifest order
     <fp8>-embed-000-<sha12>.bin ...         token embeddings as bfloat16 (lossless: the checkpoint is bf16)
     <fp8>-small-000-<sha12>.bin             norms, scales, biases, RoPE table (float32)
+    <fp8>-head-000-<sha12>.bin ...          the int8 LM head, ONLY for a model whose head is not tied to its embeddings
     <fp8>-tokenizer-000-<sha12>.bin         vocabulary, merges and added tokens (compact JSON)
 
 (<fp8>: the first 8 hex digits of the pack fingerprint, so that several models can share one flat directory;
@@ -130,6 +131,23 @@ def main() -> None:
         w.write(memoryview(w8.numpy()).cast("B"))
         del lw, w8
     blobs["weights"] = w.close()
+
+    # --- the LM head. Tied to the embeddings (0.5B, 1.5B): the page derives the int8 head from the embedding
+    # table, nothing more to ship. A head of its own (`lm_head`: 3B, 7B, ...): the int8 head the engine uses
+    # (`quantize_head` of the pack's hash-checked `lm_head`) and its per-row scales. Deriving the head from the
+    # embeddings of such a model gives wrong tokens.
+    tied = bool(arch.tie_word_embeddings)
+    if not tied:
+        hw = pack.load_linear(pack.head_id)
+        h8 = hw.w8.contiguous()
+        assert h8.dtype == torch.int8 and tuple(h8.shape) == (int(arch.vocab_size), int(arch.hidden_size))
+        put("head_scale", hw.scale.numpy())
+        hp = PieceWriter(out, tag, "head", piece)
+        rows_per = max(1, (4 << 20) // h8.shape[1])
+        for r0 in range(0, h8.shape[0], rows_per):
+            hp.write(memoryview(h8[r0:r0 + rows_per].numpy()).cast("B"))
+        blobs["head"] = hp.close()
+        del hw, h8
     cos, sin = model.rope.cos_sin(0, a.max_pos)
     put("rope_cos", cos.numpy())
     put("rope_sin", sin.numpy())
@@ -168,7 +186,7 @@ def main() -> None:
         "format": FORMAT, "model": base.name, "ring": ring.name, "fingerprint": base.fingerprint,
         "arch": {"family": str(getattr(arch, "arch", "qwen2")), "layers": L, "hidden": int(arch.hidden_size),
                  "inter": int(arch.intermediate_size), "heads": int(arch.num_heads), "kv_heads": int(arch.num_kv_heads),
-                 "head_dim": hd, "vocab": int(arch.vocab_size), "eps": float(arch.rms_norm_eps),
+                 "head_dim": hd, "vocab": int(arch.vocab_size), "eps": float(arch.rms_norm_eps), "tied_head": tied,
                  "eos": sorted(int(i) for i in tok.eos_token_ids)},
         "max_pos": a.max_pos, "chat": {"template": "chatml", "system": a.system}, "sampling": gen,
         "embed_dtype": "bf16", "index": index, "linears": linears, "blobs": blobs, "total_bytes": total,
@@ -183,7 +201,8 @@ def main() -> None:
         "first_visit_download_MB": round((total + len(mbytes)) / 1e6, 1),
         "blobs_MB": {k: round(int(v["bytes"]) / 1e6, 2) for k, v in blobs.items()},  # type: ignore[call-overload]
         "files": len(files), "piece_MB": a.piece_mb,
-        "wasm32_memory_estimate_MB": round((total + int(arch.vocab_size) * int(arch.hidden_size)) / 1e6),
+        "tied_head": tied,
+        "wasm32_memory_estimate_MB": round((total + (int(arch.vocab_size) * int(arch.hidden_size) if tied else 0)) / 1e6),
     }, indent=1))
 
 

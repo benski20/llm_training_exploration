@@ -201,11 +201,18 @@ export class Client {
     S.mode = this.stream ? 'streaming' : 'memory';
     const B = meta.blobs;
     const L = a.layers, ix = meta.index;
+    // The LM head. Tied to the embeddings: the module derives it from the embedding table. A head of its own
+    // (the manifest then lists a 'head' blob: the int8 head and, in the index, its scales): it is loaded, never
+    // derived; deriving it from the embeddings of such a model would give wrong tokens.
+    const ownHead = !!B.head;
+    if ((a.tied_head === false) !== ownHead || (ownHead && (B.head.bytes !== a.vocab * a.hidden || !ix.head_scale || ix.head_scale[1] !== a.vocab))) {
+      throw new ClientError('config', 'The model manifest is inconsistent. Nothing was run.');
+    }
     const total = meta.total_bytes;
     let done = 0;
     const tick = (n) => { done += n; progress({ phase: 'files', done, total, network: S.download_bytes }); };
     const jobs = [];
-    for (const k of ['tokenizer', 'small', 'embed', 'weights']) {
+    for (const k of ['tokenizer', 'small', 'embed', 'weights'].concat(ownHead ? ['head'] : [])) {
       let off = 0;
       for (const piece of B[k].pieces) { jobs.push({ k, off, piece }); off += piece.bytes; }
       if (off !== B[k].bytes) throw new ClientError('config', 'The model manifest is inconsistent. Nothing was run.');
@@ -241,6 +248,7 @@ export class Client {
         cache.keys().then((ks) => ks.forEach((rq) => { if (rq.url.startsWith(new URL(assetsBase, self.location.href).href) && !keep.has(rq.url)) cache.delete(rq); })).catch(() => {});
       }
       for (const k of ['small', 'embed', 'weights']) dest[k] = { ptr: ex.pgw_alloc(B[k].bytes) };
+      if (ownHead) dest.head = { js: new Uint8Array(B.head.bytes) };
     }
     // 4 pieces at a time; each is verified before it is stored or used
     let next = 0, failed = false;
@@ -291,11 +299,29 @@ export class Client {
       ex.pgw_add_linear(l.m, l.n, l.w_off, ix['scale.' + l.id][0], l.bias ? ix['bias.' + l.id][0] : -1, l.wnorm);
     }
     const copyParts = (parts, ptr) => { let at = 0; for (const p of parts) { new Uint8Array(mem.buffer, ptr + at, p.length).set(p); at += p.length; } };
+    // a head of its own: int8 rows from `read(offset, bytes)` (parts), then its scales from the small blob
+    const loadHead = async (read) => {
+      const rowsPer = Math.max(1, Math.floor((8 << 20) / a.hidden));
+      const tmp = ex.pgw_alloc(rowsPer * a.hidden);
+      ex.pgw_head_begin();
+      for (let row0 = 0; row0 < a.vocab; row0 += rowsPer) {
+        const cnt = Math.min(rowsPer, a.vocab - row0);
+        copyParts(await read(row0 * a.hidden, cnt * a.hidden), tmp);
+        if (ex.pgw_head_rows_i8(row0, tmp, cnt * a.hidden) !== 0) throw new ClientError('internal', 'The page could not prepare the model.');
+      }
+      ex.pgw_free(tmp, rowsPer * a.hidden);
+      if (ex.pgw_head_scale(ix.head_scale[0]) !== 0 || ex.pgw_head_end() !== 0) throw new ClientError('internal', 'The page could not prepare the model.');
+    };
     if (!this.stream) {
       ex.pgw_set_embed(dest.embed.ptr, B.embed.bytes / 2);
       // Public int8 weights. Used for (1) the check values u^T W8 and (2) W8 r of the single-use masks.
       ex.pgw_set_weights(dest.weights.ptr, B.weights.bytes);
-      ex.pgw_derive_head();
+      if (ownHead) {
+        await loadHead(async (off, len) => [dest.head.js.subarray(off, off + len)]);
+        dest.head = null;
+      } else {
+        ex.pgw_derive_head();
+      }
       S.t.derive_head_ms = now() - t;
       t = now();
       for (let li = 0; li < this.nl; li++) {
@@ -309,16 +335,21 @@ export class Client {
       // the int8 LM head, from the embedding rows read in chunks
       this.embReader = new BlobReader(store, B.embed);
       this.rowBytes = a.hidden * 2;
-      const rowsPer = Math.max(1, Math.floor((8 << 20) / this.rowBytes));
-      const tmp = ex.pgw_alloc(rowsPer * this.rowBytes);
-      ex.pgw_head_begin();
-      for (let row0 = 0; row0 < a.vocab; row0 += rowsPer) {
-        const cnt = Math.min(rowsPer, a.vocab - row0);
-        copyParts(await this.embReader.read(row0 * this.rowBytes, cnt * this.rowBytes), tmp);
-        if (ex.pgw_head_rows(row0, tmp, cnt * a.hidden) !== 0) throw new ClientError('internal', 'The page could not prepare the model.');
+      if (ownHead) {
+        const hReader = new BlobReader(store, B.head);
+        await loadHead((off, len) => hReader.read(off, len));
+      } else {
+        const rowsPer = Math.max(1, Math.floor((8 << 20) / this.rowBytes));
+        const tmp = ex.pgw_alloc(rowsPer * this.rowBytes);
+        ex.pgw_head_begin();
+        for (let row0 = 0; row0 < a.vocab; row0 += rowsPer) {
+          const cnt = Math.min(rowsPer, a.vocab - row0);
+          copyParts(await this.embReader.read(row0 * this.rowBytes, cnt * this.rowBytes), tmp);
+          if (ex.pgw_head_rows(row0, tmp, cnt * a.hidden) !== 0) throw new ClientError('internal', 'The page could not prepare the model.');
+        }
+        ex.pgw_free(tmp, rowsPer * this.rowBytes);
+        if (ex.pgw_head_end() !== 0) throw new ClientError('internal', 'The page could not prepare the model.');
       }
-      ex.pgw_free(tmp, rowsPer * this.rowBytes);
-      if (ex.pgw_head_end() !== 0) throw new ClientError('internal', 'The page could not prepare the model.');
       S.t.derive_head_ms = now() - t;
       t = now();
       // the check values u^T W8: every linear's weights pass through once and are not kept

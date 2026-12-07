@@ -87,6 +87,9 @@ pub struct State {
     head_wnorm: f64,
     head_nmax: u64,
     head_rows_done: usize,
+    /// The head was handed over as int8 rows (an untied `lm_head`); its scales must be set before `head_end`.
+    head_int8: bool,
+    head_scale_set: bool,
     kc: Vec<Vec<f32>>,
     vc: Vec<Vec<f32>>,
     pos: usize,
@@ -235,7 +238,7 @@ impl State {
         State { ring, seed: SeedExpander::new(seed).expect("seed"), small: Vec::new(), final_norm: 0,
                 in_norm: vec![0; l], post_norm: vec![0; l], rope_cos: 0, rope_sin: 0, embed: Vec::new(),
                 weights: Vec::new(), lins: Vec::new(), head_w8: Vec::new(), head_scale: Vec::new(),
-                head_wnorm: 0.0, head_nmax: 0, head_rows_done: 0, kc: Vec::new(), vc: Vec::new(), pos: 0, rows: 0, start: 0, stage: 0,
+                head_wnorm: 0.0, head_nmax: 0, head_rows_done: 0, head_int8: false, head_scale_set: false, kc: Vec::new(), vc: Vec::new(), pos: 0, rows: 0, start: 0, stage: 0,
                 hs: Vec::new(), x: Vec::new(), sx: Vec::new(), xhat: Vec::new(), pending: false, pend_base: 0, pending_local: false,
                 in_pass: false, mask_cap: 64, out: Vec::new(),
                 logits: Vec::new(), poisoned: false, local: 0, stat_local_rows: 0, stat_rows_checked: 0, stat_bits_hist: [0; 13], cfg }
@@ -272,6 +275,8 @@ impl State {
 
     /// The int8 LM head (`pgw.modelpack.masked_head.quantize_head`: `quantize_weight_rows` of the tied
     /// embedding table) and its largest row norm, from the embedding table held in the module.
+    /// ONLY for a model whose head is tied to its embeddings (`tie_word_embeddings`); a model with its own
+    /// `lm_head` tensor gets the head as int8 rows (`head_rows_i8`, `head_scale_from_small`).
     pub fn derive_head(&mut self) {
         self.head_begin();
         let e = std::mem::take(&mut self.embed);
@@ -288,12 +293,50 @@ impl State {
         self.head_scale = vec![0f32; v];
         self.head_nmax = 0;
         self.head_rows_done = 0;
+        self.head_int8 = false;
+        self.head_scale_set = false;
+    }
+
+    /// Rows `row0..` of the int8 head as exported from the pack (a model whose `lm_head` is not its embedding
+    /// table): the engine's own `quantize_head` values. The largest row norm is computed here, not taken on
+    /// trust. Every row once, then `head_scale_from_small`, then `head_end`.
+    pub fn head_rows_i8(&mut self, row0: usize, w8: &[u8]) -> i32 {
+        let (v, h) = (self.cfg.vocab, self.cfg.hidden);
+        let count = w8.len() / h;
+        if w8.len() % h != 0 || row0 + count > v || self.head_w8.len() != v * h
+            || (self.head_rows_done != 0 && !self.head_int8) {
+            return ERR_SHAPE;
+        }
+        self.head_int8 = true;
+        for k in 0..count {
+            let mut ns = 0u64;
+            for (o, &b) in self.head_w8[(row0 + k) * h..(row0 + k + 1) * h].iter_mut().zip(&w8[k * h..(k + 1) * h]) {
+                let q = b as i8;
+                ns += (q as i64 * q as i64) as u64;
+                *o = q;
+            }
+            self.head_nmax = self.head_nmax.max(ns);
+        }
+        self.head_rows_done += count;
+        0
+    }
+
+    /// The per-row scales of an int8 head handed over with `head_rows_i8`: `vocab` float32 values at `off` of
+    /// the small blob (`head_scale` of the manifest's index).
+    pub fn head_scale_from_small(&mut self, off: usize) -> i32 {
+        let v = self.cfg.vocab;
+        if !self.head_int8 || self.head_scale.len() != v || off.checked_add(v).map_or(true, |e| e > self.small.len()) {
+            return ERR_SHAPE;
+        }
+        self.head_scale.copy_from_slice(&self.small[off..off + v]);
+        self.head_scale_set = true;
+        0
     }
 
     pub fn head_rows(&mut self, row0: usize, bf: &[u16]) -> i32 {
         let (v, h) = (self.cfg.vocab, self.cfg.hidden);
         let count = bf.len() / h;
-        if bf.len() % h != 0 || row0 + count > v || self.head_w8.len() != v * h {
+        if bf.len() % h != 0 || row0 + count > v || self.head_w8.len() != v * h || self.head_int8 {
             return ERR_SHAPE;
         }
         for k in 0..count {
@@ -321,7 +364,7 @@ impl State {
     }
 
     pub fn head_end(&mut self) -> i32 {
-        if self.head_rows_done != self.cfg.vocab {
+        if self.head_rows_done != self.cfg.vocab || (self.head_int8 && !self.head_scale_set) {
             return ERR_SHAPE;
         }
         self.head_wnorm = (self.head_nmax as f64).sqrt();
@@ -972,6 +1015,18 @@ pub extern "C" fn pgw_head_begin() {
 #[no_mangle]
 pub unsafe extern "C" fn pgw_head_rows(row0: u32, bf: *const u16, count: usize) -> i32 {
     st().head_rows(row0 as usize, std::slice::from_raw_parts(bf, count))
+}
+
+/// # Safety
+/// `w` points to `len` bytes: int8 head rows from `row0`.
+#[no_mangle]
+pub unsafe extern "C" fn pgw_head_rows_i8(row0: u32, w: *const u8, len: usize) -> i32 {
+    st().head_rows_i8(row0 as usize, std::slice::from_raw_parts(w, len))
+}
+
+#[no_mangle]
+pub extern "C" fn pgw_head_scale(small_off: u32) -> i32 {
+    st().head_scale_from_small(small_off as usize)
 }
 
 #[no_mangle]
