@@ -100,6 +100,7 @@ pub struct State {
     xhat: Vec<u32>,
     pending: bool,
     pend_base: usize,
+    pending_local: bool,
     in_pass: bool,
     mask_cap: usize,
     out: Vec<u8>,
@@ -235,7 +236,7 @@ impl State {
                 in_norm: vec![0; l], post_norm: vec![0; l], rope_cos: 0, rope_sin: 0, embed: Vec::new(),
                 weights: Vec::new(), lins: Vec::new(), head_w8: Vec::new(), head_scale: Vec::new(),
                 head_wnorm: 0.0, head_nmax: 0, head_rows_done: 0, kc: Vec::new(), vc: Vec::new(), pos: 0, rows: 0, start: 0, stage: 0,
-                hs: Vec::new(), x: Vec::new(), sx: Vec::new(), xhat: Vec::new(), pending: false, pend_base: 0,
+                hs: Vec::new(), x: Vec::new(), sx: Vec::new(), xhat: Vec::new(), pending: false, pend_base: 0, pending_local: false,
                 in_pass: false, mask_cap: 64, out: Vec::new(),
                 logits: Vec::new(), poisoned: false, local: 0, stat_local_rows: 0, stat_rows_checked: 0, stat_bits_hist: [0; 13], cfg }
     }
@@ -470,6 +471,7 @@ impl State {
             }
         }
         self.pending = false;
+        self.pending_local = false;
         self.in_pass = false;
         self.stage = usize::MAX;
         for v in [&mut self.hs, &mut self.x] {
@@ -550,7 +552,14 @@ impl State {
         if !self.in_pass || self.pending {
             return ERR_SHAPE;
         }
+        if self.pending_local {
+            return ERR_SHAPE;
+        }
         while self.is_local(self.stage) {
+            if self.weights.is_empty() {
+                // the weights live in the page's local-linear workers: hand out the quantized rows
+                return self.local_prepare_ext();
+            }
             let rc = self.local_step(); // exact, in the page: no mask, no trip
             if rc != 0 {
                 return rc;

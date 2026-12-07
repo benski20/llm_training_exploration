@@ -12,7 +12,7 @@ async function init(m) {
   mem = ex.memory;
   const seedPtr = ex.pgw_alloc(32);
   crypto.getRandomValues(new Uint8Array(mem.buffer, seedPtr, 32));
-  ex.pgw_maskgen_init(seedPtr, m.linears.length);   // wipes the seed bytes at seedPtr
+  ex.pgw_maskgen_init(seedPtr, m.count);   // wipes the seed bytes at seedPtr
   ex.pgw_free(seedPtr, 32);
   lins = m.linears;
   reader = new BlobReader(await PieceStore.open(m.fingerprint), m.weights);
@@ -23,8 +23,8 @@ async function init(m) {
 async function make(rows) {
   const t0 = performance.now();
   let readMs = 0;
-  for (let li = 0; li < lins.length; li++) {
-    const l = lins[li];
+  for (const l of lins) {      // the linears the provider computes (the others need no masks)
+    const li = l.li;
     const t = performance.now();
     const parts = await reader.read(l.w_off, l.m * l.n);
     let at = 0;

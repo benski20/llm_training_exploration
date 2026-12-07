@@ -146,6 +146,83 @@ impl State {
         0
     }
 
+    /// A local linear whose weights are not in this module (a large model: they are held, split by output rows,
+    /// by the page's local-linear workers). Quantizes the pass's rows and leaves them in `out` as int16; the page
+    /// has the workers compute `W8 xq` and returns it with `local_finish_ext`. Nothing leaves the page.
+    pub(crate) fn local_prepare_ext(&mut self) -> i32 {
+        let li = self.stage;
+        let rows = self.rows;
+        let (a, cap) = (self.cfg.a, self.cfg.cap);
+        let (n, wnorm) = (self.lins[li].n, self.lins[li].wnorm);
+        let mut xq = vec![0i32; n];
+        self.sx.clear();
+        self.out.clear();
+        self.out.reserve(rows * n * 2);
+        for t in 0..rows {
+            match quantize_capped(&self.x[t * n..(t + 1) * n], a, cap, wnorm, &mut xq) {
+                Some((s, bits)) => {
+                    self.sx.push(s);
+                    self.stat_bits_hist[bits as usize] += 1;
+                }
+                None => return ERR_QUANT,
+            }
+            for &q in &xq {
+                self.out.extend_from_slice(&(q as i16).to_le_bytes());
+            }
+        }
+        xq.iter_mut().for_each(|v| *v = 0);
+        self.pending_local = true;
+        li as i32
+    }
+
+    /// `yq = W8 xq` (int32, `rows x m`) from the local-linear workers: the same range check and the same
+    /// dequantization as `local_step` / `trip_finish`, then advance.
+    pub fn local_finish_ext(&mut self, yq: &[i32]) -> i32 {
+        if self.poisoned {
+            return ERR_POISONED;
+        }
+        if !self.pending_local || !self.in_pass {
+            return ERR_SHAPE;
+        }
+        let li = self.stage;
+        let rows = self.rows;
+        let (m, n) = (self.lins[li].m, self.lins[li].n);
+        if yq.len() != rows * m {
+            return ERR_SHAPE;
+        }
+        let bound = ((self.ring.qmax() as u128 * 127 * n as u128).min(1u128 << self.cfg.cap)) as i64;
+        let mut yf = vec![0f32; rows * m];
+        let mut bad = 0u32;
+        {
+            let lin = &self.lins[li];
+            let sw = &self.small[lin.scale_off..lin.scale_off + m];
+            let bias = lin.bias_off.map(|o| &self.small[o..o + m]);
+            for t in 0..rows {
+                let s = self.sx[t];
+                for j in 0..m {
+                    let q = yq[t * m + j];
+                    bad |= ((q as i64).abs() > bound) as u32;
+                    // the same expression as trip_finish: ((yq * sx) * sw) + bias in float64, then float32
+                    let mut v = (q as f64 * s) * sw[j] as f64;
+                    if let Some(b) = bias {
+                        v += b[j] as f64;
+                    }
+                    yf[t * m + j] = v as f32;
+                }
+            }
+        }
+        self.out.iter_mut().for_each(|v| *v = 0);
+        self.pending_local = false;
+        if bad != 0 {
+            self.poisoned = true;
+            return ERR_RANGE;
+        }
+        self.stat_local_rows += rows as u64;
+        self.advance(li, yf);
+        self.stage += 1;
+        0
+    }
+
     /// The model's greedy token after row `t` of the finished pass (the final norm and the exact int8 head on
     /// that row; `logits` then holds that row's logits).
     pub fn head_row(&mut self, t: usize) -> i32 {
@@ -177,6 +254,33 @@ impl State {
 #[no_mangle]
 pub extern "C" fn pgw_set_local(mask: u32) -> i32 {
     st().set_local(mask)
+}
+
+/// 1 when `pgw_trip_prepare` returned a local linear for the page's local-linear workers (int16 rows in `out`).
+#[no_mangle]
+pub extern "C" fn pgw_pending_local() -> u32 {
+    st().pending_local as u32
+}
+
+/// # Safety
+/// `yq` points to `len` int32.
+#[no_mangle]
+pub unsafe extern "C" fn pgw_local_finish(yq: *const i32, len: usize) -> i32 {
+    st().local_finish_ext(std::slice::from_raw_parts(yq, len))
+}
+
+/// For a local-linear worker: `out[t * m + j] = sum_i W8[j, i] * xq[t, i]` for `rows` rows (`w` holds `m` rows
+/// of `n` int8; the worker may hold only a range of a linear's output rows). No state.
+/// # Safety
+/// `w` points to `m * n` bytes, `xq` to `rows * n` int16, `out` to `rows * m` int32.
+#[no_mangle]
+pub unsafe extern "C" fn pgw_w8_xq(w: *const u8, m: usize, n: usize, xq: *const i16, rows: usize, out: *mut i32) {
+    let w = std::slice::from_raw_parts(w, m * n);
+    let xq = std::slice::from_raw_parts(xq, rows * n);
+    let out = std::slice::from_raw_parts_mut(out, rows * m);
+    for t in 0..rows {
+        w8_xq(w, m, n, &xq[t * n..(t + 1) * n], &mut out[t * m..(t + 1) * m]);
+    }
 }
 
 #[no_mangle]

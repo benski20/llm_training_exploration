@@ -10,7 +10,7 @@ CARGO_TARGET_DIR="$target" RUSTFLAGS="-C target-feature=+simd128" \
 cp "$target/wasm32-unknown-unknown/release/pgw_web_core.wasm" "$here/web/pgw_web_core.wasm"
 chmod 644 "$here/web/pgw_web_core.wasm"
 cd "$here/web"
-files="app.js client.js favicon.svg index.html maskworker.js pgw_web_core.wasm store.js style.css tokenizer.js worker.js"
+files="app.js client.js favicon.svg index.html localworker.js maskworker.js pgw_web_core.wasm store.js style.css tokenizer.js worker.js"
 wasm_sha="$(sha256sum pgw_web_core.wasm | cut -d' ' -f1)"
 bundle_sha="$(sha256sum $files | sha256sum | cut -d' ' -f1)"
 cat > BUILD.md <<EOF

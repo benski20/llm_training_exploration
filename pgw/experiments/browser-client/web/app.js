@@ -3,7 +3,7 @@
 const $ = (id) => document.getElementById(id);
 const BASE = new URL('./', location.href).href;          // the page lives at <origin>/c/
 const TOKEN_KEY = 'pgw.session';
-const BUNDLE = ['app.js', 'client.js', 'favicon.svg', 'index.html', 'maskworker.js', 'pgw_web_core.wasm', 'store.js', 'style.css', 'tokenizer.js', 'worker.js'];
+const BUNDLE = ['app.js', 'client.js', 'favicon.svg', 'index.html', 'localworker.js', 'maskworker.js', 'pgw_web_core.wasm', 'store.js', 'style.css', 'tokenizer.js', 'worker.js'];
 const MODEL_KEY = 'pgw.model';
 const LARGE = 1.5e9;   // model files above this are kept on disk and streamed (see client.js)
 const q = new URLSearchParams(location.search);
@@ -18,6 +18,7 @@ let info = null;          // from the worker when it is ready
 let turn = null;          // the answer being generated: { id, el, t0 }
 let turnSeq = 0;
 let sawNetwork = false, netT0 = 0, netBytes0 = 0;
+let initFailed = false;
 
 function show(which) {
   $('signup').hidden = which !== 'signup';
@@ -129,6 +130,7 @@ function setBusy(busy) {
 }
 
 function onProgress(p) {
+  if (initFailed) return;       // the message of a failed start stays on screen
   const bar = $('bar');
   if (p.phase === 'files') {
     bar.max = p.total;
@@ -214,6 +216,7 @@ function onError(m) {
     return;
   }
   if (m.during === 'init') {
+    initFailed = true;
     $('loading-text').textContent = m.message;
     $('loading-text').classList.add('error');
     return;
@@ -255,6 +258,7 @@ function startChat(token) {
   $('loading-text').textContent = 'Starting';
   $('messages').textContent = '';
   sawNetwork = false;
+  initFailed = false;
   worker = new Worker('worker.js', { type: 'module' });
   worker.onmessage = (ev) => {
     const m = ev.data;
@@ -268,7 +272,7 @@ function startChat(token) {
   worker.onerror = (e) => onError({ code: 'internal', during: info ? 'chat' : 'init',
     message: 'This browser could not run the page (' + (e.message || 'worker error') + '). A recent Chrome, Edge, Firefox or Safari is needed.' });
   worker.postMessage({ type: 'init', token, base: BASE, torchvec: num('torchvec'), model: chosenModel || q.get('model'),
-    stream: q.has('stream') ? q.get('stream') === '1' : undefined, workers: num('workers'), local: num('local') });
+    stream: q.has('stream') ? q.get('stream') === '1' : undefined, workers: num('workers'), lworkers: num('lworkers'), local: num('local') });
 }
 
 async function bundleHash() {

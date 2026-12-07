@@ -156,7 +156,7 @@ export class Client {
     return buf;
   }
 
-  async load({ config, assetsBase, wasmUrl, maxPos, torchVec, stream, workers, local, onProgress }) {
+  async load({ config, assetsBase, wasmUrl, maxPos, torchVec, stream, workers, localWorkers, local, onProgress }) {
     const S = this.stats;
     const t0 = now();
     const progress = onProgress || (() => {});
@@ -243,11 +243,11 @@ export class Client {
       for (const k of ['small', 'embed', 'weights']) dest[k] = { ptr: ex.pgw_alloc(B[k].bytes) };
     }
     // 4 pieces at a time; each is verified before it is stored or used
-    let next = 0;
+    let next = 0, failed = false;
     const lane = async () => {
-      while (next < jobs.length) {
+      while (next < jobs.length && !failed) {
         const j = jobs[next++];
-        const buf = await this.getPiece(backend, assetsBase, j.piece, tick);
+        const buf = await this.getPiece(backend, assetsBase, j.piece, tick).catch((e) => { failed = true; throw e; });
         const d = dest[j.k];
         if (!d) continue;                           // streaming: weights and embeddings stay in storage
         if (d.js) d.js.set(buf, j.off);
@@ -276,8 +276,9 @@ export class Client {
     ex.pgw_free(offPtr, offs.length * 4);
     this.nl = meta.linears.length;
     // Linears the page computes itself (bit k: kind k of 0 qkv, 1 o, 2 gate_up, 3 down). 11: the provider only
-    // computes gate_up, one round trip per layer; the results are the same bits. Needs the weights in this module.
-    this.local = this.stream ? 0 : (local === undefined || local === null ? 11 : local) & 11;
+    // computes gate_up, one round trip per layer; the results are the same bits. The weights of the local linears
+    // are in this module (in memory) or in the page's local-linear workers (streaming).
+    this.local = (local === undefined || local === null ? 11 : local) & 11;
     if (ex.pgw_set_local(this.local) !== 0) throw new ClientError('internal', 'The page could not be configured.');
     const remote = (li) => ((this.local >> (li % 4)) & 1) === 0;
     this.trips = meta.linears.filter((l, li) => remote(li)).length;            // round trips per pass
@@ -303,7 +304,8 @@ export class Client {
       }
     } else {
       // masks first: the background workers start while this worker builds the head and the check values
-      this.startMaskWorkers(workers, wasmUrl);
+      this.startMaskWorkers(workers, wasmUrl, remote);
+      const localsReady = this.startLocalWorkers(localWorkers, wasmUrl, remote);
       // the int8 LM head, from the embedding rows read in chunks
       this.embReader = new BlobReader(store, B.embed);
       this.rowBytes = a.hidden * 2;
@@ -325,11 +327,13 @@ export class Client {
       const wtmp = ex.pgw_alloc(wmax);
       for (let li = 0; li < this.nl; li++) {
         const l = meta.linears[li];
+        if (!remote(li)) continue;                 // a local linear has no reply to check
         copyParts(await wReader.read(l.w_off, l.m * l.n), wtmp);
         if (ex.pgw_make_checks_with(li, wtmp, l.m * l.n) !== 0) throw new ClientError('internal', 'The page could not prepare the checks.');
         progress({ phase: 'prepare', done: li + 1, total: this.nl });
       }
       ex.pgw_free(wtmp, wmax);
+      await localsReady;
     }
     S.t.check_values_ms = now() - t;
     S.t.load_ms = now() - t0;
@@ -339,9 +343,69 @@ export class Client {
 
   // ---- streaming path: masks come from background workers (maskworker.js), each with its own seed ----
 
-  startMaskWorkers(count, wasmUrl) {
+  // Local-linear workers: each holds one range of the output rows of every local linear (see localworker.js).
+  startLocalWorkers(count, wasmUrl, remote) {
+    this.lw = [];
+    const linears = this.meta.linears.map((l, li) => ({ li, m: l.m, n: l.n, w_off: l.w_off })).filter((l) => !remote(l.li));
+    if (!linears.length) return Promise.resolve();
     const hc = navigator.hardwareConcurrency || 4;
-    const k = Math.max(1, Math.min(count || Math.max(1, hc - 2), 4));
+    const k = Math.max(1, Math.min(count || Math.floor(hc / 2), 4));
+    this.stats.local_workers = k;
+    this.localWaiters = new Map();
+    this.localSeq = 0;
+    const ready = [];
+    for (let part = 0; part < k; part++) {
+      const worker = new Worker(new URL('localworker.js', import.meta.url), { type: 'module' });
+      ready.push(new Promise((ok, bad) => {
+        worker.onmessage = (ev) => {
+          const m = ev.data;
+          if (m.type === 'ready') ok();
+          else if (m.type === 'y') { const w = this.localWaiters.get(m.id + ':' + part); if (w) { this.localWaiters.delete(m.id + ':' + part); w.ok(m.y); } }
+          else if (m.type === 'error') {
+            const err = new ClientError('internal', 'A background worker of this page stopped (' + m.message + '). Reload the page.');
+            bad(err);
+            for (const w of this.localWaiters.values()) w.bad(err);
+            this.localWaiters.clear();
+          }
+        };
+      }));
+      worker.postMessage({ type: 'init', wasmUrl, fingerprint: this.meta.fingerprint, weights: this.meta.blobs.weights, linears, part, parts: k });
+      this.lw.push(worker);
+    }
+    return Promise.all(ready);
+  }
+
+  // One local linear of a pass: the int16 rows from the module go to every local-linear worker, their ranges of
+  // W8 xq come back and are put together for the module (which range-checks and dequantizes them).
+  async localMul(li, rows) {
+    const { ex, mem } = this;
+    const l = this.meta.linears[li];
+    const xq = new Uint8Array(mem.buffer, ex.pgw_out_ptr(), ex.pgw_out_len()).slice();
+    const id = this.localSeq++;
+    const k = this.lw.length;
+    const parts = await Promise.all(this.lw.map((w, part) => new Promise((ok, bad) => {
+      this.localWaiters.set(id + ':' + part, { ok, bad });
+      w.postMessage({ type: 'mul', id, li, rows, xq: xq.buffer.slice(0) });
+    })));
+    xq.fill(0);
+    const len = rows * l.m * 4;
+    const ptr = ex.pgw_alloc(len);
+    const dst = new Int32Array(mem.buffer, ptr, rows * l.m);
+    for (let part = 0; part < k; part++) {
+      const j0 = Math.floor(l.m * part / k), j1 = Math.floor(l.m * (part + 1) / k), w = j1 - j0;
+      const src = new Int32Array(parts[part]);
+      for (let t = 0; t < rows; t++) dst.set(src.subarray(t * w, (t + 1) * w), t * l.m + j0);
+      src.fill(0);
+    }
+    const rc = ex.pgw_local_finish(ptr, rows * l.m);
+    new Uint8Array(mem.buffer, ptr, len).fill(0);
+    ex.pgw_free(ptr, len);
+    if (rc !== 0) throw new ClientError('internal', 'The page could not compute this step (code ' + rc + ').');
+  }
+
+  startMaskWorkers(count, wasmUrl, remote) {
+    const hc = navigator.hardwareConcurrency || 4;
+    const k = Math.max(1, Math.min(count || Math.max(1, Math.floor(hc / 4)), 4));
     this.mw = [];
     this.inflight = 0;
     this.demand = 0;
@@ -383,7 +447,8 @@ export class Client {
           wake();
         }
       };
-      w.worker.postMessage({ type: 'init', wasmUrl, fingerprint: this.meta.fingerprint, linears: this.meta.linears, weights: this.meta.blobs.weights });
+      w.worker.postMessage({ type: 'init', wasmUrl, fingerprint: this.meta.fingerprint, weights: this.meta.blobs.weights,
+        linears: this.meta.linears.map((l, li) => ({ li, m: l.m, n: l.n, w_off: l.w_off })).filter((l) => remote(l.li)), count: this.nl });
       this.mw.push(w);
     }
   }
@@ -536,7 +601,7 @@ export class Client {
     ex.pgw_free(idPtr, ids.length * 4);
     if (rc === -5) throw integrityError();
     if (rc !== 0) throw new ClientError('internal', 'The page could not start this step (code ' + rc + ').');
-    const P = { rows: ids.length, trips: 0, prep_ms: 0, finish_ms: 0, net_ms: 0, up: 0, down: 0, provider_ms: 0, head_ms: 0 };
+    const P = { rows: ids.length, trips: 0, prep_ms: 0, finish_ms: 0, net_ms: 0, up: 0, down: 0, provider_ms: 0, head_ms: 0, local_ms: 0 };
     const t0 = now();
     try {
       for (;;) {
@@ -544,6 +609,12 @@ export class Client {
         const li = ex.pgw_trip_prepare();
         if (li < 0) throw new ClientError('internal', 'The page could not prepare this step (code ' + li + ').');
         if (li >= this.nl) break;
+        if (ex.pgw_pending_local()) {
+          await this.localMul(li, ids.length);     // computed in the page: no trip
+          P.local_ms += now() - t;
+          if (this.stopFlag) throw new ClientError('stopped', 'Stopped.');
+          continue;
+        }
         const xhat = new Uint8Array(mem.buffer, ex.pgw_out_ptr(), ex.pgw_out_len());
         const id = 'w' + (this.seq++);
         const req = encodeRequest(id, meta.fingerprint, meta.ring, meta.linears[li].id, ids.length, xhat);
@@ -685,7 +756,7 @@ export class Client {
         wait_ms_per_trip: sum('net_ms') / sum('trips'), up_bytes_per_token: sum('up') / dec.length,
         down_bytes_per_token: sum('down') / dec.length,
         head_ms_per_token: sum('head_ms') / dec.length, client_ms_per_trip: (sum('prep_ms') + sum('finish_ms')) / sum('trips'),
-        provider_ms_per_trip: sum('provider_ms') / sum('trips'),
+        provider_ms_per_trip: sum('provider_ms') / sum('trips'), local_ms_per_token: sum('local_ms') / dec.length,
       } : null,
     };
   }
