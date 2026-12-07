@@ -1,0 +1,23 @@
+[package]
+name = "pgw-web-core"
+version = "0.0.1"
+description = "Feasibility spike: the PGW client core for a browser (wasm32-unknown-unknown, plain C ABI, no wasm-bindgen). NOT a product."
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# The audited security core, unchanged: ring arithmetic, seed expansion (HKDF-SHA256 + ChaCha20), Freivalds.
+pgw-core-rs = { path = "../../../rust/pgw-core-rs" }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+overflow-checks = false
+
+[workspace]

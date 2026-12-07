@@ -1,0 +1,55 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>PGW browser client (feasibility spike)</title>
+<style>
+  body { font: 15px/1.5 system-ui, sans-serif; max-width: 760px; margin: 2rem auto; padding: 0 16px; }
+  textarea { width: 100%; box-sizing: border-box; font: inherit; }
+  pre { background: #f4f4f4; padding: 8px; white-space: pre-wrap; }
+  @media (prefers-color-scheme: dark) { body { background: #111; color: #eee; } pre { background: #222; } }
+</style>
+<h1>PGW in the browser: feasibility spike</h1>
+<p>The page is the client: the prompt, the masks and every intermediate value stay in this tab; the provider
+receives masked activations only. Not a product.</p>
+<textarea id="prompt" rows="3">What is the capital of France? Answer in one word.</textarea>
+<p><button id="send" disabled>Send</button> <span id="status">loading…</span></p>
+<pre id="answer"></pre>
+<pre id="stats"></pre>
+<script type="module">
+import { Client, sha256Hex } from './client.js';
+const q = new URLSearchParams(location.search);
+const $ = (id) => document.getElementById(id);
+const client = new Client({
+  assets: q.get('assets') || 'assets/',
+  wsUrl: q.get('ws') || 'ws://127.0.0.1:18555/pgw/v1/stream',
+  tamper: q.get('tamper') === '1',
+});
+client.torchVec = Number(q.get('torchvec') || 16);
+const maxTokens = Number(q.get('tokens') || 16);
+async function ask(text) {
+  $('answer').textContent = '';
+  const r = await client.chat(text, maxTokens, (t) => { $('answer').textContent = t; });
+  r.first_logits_sha256 = await sha256Hex(r.first_logits.buffer);
+  delete r.first_logits;
+  $('stats').textContent = JSON.stringify(client.stats.t, null, 1);
+  return r;
+}
+(async () => {
+  try {
+    const t0 = performance.now();
+    await client.load(Number(q.get('maxpos') || 160));
+    await client.connect();
+    client.stats.t.startup_ms = performance.now() - t0;
+    $('status').textContent = 'ready (cross-origin isolated: ' + crossOriginIsolated + ')';
+    $('send').disabled = false;
+    $('send').onclick = () => ask($('prompt').value).catch((e) => { $('status').textContent = String(e); });
+    if (q.get('auto') === '1') {
+      const result = await ask(q.get('prompt') || $('prompt').value);
+      window.__result = { ok: true, result, stats: client.stats, isolated: crossOriginIsolated,
+        js_heap: performance.memory ? performance.memory.usedJSHeapSize : null };
+    }
+  } catch (e) {
+    $('status').textContent = String(e);
+    window.__result = { ok: false, error: String(e), stats: client.stats };
+  }
+})();
+</script>
