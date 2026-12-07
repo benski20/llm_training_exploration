@@ -1,0 +1,34 @@
+diff -ruN a/web/client.js b/web/client.js
+--- a/web/client.js	2026-12-07 03:27:45.731360628 +0000
++++ b/web/client.js	2026-12-07 03:27:45.742118404 +0000
+@@ -132,6 +132,8 @@
+     ex.pgw_init(a.layers, a.hidden, a.inter, a.heads, a.kv_heads, a.head_dim, a.vocab, this.maxPos, a.eps,
+       Number(ring[2]), Number(ring[3] || 0), 7, this.torchVec || 16, seedPtr);
+     ex.pgw_free(seedPtr, 32);
++    // speed/SPEED.md: bit k = the linears of kind k (1 qkv, 2 o, 4 gate_up, 8 down) are computed in the page
++    if (this.local && ex.pgw_set_local(this.local) !== 0) throw new Error('pgw_set_local refused');
+     S.t.boot_ms = now() - t;
+ 
+     t = now();
+diff -ruN a/web/index.html b/web/index.html
+--- a/web/index.html	2026-12-07 03:27:45.731385889 +0000
++++ b/web/index.html	2026-12-07 03:27:45.742145999 +0000
+@@ -24,6 +24,7 @@
+   tamper: q.get('tamper') === '1',
+ });
+ client.torchVec = Number(q.get('torchvec') || 16);
++client.local = Number(q.get('local') || 0); // 3 = attention, 11 = attention + down (speed/SPEED.md)
+ const maxTokens = Number(q.get('tokens') || 16);
+ async function ask(text) {
+   $('answer').textContent = '';
+diff -ruN a/tools/run.js b/tools/run.js
+--- a/tools/run.js	2026-12-07 03:27:45.735173250 +0000
++++ b/tools/run.js	2026-12-07 03:27:45.745739824 +0000
+@@ -44,6 +44,7 @@
+     tokens: arg('tokens', '8'), prompt: arg('prompt', 'What is the capital of France? Answer in one word.'),
+     torchvec: arg('torchvec', '16'), maxpos: arg('maxpos', '160') });
+   if (flag('tamper')) qs.set('tamper', '1');
++  if (arg('local')) qs.set('local', arg('local'));
+   const t0 = Date.now();
+   await page.goto(`http://127.0.0.1:${port}/?${qs}`);
+   await page.waitForFunction(() => window.__result !== undefined, null, { timeout: 30 * 60 * 1000 });
