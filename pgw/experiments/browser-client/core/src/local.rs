@@ -92,7 +92,7 @@ impl State {
     }
 
     pub fn is_local(&self, li: usize) -> bool {
-        li < self.lins.len() && (self.local >> (li % 4)) & 1 == 1
+        li < self.lins.len() && self.lins[li].local
     }
 
     /// One local linear on the pass's rows: quantize, exact product, range check, dequantize, advance.
@@ -119,7 +119,8 @@ impl State {
             for (o, &q) in xq16.iter_mut().zip(&xq) {
                 *o = q as i16;
             }
-            w8_xq(&self.weights[lin.w_off..lin.w_off + m * n], m, n, &xq16, &mut yq);
+            let w8: &[u8] = if lin.w.is_empty() { &self.weights[lin.w_off..lin.w_off + m * n] } else { &lin.w };
+            w8_xq(w8, m, n, &xq16, &mut yq);
             let sw = &self.small[lin.scale_off..lin.scale_off + m];
             let bias = lin.bias_off.map(|o| &self.small[o..o + m]);
             for j in 0..m {

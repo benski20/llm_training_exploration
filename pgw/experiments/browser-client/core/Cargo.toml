@@ -13,6 +13,13 @@ crate-type = ["cdylib", "rlib"]
 # The audited security core, unchanged: ring arithmetic, seed expansion (HKDF-SHA256 + ChaCha20), Freivalds.
 pgw-core-rs = { path = "../../../rust/pgw-core-rs" }
 
+[features]
+# Development only (tools/build.sh --dev-shim writes it to /dev/shm, never to web/): the calls the
+# no-download-masks core will export (`pgw_import_checks`, `pgw_head_remote`, `pgw_head_prepare*`,
+# `pgw_head_finish*`), implemented in `src/dev_shim.rs` so that the page logic can be tested with the test
+# double before that core lands. The committed web/pgw_web_core.wasm is built without it.
+dev-shim = []
+
 [profile.release]
 opt-level = 3
 lto = true

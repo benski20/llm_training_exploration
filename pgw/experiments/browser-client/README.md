@@ -21,6 +21,12 @@ repository's docs or code, **A** arithmetic from R and M figures.
   it), sends a fixed number of rows in every decode pass and keeps the drafted tokens the model confirms. The
   tokens are the same (M). The schedule does not follow the drafts: one decode pass per generated token, the
   rest as dummy passes after the answer; the next message waits for them.
+* **"No model download" is an option at sign-up, off unless the server offers it** (`MODES.md`): the page
+  fetches 7.4 MB of small tables plus hint files and no weights; all four linears of a layer and the LM head
+  run at the provider (97 round trips per token at 0.5B), and the masks, the check values and the embedding
+  rows come from a *remote weight source* (`web/ndm.js`, the no-download-masks design, **unreviewed**; written
+  on another branch). Here it is exact against a development-only test double of that source (M, 31 checks).
+  The default, the full download, is unchanged.
 * **Fail closed.** Every model file is checked against the manifest's SHA-256 before use (a file with one
   flipped bit is discarded, nothing runs, the download resumes on the next visit). A tampered reply fails its
   Freivalds check, is not used, and the conversation stops. A mask row is used once: cursors only grow, they
@@ -49,13 +55,14 @@ Away from localhost the speed is about `1 / (24 x round-trip time)`: `SPEED.md` 
 
 | path | what |
 |---|---|
-| `core/` | `pgw-web-core`: the client as one wasm module (C ABI, no wasm-bindgen). Reuses `rust/pgw-core-rs` (seed expansion, ring, Freivalds). `local.rs`: local linears and rows per pass; `draft.rs`: the draft sources. `cargo test --release`: 17 tests |
+| `core/` | `pgw-web-core`: the client as one wasm module (C ABI, no wasm-bindgen). Reuses `rust/pgw-core-rs` (seed expansion, ring, Freivalds). `local.rs`: local linears and rows per pass; `draft.rs`: the draft sources. `switch.rs`: linears whose masks and check values come from a remote weight source; `dev_shim.rs` (cargo feature `dev-shim`, never in the committed wasm): stand-ins for the calls the no-download-masks core will export. `cargo test --release`: 20 tests |
 | `web/` | the page: `index.html`, `style.css`, `favicon.svg`, `app.js` (screens), `worker.js` + `client.js` (the client, in a Web Worker), `store.js` (verified files), `maskworker.js`, `localworker.js`, `tokenizer.js`, `pgw_web_core.wasm` (committed; `BUILD.md` has the build command and hashes). No inline script, no third-party host |
 | `tools/export_assets.py` | pack -> public model files in 16 MB pieces + `manifest.json` (file, bytes, SHA-256, model, ring, pack fingerprint); also the model's shipped draft head, if there is one, as one more file (`manifest.draft`) |
 | `tools/reference.py` | native reference tokens and logits hashes (gateway engine, `PlainBackend`) |
 | `tools/devserver.js` | development server with the `/c/` contract (sign-up, config, assets, WebSocket relay to a compute service) |
 | `tools/run.js` | headless Chromium checks against the dev server; `tools/run_public.js`: the same comparison against a deployed URL |
 | `tools/run_rows.js` | `?rows=N` in headless Chromium: exactness, the fixed schedule (requests counted at the server) and the speed figures of `SPEED.md` |
+| `MODES.md`, `tools/run_thin.js`, `tools/rws_double.js`, `tools/rws_double_server.js` | the mode without a model download: the interface of the remote weight source, the development-only test double (served only by `tools/devserver.js --rws-double`), its checks and measurements |
 | `tools/synth_assets.py`, `tools/run_synth.js`, `tools/bench_shapes.js` | load test and kernel timings at a large model's shapes, no pack needed |
 | `tools/synth_pack.py`, `tools/run_structure.sh` | exactness on other model structures: small random packs (real pack format, real tokenizer) run by the native engine, a CPU provider and the page; tokens and first logits must be equal |
 | `tools/check_final_norm.py` | the core's final norm against torch on this machine, bit for bit |
@@ -83,7 +90,8 @@ python tools/check_final_norm.py                 # the final norm against this m
 
 The page takes test options in the URL: `temperature, top_p, top_k, max_tokens, chunk, logits=1, torchvec,
 stream=1, local, workers, lworkers, model, rows` (1 to 4 rows per decode pass; default 1), `draft` (`lookup`:
-do not fetch the draft head; `none`: filler rows only).
+do not fetch the draft head; `none`: filler rows only), `mode` (`thin`: the mode without a model download,
+refused unless the server offers it; `MODES.md`).
 
 ## What a server must host
 

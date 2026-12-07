@@ -61,6 +61,8 @@ code { font: 0.8em/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 .speed .why { text-decoration: underline dotted; text-underline-offset: 3px; margin-left: 0.4em; }
 .speed p { margin: 6px 0 0; max-width: 38rem; }
 #speed { font-variant-numeric: tabular-nums; }
+.mask-status { margin: 4px 0 0; font-size: 0.8rem; color: var(--soft); font-variant-numeric: tabular-nums; }
+.mask-status.waiting { color: var(--ink); }
 
 .loading { padding: 28px 0 8px; }
 .loading progress { width: 100%; height: 6px; appearance: none; -webkit-appearance: none; border: 0; border-radius: 3px; background: var(--wash); overflow: hidden; }

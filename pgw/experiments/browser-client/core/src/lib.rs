@@ -22,8 +22,13 @@
 pub mod draft;
 pub mod float;
 pub mod local;
+pub mod switch;
+#[cfg(any(test, feature = "dev-shim"))]
+pub mod dev_shim;
 #[cfg(test)]
 mod flow_tests;
+#[cfg(test)]
+mod switch_tests;
 
 use float::{attend_row, rms_norm_row, rope_head, silu_mul_row, torch_rms_norm_row, Dims};
 use pgw_core_rs::prng::{Label, SeedExpander};
@@ -52,6 +57,60 @@ pub struct Lin {
     wr: Vec<u32>,
     made: usize,
     used: usize,
+    /// Size of this linear's mask ring in rows (0: none, a linear that started local).
+    cap: usize,
+    /// This linear's public int8 weights when they were handed over on their own (`switch.rs`: a page that
+    /// downloads the model in pieces). Empty: they are in `State::weights` at `w_off`, or not in this module.
+    w: Vec<u8>,
+    /// The page computes this linear itself (`local.rs`): no mask, no check values, no trip.
+    pub(crate) local: bool,
+    /// Masks and check values of this linear come from the remote weight source (`switch.rs`), not from
+    /// weights held here.
+    pub(crate) remote_src: bool,
+}
+
+impl Lin {
+    pub(crate) fn new(m: usize, n: usize, w_off: usize, scale_off: usize, bias_off: Option<usize>, wnorm: f64,
+                      cap: usize, local: bool) -> Lin {
+        Lin { m, n, w_off, scale_off, bias_off, wnorm, u: Vec::new(), uw: Vec::new(), r: vec![0u32; cap * n],
+              wr: vec![0u32; cap * m], made: 0, used: 0, cap, w: Vec::new(), local, remote_src: false }
+    }
+
+    /// Unused rows.
+    pub(crate) fn left(&self) -> usize {
+        self.made - self.used
+    }
+
+    /// Free ring slots when rows `keep_from..made` are live (unused, or awaiting their reply).
+    pub(crate) fn room(&self, keep_from: usize) -> usize {
+        self.cap.saturating_sub(self.made - keep_from)
+    }
+
+    /// Append `rows` verified single-use rows (`r`, `W8 r`); the caller checked the lengths and the room.
+    pub(crate) fn push_rows(&mut self, rows: usize, r: &[u32], wr: &[u32]) {
+        let (m, n) = (self.m, self.n);
+        for t in 0..rows {
+            let slot = (self.made + t) % self.cap;
+            self.r[slot * n..(slot + 1) * n].copy_from_slice(&r[t * n..(t + 1) * n]);
+            self.wr[slot * m..(slot + 1) * m].copy_from_slice(&wr[t * m..(t + 1) * m]);
+        }
+        self.made += rows;
+    }
+
+    /// Wipe and free the mask ring and the check values. The counters only grow: the rows that were left are
+    /// counted as used, so no row index can come back.
+    pub(crate) fn drop_masks(&mut self) {
+        for v in [&mut self.r, &mut self.wr] {
+            v.iter_mut().for_each(|x| *x = 0);
+            *v = Vec::new();
+        }
+        for v in [&mut self.u, &mut self.uw] {
+            v.iter_mut().for_each(|x| *x = 0);
+            *v = Vec::new();
+        }
+        self.used = self.made;
+        self.cap = 0;
+    }
 }
 
 pub struct Cfg {
@@ -117,6 +176,9 @@ pub struct State {
     feat_rows: Vec<f32>,
     draft_feat: Vec<f32>,
     draft_head: Option<draft::DraftHead>,
+    /// The int8 head is complete in this module (`head_end` succeeded). While it is not, the page asks the
+    /// provider's masked head.
+    pub(crate) head_ready: bool,
     pub stat_local_rows: u64,
     pub stat_rows_checked: u64,
     pub stat_bits_hist: [u32; 13],
@@ -248,7 +310,7 @@ impl State {
                 hs: Vec::new(), x: Vec::new(), sx: Vec::new(), xhat: Vec::new(), pending: false, pend_base: 0, pending_local: false,
                 in_pass: false, mask_cap: 64, out: Vec::new(),
                 logits: Vec::new(), poisoned: false, local: 0, feat_rows: Vec::new(), draft_feat: Vec::new(),
-                draft_head: None, stat_local_rows: 0, stat_rows_checked: 0, stat_bits_hist: [0; 13], cfg }
+                draft_head: None, head_ready: false, stat_local_rows: 0, stat_rows_checked: 0, stat_bits_hist: [0; 13], cfg }
     }
 
     pub fn set_small(&mut self, small: Vec<f32>, offs: &[u32]) {
@@ -267,9 +329,9 @@ impl State {
     }
 
     pub fn add_linear(&mut self, m: usize, n: usize, w_off: usize, scale_off: usize, bias_off: Option<usize>, wnorm: f64) {
-        let cap = if (self.local >> (self.lins.len() % 4)) & 1 == 1 { 0 } else { self.mask_cap }; // local: no masks
-        self.lins.push(Lin { m, n, w_off, scale_off, bias_off, wnorm, u: Vec::new(), uw: Vec::new(),
-                             r: vec![0u32; cap * n], wr: vec![0u32; cap * m], made: 0, used: 0 });
+        let local = (self.local >> (self.lins.len() % 4)) & 1 == 1;
+        let cap = if local { 0 } else { self.mask_cap }; // local: no masks
+        self.lins.push(Lin::new(m, n, w_off, scale_off, bias_off, wnorm, cap, local));
     }
 
     pub fn set_embed(&mut self, e: Vec<u16>) {
@@ -302,6 +364,7 @@ impl State {
         self.head_rows_done = 0;
         self.head_int8 = false;
         self.head_scale_set = false;
+        self.head_ready = false;
     }
 
     /// Rows `row0..` of the int8 head as exported from the pack (a model whose `lm_head` is not its embedding
@@ -375,15 +438,26 @@ impl State {
             return ERR_SHAPE;
         }
         self.head_wnorm = (self.head_nmax as f64).sqrt();
+        self.head_ready = true;
         0
     }
 
     /// Secret Freivalds vectors `u` (`checks` per linear, uniform in `Z_2^32`) and `u^T W8` (needs the public
     /// weights once; a weight-free client would do this while streaming them).
     pub fn make_checks(&mut self, li: usize) {
+        if !self.has_w(li) {
+            return;
+        }
+        if !self.lins[li].w.is_empty() {
+            let w = std::mem::take(&mut self.lins[li].w);
+            self.make_checks_with(li, &w);
+            self.lins[li].w = w;
+            return;
+        }
         let lin = &self.lins[li];
+        let (off, len) = (lin.w_off, lin.m * lin.n);
         let w = std::mem::take(&mut self.weights);
-        self.make_checks_with(li, &w[lin.w_off..lin.w_off + lin.m * lin.n]);
+        self.make_checks_with(li, &w[off..off + len]);
         self.weights = w;
     }
 
@@ -392,6 +466,9 @@ impl State {
     pub fn make_checks_with(&mut self, li: usize, w8: &[u8]) -> i32 {
         if self.is_local(li) {
             return 0; // no reply to check
+        }
+        if self.lins[li].remote_src {
+            return ERR_SHAPE; // its check values come from the remote weight source
         }
         let c = self.cfg.checks;
         let lin = &self.lins[li];
@@ -420,16 +497,18 @@ impl State {
     /// Up to `rows` more single-use mask rows for linear `li`: `r` from the seed stream at a never-repeated
     /// offset, `W8 r` from the public weights. Used (already wiped) rows are dropped first. Returns the rows made.
     pub fn make_masks(&mut self, li: usize, rows: usize) -> usize {
-        if self.weights.is_empty() || self.is_local(li) {
-            return 0; // no weights here (masks come from `import_masks`), or a local linear (nothing leaves the page)
+        if self.is_local(li) || self.lins[li].remote_src || !self.has_w(li) {
+            // a local linear (nothing leaves the page), or no weights to make them from: its masks come from
+            // `import_masks` (a mask worker of the page, or the remote weight source)
+            return 0;
         }
         let pending_here = self.pending && self.stage == li;
         let keep_from = if pending_here { self.pend_base } else { self.lins[li].used };
-        let cap = self.mask_cap;
         let lin = &mut self.lins[li];
+        let cap = lin.cap;
         let (m, n) = (lin.m, lin.n);
         // slots of rows `keep_from..made` are live (unused, or awaiting their reply); the rest are free
-        let rows = rows.min(cap.saturating_sub(lin.made - keep_from));
+        let rows = rows.min(lin.room(keep_from));
         if rows == 0 {
             return 0;
         }
@@ -438,7 +517,8 @@ impl State {
         let mut r: Vec<u32> = r64.iter().map(|&v| v as u32).collect();
         r64.iter_mut().for_each(|v| *v = 0);
         let mut wr = vec![0u32; rows * m];
-        wr_u32(&self.weights[lin.w_off..lin.w_off + m * n], m, n, &r, rows, &mut wr);
+        let w8: &[u8] = if lin.w.is_empty() { &self.weights[lin.w_off..lin.w_off + m * n] } else { &lin.w };
+        wr_u32(w8, m, n, &r, rows, &mut wr);
         let lin = &mut self.lins[li];
         for t in 0..rows {
             let slot = (lin.made + t) % cap;
@@ -455,23 +535,17 @@ impl State {
     /// them from its own seed (same derivation, `maskgen`). All or nothing; returns the rows taken. The
     /// caller wipes its copies.
     pub fn import_masks(&mut self, li: usize, rows: usize, r: &[u32], wr: &[u32]) -> usize {
-        if self.is_local(li) {
+        if li >= self.lins.len() || self.is_local(li) {
             return 0;
         }
         let pending_here = self.pending && self.stage == li;
         let keep_from = if pending_here { self.pend_base } else { self.lins[li].used };
-        let cap = self.mask_cap;
         let lin = &mut self.lins[li];
         let (m, n) = (lin.m, lin.n);
-        if r.len() != rows * n || wr.len() != rows * m || rows > cap.saturating_sub(lin.made - keep_from) {
+        if r.len() != rows * n || wr.len() != rows * m || rows > lin.room(keep_from) {
             return 0;
         }
-        for t in 0..rows {
-            let slot = (lin.made + t) % cap;
-            lin.r[slot * n..(slot + 1) * n].copy_from_slice(&r[t * n..(t + 1) * n]);
-            lin.wr[slot * m..(slot + 1) * m].copy_from_slice(&wr[t * m..(t + 1) * m]);
-        }
-        lin.made += rows;
+        lin.push_rows(rows, r, wr);
         rows
     }
 
@@ -483,7 +557,7 @@ impl State {
                 continue;
             }
             let keep_from = if self.pending && self.stage == li { self.pend_base } else { l.used };
-            room = room.min(self.mask_cap.saturating_sub(l.made - keep_from));
+            room = room.min(l.room(keep_from));
         }
         room
     }
@@ -516,10 +590,12 @@ impl State {
             let lin = &mut self.lins[li];
             let m = lin.m;
             for t in 0..rows {
-                let slot = (self.pend_base + t) % self.mask_cap;
+                let slot = (self.pend_base + t) % lin.cap;
                 lin.wr[slot * m..(slot + 1) * m].iter_mut().for_each(|v| *v = 0);
             }
         }
+        #[cfg(any(test, feature = "dev-shim"))]
+        dev_shim::on_abort(self);
         if self.in_pass {
             // a pass given up after its last linear has already moved the position: put it back (the rows
             // of an unfinished pass, drafts and filler rows among them, are not part of the conversation)
@@ -614,7 +690,7 @@ impl State {
             return ERR_SHAPE;
         }
         while self.is_local(self.stage) {
-            if self.weights.is_empty() {
+            if !self.has_w(self.stage) {
                 // the weights live in the page's local-linear workers: hand out the quantized rows
                 return self.local_prepare_ext();
             }
@@ -629,8 +705,12 @@ impl State {
         }
         let rows = self.rows;
         let (a, cap) = (self.cfg.a, self.cfg.cap);
+        let checks = self.cfg.checks;
         let lin = &mut self.lins[li];
         let n = lin.n;
+        if lin.u.len() != checks * lin.m || lin.uw.len() != checks * n {
+            return ERR_SHAPE; // no check values for this linear: nothing is sent whose reply could not be checked
+        }
         if lin.made - lin.used < rows {
             return ERR_MASKS;
         }
@@ -645,7 +725,7 @@ impl State {
                 }
                 None => return ERR_QUANT,
             }
-            let slot = (lin.used + t) % self.mask_cap;
+            let slot = (lin.used + t) % lin.cap;
             let r = &mut lin.r[slot * n..(slot + 1) * n];
             for i in 0..n {
                 self.xhat[t * n + i] = (xq[i] as u32).wrapping_add(r[i]);
@@ -705,7 +785,7 @@ impl State {
         {
             let lin = &mut self.lins[li];
             for t in 0..rows {
-                let slot = (self.pend_base + t) % self.mask_cap;
+                let slot = (self.pend_base + t) % lin.cap;
                 let wr = &mut lin.wr[slot * m..(slot + 1) * m];
                 for j in 0..m {
                     let i = t * m + j;
@@ -833,6 +913,9 @@ impl State {
     /// The final norm and the int8 head on row `t` of the pass.
     pub(crate) fn head_of(&mut self, t: usize) -> i32 {
         let (h, v) = (self.cfg.hidden, self.cfg.vocab);
+        if !self.head_ready || self.head_w8.len() != v * h {
+            return ERR_SHAPE; // the head is not in this module: the page asks the provider's masked head
+        }
         let last = &self.hs[t * h..(t + 1) * h];
         let w = &self.small[self.final_norm..self.final_norm + h];
         let mut hn = vec![0f32; h];
@@ -1011,6 +1094,10 @@ pub extern "C" fn pgw_set_mask_capacity(rows: u32) {
 
 #[no_mangle]
 pub extern "C" fn pgw_masks_left_of(li: u32) -> u32 {
+    #[cfg(any(test, feature = "dev-shim"))]
+    if li as usize == st().lins.len() {
+        return dev_shim::head_masks_left();
+    }
     st().masks_left_of(li as usize) as u32
 }
 
@@ -1066,7 +1153,14 @@ pub unsafe extern "C" fn pgw_make_checks_with(li: u32, w: *const u8, len: usize)
 /// `r` points to `rows * n` u32 and `wr` to `rows * m` u32 of linear `li`.
 #[no_mangle]
 pub unsafe extern "C" fn pgw_import_masks(li: u32, rows: u32, r: *const u32, wr: *const u32) -> u32 {
+    #[cfg(any(test, feature = "dev-shim"))]
+    if li as usize == st().lins.len() {
+        return dev_shim::head_import_masks(rows, r, wr);
+    }
     let s = st();
+    if li as usize >= s.lins.len() {
+        return 0;
+    }
     let (m, n) = (s.lins[li as usize].m, s.lins[li as usize].n);
     s.import_masks(li as usize, rows as usize, std::slice::from_raw_parts(r, rows as usize * n),
                    std::slice::from_raw_parts(wr, rows as usize * m)) as u32

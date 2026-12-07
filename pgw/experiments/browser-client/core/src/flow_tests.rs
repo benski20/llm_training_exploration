@@ -98,8 +98,8 @@ fn pass_abort_redo_and_reset_give_the_same_tokens_with_fresh_masks() {
     assert!(b.lins[2].used > used);
     // every used mask row is zero in memory
     for l in &b.lins {
-        let live: Vec<usize> = (l.used..l.made).map(|i| i % b.mask_cap).collect();
-        for slot in (0..b.mask_cap).filter(|s| !live.contains(s)) {
+        let live: Vec<usize> = (l.used..l.made).map(|i| i % l.cap).collect();
+        for slot in (0..l.cap).filter(|s| !live.contains(s)) {
             assert!(l.r[slot * l.n..(slot + 1) * l.n].iter().all(|&v| v == 0));
             assert!(l.wr[slot * l.m..(slot + 1) * l.m].iter().all(|&v| v == 0));
         }

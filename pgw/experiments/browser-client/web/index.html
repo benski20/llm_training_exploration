@@ -21,6 +21,7 @@
       <button id="start" type="submit">Start</button>
     </div>
     <div id="models" class="models" role="radiogroup" aria-label="Model" hidden></div>
+    <div id="modes" class="models" role="radiogroup" aria-label="Download" hidden></div>
     <p id="signup-error" class="error" role="alert" hidden></p>
   </form>
   <p id="signup-note" class="fine"></p>
@@ -39,6 +40,7 @@
         encrypts each step, the GPU computes on masked data, and this browser checks and decrypts the result. The speed
         therefore follows your connection: its delay to our server, and its upload speed.</p>
     </details>
+    <p id="mask-status" class="mask-status" aria-live="polite" hidden></p>
   </header>
 
   <section id="loading" class="loading" aria-live="polite">
@@ -67,6 +69,11 @@
         code running now: <code id="bundle-hash">computing</code>. You can compare it with the value we publish.</li>
       <li><b>A small model.</b> The model (<span id="model-name">loading</span>) is a small one, chosen so that a
         browser can drive it. Expect simple answers and mistakes. <span id="model-files"></span></li>
+      <li id="mode-note" hidden><b>No model download.</b> In this mode this browser never holds the model's weights.
+        Our server computes the mask corrections, the check values and the word lookup under encryption, and
+        this page verifies them before it uses them. This part of the design is newer and has not had an
+        independent security review. <span id="mode-note-double" hidden><b>Development server:</b> a test double
+        stands in for the encrypted mask service here; it protects nothing.</span></li>
       <li><b>Not reviewed yet.</b> The protocol and its implementation have not had an independent security
         review yet.</li>
     </ul>
