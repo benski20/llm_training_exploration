@@ -69,11 +69,13 @@ for entry in "${structures[@]}"; do
     sleep 0.5
   done
   if node "$here/tools/run.js" --assets "$d/assets" --ref "$d/ref.json" --shots "$d/shots" --only main,stream \
-       --upstream "ws://127.0.0.1:$port/pgw/v1/stream" ${web:+--web "$web"} >"$d/run.log" 2>&1; then
-    echo "PASS  $name  ($(grep -c '^PASS' "$d/run.log") checks)"
+       --upstream "ws://127.0.0.1:$port/pgw/v1/stream" ${web:+--web "$web"} >"$d/run.log" 2>&1 \
+     && node "$here/tools/run_rows.js" --assets "$d/assets" --ref "$d/ref.json" --rows 3 \
+       --upstream "ws://127.0.0.1:$port/pgw/v1/stream" ${web:+--web "$web"} >"$d/rows.json" 2>&1; then
+    echo "PASS  $name  ($(grep -c '^PASS' "$d/run.log") checks; 3 rows per pass: same tokens, fixed schedule)"
   else
     echo "FAIL  $name"
-    grep '^FAIL' "$d/run.log" || tail -5 "$d/run.log"
+    grep "^FAIL" "$d/run.log" || { tail -5 "$d/run.log"; [ -f "$d/rows.json" ] && tail -5 "$d/rows.json"; }
     failed="$failed $name"
   fi
   cleanup

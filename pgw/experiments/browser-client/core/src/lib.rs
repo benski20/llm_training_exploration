@@ -19,6 +19,7 @@
 //!
 //! Nothing here is specific to one model size: every dimension comes from `pgw_init` / `pgw_add_linear`.
 
+pub mod draft;
 pub mod float;
 pub mod local;
 #[cfg(test)]
@@ -111,6 +112,11 @@ pub struct State {
     poisoned: bool,
     /// Bit `k`: the linears of kind `k` (0 qkv, 1 o, 2 gate_up, 3 down) are computed in the page (`local.rs`).
     local: u32,
+    /// Draft sources (`draft.rs`): the final-norm features of the rows `head_of` read in the last pass, the
+    /// feature the next draft starts from, and the optional draft head. Drafts never decide a token.
+    feat_rows: Vec<f32>,
+    draft_feat: Vec<f32>,
+    draft_head: Option<draft::DraftHead>,
     pub stat_local_rows: u64,
     pub stat_rows_checked: u64,
     pub stat_bits_hist: [u32; 13],
@@ -241,7 +247,8 @@ impl State {
                 head_wnorm: 0.0, head_nmax: 0, head_rows_done: 0, head_int8: false, head_scale_set: false, kc: Vec::new(), vc: Vec::new(), pos: 0, rows: 0, start: 0, stage: 0,
                 hs: Vec::new(), x: Vec::new(), sx: Vec::new(), xhat: Vec::new(), pending: false, pend_base: 0, pending_local: false,
                 in_pass: false, mask_cap: 64, out: Vec::new(),
-                logits: Vec::new(), poisoned: false, local: 0, stat_local_rows: 0, stat_rows_checked: 0, stat_bits_hist: [0; 13], cfg }
+                logits: Vec::new(), poisoned: false, local: 0, feat_rows: Vec::new(), draft_feat: Vec::new(),
+                draft_head: None, stat_local_rows: 0, stat_rows_checked: 0, stat_bits_hist: [0; 13], cfg }
     }
 
     pub fn set_small(&mut self, small: Vec<f32>, offs: &[u32]) {
@@ -513,6 +520,11 @@ impl State {
                 lin.wr[slot * m..(slot + 1) * m].iter_mut().for_each(|v| *v = 0);
             }
         }
+        if self.in_pass {
+            // a pass given up after its last linear has already moved the position: put it back (the rows
+            // of an unfinished pass, drafts and filler rows among them, are not part of the conversation)
+            self.pos = self.start;
+        }
         self.pending = false;
         self.pending_local = false;
         self.in_pass = false;
@@ -533,6 +545,9 @@ impl State {
             c.iter_mut().for_each(|f| *f = 0.0);
         }
         self.logits.iter_mut().for_each(|f| *f = 0.0);
+        for v in [&mut self.feat_rows, &mut self.draft_feat] {
+            v.iter_mut().for_each(|f| *f = 0.0);
+        }
         self.pos = 0;
     }
 
@@ -827,6 +842,12 @@ impl State {
             return ERR_QUANT;
         };
         let xq16: Vec<i16> = xq.iter().map(|&q| q as i16).collect();
+        // what a draft head reads (`draft.rs`); wiped with the conversation
+        if self.feat_rows.len() != self.rows * h {
+            self.feat_rows.iter_mut().for_each(|f| *f = 0.0);
+            self.feat_rows = vec![0f32; self.rows * h];
+        }
+        self.feat_rows[t * h..(t + 1) * h].copy_from_slice(&hn);
         self.logits.resize(v, 0.0);
         let (mut best, mut arg) = (f32::NEG_INFINITY, 0usize);
         for j in 0..v {

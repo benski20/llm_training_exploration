@@ -229,24 +229,26 @@ impl State {
         if self.poisoned {
             return ERR_POISONED;
         }
-        if self.stage < self.lins.len() || t >= self.rows {
+        if !self.in_pass || self.stage != self.lins.len() || t >= self.rows {
             return ERR_SHAPE;
         }
         self.head_of(t)
     }
 
     /// Keep the first `n` rows of the finished pass in the KV cache and drop the others (drafts the model did
-    /// not confirm; `n = 0` drops a dummy pass). The dropped rows' cache entries are overwritten by the next pass; their mask rows stay
-    /// used.
+    /// not confirm; `n = 0` drops a dummy pass), and end the pass. The dropped rows' cache entries are
+    /// overwritten by the next pass; their mask rows stay used.
     pub fn pass_keep(&mut self, n: usize) -> i32 {
         if self.poisoned {
             return ERR_POISONED;
         }
-        if self.stage < self.lins.len() || n > self.rows || self.pos != self.start + self.rows {
+        if !self.in_pass || self.stage != self.lins.len() || n > self.rows || self.pos != self.start + self.rows {
             return ERR_SHAPE;
         }
         self.pos = self.start + n;
         self.rows = n;
+        self.stage += 1; // the pass is over, as after `head` / `pass_end`
+        self.in_pass = false;
         0
     }
 }

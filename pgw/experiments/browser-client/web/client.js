@@ -111,6 +111,10 @@ export class Client {
     this.fillLi = 0;
     this.seq = 0;
     this.waiters = new Map();
+    this.rows = 1;         // rows per decode pass (fixed for the session)
+    this.hist = [];        // the conversation's token ids that are in the key/value cache (for prompt lookup)
+    this.owed = 0;         // dummy passes still due (see chat)
+    this.draining = false;
   }
 
   // ---- model files: every piece is checked against the manifest before it is used or cached ----
@@ -156,7 +160,7 @@ export class Client {
     return buf;
   }
 
-  async load({ config, assetsBase, wasmUrl, maxPos, torchVec, stream, workers, localWorkers, local, onProgress }) {
+  async load({ config, assetsBase, wasmUrl, maxPos, torchVec, stream, workers, localWorkers, local, rows, draft, onProgress }) {
     const S = this.stats;
     const t0 = now();
     const progress = onProgress || (() => {});
@@ -208,7 +212,14 @@ export class Client {
     if ((a.tied_head === false) !== ownHead || (ownHead && (B.head.bytes !== a.vocab * a.hidden || !ix.head_scale || ix.head_scale[1] !== a.vocab))) {
       throw new ClientError('config', 'The model manifest is inconsistent. Nothing was run.');
     }
-    const total = meta.total_bytes;
+    // Rows per decode pass (public, fixed for the session): the pending token plus rows - 1 drafted tokens.
+    // The drafts come from prompt lookup and, when the manifest lists one and the embeddings are in this
+    // module, the model's draft head: one more public file, checked like every other.
+    this.rows = Math.max(1, Math.min(Math.floor(rows || 1), 4));
+    const headPieces = meta.draft && meta.draft.format === 'pgw-web-draft-head/1' && Array.isArray(meta.draft.pieces) ? meta.draft.pieces : [];
+    const wantHead = this.rows > 1 && headPieces.length > 0 && !this.stream && draft !== 'lookup' && draft !== 'none';
+    this.draftMode = this.rows > 1 && draft !== 'none' ? 1 : 0;      // bit 0: prompt lookup, bit 1: draft head
+    const total = meta.total_bytes + (wantHead ? meta.draft.bytes : 0);
     let done = 0;
     const tick = (n) => { done += n; progress({ phase: 'files', done, total, network: S.download_bytes }); };
     const jobs = [];
@@ -217,8 +228,15 @@ export class Client {
       for (const piece of B[k].pieces) { jobs.push({ k, off, piece }); off += piece.bytes; }
       if (off !== B[k].bytes) throw new ClientError('config', 'The model manifest is inconsistent. Nothing was run.');
     }
+    if (wantHead) {
+      let off = 0;
+      for (const piece of headPieces) { jobs.push({ k: 'draft', off, piece }); off += piece.bytes; }
+      if (off !== meta.draft.bytes) throw new ClientError('config', 'The model manifest is inconsistent. Nothing was run.');
+    }
     if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
     const dest = { tokenizer: { js: new Uint8Array(B.tokenizer.bytes) } };
+    if (wantHead) dest.draft = { js: new Uint8Array(meta.draft.bytes) };
+    const known = jobs.map((j) => j.piece.file).concat(headPieces.map((x) => x.file));   // files of this model version
     let backend = null, store = null;
     if (this.stream) {
       store = await PieceStore.open(meta.fingerprint);
@@ -244,7 +262,7 @@ export class Client {
             .catch(() => { S.cache_write_failed = true; }),
         };
         // drop pieces of older versions of this model
-        const keep = new Set(jobs.map((j) => new URL(assetsBase + j.piece.file, self.location.href).href));
+        const keep = new Set(known.map((f) => new URL(assetsBase + f, self.location.href).href));
         cache.keys().then((ks) => ks.forEach((rq) => { if (rq.url.startsWith(new URL(assetsBase, self.location.href).href) && !keep.has(rq.url)) cache.delete(rq); })).catch(() => {});
       }
       for (const k of ['small', 'embed', 'weights']) dest[k] = { ptr: ex.pgw_alloc(B[k].bytes) };
@@ -264,7 +282,7 @@ export class Client {
     };
     await Promise.all([lane(), lane(), lane(), lane()]);
     S.t.files_ms = now() - t0;
-    if (store) store.prune(new Set(jobs.map((j) => j.piece.file))).catch(() => {});
+    if (store) store.prune(new Set(known)).catch(() => {});
 
     let t = now();
     progress({ phase: 'prepare', done: 0, total: 1 });
@@ -366,6 +384,15 @@ export class Client {
       ex.pgw_free(wtmp, wmax);
       await localsReady;
     }
+    if (wantHead) {
+      // the draft head only proposes tokens (drafts are kept only when the model itself confirms them)
+      const ptr = ex.pgw_alloc(dest.draft.js.length);
+      new Uint8Array(mem.buffer, ptr, dest.draft.js.length).set(dest.draft.js);
+      if (ex.pgw_draft_load(ptr, dest.draft.js.length) === 0) this.draftMode |= 2;
+      ex.pgw_free(ptr, dest.draft.js.length);
+    }
+    S.rows = this.rows;
+    S.draft = this.rows === 1 ? 'off' : (this.draftMode & 2) ? 'head+lookup' : (this.draftMode & 1) ? 'lookup' : 'none';
     S.t.check_values_ms = now() - t;
     S.t.load_ms = now() - t0;
     S.wasm_memory_bytes = mem.buffer.byteLength;
@@ -596,6 +623,7 @@ export class Client {
   connected() { return !!this.ws && this.ws.readyState === 1; }
 
   stop() {
+    if (this.draining) { this.stopPending = true; return; }   // dummy passes are not the visitor's to cancel: the stop applies to the turn that waits for them
     this.stopFlag = true;
     for (const w of this.waiters.values()) w.bad(new ClientError('stopped', 'Stopped.'));
     this.waiters.clear();
@@ -603,7 +631,8 @@ export class Client {
   }
 
   // One pass over `ids` (new rows of the conversation). With `wantLogits`, ends with the LM head and returns
-  // the greedy token; the logits stay in the module for sampling.
+  // the greedy token; the logits stay in the module for sampling. With `wantLogits === 'rows'` the pass is left
+  // open for the caller: pgw_head_row for every row, then pgw_pass_keep.
   async pass(ids, wantLogits) {
     const { ex, mem, meta } = this;
     if (this.stopFlag) throw new ClientError('stopped', 'Stopped.');
@@ -632,7 +661,7 @@ export class Client {
     ex.pgw_free(idPtr, ids.length * 4);
     if (rc === -5) throw integrityError();
     if (rc !== 0) throw new ClientError('internal', 'The page could not start this step (code ' + rc + ').');
-    const P = { rows: ids.length, trips: 0, prep_ms: 0, finish_ms: 0, net_ms: 0, up: 0, down: 0, provider_ms: 0, head_ms: 0, local_ms: 0 };
+    const P = { rows: ids.length, trips: 0, prep_ms: 0, finish_ms: 0, net_ms: 0, up: 0, down: 0, provider_ms: 0, head_ms: 0, local_ms: 0, mask_ms: 0 };
     const t0 = now();
     try {
       for (;;) {
@@ -655,7 +684,7 @@ export class Client {
         const waiting = new Promise((ok, bad) => { this.waiters.set(id, { ok, bad }); });
         this.ws.send(req);
         // while the request travels: one unit of mask work, so the pool is refilled as fast as it is used
-        if (ids.length === 1 && !this.stream) this.maskUnit(1);
+        if (ids.length <= this.rows && !this.stream) { const tm = now(); this.maskUnit(ids.length); P.mask_ms += now() - tm; }
         const reply = await waiting;
         P.net_ms += now() - t;
         t = now();
@@ -680,7 +709,9 @@ export class Client {
       throw e;
     }
     let tok = -1;
-    if (wantLogits) {
+    if (wantLogits === 'rows') {
+      P.open = true;
+    } else if (wantLogits) {
       const t = now();
       tok = ex.pgw_head();
       if (tok < 0) throw new ClientError('internal', 'The page could not compute the next token (code ' + tok + ').');
@@ -714,11 +745,111 @@ export class Client {
   newConversation() {
     this.ex.pgw_reset_conversation();
     this.pending = [];
+    this.hist = [];
+  }
+
+  // ---- several rows per decode pass (?rows=N) ----
+  //
+  // A decode pass always has exactly `this.rows` rows: the pending token, then drafted next tokens, then filler
+  // rows. The pass returns the model's own next token after every row. A drafted row is kept only if its draft
+  // equals the token the model itself chose for the row before it: drafts decide how many tokens a pass yields,
+  // never which. Every row takes its own mask row, used once, kept or not.
+  //
+  // What the provider sees must not depend on how well the drafts did (it would learn how predictable the text
+  // is). So the schedule is fixed: `rows` rows in every pass, and one decode pass per generated token. An answer
+  // of N tokens takes N - 1 decode passes whatever was accepted; the passes that are left when the answer is
+  // complete run afterwards as dummy passes (filler rows, the same work in the page, nothing kept), see drain().
+
+  // `k` draft tokens after the conversation `ctx` (its last id is the pending token); -1 where there is none.
+  // The same work for every call: the core reads its whole lookup window and runs k head steps.
+  draft(ctx, k) {
+    if (k < 1) return [];
+    const { ex, mem } = this;
+    const tail = ctx.slice(-4096);
+    const ptr = ex.pgw_alloc((tail.length + k) * 4 + 4);
+    new Uint32Array(mem.buffer, ptr, tail.length).set(tail);
+    const outPtr = ptr + tail.length * 4;
+    ex.pgw_draft(ptr, tail.length, k, this.draftMode, outPtr);
+    const out = Array.from(new Int32Array(mem.buffer, outPtr, k));
+    new Uint8Array(mem.buffer, ptr, (tail.length + k) * 4).fill(0);
+    ex.pgw_free(ptr, (tail.length + k) * 4 + 4);
+    return out;
+  }
+
+  filler(n) {
+    const r = crypto.getRandomValues(new Uint32Array(n));
+    return Array.from(r, (v) => v % this.meta.arch.vocab);
+  }
+
+  // One decode pass. `ctx`: the conversation up to and including the pending token, or null for a dummy pass.
+  // Returns the model's own token after every row (chosen with the turn's sampling settings) and the drafts
+  // that rode along; the pass stays open until keepRows().
+  async decodePass(ctx, o) {
+    const { ex } = this;
+    const R = this.rows;
+    const t0 = now();
+    const drafts = this.draft(ctx || this.hist, R - 1);          // a dummy pass drafts too: the same work
+    const cut = drafts.indexOf(-1);
+    const nDrafts = ctx ? (cut < 0 ? drafts.length : cut) : 0;
+    const ids = ctx ? [ctx[ctx.length - 1]].concat(drafts.slice(0, nDrafts), this.filler(R - 1 - nDrafts)) : this.filler(R);
+    const draftMs = now() - t0;
+    await this.pass(ids, 'rows');
+    const P = this.stats.passes[this.stats.passes.length - 1];
+    const t = now();
+    const toks = [];
+    for (let r = 0; r < R; r++) {            // every row's head and choice, always
+      const g = ex.pgw_head_row(r);
+      if (g < 0) {
+        ex.pgw_pass_keep(0);                 // as if the pass had not run: its mask rows stay spent
+        throw new ClientError('internal', 'The page could not compute the next token (code ' + g + ').');
+      }
+      toks.push(this.choose(g, o));
+    }
+    P.head_ms = now() - t;
+    P.draft_ms = draftMs;
+    P.total_ms += P.head_ms + draftMs;
+    P.dummy = !ctx;
+    return { ids, nDrafts, toks, P };
+  }
+
+  // Keep the first `n` rows of the open pass in the key/value cache (0 after a dummy pass); `featRow` is the
+  // row that produced the newest token (the next draft starts from its feature).
+  keepRows(n, featRow) {
+    if (featRow >= 0) this.ex.pgw_draft_take(featRow);
+    if (this.ex.pgw_pass_keep(n) !== 0) throw new ClientError('internal', 'The page could not finish this step.');
+  }
+
+  // The dummy passes that are due: after an answer (the visitor already has it), or left over from a turn whose
+  // connection was lost. They cannot be cancelled, and the next message waits for them.
+  async drain() {
+    const { ex } = this;
+    const t0 = now();
+    let passes = 0;
+    if (this.owed < 1 || this.draining) return { passes, ms: 0, owed: this.owed };
+    this.draining = true;
+    this.busy = true;
+    this.stopFlag = false;
+    try {
+      while (this.owed > 0 && ex.pgw_position() + this.rows <= this.maxPos) {
+        await this.decodePass(null, this.lastOpts || {});
+        this.keepRows(0, -1);
+        this.owed--;
+        passes++;
+      }
+    } catch (e) {
+      if (e.code === 'integrity') this.owed = 0;     // the conversation has been stopped: nothing more is sent
+      throw e;
+    } finally {
+      this.draining = false;
+      this.busy = false;
+    }
+    return { passes, ms: now() - t0, owed: this.owed };
   }
 
   // One user turn on the kept key/value cache: only the new rows are sent.
   async chat(user, o, onToken) {
     const { ex } = this;
+    const R = this.rows;
     const lim = o.limits || {};
     const pos = ex.pgw_position();
     const first = pos === 0 && this.pending.length === 0;
@@ -728,47 +859,79 @@ export class Client {
       throw new ClientError('prompt_too_long', `This message is too long for the preview: ${newIds.length} tokens, the limit is ${maxPrompt}. Please shorten it.`);
     }
     const feed = this.pending.concat(newIds);
-    if (pos + feed.length + 1 > this.maxPos) {
+    if (pos + feed.length + R > this.maxPos) {
       throw new ClientError('context_full', 'This conversation has reached the length the preview supports. Start a new chat to continue.');
     }
-    const budget = Math.max(1, Math.min(o.max_tokens || lim.max_new_tokens || 200, this.maxPos - pos - feed.length));
+    // every decode pass (dummy passes too) needs room for its R rows
+    const budget = Math.max(1, Math.min(o.max_tokens || lim.max_new_tokens || 200, this.maxPos - pos - feed.length - (R - 1)));
     const eos = this.eos;
     const out = [];
     const before = this.pending;
+    const histBefore = this.hist;
     const chunk = Math.max(1, Math.min(o.chunk || this.chunk, this.maskCap));
     let committed = 0, finish = 'length', firstLogits = null;
-    this.stopFlag = false;
+    this.stopFlag = !!this.stopPending;      // a stop pressed while this turn waited for dummy passes
+    this.stopPending = false;
     this.busy = true;
+    this.lastOpts = { temperature: o.temperature, top_p: o.top_p, top_k: o.top_k };
     const t0 = now();
-    let tFirst = 0;
+    let tFirst = 0, tLast = 0;
+    let passes = 0, failed = false;      // decode passes of this turn that ran to their end
     const mark = this.stats.passes.length;
+    const emit = (tk) => {
+      out.push(tk);
+      tLast = now();
+      if (out.length === 1) tFirst = tLast;
+      if (onToken) onToken({ text: this.tok.decode(out), tokens: out.length, elapsed_ms: tLast - tFirst, ttft_ms: tFirst - t0 });
+      if (eos.has(tk)) { finish = 'stop'; return false; }
+      return out.length < budget;
+    };
     try {
-      let g = -1;
+      let g = -1, lastRows = 0;
       while (committed < feed.length) {
         const ids = feed.slice(committed, committed + chunk);
         g = await this.pass(ids, committed + ids.length === feed.length);
         committed += ids.length;
+        lastRows = ids.length;
       }
-      for (;;) {
-        if (o.keep_first_logits && !firstLogits) firstLogits = this.logits();
-        const tk = this.choose(g, o);
-        out.push(tk);
-        if (out.length === 1) tFirst = now();
-        if (onToken) onToken({ text: this.tok.decode(out), tokens: out.length, elapsed_ms: now() - tFirst, ttft_ms: tFirst - t0 });
-        if (eos.has(tk)) { finish = 'stop'; break; }
-        if (out.length >= budget) break;
-        g = await this.pass([tk], true);
+      if (o.keep_first_logits) firstLogits = this.logits();
+      if (R > 1) ex.pgw_draft_take(lastRows - 1);
+      let more = emit(this.choose(g, o));
+      const ctx = histBefore.concat(feed);
+      while (more) {
+        ctx.push(out[out.length - 1]);                         // the pending token: fed in row 0 of this pass
+        if (R === 1) {
+          more = emit(this.choose(await this.pass([out[out.length - 1]], true), o));
+          passes++;
+          continue;
+        }
+        const { ids, nDrafts, toks } = await this.decodePass(ctx, o);
+        passes++;
+        // row 0 was fed the model's own token, so toks[0] is the next token. Row r + 1 was fed draft r: if the
+        // draft equals toks[r], row r + 1 was fed the model's own token too and toks[r + 1] is the token after.
+        let kept = 0;
+        for (;;) {
+          more = emit(toks[kept]);
+          if (!more || kept >= nDrafts || ids[kept + 1] !== toks[kept]) break;
+          ctx.push(ids[kept + 1]);
+          kept++;
+        }
+        this.keepRows(kept + 1, kept);
       }
     } catch (e) {
-      if (e.code !== 'stopped') throw e;
-      finish = 'cancelled';
+      failed = e.code !== 'stopped';
+      if (!failed) finish = 'cancelled';
+      else if (e.code !== 'integrity' && R > 1 && out.length) this.owed += Math.max(0, out.length - 1 - passes);
+      if (failed) throw e;
     } finally {
       // what the next turn must feed first: the last token (not in the cache yet) and the end-of-turn mark
       if (out.length) {
         const last = out[out.length - 1];
         this.pending = last === this.imEnd ? [last] : [last, this.imEnd];
+        this.hist = histBefore.concat(feed, out.slice(0, -1));
       } else if (committed > 0) {
         this.pending = feed.slice(committed).concat([this.imEnd]);
+        this.hist = histBefore.concat(feed.slice(0, committed));
       } else {
         this.pending = before; // nothing of this turn reached the cache: the turn is dropped
       }
@@ -776,18 +939,29 @@ export class Client {
       this.stopFlag = false;
       this.stats.wasm_memory_bytes = this.mem.buffer.byteLength;
     }
-    const passes = this.stats.passes.slice(mark);
-    const dec = passes.filter((p) => p.rows === 1 && p.head_ms > 0);
-    const sum = (k) => dec.reduce((x, p) => x + p[k], 0);
+    // One decode pass per generated token: what is left of that runs as dummy passes (drain), also after a stop.
+    if (R > 1 && out.length) this.owed += Math.max(0, out.length - 1 - passes);
+    const all = this.stats.passes.slice(mark);
+    const dec = all.filter((p) => R > 1 ? p.open : p.rows === 1 && p.head_ms > 0);
+    const sum = (k) => dec.reduce((x, p) => x + (p[k] || 0), 0);
+    const n = out.length - 1;                                   // tokens after the first
     return {
       prompt_ids: newIds, feed_rows: feed.length, tokens: out, text: this.tok.decode(out), finish,
       first_logits: firstLogits, ttft_ms: tFirst ? tFirst - t0 : null, total_ms: now() - t0,
+      rows: R, draft: this.stats.draft, dummy_passes_owed: this.owed,
       decode: dec.length ? {
-        tokens: dec.length, tok_per_s: dec.length / (sum('total_ms') / 1e3), trips_per_token: sum('trips') / dec.length,
-        wait_ms_per_trip: sum('net_ms') / sum('trips'), up_bytes_per_token: sum('up') / dec.length,
+        // the speed the visitor sees: tokens after the first over the time until the answer was complete
+        tokens: R > 1 ? n : dec.length, tok_per_s: R > 1 ? n / ((tLast - tFirst) / 1e3) : dec.length / (sum('total_ms') / 1e3),
+        passes: dec.length, tokens_per_pass: R > 1 ? n / dec.length : 1, ms_per_pass: sum('total_ms') / dec.length,
+        trips_per_token: sum('trips') / dec.length,          // round trips per decode pass
+        wait_ms_per_trip: sum('net_ms') / sum('trips'),
+        // with one pass per generated token (dummy passes included) a token costs one pass of traffic
+        up_bytes_per_token: sum('up') / dec.length,
         down_bytes_per_token: sum('down') / dec.length,
         head_ms_per_token: sum('head_ms') / dec.length, client_ms_per_trip: (sum('prep_ms') + sum('finish_ms')) / sum('trips'),
         provider_ms_per_trip: sum('provider_ms') / sum('trips'), local_ms_per_token: sum('local_ms') / dec.length,
+        draft_ms_per_pass: sum('draft_ms') / dec.length, prep_ms_per_trip: sum('prep_ms') / sum('trips'),
+        finish_ms_per_trip: sum('finish_ms') / sum('trips'), mask_ms_per_trip: sum('mask_ms') / sum('trips'),
       } : null,
     };
   }

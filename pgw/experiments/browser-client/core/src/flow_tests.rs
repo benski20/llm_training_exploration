@@ -332,6 +332,151 @@ fn external_local_linears_equal_in_module_ones() {
     assert_eq!(a.logits, b.logits);
 }
 
+fn rows_pass(st: &mut State, ids: &[u32]) {
+    assert_eq!(st.pass_begin(ids), 0);
+    loop {
+        let li = st.trip_prepare();
+        assert!(li >= 0, "prepare {li}");
+        if li as usize >= st.lins.len() {
+            break;
+        }
+        let y = provider(st, li as usize, ids.len());
+        assert_eq!(st.trip_finish(&y), 0);
+    }
+}
+
+/// Several rows per pass (SPEED.md): whatever the drafts are (right, wrong, missing), the tokens are those of
+/// one row per pass, because every token is the model's own for a row whose input the model confirmed. Each
+/// pass has exactly R rows and each row takes its own mask row; a dummy pass leaves the conversation as it was.
+#[test]
+fn rows_per_pass_give_the_same_tokens_whatever_the_drafts() {
+    let n_tok = 4usize; // the tiny model has 8 positions: 2 prompt rows, then passes of up to 3 rows
+    let mut a = tiny_local(11);
+    make(&mut a, 2);
+    let mut tok = run_pass(&mut a, &[1, 2]);
+    let mut want = vec![tok];
+    for _ in 1..n_tok {
+        make(&mut a, 1);
+        tok = run_pass(&mut a, &[tok as u32]);
+        want.push(tok);
+    }
+    let want_logits = a.logits.clone();
+
+    // a pass given up after its last linear (a stop before the rows are kept) leaves the position where it was
+    let mut c = tiny_local(11);
+    make(&mut c, 5);
+    assert_eq!(run_pass(&mut c, &[1, 2]), want[0]);
+    rows_pass(&mut c, &[want[0] as u32, 7, 7]);
+    assert_eq!(c.position(), 5);
+    c.pass_abort();
+    assert_eq!(c.position(), 2);
+    assert_eq!(c.head_row(0), ERR_SHAPE);
+    make(&mut c, 1);
+    assert_eq!(run_pass(&mut c, &[want[0] as u32]), want[1]);
+
+    // drafts: 0 = always right (an oracle), 1 = always wrong, 2 = none (filler rows), 3 = right then wrong
+    for (kind, rows) in [(0usize, 2usize), (0, 3), (1, 2), (1, 3), (2, 3), (3, 3)] {
+        let mut b = tiny_local(11);
+        make(&mut b, 2);
+        let mut out = vec![run_pass(&mut b, &[1, 2])];
+        assert_eq!(b.draft_take(1), 0);
+        let (mut passes, mut real) = (0usize, 0usize);
+        let used0 = b.lins[2].used;
+        while passes < n_tok - 1 {
+            make(&mut b, rows);
+            passes += 1;
+            if out.len() >= n_tok {
+                // the answer is complete: a dummy pass of filler rows; nothing of it stays
+                let pos = b.position();
+                rows_pass(&mut b, &vec![7u32; rows]);
+                for r in 0..rows {
+                    assert!(b.head_row(r) >= 0);
+                }
+                assert_eq!(b.pass_keep(0), 0);
+                assert_eq!(b.position(), pos);
+                continue;
+            }
+            real += 1;
+            let mut ids = vec![*out.last().unwrap() as u32];
+            for i in 0..rows - 1 {
+                let right = want.get(out.len() + i).map(|&t| t as u32);
+                let wrong = right.map(|t| (t + 1) % 20).unwrap_or(7);
+                ids.push(match kind {
+                    0 => right.unwrap_or(7),
+                    1 => wrong,
+                    2 => 7,
+                    _ => if i == 0 { right.unwrap_or(7) } else { wrong },
+                });
+            }
+            rows_pass(&mut b, &ids);
+            let mut kept = 0usize;
+            for r in 0..rows {
+                let t = b.head_row(r);
+                assert!(t >= 0);
+                if r == kept && out.len() < n_tok {
+                    out.push(t);
+                    assert_eq!(b.draft_take(r), 0);
+                    if out.len() == n_tok {
+                        assert_eq!(b.logits, want_logits, "kind {kind}, rows {rows}: the last logits");
+                    }
+                    if out.len() < n_tok && r + 1 < rows && ids[r + 1] == t as u32 {
+                        kept += 1;
+                    }
+                }
+            }
+            assert_eq!(b.head_row(rows), ERR_SHAPE);
+            assert_eq!(b.pass_keep(kept + 1), 0);
+            assert_eq!(b.pass_keep(kept + 1), ERR_SHAPE, "a pass is kept once");
+            assert_eq!(b.head_row(0), ERR_SHAPE);
+        }
+        assert_eq!(out, want, "kind {kind}, rows {rows}");
+        assert_eq!(passes, n_tok - 1, "one decode pass per generated token");
+        assert_eq!(b.lins[2].used - used0, rows * (n_tok - 1), "every row of every pass took its own mask row");
+        assert_eq!(b.position(), 2 + n_tok - 1, "the cache holds the conversation and nothing else");
+        if kind == 0 {
+            assert!(real < n_tok - 1, "right drafts finish the answer in fewer passes");
+        }
+        if kind == 1 || kind == 2 {
+            assert_eq!(real, n_tok - 1);
+        }
+    }
+}
+
+/// The draft sources only propose: with a head file loaded and prompt lookup on, `draft` returns ids inside
+/// the vocabulary or -1.
+#[test]
+fn drafts_are_proposals_inside_the_vocabulary() {
+    let mut st = tiny_local(11);
+    make(&mut st, 3);
+    let t = run_pass(&mut st, &[1, 2, 1]);
+    assert_eq!(st.draft_take(3), ERR_SHAPE);
+    assert_eq!(st.draft_take(2), 0);
+    let mut out = [0i32; 3];
+    // lookup alone on "1 2 1": the token that followed the earlier "1", then on from there
+    let n = st.draft(&[1, 2, 1], 3, draft::MODE_LOOKUP, &mut out);
+    assert_eq!((n, out), (3, [2, 1, 2]));
+    assert_eq!(st.draft(&[], 3, draft::MODE_LOOKUP | draft::MODE_HEAD, &mut out), 0);
+    assert_eq!(out, [-1, -1, -1]);
+    // a head for this tiny model: hidden 16, d 4, d1 8, a reduced vocabulary of 3 tokens
+    let mut blob = Vec::from(*b"PGWDH1\0\0");
+    for v in [16u32, 4, 8, 3, 4, 9, 19] {
+        blob.extend_from_slice(&v.to_le_bytes());
+    }
+    let floats = 16 + 16 + 4 + 8 + 4 + 4 + 4 + 8 + 4 + 16 + 3;
+    for i in 0..floats {
+        blob.extend_from_slice(&(0.5f32 + (i % 7) as f32 * 0.1).to_le_bytes());
+    }
+    let ints = 4 * 16 * 2 + 8 * 4 * 2 + 16 * 4 + 3 * 4;
+    blob.extend((0..ints).map(|i| ((i * 37 + 11) % 251) as u8));
+    assert_eq!(st.draft_load(&blob[1..]), ERR_SHAPE);
+    assert_eq!(st.draft_load(&blob), 0);
+    let n = st.draft(&[3, 5, t as u32], 3, draft::MODE_HEAD, &mut out);
+    assert_eq!(n, 3);
+    assert!(out.iter().all(|&d| [4, 9, 19].contains(&d)), "{out:?}");
+    st.reset_conversation();
+    assert!(st.draft_feat.iter().all(|&f| f == 0.0));
+}
+
 /// A model whose LM head is not its embedding table: the head comes as int8 rows with its scales. Handing over
 /// the derived head that way changes nothing; a different head gives that head's logits, not the embeddings'.
 #[test]

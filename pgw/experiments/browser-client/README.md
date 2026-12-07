@@ -12,10 +12,15 @@ repository's docs or code, **A** arithmetic from R and M figures.
 
 * **0.5B runs and is exact.** Sign-up, chat, multi-turn on the kept KV cache, sampling, stop. With greedy
   decoding the prompt ids, the tokens (two prompts and a two-turn conversation) and the first step's logits
-  (SHA-256) equal the native reference (M, 33 driver checks, all pass).
+  (SHA-256) equal the native reference (M, 51 driver checks, all pass).
 * **Local linears are the default** (`SPEED.md`): the page computes qkv, o and down itself from the public int8
   weights, the provider computes gate_up only: 24 round trips per token at 0.5B (28 at 7B) instead of 96 (112).
   `?local=0` keeps the old schedule. Masks, checks and wire format are unchanged.
+* **Several rows per pass is an option, off by default** (`?rows=2`, `SPEED.md` "Rows per pass in the page"):
+  the page drafts the next tokens (prompt lookup, and the model's 5.3 MB draft head when the manifest lists
+  it), sends a fixed number of rows in every decode pass and keeps the drafted tokens the model confirms. The
+  tokens are the same (M). The schedule does not follow the drafts: one decode pass per generated token, the
+  rest as dummy passes after the answer; the next message waits for them.
 * **Fail closed.** Every model file is checked against the manifest's SHA-256 before use (a file with one
   flipped bit is discarded, nothing runs, the download resumes on the next visit). A tampered reply fails its
   Freivalds check, is not used, and the conversation stops. A mask row is used once: cursors only grow, they
@@ -44,12 +49,13 @@ Away from localhost the speed is about `1 / (24 x round-trip time)`: `SPEED.md` 
 
 | path | what |
 |---|---|
-| `core/` | `pgw-web-core`: the client as one wasm module (C ABI, no wasm-bindgen). Reuses `rust/pgw-core-rs` (seed expansion, ring, Freivalds). `cargo test --release`: 12 tests |
+| `core/` | `pgw-web-core`: the client as one wasm module (C ABI, no wasm-bindgen). Reuses `rust/pgw-core-rs` (seed expansion, ring, Freivalds). `local.rs`: local linears and rows per pass; `draft.rs`: the draft sources. `cargo test --release`: 17 tests |
 | `web/` | the page: `index.html`, `style.css`, `favicon.svg`, `app.js` (screens), `worker.js` + `client.js` (the client, in a Web Worker), `store.js` (verified files), `maskworker.js`, `localworker.js`, `tokenizer.js`, `pgw_web_core.wasm` (committed; `BUILD.md` has the build command and hashes). No inline script, no third-party host |
-| `tools/export_assets.py` | pack -> public model files in 16 MB pieces + `manifest.json` (file, bytes, SHA-256, model, ring, pack fingerprint) |
+| `tools/export_assets.py` | pack -> public model files in 16 MB pieces + `manifest.json` (file, bytes, SHA-256, model, ring, pack fingerprint); also the model's shipped draft head, if there is one, as one more file (`manifest.draft`) |
 | `tools/reference.py` | native reference tokens and logits hashes (gateway engine, `PlainBackend`) |
 | `tools/devserver.js` | development server with the `/c/` contract (sign-up, config, assets, WebSocket relay to a compute service) |
 | `tools/run.js` | headless Chromium checks against the dev server; `tools/run_public.js`: the same comparison against a deployed URL |
+| `tools/run_rows.js` | `?rows=N` in headless Chromium: exactness, the fixed schedule (requests counted at the server) and the speed figures of `SPEED.md` |
 | `tools/synth_assets.py`, `tools/run_synth.js`, `tools/bench_shapes.js` | load test and kernel timings at a large model's shapes, no pack needed |
 | `tools/synth_pack.py`, `tools/run_structure.sh` | exactness on other model structures: small random packs (real pack format, real tokenizer) run by the native engine, a CPU provider and the page; tokens and first logits must be equal |
 | `tools/check_final_norm.py` | the core's final norm against torch on this machine, bit for bit |
@@ -70,13 +76,14 @@ python tools/reference.py --pack $PACK --tokens 24 --out /dev/shm/bc/ref.json \
 (cd core && CARGO_TARGET_DIR=/dev/shm/bc/target cargo test --release)
 tools/build.sh                                   # only after a change in core/
 node tools/run.js --assets /dev/shm/bc/assets --ref /dev/shm/bc/ref.json \
-  --upstream ws://127.0.0.1:18571/pgw/v1/stream  # [--only main,reload,stream,two_tabs,tamper,limits,corrupt_asset,picker,phone]
+  --upstream ws://127.0.0.1:18571/pgw/v1/stream  # [--only main,reload,stream,two_tabs,tamper,limits,corrupt_asset,picker,rows,phone]
 tools/run_structure.sh                           # other model structures (own provider on --port, 4 small packs, a few minutes)
 python tools/check_final_norm.py                 # the final norm against this machine's torch
 ```
 
 The page takes test options in the URL: `temperature, top_p, top_k, max_tokens, chunk, logits=1, torchvec,
-stream=1, local, workers, lworkers, model`.
+stream=1, local, workers, lworkers, model, rows` (1 to 4 rows per decode pass; default 1), `draft` (`lookup`:
+do not fetch the draft head; `none`: filler rows only).
 
 ## What a server must host
 
@@ -86,7 +93,8 @@ Under `/c/` (all with COOP same-origin, COEP require-corp, CORP same-origin and 
   pgw_web_core.wasm store.js style.css tokenizer.js worker.js` (wasm as `application/wasm`). Not immutable:
   the page is trusted anew at each visit. Their bundle SHA-256 is in `web/BUILD.md` and under "About this preview".
 * `/c/assets/` -> every file of the export directory, flat: `manifest.json` (**not** immutable, `no-cache`) and
-  the `<fp8>-<group>-<nnn>-<sha12>.bin` pieces (immutable; the name carries the hash). 0.5B: 41 pieces, 636.9 MB.
+  the `<fp8>-<group>-<nnn>-<sha12>.bin` pieces (immutable; the name carries the hash). 0.5B: 41 pieces, 636.9 MB,
+  plus `<fp8>-draft-000-<sha12>.bin` (5.3 MB), which only a page opened with `?rows=N` fetches.
 * `/c/config`, `/c/signup`, `/c/stream` as in the contract.
 
 Asked of the contract, all optional: `limits` keys `max_prompt_tokens`, `max_new_tokens`, `max_context_tokens`
@@ -261,7 +269,8 @@ slot 1.93 + 1.37 MB at 0.5B and 6.60 + 6.26 MB at 7B (R) unless made while idle.
 * Batch mode (many jobs as rows of one pass): RTT stops mattering and the line's bandwidth bound applies: 2.6
   tok/s in total at 0.5B on 20/100, 64 on 1G/1G, then browser CPU (about 20 ms of client work + 65 ms head per
   row and token on one thread, M).
-* Not examined: fused2 and speculation in the browser core (the engine's `draft_source.py`).
+* Speculation is in the page as `?rows=N` (`SPEED.md`, "Rows per pass in the page"). Not examined: fused2 in the
+  browser core.
 
 ### 5. Scorecard against Bel-0 (Llama 3.1 8B, 1.7 tok/s, 4.8 s to first token, 128/513 tokens, ~0.5 MB per request)
 

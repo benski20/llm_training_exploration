@@ -2,7 +2,7 @@
 // listener), not the development proxy of tools/devserver.js. Start the service first, see
 // docs/operations/browser-client.md, with PGW_BROWSER_CLIENT_DIR=web and PGW_BROWSER_ASSETS_DIR=<assets>.
 //
-//   node tools/run_provider.js --url http://127.0.0.1:8442/c/ --ref /dev/shm/bc/ref.json [--only main,two_tabs,session]
+//   node tools/run_provider.js --url http://127.0.0.1:8442/c/ --ref /dev/shm/bc/ref.json [--only main,two_tabs,session,rows]
 //   node tools/run_provider.js --url ... --ref ... --only budget     (service started with PGW_BROWSER_ROWS_PER_DAY=40)
 //
 // Exit code 0 only if every check passed.
@@ -12,7 +12,7 @@ const { chromium } = require('playwright');
 const arg = (k, d) => { const i = process.argv.indexOf('--' + k); return i < 0 ? d : process.argv[i + 1]; };
 const URL_ = arg('url', 'http://127.0.0.1:8442/c/');
 const REF = JSON.parse(fs.readFileSync(arg('ref')));
-const ONLY = arg('only', 'main,two_tabs,session').split(',');
+const ONLY = arg('only', 'main,two_tabs,session,rows').split(',');
 const GREEDY = `?temperature=0&max_tokens=${REF.max_tokens}&logits=1`;
 const eq = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 const r1 = (x) => Math.round(x * 10) / 10;
@@ -108,6 +108,25 @@ const scenarios = {
     check('an unknown session returns to sign-up', /session has ended/.test(await page.textContent('#signup-error')));
     await signup(page, 'not-an-email');
     check('invalid email is refused on the page', /valid email/.test(await page.textContent('#signup-error')));
+    await page.context().close();
+  },
+  // several rows per decode pass (?rows=2) through the provider's own channel: the same tokens, and the dummy
+  // passes that keep one decode pass per generated token have run
+  async rows(browser) {
+    const ref = REF.cases[1].turns[0];
+    const page = await open(browser, URL_ + GREEDY + '&rows=2');
+    await signup(page, `rows-${stamp}@example.com`);
+    const st = await waitReady(page);
+    const r = st.ready ? await ask(page, ref.user) : { error: st.errors[0] };
+    if (r.turn) await page.waitForFunction(() => window.__pgw.drains.length > 0 || window.__pgw.errors.length > 0, null, { timeout: 20 * 60e3 });
+    const drain = await page.evaluate(() => window.__pgw.drains.at(-1));
+    const s = r.turn ? same(r.turn, ref) : {};
+    check('?rows=2: prompt ids, tokens and first logits equal the native reference; one decode pass per generated token',
+      st.ready && st.ready.rows === 2 && s.ids && s.tokens && s.logits && drain && drain.owed === 0 &&
+      r.turn.decode.passes + drain.passes === r.turn.tokens.length - 1,
+      r.turn ? `drafts from ${st.ready.draft}: ${r.turn.tokens.length} tokens in ${r.turn.decode.passes} passes + ${drain ? drain.passes : '?'} dummy` : r.error.message);
+    const pr = await problems(page);
+    check('?rows=2: no CSP violations or console errors', pr.length === 0, pr.join(' | '));
     await page.context().close();
   },
   // needs a service started with a small PGW_BROWSER_ROWS_PER_DAY (40)

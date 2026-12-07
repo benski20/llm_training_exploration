@@ -11,7 +11,7 @@ const num = (k) => (q.has(k) && q.get(k) !== '' && isFinite(Number(q.get(k))) ? 
 const MB = (b) => (b / 1e6).toFixed(b < 1e7 ? 1 : 0);
 
 // what automated tests read (everything here is already visible in the page)
-const T = (window.__pgw = { state: 'signup', ready: null, turns: [], errors: [], bundle_sha256: null });
+const T = (window.__pgw = { state: 'signup', ready: null, turns: [], errors: [], drains: [], bundle_sha256: null });
 
 let worker = null;
 let info = null;          // from the worker when it is ready
@@ -267,12 +267,14 @@ function startChat(token) {
     else if (m.type === 'token') onToken(m);
     else if (m.type === 'done') onDone(m);
     else if (m.type === 'error') onError(m);
+    else if (m.type === 'drained') T.drains.push(m);
     else if (m.type === 'reset') { $('messages').textContent = ''; note('New chat. The previous conversation was erased from this page.'); }
   };
   worker.onerror = (e) => onError({ code: 'internal', during: info ? 'chat' : 'init',
     message: 'This browser could not run the page (' + (e.message || 'worker error') + '). A recent Chrome, Edge, Firefox or Safari is needed.' });
   worker.postMessage({ type: 'init', token, base: BASE, torchvec: num('torchvec'), model: chosenModel || q.get('model'),
-    stream: q.has('stream') ? q.get('stream') === '1' : undefined, workers: num('workers'), lworkers: num('lworkers'), local: num('local') });
+    stream: q.has('stream') ? q.get('stream') === '1' : undefined, workers: num('workers'), lworkers: num('lworkers'), local: num('local'),
+    rows: num('rows'), draft: q.get('draft') });
 }
 
 async function bundleHash() {

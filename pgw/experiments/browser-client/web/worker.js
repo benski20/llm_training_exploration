@@ -34,7 +34,7 @@ async function init(m) {
   await client.load({
     config, assetsBase, wasmUrl: base + 'pgw_web_core.wasm',
     maxPos: session.limits.max_context_tokens || 0,
-    stream: m.stream, workers: m.workers, localWorkers: m.lworkers, local: m.local,
+    stream: m.stream, workers: m.workers, localWorkers: m.lworkers, local: m.local, rows: m.rows, draft: m.draft,
     torchVec: m.torchvec,   // float32 lanes of torch's sum in the native reference's final norm (default 8, as measured)
     onProgress: (p) => {
       const now = performance.now();
@@ -46,14 +46,28 @@ async function init(m) {
   const S = client.stats;
   post({ type: 'ready', model: client.meta.model, ring: client.meta.ring, fingerprint: client.meta.fingerprint,
     manifest_sha256: S.manifest_sha256, limits: session.limits, max_pos: client.maxPos,
-    trips_per_token: client.trips, local: client.local, sampling: client.meta.sampling || {}, mode: S.mode, mask_workers: S.mask_workers || 0, local_workers: S.local_workers || 0,
+    trips_per_token: client.trips, local: client.local, rows: client.rows, draft: S.draft, sampling: client.meta.sampling || {}, mode: S.mode, mask_workers: S.mask_workers || 0, local_workers: S.local_workers || 0,
     stats: { startup_ms: performance.now() - t0, download_bytes: S.download_bytes, cached_bytes: S.cached_bytes,
       total_bytes: S.total_bytes, t: S.t, wasm_memory_bytes: S.wasm_memory_bytes, layers: client.meta.arch.layers, isolated: self.crossOriginIsolated } });
   client.idleFill();
 }
 
+// The dummy passes that keep the schedule fixed with several rows per pass (client.js, drain). The visitor's
+// answer is already on the page; a lost connection leaves them owed, and they run before the next message.
+async function drain(id) {
+  let d = { passes: 0, ms: 0, owed: client.owed };
+  try {
+    d = await client.drain();
+  } catch (e) {
+    if (e instanceof ClientError && e.code === 'integrity') throw e;
+    d = { passes: 0, ms: 0, owed: client.owed, failed: true };
+  }
+  if (id !== undefined && client.rows > 1) post({ type: 'drained', id, ...d });
+}
+
 async function chat(m) {
   if (!client.connected()) Object.assign(session.limits, await client.connect(session.wsUrl, session.token));
+  await drain();
   const o = { ...m.opts, limits: session.limits };
   const r = await client.chat(m.text, o, (t) => post({ type: 'token', id: m.id, ...t }));
   if (r.first_logits) r.first_logits_sha256 = await sha256Hex(r.first_logits.buffer);
@@ -64,6 +78,7 @@ async function chat(m) {
   r.wasm_memory_bytes = client.stats.wasm_memory_bytes;
   r.position = client.ex.pgw_position();
   post({ type: 'done', id: m.id, result: r });
+  await drain(m.id);
 }
 
 self.onmessage = (ev) => {

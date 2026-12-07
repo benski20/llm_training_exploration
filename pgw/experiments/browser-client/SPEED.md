@@ -52,7 +52,7 @@ work; GPU provider; masks made while idle). Lines are up/down Mbit/s.
 | # | option | trips | MB up / down per row | 20/100 RTT 20 | 20/100 RTT 50 | 1000/1000 RTT 5 | 1000/1000 RTT 20 | 1000/1000 RTT 50 | exact against | safe / ready |
 |---|---|---|---|---|---|---|---|---|---|---|
 | 1 | **attention + down local** (`local = 11`) | 24 | 0.09 / 0.93 | **1.47** | 0.71 | 4.56 | **1.73** | 0.77 | today's reference, bit for bit | safe; prototyped, patch ready |
-| 2 | 1 + **2 rows per pass**, draft head + prompt lookup (5.3 MB download, 1.43 tokens per pass) | 24 | x2 | **1.64** | 0.90 | 4.59 | **2.13** | 1.03 | same | safe with fixed rows + one pass per token; core hooks ready, drafter not ported |
+| 2 | 1 + **2 rows per pass**, draft head + prompt lookup (5.3 MB download, 1.43 tokens per pass) | 24 | x2 | **1.64** | 0.90 | 4.59 | **2.13** | 1.03 | same | safe with fixed rows + one pass per token; **built: `?rows=2`**, measured below ("Rows per pass in the page") |
 | 3 | 1 + 4 rows, extraction / summary of a pasted text (prompt lookup alone: 2.66 per pass; with head 3.12) | 24 | x4 | 2.11-2.48 | 1.34-1.58 | 5.4-6.3 | 3.1-3.7 | 1.7-2.0 | same | as 2; lookup needs no download |
 | 4 | attention local (`local = 3`) | 48 | 0.55 / 1.02 | 0.75 | 0.36 | 3.03 | 0.95 | 0.40 | same | safe; same patch |
 | 5 | fused2 | 49 | 1.27 / 2.13 | 0.58 | 0.31 | 2.89 | 0.93 | 0.39 | the native **fused** engine only (a different pinned model) | not available to a browser today; weeks |
@@ -158,8 +158,8 @@ drafts would need plaintext: not allowed.
   answer). Then the provider's view depends on the prompt length and the answer length only, as today. The
   visitor sees the answer early; the dummy passes run behind it (M: 8.7 s after a 14 s answer) and cost
   traffic and masks. Speculation without that rule changes what the provider learns: do not ship it.
-* A page needs: `pgw_head_row` and `pgw_pass_keep` (in the patch, M), a drafter (lookup: 30 lines of
-  JavaScript; head: a port of `FeatureHeadDrafter`, 4 small int8 products, about a day), the fixed-row loop.
+* In the page since: `?rows=N` ("Rows per pass in the page" below): `pgw_head_row`, `pgw_pass_keep`, the
+  engine's `LookupIndex` and `FeatureHeadDrafter` ported to the core (`core/src/draft.rs`), the fixed-row loop.
 
 ### 3. Merging trips inside a layer
 
@@ -295,6 +295,165 @@ The page's work per token at `local = 11` (native build): 81 ms for the trips an
 the head; in wasm 56 + 44 ms. With 3 rows the heads and local products triple (117 + 184 ms per pass natively),
 which is why 2 rows is the better setting for chat.
 
+## Rows per pass in the page (`?rows=N`, built and measured)
+
+Options 2 and 3 of the table above are in the page. `?rows=2` (1 to 4; the default stays 1) sends a fixed
+number of rows in every decode pass: the pending token, then drafted next tokens, then filler rows.
+
+**What was built**
+
+| where | what |
+|---|---|
+| `core/src/draft.rs` | the two draft sources, ported from the engine (`draft_source.py`): `LookupIndex` (prompt lookup; window 4096, n-grams 8 down to 1, the same work whatever is found) and `FeatureHeadDrafter` (the model's shipped int8 draft head on the last hidden state: 4 small products per drafted token), merged per position with the engine's public calibration table. `pgw_draft_load`, `pgw_draft_take`, `pgw_draft` |
+| `core/src/local.rs`, `lib.rs` | `pgw_head_row` only after the last linear of a pass; `pgw_pass_keep` ends the pass (kept once); the last hidden state of every row is kept for the draft head and wiped with the conversation; a pass given up after its last linear puts the position back |
+| `tools/export_assets.py` | the draft head as one more content-hashed file (`<fp8>-draft-000-<sha12>.bin`, 5.3 MB at 0.5B, format `pgw-web-draft-head/1`), listed under `draft` in the manifest with its SHA-256 and the SHA-256 of the pack's file it was made from. Not part of `total_bytes`: a page with one row never fetches it. `--draft-head none` leaves it out |
+| `web/client.js`, `worker.js`, `app.js` | `?rows=N`, `?draft=lookup` / `none`; the decode loop, the dummy passes and their accounting. No new element in the page: the speed line shows the tokens/s of the answer as before |
+| `tools/run.js` (scenario `rows`, 18 checks), `tools/run_rows.js`, `tools/run_provider.js` (scenario `rows`), `tools/run_structure.sh` (3 rows on every structure), `core/src/flow_tests.rs` (2 tests) | the checks and the measurements below |
+
+The draft head is verified like every other file (SHA-256 against the manifest, then a format and shape check
+in the core; with one flipped bit it is refused and nothing runs, M). It is used in memory mode only (it reads the
+embedding rows, which streaming mode keeps outside the module); a streaming page drafts by prompt lookup alone.
+A page whose manifest lists no `draft` still works: prompt lookup alone, same tokens, same schedule (M).
+
+**Exactness.** A pass returns the model's own next token after every row (`pgw_head_row`, the same head and
+the same sampling as with one row). Row `r + 1` is kept only if the draft fed to it equals the token the model
+chose after row `r`; the token shown is always the model's, never the draft. Greedy: prompt ids, tokens and
+first logits equal the native reference in every run of the table below and for 2 rows (head + lookup), 3 rows
+(lookup), 2 rows in streaming mode (`tools/run.js`), on the provider's own browser channel
+(`tools/run_provider.js`) and with 3 rows on the four synthetic structures, tied and untied head
+(`tools/run_structure.sh`). The core test feeds right, wrong, missing and half-right drafts: the same tokens
+and the same last logits every time.
+
+**The privacy rule, as built.** The row count is `rows` in every decode pass and there is one decode pass per
+generated token: an answer of N tokens takes N - 1 decode passes whatever the drafts did. The passes that are
+left when the answer is complete run as dummy passes: `rows` filler rows (uniform random token ids, masked with
+fresh mask rows like any row), the same work in the page (draft, every row's head, every row's choice), every
+reply checked, nothing kept (`pgw_pass_keep(0)`).
+
+* The visitor has the answer early. The dummy passes then run in the worker; the next message and "New chat"
+  wait for them. Stop does not cancel them: a stopped answer of N tokens also gets its N - 1 passes (the
+  engine's rule, `passes < len(generated)`). If the connection is lost during them, the passes that are owed
+  are kept and run before the next message.
+* Checked at the server, not in the page: the requests the dev server relayed equal
+  `trips x (prompt passes + tokens - 1)` in every run (column "schedule fixed"), also after Stop.
+* What the provider sees is therefore the prompt length and the answer length, as with one row, plus the
+  public setting `rows`. It does not see which rows were drafts, fillers or kept.
+* Never after a failed check: an integrity error stops the conversation and sends nothing more, as before.
+  A tampered reply in a decode pass and in a dummy pass is refused and not used (M, `tools/run.js`).
+* Masks: every row of every pass, kept or not, dummy or not, takes its own mask row, used once (M, core test:
+  `rows x passes` rows of the gate_up masks). Wire format, provider code, checks: unchanged. No new
+  cryptography.
+
+What the rule cannot cover, stated plainly:
+
+* **Closing the tab during the dummy passes.** The provider then sees fewer passes than the answer had tokens
+  and learns a lower bound on how many drafts were right. The page cannot prevent it; the dummy passes take
+  12-31 s after a 33-64 token answer on a 20/100 line (below). A reload is the same.
+* **Timing inside the page.** Per pass the page does the same steps, but showing a token costs a little
+  (decoding the text, a message to the screen thread), and the lookup reads a window that grows with the tokens
+  so far: well under a millisecond per pass, against tens of milliseconds of network time per trip. Not
+  measured as a channel; not zero.
+* **The row budget.** The provider's browser channel counts rows: with `rows = 2` an account's daily budget
+  lasts half as many tokens.
+
+**Measured** (M): headless Chromium, `tools/run_rows.js`, the page as committed, greedy, up to 64 new tokens,
+CPU provider on this box, `benchmarks/shaped_link.py` between page and provider. Prompts: chat ("Explain in a
+short paragraph why the sky is blue.", 64 tokens), repeat ("Repeat this text exactly, then stop: ...", a
+4-sentence text, 48 tokens), summary ("Summarise this text in two sentences: ...", 33 tokens). tok/s is what
+the visitor sees: tokens after the first over the time until the answer was complete. A token costs one pass
+of traffic (dummy passes included), so bytes per token are `rows` x the one-row figure.
+
+```bash
+python tools/reference.py --pack $PACK --tokens 64 --out /dev/shm/bc/ref_speed.json --case "..." --case "..." --case "..."
+python ../../benchmarks/shaped_link.py --listen 127.0.0.1:19443 --target 127.0.0.1:18571 --delay-ms 10 --up-mbps 20 --down-mbps 100 &
+node tools/run_rows.js --assets /dev/shm/bc/assets --ref /dev/shm/bc/ref_speed.json --rows 2 --upstream ws://127.0.0.1:19443/pgw/v1/stream
+```
+
+| line Mbit/s | RTT ms | rows | tok/s chat / repeat / summary | tokens per pass | MB up / down per token | wait ms per trip | dummy passes after the answer, s | tokens = native | schedule fixed |
+|---|---|---|---|---|---|---|---|---|---|
+| 20/100 | 20 | 1 | 1.17 / 1.15 / 1.14 | 1.00 / 1.00 / 1.00 | 0.09 / 0.94 | 32.3 | - | yes | yes |
+| 20/100 | 20 | 2 | 1.24 / 1.39 / 1.39 (+6% / +21% / +22%) | 1.37 / 1.57 / 1.52 | 0.18 / 1.87 | 38.6 | 19 / 19 / 12 | yes | yes |
+| 20/100 | 20 | 3 | 1.06 / 1.38 / 1.15 (-9% / +20% / +1%) | 1.47 / 1.88 / 1.60 | 0.26 / 2.80 | 47.2 | 27 / 31 / 17 | yes | yes |
+| 20/100 | 50 | 1 | 0.62 / 0.62 / 0.63 | 1.00 / 1.00 / 1.00 | 0.09 / 0.94 | 62.6 | - | yes | yes |
+| 20/100 | 50 | 2 | 0.75 / 0.85 / 0.83 (+21% / +37% / +32%) | 1.37 / 1.57 / 1.52 | 0.18 / 1.87 | 68.6 | 31 / 31 / 20 | yes | yes |
+| 20/100 | 50 | 3 | 0.70 / 0.90 / 0.75 (+13% / +45% / +19%) | 1.47 / 1.88 / 1.60 | 0.26 / 2.80 | 77.1 | 41 / 46 / 25 | yes | yes |
+| 1000/1000 | 20 | 1 | 1.25 / 1.29 / 1.28 | 1.00 / 1.00 / 1.00 | 0.09 / 0.94 | 28.9 | - | yes | yes |
+| 1000/1000 | 20 | 2 | 1.42 / 1.61 / 1.58 (+14% / +25% / +23%) | 1.37 / 1.57 / 1.52 | 0.18 / 1.87 | 32.4 | 16 / 16 / 11 | yes | yes |
+| 1000/1000 | 20 | 3 | 1.32 / 1.73 / 1.46 (+6% / +34% / +14%) | 1.47 / 1.88 / 1.60 | 0.26 / 2.80 | 35.8 | 22 / 24 / 13 | yes | yes |
+| 1000/1000 | 50 | 1 | 0.66 / 0.66 / 0.66 | 1.00 / 1.00 / 1.00 | 0.09 / 0.94 | 59.6 | - | yes | yes |
+| 1000/1000 | 50 | 2 | 0.82 / 0.92 / 0.90 (+24% / +39% / +36%) | 1.37 / 1.57 / 1.52 | 0.18 / 1.87 | 62.6 | 28 / 29 / 19 | yes | yes |
+| 1000/1000 | 50 | 3 | 0.80 / 1.02 / 0.87 (+21% / +55% / +32%) | 1.47 / 1.88 / 1.60 | 0.26 / 2.80 | 66.1 | 37 / 40 / 22 | yes | yes |
+| 20/100 | 20 | 2 (lookup alone) | 0.98 / 1.38 / 1.07 (-16% / +20% / -6%) | 1.05 / 1.47 / 1.19 | 0.18 / 1.87 | 37.9 | 3 / 16 / 6 | yes | yes |
+| 20/100 | 20 | 2 (sampled, temperature 0.7) | 1.16 / 1.70 / 1.32 | 1.26 / 1.92 / 1.47 | 0.18 / 1.87 | 38.3 | 14 / 24 / 10 | not compared | yes |
+| 1000/1000 | 50 | 4 | 0.77 / 1.07 / 0.86 (+17% / +62% / +30%) | 1.50 / 2.14 / 1.68 | 0.35 / 3.74 | 69.3 | 41 / 49 / 25 | yes | yes |
+
+Tampered reply refused: yes (decode pass and dummy pass, `tools/run.js` scenario `rows`; the conversation
+stops, nothing more is sent). Raw outputs: `speed/results/rows_*.json`.
+
+Reading it:
+
+* **Tokens per pass** (head + lookup): 1.37 on chat, 1.5-1.6 on the two text tasks at 2 rows; 1.47 / 1.88 /
+  1.60 at 3 rows; 1.50 / 2.14 / 1.68 at 4. The repository's benchmark has 1.43 for chat at 2 rows (R). The
+  "repeat" answer is not a copy (the model writes "8 AM" for "eight in the morning"), so it stays far from 2.
+  Prompt lookup alone: 1.05 on chat (slower than one row there, because the second row is paid for and almost
+  never used), 1.47 on repeat. The draft head is what makes 2 rows pay on chat.
+* **2 rows, 20/100 line**: chat +6 % at RTT 20 (1.17 -> 1.24 tokens/s) and +21 % at RTT 50 (0.62 -> 0.75);
+  the text tasks +21 % and +32-37 %. On 1000/1000: +14 % / +24 % for chat, +23-39 % for the text tasks.
+* **3 rows** lose to 2 on chat everywhere here and lose to 1 row on chat at RTT 20 on 20/100 (-9 %): a third
+  row adds 0.94 MB down per pass (the wait per trip goes 32 -> 39 -> 47 ms) and a third head (39 ms), for 0.1
+  more token per pass. 3 and 4 rows win only on the repeat prompt
+  at RTT 50.
+* **Why the gain is below the arithmetic of "Ranked options"** (1.47 -> 1.64 at RTT 20 on 20/100): each row
+  adds 6-8 ms per trip on 20/100 (about 3.5 ms on 1000/1000: this CPU provider, the relay and the page's
+  own work; the rest is the line), the second head costs 39 ms per pass, and this chat prompt gave 1.37
+  tokens per pass instead of 1.43.
+* **The dummy passes** take 12-19 s after the answer at RTT 20 and 20-31 s at RTT 50 with 2 rows (a third to
+  a half of the passes). The next message waits for them, so a visitor who answers at once waits longer for
+  the next first token than with one row: the whole turn (answer + dummy passes) has as many passes as with
+  one row, and each is 20-30 % longer at RTT 20, 10 % at RTT 50.
+* **Sampling** (the page's default, temperature 0.7): drafts are accepted a little less often on chat (1.26
+  per pass); the schedule holds the same way. Tokens are not comparable with a greedy reference.
+
+**Recommended default: 1 row.** `?rows=2` is the setting to offer as an option; 3 and 4 are not worth it at
+0.5B.
+
+* The condition for changing the default was a clear win at RTT 20-50 ms on a 20/100 line. At RTT 20 chat gains
+  6 %, which a visitor does not notice; at RTT 50 it gains 21 % of 0.62 tokens/s.
+* The price is paid by everyone, whatever the gain: twice the bytes (1.87 MB down per token instead of 0.94),
+  twice the mask rows and the provider's row budget, 5.3 MB more to download, and 12-31 s after every answer
+  in which the next message waits and closing the tab tells the provider something (above).
+* A page far from the provider (RTT 50 and more) on a text task is where `?rows=2` earns its cost: +32-39 %.
+  A GPU provider on a fast line moves the numbers towards the 1000/1000 rows of the table.
+* All checks pass with rows on (below), so this is a judgement on speed and on the residuals above, not on
+  safety. If the default is ever changed, change it to 2, with the head.
+
+**Time per round trip in the page** (the work between a reply and the next request), localhost, RTT 0, M:
+
+| rows | tok/s (visitor) | ms per pass | prepare, ms per trip | wait, ms per trip | of it provider | mask making during the wait | check + unmask, ms per trip | heads, ms per pass | drafts, ms per pass |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 | 5.01 | 200 | 1.74 | 4.62 | 1.71 | 4.06 | 0.28 | 39 | 0.0 |
+| 2 | 4.58 | 320 | 3.08 | 6.30 | 1.98 | 5.26 | 0.45 | 80 | 2.0 |
+| 3 | 3.89 | 419 | 3.74 | 7.89 | 2.27 | 6.66 | 0.57 | 120 | 3.6 |
+
+* One row: 6.6 ms per trip (1.7 prepare: the three local products, quantization, the mask; 4.6
+  wait; 0.3 Freivalds, range check and unmasking) and 39 ms per pass for the LM head. Nothing was changed
+  here, so there is no "after" figure.
+* **Found, not changed:** in memory mode the page makes one unit of mask rows on the worker thread right after
+  sending each request (4.1 ms). The reply cannot be handled before that unit ends, so at RTT 0 the
+  wait is 4.6 ms where the provider needs 1.7: about 2.3 ms per trip, 55 ms per pass, a quarter of the
+  pass on localhost. It costs nothing once the reply takes longer than the unit (RTT above about 5 ms; the
+  waits at RTT 20 and 50 show no trace of it), which is every real visitor. Moving mask making to a worker in
+  memory mode (as streaming mode does) would remove it; that is a change to how masks are made and not small,
+  so it was left alone.
+* The LM head is the largest single piece of page work (39 ms per row, already SIMD): a fifth of a pass on
+  localhost, under 5 % at RTT 20. Computing the heads of several rows together would save little (the product
+  is bound by memory traffic over the 136 MB table) and was not built.
+* On localhost more rows are slower for the visitor (5.0 -> 4.6 -> 3.9 tokens/s): the page's own work per row
+  (prepare, head) is then most of a pass. Rows pay only where the wait per trip dominates.
+* WebSocket compression is already off; requests are one binary frame; nothing between reply and next request
+  awaits anything but the reply. A reply is never used before its check, so nothing can be overlapped there.
+* The draft sources cost 2 ms per pass at 2 rows (3.6 at 3).
+
 ## Adopting it (core owner, under an hour)
 
 ```bash
@@ -325,16 +484,16 @@ Then: `node tools/run.js ... --local 11` must print `trips_per_token: 24`, `toke
 
 Multi-turn chat on the kept KV cache works as before (the local linears touch no cache state of their own).
 
-For rows per pass (not wired into the page): build passes as `[pending, drafts.., filler..]` with exactly R
+For rows per pass (wired into the page since, `?rows=N`, see "Rows per pass in the page"): build passes as `[pending, drafts.., filler..]` with exactly R
 ids, call `pgw_head_row(r)` for every row, accept as in `core_driver.py`, then `pgw_pass_keep(accepted + 1)`
 (`0` after a dummy pass). Make `R x tokens` mask rows. Keep the fixed-row, one-pass-per-token rule.
 
 ## Not safe or not ready
 
 * Speculation with a row count or pass count that follows the drafts: leaks predictability. Not implemented.
-* The draft head in the page: not ported (about a day). Prompt lookup in `core_driver.py` is a demo: its search
-  stops at the first match, so its time depends on the text (client-side only); the engine's `LookupIndex`
-  does fixed work.
+* Prompt lookup in `core_driver.py` is a demo: its search stops at the first match, so its time depends on the
+  text (client-side only). The page does not use it: `core/src/draft.rs` is the engine's `LookupIndex`, which
+  does fixed work, and the engine's draft head.
 * fused2 in a browser: no channel, no core support; a different model. Weeks.
 * 7B in a page at all: weights above wasm32's 4 GB, seconds of single-thread work per token. Needs Memory64 or
   OPFS streaming and a threaded core before any schedule matters. Nothing at 7B was run here.

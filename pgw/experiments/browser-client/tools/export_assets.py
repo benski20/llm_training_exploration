@@ -13,6 +13,7 @@ its content hash and can be cached forever)::
     <fp8>-small-000-<sha12>.bin             norms, scales, biases, RoPE table (float32)
     <fp8>-head-000-<sha12>.bin ...          the int8 LM head, ONLY for a model whose head is not tied to its embeddings
     <fp8>-tokenizer-000-<sha12>.bin         vocabulary, merges and added tokens (compact JSON)
+    <fp8>-draft-000-<sha12>.bin             optional: the model's draft head (int8), for several rows per pass
 
 (<fp8>: the first 8 hex digits of the pack fingerprint, so that several models can share one flat directory;
 a second model is exported with --manifest-name manifest.<model>.json.)
@@ -38,8 +39,41 @@ from pgw.engine.masked_head import MaskedHeadPack
 from pgw.engine.model import TransformerModel
 from pgw.engine.tokenizer import ChatTokenizer
 from pgw.modelpack.loader import ModelPack, row_norm_sq_max
+from pgw.sdk.draft_heads import PACKAGE_DIR, PINNED_DRAFT_HEADS, verify_draft_head
 
 FORMAT = "pgw-browser-assets/1"
+DRAFT_FORMAT = "pgw-web-draft-head/1"
+
+
+def draft_head_bytes(path: Path, hidden: int, vocab_size: int) -> tuple[bytes, dict[str, int]]:
+    """The shipped draft head (``pgw-feature-head-v2``, a torch file) as the flat little-endian file the page's
+    core reads (``core/src/draft.rs``): ``PGWDH1``, the sizes ``hidden, d, d1, V``, the reduced vocabulary
+    (uint32), the float32 arrays ``in_scale_f, in_scale_e, b_in, b1, b2`` and the per-row scales of ``w_in_f,
+    w_in_e, w1, w2, w_out, u``, then those six int8 matrices. The same numbers, nothing recomputed."""
+    blob = torch.load(path, map_location="cpu", weights_only=True)
+    if not isinstance(blob, dict) or blob.get("format") != "pgw-feature-head-v2" or "in_scale" not in blob:
+        raise SystemExit(f"{path}: not a pgw-feature-head-v2 file")
+    q = blob["int8"]
+    names = ("w_in_f", "w_in_e", "w1", "w2", "w_out", "u")
+    d, d1, v = int(q["w1"]["w8"].shape[1]), int(q["w1"]["w8"].shape[0]), len(blob["vocab"])
+    shapes = {"w_in_f": (d, hidden), "w_in_e": (d, hidden), "w1": (d1, d), "w2": (d, d1), "w_out": (hidden, d), "u": (v, d)}
+    if int(blob["hidden"]) != hidden or any(tuple(q[n]["w8"].shape) != shapes[n] for n in names):
+        raise SystemExit(f"{path}: draft head shapes do not match the model (hidden size {hidden})")
+    if any(int(t) < 0 or int(t) >= vocab_size for t in blob["vocab"]):
+        raise SystemExit(f"{path}: draft head vocabulary outside the model's")
+
+    def f32(t: torch.Tensor, n: int) -> bytes:
+        arr = np.ascontiguousarray(t.to(torch.float32).numpy(), dtype="<f4").reshape(-1)
+        assert arr.size == n
+        return arr.tobytes()
+
+    parts = [b"PGWDH1\0\0", np.asarray([hidden, d, d1, v], dtype="<u4").tobytes(),
+             np.asarray([int(t) for t in blob["vocab"]], dtype="<u4").tobytes(),
+             f32(blob["in_scale"]["f"], hidden), f32(blob["in_scale"]["e"], hidden),
+             f32(blob["bias"]["b_in"], d), f32(blob["bias"]["b1"], d1), f32(blob["bias"]["b2"], d)]
+    parts += [f32(q[n]["scale"], shapes[n][0]) for n in names]
+    parts += [np.ascontiguousarray(q[n]["w8"].to(torch.int8).numpy()).tobytes() for n in names]
+    return b"".join(parts), {"hidden": hidden, "d": d, "d1": d1, "vocab": v}
 
 
 class PieceWriter:
@@ -81,6 +115,9 @@ def main() -> None:
     ap.add_argument("--manifest-name", default="manifest.json",
                     help="manifest.json for the default model; manifest.<model>.json for a further model in the same directory")
     ap.add_argument("--system", default="", help="system prompt of the page ('' = none; each token is one prompt row)")
+    ap.add_argument("--draft-head", default="auto",
+                    help="the model's draft head for several rows per pass (?rows=N): 'auto' (the head shipped in "
+                         "pgw/sdk/draft_heads for this model, if there is one), a .pgwhead file, or 'none'")
     a = ap.parse_args()
 
     torch.set_num_threads(2)
@@ -176,6 +213,23 @@ def main() -> None:
     t.write(json.dumps(slim, ensure_ascii=False, separators=(",", ":")).encode())
     blobs["tokenizer"] = t.close()
 
+    # --- the draft head (optional; the page fetches it only with ?rows=N, and works without it) ---
+    draft = None
+    head_path, pin = None, PINNED_DRAFT_HEADS.get(base.name)
+    if a.draft_head == "auto":
+        if pin is not None and (PACKAGE_DIR / pin.file).exists():
+            head_path = PACKAGE_DIR / pin.file
+            if not verify_draft_head(head_path, pin):
+                raise SystemExit(f"{head_path} does not match its pinned SHA-256")
+    elif a.draft_head != "none":
+        head_path = Path(a.draft_head)
+    if head_path is not None:
+        data, dims = draft_head_bytes(head_path, int(arch.hidden_size), int(arch.vocab_size))
+        dw = PieceWriter(out, tag, "draft", 1 << 40)
+        dw.write(data)
+        draft = {"format": DRAFT_FORMAT, **dims, "source": head_path.name,
+                 "source_sha256": hashlib.sha256(head_path.read_bytes()).hexdigest(), **dw.close()}
+
     gen = {}
     gc = Path(a.pack) / "tokenizer" / "generation_config.json"
     if gc.exists():
@@ -191,6 +245,8 @@ def main() -> None:
         "max_pos": a.max_pos, "chat": {"template": "chatml", "system": a.system}, "sampling": gen,
         "embed_dtype": "bf16", "index": index, "linears": linears, "blobs": blobs, "total_bytes": total,
     }
+    if draft is not None:  # not in total_bytes: a page with one row per pass never fetches it
+        manifest["draft"] = draft
     mbytes = json.dumps(manifest, separators=(",", ":")).encode()
     (out / a.manifest_name).write_bytes(mbytes)
     files = [out / a.manifest_name] + sorted(out.glob(f"{tag}-*.bin"))
@@ -200,6 +256,7 @@ def main() -> None:
         "first_visit_download_bytes": total + len(mbytes),
         "first_visit_download_MB": round((total + len(mbytes)) / 1e6, 1),
         "blobs_MB": {k: round(int(v["bytes"]) / 1e6, 2) for k, v in blobs.items()},  # type: ignore[call-overload]
+        "draft_head_MB": round(int(draft["bytes"]) / 1e6, 2) if draft else None,  # type: ignore[call-overload]
         "files": len(files), "piece_MB": a.piece_mb,
         "tied_head": tied,
         "wasm32_memory_estimate_MB": round((total + (int(arch.vocab_size) * int(arch.hidden_size) if tied else 0)) / 1e6),

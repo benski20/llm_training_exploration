@@ -151,7 +151,9 @@ function startServer(o) {
           json(res, 429, { error: 'too_many_signups', message: 'Too many sign-ups from your network right now. Please try again in a few minutes.' }); return;
         }
         const token = crypto.randomBytes(24).toString('base64url');
-        const hooks = o.testHooks ? { tamper: email.startsWith('tamper+'), budget: email.startsWith('budget+') ? 150 : 0 } : {};
+        // tamper+...: one wrong bit in the first large reply; tamper+at<N>...: in the first large reply from reply N on
+        const hooks = o.testHooks ? { tamper: email.startsWith('tamper+'), tamperAt: Number((/^tamper\+at(\d+)/.exec(email) || [0, 0])[1]),
+          budget: email.startsWith('budget+') ? 150 : 0 } : {};
         tokens.set(token, { email, expires: Date.now() + 3600e3, hooks });
         stats.signups++;
         json(res, 200, { token, expires_in: 3600, limits });
@@ -204,7 +206,8 @@ function startServer(o) {
           if (typeof ev.data === 'string') return;
           const b = Buffer.from(ev.data);
           stats.frames_down++;
-          if (session.hooks.tamper && !tampered && b.length > 4096) { b[b.length >> 1] ^= 1; tampered = true; } // an active provider returning one wrong bit
+          session.down = (session.down || 0) + 1;
+          if (session.hooks.tamper && !tampered && b.length > 4096 && session.down >= session.hooks.tamperAt) { b[b.length >> 1] ^= 1; tampered = true; } // an active provider returning one wrong bit
           conn.send(b, false);
         };
         up.onclose = () => conn.close(1011, 'upstream closed');

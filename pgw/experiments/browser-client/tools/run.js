@@ -1,7 +1,7 @@
 // End-to-end tests of the page in headless Chromium, through the contract routes of tools/devserver.js
 // (which proxies the compute channel to a locally started provider).
 //
-//   node tools/run.js --assets /dev/shm/bc/assets --ref /dev/shm/bc/ref.json [--shots shots] [--only name,name]
+//   node tools/run.js --assets /dev/shm/bc/assets --ref /dev/shm/bc/ref.json [--shots shots] [--only name,name]   (names: main,reload,stream,two_tabs,tamper,limits,corrupt_asset,picker,rows,phone)
 //                     [--upstream ws://127.0.0.1:18555/pgw/v1/stream] [--wasm FILE]
 //
 // ref.json comes from tools/reference.py with three cases: two single prompts and one two-turn conversation.
@@ -322,6 +322,122 @@ const scenarios = {
     await page.context().close();
     await srv.close();
     fs.rmSync(dir, { recursive: true, force: true });
+  },
+
+  // several rows per decode pass (?rows=N): the same tokens, a schedule that does not follow the drafts, the
+  // draft head as one more verified file, and the checks still closed
+  async rows(browser, srv) {
+    const manifest = JSON.parse(fs.readFileSync(path.join(ASSETS, 'manifest.json')));
+    const hasHead = !!manifest.draft;
+    // a turn, then its dummy passes; returns the requests the provider saw for it
+    const turnAndDrain = async (page, server, text) => {
+      const up0 = server.stats.frames_up;
+      const d0 = await page.evaluate(() => window.__pgw.drains.length);
+      const r = await ask(page, text);
+      if (r.turn) await page.waitForFunction((d) => window.__pgw.drains.length > d || window.__pgw.errors.length > 0, d0, { timeout: 20 * 60e3 });
+      const drain = await page.evaluate(() => window.__pgw.drains.at(-1));
+      return { ...r, drain, requests: server.stats.frames_up - up0 };
+    };
+    const fixed = (x, trips) => x.turn && x.drain && x.drain.owed === 0 &&
+      x.requests === trips * (Math.ceil(x.turn.feed_rows / 48) + x.turn.tokens.length - 1);
+
+    for (const [rows, extra, want] of [[2, '', hasHead ? 'head+lookup' : 'lookup'], [3, '&draft=lookup', 'lookup'], [2, '&stream=1', 'lookup']]) {
+      const page = await open(browser, srv.url + GREEDY + '&rows=' + rows + extra);
+      const b0 = srv.stats.asset_bytes;
+      await signup(page, `rows${rows}${extra.length}@example.com`);
+      const st = await waitReady(page);
+      const name = `rows=${rows}${extra}`;
+      check(`${name}: ready, drafts from ${want}`, !!st.ready && st.ready.rows === rows && st.ready.draft === want, st.ready ? st.ready.draft : st.errors.map((e) => e.message).join(' | '));
+      if (!st.ready) { await page.context().close(); continue; }
+      if (extra === '' && hasHead) {
+        check('rows=2: the draft head is one more model file, downloaded and checked against the manifest',
+          st.ready.stats.download_bytes + st.ready.stats.cached_bytes === manifest.total_bytes + manifest.draft.bytes &&
+          srv.stats.asset_bytes - b0 >= manifest.draft.bytes, `${manifest.draft.bytes} bytes`);
+      }
+      let ok = true, sched = true, per = [];
+      for (const ci of extra === '&stream=1' ? [1] : [0, 1, 2]) {
+        if (ci > 0 && extra !== '&stream=1') await newChat(page);
+        for (const ref of REF.cases[ci].turns) {
+          const x = await turnAndDrain(page, srv, ref.user);
+          const same = x.turn ? sameAsRef(x.turn, ref) : {};
+          ok = ok && same.ids && same.tokens && same.logits;
+          sched = sched && fixed(x, st.ready.trips_per_token);
+          if (x.turn && x.turn.decode) per.push(`${x.turn.tokens.length} tokens in ${x.turn.decode.passes} passes + ${x.drain.passes} dummy`);
+          else if (!x.turn) per.push(x.error.message);
+        }
+      }
+      check(`${name}: prompt ids, tokens and first logits equal the native reference`, ok, per.join('; '));
+      check(`${name}: one decode pass per generated token, whatever the drafts did (requests seen by the server)`, sched, per.join('; '));
+      if (extra === '') {
+        // stop in the middle of a sampled answer: the passes that are due still run, then the conversation continues
+        await page.goto(srv.url + '?max_tokens=40&rows=2');
+        await waitReady(page);
+        const up0 = srv.stats.frames_up;
+        await page.fill('#input', 'Write a long story about a lighthouse.');
+        await page.press('#input', 'Enter');
+        await page.waitForFunction(() => document.querySelector('#messages .msg.assistant.pending') && document.querySelector('#messages .msg.assistant.pending').textContent.length > 12);
+        await page.click('#stop');
+        await page.waitForFunction(() => window.__pgw.drains.length > 0 || window.__pgw.errors.length > 0, null, { timeout: 10 * 60e3 });
+        const stopped = await page.evaluate(() => ({ t: window.__pgw.turns.at(-1), d: window.__pgw.drains.at(-1) }));
+        const tr = st.ready.trips_per_token, base = stopped.t ? tr * (Math.ceil(stopped.t.feed_rows / 48) + stopped.t.tokens.length - 1) : -1;
+        const sent = srv.stats.frames_up - up0;
+        const after = await ask(page, 'Thanks. Say goodbye in one short sentence.');
+        check('rows=2: stop cancels the answer, the passes that are due still run, the conversation continues',
+          stopped.t && stopped.t.finish === 'cancelled' && stopped.d && stopped.d.owed === 0 && sent >= base && sent < base + tr && after.turn && after.turn.text.length > 0,
+          stopped.t ? `${stopped.t.tokens.length} tokens, ${sent} requests (${base} for whole passes)` : 'no turn');
+      }
+      const pr = await problems(page);
+      check(`${name}: no CSP violations or console errors`, pr.length === 0, pr.join(' | '));
+      await page.context().close();
+    }
+
+    // one wrong bit in a reply of a decode pass with drafts, and in a reply of a dummy pass: refused before use
+    const ref = REF.cases[1].turns[0];
+    const trips = manifest.linears.length / 4;     // one remote linear per layer
+    for (const [at, where] of [[trips + 6, 'a decode pass'], [trips * (ref.tokens.length - 1) + 1, 'the last (a dummy) pass']]) {
+      const page = await open(browser, srv.url + GREEDY + '&rows=2');
+      await signup(page, `tamper+at${at}@example.com`);
+      await waitReady(page);
+      const r = await ask(page, ref.user);
+      await page.waitForFunction(() => window.__pgw.errors.length > 0, null, { timeout: 10 * 60e3 });
+      const err = await page.evaluate(() => window.__pgw.errors.at(-1));
+      const up0 = srv.stats.frames_up;
+      const again = await ask(page, 'hello');
+      const whole = where !== 'a decode pass' ? r.turn && sameAsRef(r.turn, ref).tokens : !!r.error;
+      check(`rows=2: a tampered reply in ${where} fails closed (not used, visitor told, nothing more sent)`,
+        err && err.code === 'integrity' && whole && again.error && again.error.code === 'integrity' && srv.stats.frames_up === up0,
+        (err ? err.code : 'no error') + (r.turn ? `; answer of ${r.turn.tokens.length} tokens was complete before` : ''));
+      await page.context().close();
+    }
+
+    // the draft head with one flipped bit is refused like any model file; a manifest without one still works
+    if (hasHead) {
+      const bad = await startServer({ assets: ASSETS, upstream: arg('upstream'), wasm: arg('wasm'), testHooks: true, corruptAsset: manifest.draft.pieces[0].file });
+      const page = await open(browser, bad.url + GREEDY + '&rows=2');
+      await signup(page, 'drafthead@example.com');
+      const st = await waitReady(page);
+      check('rows=2: a corrupted draft head file is refused (fail closed, nothing runs)',
+        !st.ready && st.errors[0] && st.errors[0].code === 'asset_mismatch' && bad.stats.frames_up === 0, st.errors[0] ? st.errors[0].message : 'page became ready');
+      await page.context().close();
+      await bad.close();
+      const dir = ASSETS.replace(/\/+$/, '') + '-nohead';
+      fs.rmSync(dir, { recursive: true, force: true });
+      fs.mkdirSync(dir);
+      for (const f of fs.readdirSync(ASSETS)) if (f !== 'manifest.json') fs.symlinkSync(path.join(ASSETS, f), path.join(dir, f));
+      const m = { ...manifest };
+      delete m.draft;
+      fs.writeFileSync(path.join(dir, 'manifest.json'), JSON.stringify(m));
+      const plain = await startServer({ assets: dir, upstream: arg('upstream'), wasm: arg('wasm'), testHooks: true });
+      const p2 = await open(browser, plain.url + GREEDY + '&rows=2');
+      await signup(p2, 'nohead@example.com');
+      const st2 = await waitReady(p2);
+      const x = st2.ready ? await turnAndDrain(p2, plain, ref.user) : {};
+      check('rows=2 with a manifest that lists no draft head: prompt lookup only, same tokens, same schedule',
+        !!st2.ready && st2.ready.draft === 'lookup' && x.turn && sameAsRef(x.turn, ref).tokens && fixed(x, st2.ready.trips_per_token));
+      await p2.context().close();
+      await plain.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   },
 
   // phone width screenshot (not part of the checks)
