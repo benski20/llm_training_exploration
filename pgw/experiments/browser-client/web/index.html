@@ -1,55 +1,77 @@
 <!doctype html>
+<html lang="en">
+<head>
 <meta charset="utf-8">
-<title>PGW browser client (feasibility spike)</title>
-<style>
-  body { font: 15px/1.5 system-ui, sans-serif; max-width: 760px; margin: 2rem auto; padding: 0 16px; }
-  textarea { width: 100%; box-sizing: border-box; font: inherit; }
-  pre { background: #f4f4f4; padding: 8px; white-space: pre-wrap; }
-  @media (prefers-color-scheme: dark) { body { background: #111; color: #eee; } pre { background: #222; } }
-</style>
-<h1>PGW in the browser: feasibility spike</h1>
-<p>The page is the client: the prompt, the masks and every intermediate value stay in this tab; the provider
-receives masked activations only. Not a product.</p>
-<textarea id="prompt" rows="3">What is the capital of France? Answer in one word.</textarea>
-<p><button id="send" disabled>Send</button> <span id="status">loading…</span></p>
-<pre id="answer"></pre>
-<pre id="stats"></pre>
-<script type="module">
-import { Client, sha256Hex } from './client.js';
-const q = new URLSearchParams(location.search);
-const $ = (id) => document.getElementById(id);
-const client = new Client({
-  assets: q.get('assets') || 'assets/',
-  wsUrl: q.get('ws') || 'ws://127.0.0.1:18555/pgw/v1/stream',
-  tamper: q.get('tamper') === '1',
-});
-client.torchVec = Number(q.get('torchvec') || 16);
-const maxTokens = Number(q.get('tokens') || 16);
-async function ask(text) {
-  $('answer').textContent = '';
-  const r = await client.chat(text, maxTokens, (t) => { $('answer').textContent = t; });
-  r.first_logits_sha256 = await sha256Hex(r.first_logits.buffer);
-  delete r.first_logits;
-  $('stats').textContent = JSON.stringify(client.stats.t, null, 1);
-  return r;
-}
-(async () => {
-  try {
-    const t0 = performance.now();
-    await client.load(Number(q.get('maxpos') || 160));
-    await client.connect();
-    client.stats.t.startup_ms = performance.now() - t0;
-    $('status').textContent = 'ready (cross-origin isolated: ' + crossOriginIsolated + ')';
-    $('send').disabled = false;
-    $('send').onclick = () => ask($('prompt').value).catch((e) => { $('status').textContent = String(e); });
-    if (q.get('auto') === '1') {
-      const result = await ask(q.get('prompt') || $('prompt').value);
-      window.__result = { ok: true, result, stats: client.stats, isolated: crossOriginIsolated,
-        js_heap: performance.memory ? performance.memory.usedJSHeapSize : null };
-    }
-  } catch (e) {
-    $('status').textContent = String(e);
-    window.__result = { ok: false, error: String(e), stats: client.stats };
-  }
-})();
-</script>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="referrer" content="no-referrer">
+<title>PGW Chat preview</title>
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="style.css">
+<script type="module" src="app.js"></script>
+</head>
+<body>
+
+<main id="signup" class="signup" hidden>
+  <h1>PGW Chat <span class="tag">preview</span></h1>
+  <p class="lede">A chat where your messages are encrypted in your browser before they reach our GPU.</p>
+  <form id="signup-form" novalidate>
+    <label for="email">Email</label>
+    <div class="row">
+      <input id="email" name="email" type="email" inputmode="email" autocomplete="email" placeholder="you@example.com" required>
+      <button id="start" type="submit">Start</button>
+    </div>
+    <p id="signup-error" class="error" role="alert" hidden></p>
+  </form>
+  <p id="signup-note" class="fine"></p>
+</main>
+
+<main id="chat" class="chat" hidden>
+  <header>
+    <div class="titlebar">
+      <h1>PGW Chat <span class="tag">preview</span></h1>
+      <button id="new-chat" class="link" type="button" hidden>New chat</button>
+    </div>
+    <p class="promise">Your messages are encrypted in this browser with a key that never leaves it. Our servers and GPU only see masked data.</p>
+    <details class="speed">
+      <summary><span id="speed">Speed: waiting for the first answer</span> <span class="why">why this speed</span></summary>
+      <p id="speed-why">Every token of an answer takes many round trips to the GPU, one after another: this browser
+        encrypts each step, the GPU computes on masked data, and this browser checks and decrypts the result. The speed
+        therefore follows your connection: its delay to our server, and its upload speed.</p>
+    </details>
+  </header>
+
+  <section id="loading" class="loading" aria-live="polite">
+    <progress id="bar" max="1" value="0"></progress>
+    <p id="loading-text">Starting</p>
+  </section>
+
+  <section id="messages" class="messages" aria-live="polite"></section>
+
+  <form id="composer" class="composer">
+    <textarea id="input" rows="1" placeholder="Write a message" autocomplete="off" enterkeyhint="send"></textarea>
+    <button id="send" type="submit" disabled>Send</button>
+    <button id="stop" type="button" hidden>Stop</button>
+  </form>
+
+  <details class="about">
+    <summary>About this preview</summary>
+    <ul>
+      <li><b>What is protected.</b> The text of your messages and of the answers. It is encrypted in this browser
+        with a key made here for this visit; the key stays in this tab and is gone when you close it. This page
+        checks every result the server returns before using it; a result that fails the check is discarded and
+        you are told.</li>
+      <li><b>What we can still see.</b> Your network address, the timing of your requests, the lengths of your
+        prompts and of the answers, and your email.</li>
+      <li><b>You trust this page.</b> Its code is served by us, and you trust it on each visit. SHA-256 of the
+        code running now: <code id="bundle-hash">computing</code>. You can compare it with the value we publish.</li>
+      <li><b>A small model.</b> The model (<span id="model-name">loading</span>) is a small one, chosen so that a
+        browser can drive it. Expect simple answers and mistakes. <span id="model-files"></span></li>
+      <li><b>Not reviewed yet.</b> The protocol and its implementation have not had an independent security
+        review yet.</li>
+    </ul>
+  </details>
+</main>
+
+<noscript><p class="noscript">This page needs JavaScript and WebAssembly: your browser is the client.</p></noscript>
+</body>
+</html>

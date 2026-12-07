@@ -1,0 +1,151 @@
+//! The pass state machine on a tiny random model with an honest local "provider" (`W8 x_hat mod 2^32`):
+//! single-use masks across cancel / retry / new conversation, bounded mask pool, fail-closed checks, sampling.
+use super::*;
+
+fn tiny() -> State {
+    let cfg = Cfg { layers: 1, hidden: 16, inter: 32, heads: 2, kv_heads: 1, head_dim: 8, vocab: 20, max_pos: 8,
+                    eps: 1e-6, a: 12, cap: 27, checks: 7, torch_vec: 16 };
+    let mut st = State::new(cfg, &[9u8; 32]);
+    st.set_mask_capacity(5);
+    let sx = SeedExpander::new(&[3u8; 32]).unwrap();
+    let dims = [(32usize, 16usize), (16, 16), (64, 16), (16, 32)];
+    let nsmall = 3 * 16 + 2 * 8 * 8 + dims.iter().map(|d| d.0).sum::<usize>();
+    let small: Vec<f32> = sx.random_bytes(nsmall, &[Label::from("s")]).unwrap().iter()
+        .map(|&b| 0.01 + b as f32 / 512.0).collect();
+    st.set_small(small, &[0, 16, 32, 48, 48 + 64]);
+    let w: Vec<u8> = sx.random_bytes(dims.iter().map(|d| d.0 * d.1).sum(), &[Label::from("w")]).unwrap();
+    st.set_weights(w);
+    let (mut wo, mut so) = (0usize, 48 + 128);
+    for (m, n) in dims {
+        st.add_linear(m, n, wo, so, None, 128.0 * (n as f64).sqrt());
+        wo += m * n;
+        so += m;
+    }
+    st.set_embed((0..20 * 16).map(|i| 0x3e00 + (i as u16 * 37) % 0x200).collect());
+    st.derive_head();
+    for li in 0..4 {
+        st.make_checks(li);
+    }
+    st
+}
+
+fn provider(st: &State, li: usize, rows: usize) -> Vec<u8> {
+    let lin = &st.lins[li];
+    let x: Vec<u32> = st.out.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    let mut y = vec![0u32; rows * lin.m];
+    wr_u32(&st.weights[lin.w_off..lin.w_off + lin.m * lin.n], lin.m, lin.n, &x, rows, &mut y);
+    y.iter().flat_map(|v| v.to_le_bytes()).collect()
+}
+
+fn run_pass(st: &mut State, ids: &[u32]) -> i32 {
+    assert_eq!(st.pass_begin(ids), 0);
+    loop {
+        let li = st.trip_prepare();
+        assert!(li >= 0, "prepare {li}");
+        if li as usize >= st.lins.len() {
+            break;
+        }
+        let y = provider(st, li as usize, ids.len());
+        assert_eq!(st.trip_finish(&y), 0);
+    }
+    st.head()
+}
+
+fn make(st: &mut State, rows: usize) {
+    for li in 0..4 {
+        st.make_masks(li, rows);
+    }
+}
+
+#[test]
+fn pass_abort_redo_and_reset_give_the_same_tokens_with_fresh_masks() {
+    let mut a = tiny();
+    make(&mut a, 5);
+    let t1 = run_pass(&mut a, &[1, 2, 3]);
+    let t2 = run_pass(&mut a, &[t1 as u32]);
+    // the same conversation with an aborted attempt in the middle and refills between passes
+    let mut b = tiny();
+    make(&mut b, 3);
+    assert_eq!(run_pass(&mut b, &[1, 2, 3]), t1);
+    assert_eq!(b.pass_begin(&[t1 as u32]), ERR_MASKS);
+    make(&mut b, 2);
+    assert_eq!(b.pass_begin(&[t1 as u32]), 0);
+    assert_eq!(b.trip_prepare(), 0);
+    let sent_first = b.out.clone();
+    let used_before = b.lins[0].used;
+    b.pass_abort();
+    assert_eq!(b.lins[0].used, used_before, "the consumed row stays consumed");
+    assert_eq!(b.trip_prepare(), ERR_SHAPE);
+    assert_eq!(b.pass_begin(&[t1 as u32]), 0);
+    assert_eq!(b.trip_prepare(), 0);
+    assert_ne!(b.out, sent_first, "the retry is masked with a different row");
+    b.pass_abort();
+    assert_eq!(b.masks_left(), 0);
+    make(&mut b, 4);
+    assert_eq!(run_pass(&mut b, &[t1 as u32]), t2);
+    assert_eq!(b.position(), 4);
+    // a new conversation: same answers, cursors keep growing
+    let used = b.lins[2].used;
+    b.reset_conversation();
+    assert_eq!(b.position(), 0);
+    make(&mut b, 5);
+    assert_eq!(run_pass(&mut b, &[1, 2, 3]), t1);
+    assert!(b.lins[2].used > used);
+    // every used mask row is zero in memory
+    for l in &b.lins {
+        let live: Vec<usize> = (l.used..l.made).map(|i| i % b.mask_cap).collect();
+        for slot in (0..b.mask_cap).filter(|s| !live.contains(s)) {
+            assert!(l.r[slot * l.n..(slot + 1) * l.n].iter().all(|&v| v == 0));
+            assert!(l.wr[slot * l.m..(slot + 1) * l.m].iter().all(|&v| v == 0));
+        }
+        assert!(live.iter().any(|&slot| l.r[slot * l.n..(slot + 1) * l.n].iter().any(|&v| v != 0)));
+    }
+}
+
+#[test]
+fn mask_capacity_bounds_the_pool() {
+    let mut a = tiny(); // capacity 5
+    assert_eq!(a.make_masks(0, 4), 4);
+    assert_eq!(a.make_masks(0, 4), 1);
+    assert_eq!(a.make_masks(0, 4), 0);
+    // rows awaiting their reply still occupy their slots
+    for li in 1..4 {
+        a.make_masks(li, 5);
+    }
+    assert_eq!(a.pass_begin(&[1, 2]), 0);
+    assert_eq!(a.trip_prepare(), 0);
+    assert_eq!(a.make_masks(0, 4), 0);
+    let y = provider(&a, 0, 2);
+    assert_eq!(a.trip_finish(&y), 0);
+    assert_eq!(a.make_masks(0, 4), 2);
+}
+
+#[test]
+fn a_wrong_reply_is_refused_and_poisons() {
+    let mut a = tiny();
+    make(&mut a, 4);
+    assert_eq!(a.pass_begin(&[5]), 0);
+    assert_eq!(a.trip_prepare(), 0);
+    let mut y = provider(&a, 0, 1);
+    y[5] ^= 1;
+    assert_eq!(a.trip_finish(&y), ERR_FREIVALDS);
+    assert_eq!(a.trip_prepare(), ERR_POISONED);
+    assert_eq!(a.pass_begin(&[5]), ERR_POISONED);
+}
+
+#[test]
+fn sampling() {
+    let mut a = tiny();
+    make(&mut a, 4);
+    let greedy = run_pass(&mut a, &[1, 2]);
+    assert_eq!(a.sample(0.0, 1.0, 0, 12345), greedy);
+    assert_eq!(a.sample(1.0, 1.0, 1, u64::MAX), greedy, "top-k 1 is greedy");
+    assert_eq!(a.sample(1.0, 1e-9, 0, u64::MAX), greedy, "a tiny nucleus is greedy");
+    let mut seen = std::collections::BTreeSet::new();
+    for i in 0..2000u64 {
+        let t = a.sample(50.0, 1.0, 0, i.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        assert!((0..20).contains(&t));
+        seen.insert(t);
+    }
+    assert!(seen.len() > 10, "a hot temperature spreads over the vocabulary");
+}
