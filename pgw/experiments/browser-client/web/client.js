@@ -156,7 +156,7 @@ export class Client {
     return buf;
   }
 
-  async load({ config, assetsBase, wasmUrl, maxPos, torchVec, stream, workers, onProgress }) {
+  async load({ config, assetsBase, wasmUrl, maxPos, torchVec, stream, workers, local, onProgress }) {
     const S = this.stats;
     const t0 = now();
     const progress = onProgress || (() => {});
@@ -275,7 +275,13 @@ export class Client {
     ex.pgw_set_small(dest.small.ptr, B.small.bytes / 4, offPtr, offs.length);
     ex.pgw_free(offPtr, offs.length * 4);
     this.nl = meta.linears.length;
-    const slotBytes = meta.linears.reduce((x, l) => x + 4 * (l.m + l.n), 0);   // one mask row of every linear
+    // Linears the page computes itself (bit k: kind k of 0 qkv, 1 o, 2 gate_up, 3 down). 11: the provider only
+    // computes gate_up, one round trip per layer; the results are the same bits. Needs the weights in this module.
+    this.local = this.stream ? 0 : (local === undefined || local === null ? 11 : local) & 11;
+    if (ex.pgw_set_local(this.local) !== 0) throw new ClientError('internal', 'The page could not be configured.');
+    const remote = (li) => ((this.local >> (li % 4)) & 1) === 0;
+    this.trips = meta.linears.filter((l, li) => remote(li)).length;            // round trips per pass
+    const slotBytes = meta.linears.reduce((x, l, li) => x + (remote(li) ? 4 * (l.m + l.n) : 0), 0);   // one mask row of every remote linear
     this.chunk = 48;                                                           // rows per prompt pass
     this.maskCap = slotBytes * 96 <= (256 << 20) ? 96 : 64;                    // unused mask rows kept (bounds memory)
     this.chunk = Math.min(this.chunk, this.maskCap >> 1);
@@ -416,7 +422,7 @@ export class Client {
   ensureMasks(rows) {
     const t = now();
     for (let li = 0; li < this.nl; li++) {
-      const have = this.ex.pgw_masks_left_of(li);
+      const have = (this.ex.pgw_masks_left_of(li) >>> 0);
       if (have < rows) this.ex.pgw_make_masks(li, rows - have);
     }
     this.stats.t.masks_ms = (this.stats.t.masks_ms || 0) + now() - t;
@@ -427,7 +433,7 @@ export class Client {
     for (let i = 0; i < this.nl; i++) {
       const li = this.fillLi;
       this.fillLi = (this.fillLi + 1) % this.nl;
-      if (this.ex.pgw_masks_left_of(li) < this.maskCap) {
+      if ((this.ex.pgw_masks_left_of(li) >>> 0) < this.maskCap) {
         const t = now();
         this.ex.pgw_make_masks(li, rows);
         this.stats.t.masks_ms = (this.stats.t.masks_ms || 0) + now() - t;

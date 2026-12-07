@@ -107,14 +107,17 @@ const scenarios = {
     }
     check('two-turn conversation on the kept cache equals the native reference', ok, JSON.stringify(texts));
     // the same conversation with the prompt fed in passes of 5 rows: same tokens
-    await page.goto(srv.url + GREEDY + '&chunk=5');
+    await page.goto(srv.url + GREEDY + '&chunk=5&local=0');
     const st2 = await waitReady(page);
     let ok2 = !!st2.ready;
     for (const ref of ok2 ? conv : []) {
       const r = await ask(page, ref.user);
       ok2 = ok2 && r.turn && sameAsRef(r.turn, ref).tokens && sameAsRef(r.turn, ref).logits;
     }
-    check('a prompt fed in several passes gives the same tokens', ok2);
+    const t96 = await page.evaluate(() => window.__pgw.ready.trips_per_token);
+    check('?local=0 (every linear at the provider, prompt fed in several passes) gives the same tokens', ok2 && t96 === st.ready.trips_per_token * 4, `${t96} trips per token`);
+    check('local linears are the default: one round trip per layer', st.ready.local === 11 && st.ready.trips_per_token === st.ready.stats.layers &&
+      speeds.every((s) => !s.decode || s.decode.trips_per_token === st.ready.trips_per_token), `${st.ready.trips_per_token} trips per token`);
     const d = speeds.filter((s) => s.decode).map((s) => s.decode).sort((a, b) => b.tokens - a.tokens)[0];
     if (d) {
       report.decode = { tokens: d.tokens, tok_per_s: r1(d.tok_per_s * 10) / 10, trips_per_token: d.trips_per_token, wait_ms_per_trip: Math.round(d.wait_ms_per_trip * 100) / 100,

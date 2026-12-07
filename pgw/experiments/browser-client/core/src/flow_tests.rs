@@ -3,10 +3,15 @@
 use super::*;
 
 fn tiny() -> State {
+    tiny_local(0)
+}
+
+fn tiny_local(local: u32) -> State {
     let cfg = Cfg { layers: 1, hidden: 16, inter: 32, heads: 2, kv_heads: 1, head_dim: 8, vocab: 20, max_pos: 8,
                     eps: 1e-6, a: 12, cap: 27, checks: 7, torch_vec: 16 };
     let mut st = State::new(cfg, &[9u8; 32]);
     st.set_mask_capacity(5);
+    assert_eq!(st.set_local(local), 0);
     let sx = SeedExpander::new(&[3u8; 32]).unwrap();
     let dims = [(32usize, 16usize), (16, 16), (64, 16), (16, 32)];
     let nsmall = 3 * 16 + 2 * 8 * 8 + dims.iter().map(|d| d.0).sum::<usize>();
@@ -221,4 +226,43 @@ fn mask_workers_never_repeat_a_row() {
     assert_eq!(other.make(0, 2, 4, 6, &w, &mut r3, &mut wr), 0);
     assert_ne!(r1, r3, "another worker has another seed");
     assert_eq!(wr[0], r3[..6].iter().fold(0u32, |a, &v| a.wrapping_add(v)));
+}
+
+/// Local linears (the page computes qkv, o and down itself; the provider only gate_up): same tokens, same
+/// logits, a quarter of the trips, masks only for the remote linear.
+#[test]
+fn local_linears_give_the_same_tokens_with_fewer_trips() {
+    let mut a = tiny();
+    make(&mut a, 5);
+    let t1 = run_pass(&mut a, &[1, 2, 3]);
+    let t2 = run_pass(&mut a, &[t1 as u32]);
+    let mut b = tiny_local(11);
+    assert_eq!(b.set_local(0), ERR_SHAPE, "fixed once the linears exist");
+    make(&mut b, 5);
+    assert_eq!(b.masks_left(), 5);
+    assert!(b.lins[0].r.is_empty() && b.lins[0].u.is_empty() && !b.lins[2].r.is_empty());
+    let mut trips = 0;
+    assert_eq!(b.pass_begin(&[1, 2, 3]), 0);
+    loop {
+        let li = b.trip_prepare();
+        assert!(li >= 0);
+        if li as usize >= b.lins.len() {
+            break;
+        }
+        assert_eq!(li, 2, "only gate_up leaves the page");
+        trips += 1;
+        let y = provider(&b, 2, 3);
+        assert_eq!(b.trip_finish(&y), 0);
+    }
+    assert_eq!(trips, 1);
+    assert_eq!(b.head(), t1);
+    assert_eq!(run_pass(&mut b, &[t1 as u32]), t2);
+    assert_eq!(a.logits, b.logits);
+    // a wrong gate_up reply is still refused
+    assert_eq!(b.pass_begin(&[4]), 0);
+    assert_eq!(b.trip_prepare(), 2);
+    let mut y = provider(&b, 2, 1);
+    y[9] ^= 4;
+    assert_eq!(b.trip_finish(&y), ERR_FREIVALDS);
+    assert_eq!(b.trip_prepare(), ERR_POISONED);
 }

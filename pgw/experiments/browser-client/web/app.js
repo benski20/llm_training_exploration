@@ -268,7 +268,7 @@ function startChat(token) {
   worker.onerror = (e) => onError({ code: 'internal', during: info ? 'chat' : 'init',
     message: 'This browser could not run the page (' + (e.message || 'worker error') + '). A recent Chrome, Edge, Firefox or Safari is needed.' });
   worker.postMessage({ type: 'init', token, base: BASE, torchvec: num('torchvec'), model: chosenModel || q.get('model'),
-    stream: q.has('stream') ? q.get('stream') === '1' : undefined, workers: num('workers') });
+    stream: q.has('stream') ? q.get('stream') === '1' : undefined, workers: num('workers'), local: num('local') });
 }
 
 async function bundleHash() {

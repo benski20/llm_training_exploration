@@ -20,6 +20,7 @@
 //! Nothing here is specific to one model size: every dimension comes from `pgw_init` / `pgw_add_linear`.
 
 pub mod float;
+pub mod local;
 #[cfg(test)]
 mod flow_tests;
 
@@ -104,6 +105,9 @@ pub struct State {
     out: Vec<u8>,
     pub logits: Vec<f32>,
     poisoned: bool,
+    /// Bit `k`: the linears of kind `k` (0 qkv, 1 o, 2 gate_up, 3 down) are computed in the page (`local.rs`).
+    local: u32,
+    pub stat_local_rows: u64,
     pub stat_rows_checked: u64,
     pub stat_bits_hist: [u32; 13],
 }
@@ -233,7 +237,7 @@ impl State {
                 head_wnorm: 0.0, head_nmax: 0, head_rows_done: 0, kc: Vec::new(), vc: Vec::new(), pos: 0, rows: 0, start: 0, stage: 0,
                 hs: Vec::new(), x: Vec::new(), sx: Vec::new(), xhat: Vec::new(), pending: false, pend_base: 0,
                 in_pass: false, mask_cap: 64, out: Vec::new(),
-                logits: Vec::new(), poisoned: false, stat_rows_checked: 0, stat_bits_hist: [0; 13], cfg }
+                logits: Vec::new(), poisoned: false, local: 0, stat_local_rows: 0, stat_rows_checked: 0, stat_bits_hist: [0; 13], cfg }
     }
 
     pub fn set_small(&mut self, small: Vec<f32>, offs: &[u32]) {
@@ -252,7 +256,7 @@ impl State {
     }
 
     pub fn add_linear(&mut self, m: usize, n: usize, w_off: usize, scale_off: usize, bias_off: Option<usize>, wnorm: f64) {
-        let cap = self.mask_cap;
+        let cap = if (self.local >> (self.lins.len() % 4)) & 1 == 1 { 0 } else { self.mask_cap }; // local: no masks
         self.lins.push(Lin { m, n, w_off, scale_off, bias_off, wnorm, u: Vec::new(), uw: Vec::new(),
                              r: vec![0u32; cap * n], wr: vec![0u32; cap * m], made: 0, used: 0 });
     }
@@ -335,6 +339,9 @@ impl State {
     /// The same from this linear's weights handed over for the call (a model whose weights are not kept in
     /// the module: each linear is streamed through once).
     pub fn make_checks_with(&mut self, li: usize, w8: &[u8]) -> i32 {
+        if self.is_local(li) {
+            return 0; // no reply to check
+        }
         let c = self.cfg.checks;
         let lin = &self.lins[li];
         let (m, n) = (lin.m, lin.n);
@@ -362,8 +369,8 @@ impl State {
     /// Up to `rows` more single-use mask rows for linear `li`: `r` from the seed stream at a never-repeated
     /// offset, `W8 r` from the public weights. Used (already wiped) rows are dropped first. Returns the rows made.
     pub fn make_masks(&mut self, li: usize, rows: usize) -> usize {
-        if self.weights.is_empty() {
-            return 0; // this module does not hold the weights: masks come from `import_masks`
+        if self.weights.is_empty() || self.is_local(li) {
+            return 0; // no weights here (masks come from `import_masks`), or a local linear (nothing leaves the page)
         }
         let pending_here = self.pending && self.stage == li;
         let keep_from = if pending_here { self.pend_base } else { self.lins[li].used };
@@ -397,6 +404,9 @@ impl State {
     /// them from its own seed (same derivation, `maskgen`). All or nothing; returns the rows taken. The
     /// caller wipes its copies.
     pub fn import_masks(&mut self, li: usize, rows: usize, r: &[u32], wr: &[u32]) -> usize {
+        if self.is_local(li) {
+            return 0;
+        }
         let pending_here = self.pending && self.stage == li;
         let keep_from = if pending_here { self.pend_base } else { self.lins[li].used };
         let cap = self.mask_cap;
@@ -418,6 +428,9 @@ impl State {
     pub fn mask_room(&self) -> usize {
         let mut room = self.mask_cap;
         for (li, l) in self.lins.iter().enumerate() {
+            if self.is_local(li) {
+                continue;
+            }
             let keep_from = if self.pending && self.stage == li { self.pend_base } else { l.used };
             room = room.min(self.mask_cap.saturating_sub(l.made - keep_from));
         }
@@ -425,11 +438,15 @@ impl State {
     }
 
     pub fn masks_left(&self) -> usize {
-        self.lins.iter().map(|l| l.made - l.used).min().unwrap_or(0)
+        (0..self.lins.len()).filter(|&li| !self.is_local(li)).map(|li| self.lins[li].made - self.lins[li].used)
+            .min().unwrap_or(usize::MAX)
     }
 
     /// Unused mask rows of one linear.
     pub fn masks_left_of(&self, li: usize) -> usize {
+        if self.is_local(li) {
+            return u32::MAX as usize; // a local linear needs none
+        }
         self.lins[li].made - self.lins[li].used
     }
 
@@ -532,6 +549,12 @@ impl State {
         }
         if !self.in_pass || self.pending {
             return ERR_SHAPE;
+        }
+        while self.is_local(self.stage) {
+            let rc = self.local_step(); // exact, in the page: no mask, no trip
+            if rc != 0 {
+                return rc;
+            }
         }
         let li = self.stage;
         if li >= self.lins.len() {
@@ -732,8 +755,18 @@ impl State {
         if !self.in_pass || self.stage != self.lins.len() {
             return ERR_SHAPE;
         }
+        let tok = self.head_of(self.rows - 1);
+        if tok >= 0 {
+            self.stage += 1;
+            self.in_pass = false;
+        }
+        tok
+    }
+
+    /// The final norm and the int8 head on row `t` of the pass.
+    pub(crate) fn head_of(&mut self, t: usize) -> i32 {
         let (h, v) = (self.cfg.hidden, self.cfg.vocab);
-        let last = &self.hs[(self.rows - 1) * h..self.rows * h];
+        let last = &self.hs[t * h..(t + 1) * h];
         let w = &self.small[self.final_norm..self.final_norm + h];
         let mut hn = vec![0f32; h];
         torch_rms_norm_row(last, w, self.cfg.eps, self.cfg.torch_vec, &mut hn);
@@ -753,8 +786,6 @@ impl State {
                 arg = j;
             }
         }
-        self.stage += 1;
-        self.in_pass = false;
         arg as i32
     }
 
@@ -821,7 +852,7 @@ impl State {
 static mut ST: Option<State> = None;
 
 #[allow(static_mut_refs)]
-fn st() -> &'static mut State {
+pub(crate) fn st() -> &'static mut State {
     // SAFETY: wasm32 without threads: one caller at a time.
     unsafe { ST.as_mut().expect("init first") }
 }
