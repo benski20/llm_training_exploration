@@ -105,7 +105,7 @@ PROVIDER_TUNING_ENV: dict[str, str] = {
 }
 #: Prefixes ``PGW_RUNPOD_SERVICE_ENV`` (launch.py --service-env) may set; nothing else (no PATH, LD_PRELOAD, ...).
 #: ``PGW_PLATFORM_ENABLED=1`` mounts the developer console at /platform (sign-in with an organisation admin token).
-EXTRA_ENV_PREFIXES = ("PGW_SERVICE_", "PGW_LOG_", "PGW_PLATFORM_", "OMP_", "MKL_", "CUDA_")
+EXTRA_ENV_PREFIXES = ("PGW_SERVICE_", "PGW_LOG_", "PGW_PLATFORM_", "PGW_BROWSER_", "OMP_", "MKL_", "CUDA_")
 #: Settings the launcher's overrides may not change (identity, TLS, accounts: the boot owns them).
 PROTECTED_SETTINGS = frozenset({
     "PGW_SERVICE_TLS__CERT_FILE", "PGW_SERVICE_TLS__KEY_FILE", "PGW_SERVICE_TLS__CA_FILE", "PGW_SERVICE_PUBLIC_URL",
