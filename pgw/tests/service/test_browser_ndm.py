@@ -1,0 +1,165 @@
+"""``POST /c/ndm/<op>`` on the browser channel (:mod:`pgw.service.browser_ndm`): off by default, and when on:
+the session token, the framing, the reply keys, the budget, and one real mask request through the route whose
+reply the client accepts and whose products are ``W8 r``.
+
+The tests that compute need the kernels (``PGW_NDM_LIB``, or ``rust/pgw-ndm/target/release/libpgw_ndm.so``).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import struct
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+
+from pgw.core.errors import ConfigError
+from tests.service.test_browser_channel import _signup, browser
+from tests.service.test_ndm_kernels import Client, _lib_path
+
+pytestmark = pytest.mark.asyncio
+needs_lib = pytest.mark.skipif(_lib_path() is None, reason="libpgw_ndm.so is not built")
+
+
+def _body(head: dict[str, Any], payload: bytes = b"") -> bytes:
+    h = json.dumps(head).encode()
+    return struct.pack("<I", len(h)) + h + payload
+
+
+def _parse(raw: bytes) -> tuple[dict[str, Any], bytes]:
+    (n,) = struct.unpack_from("<I", raw)
+    return json.loads(raw[4:4 + n]), raw[4 + n:]
+
+
+@pytest.fixture
+def ndm_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    path = _lib_path()
+    assert path is not None
+    monkeypatch.setenv("PGW_BROWSER_NDM", "1")
+    monkeypatch.setenv("PGW_NDM_LIB", path)
+    monkeypatch.setenv("PGW_BROWSER_NDM_THREADS", "2")
+    monkeypatch.setenv("PGW_BROWSER_NDM_CACHE_MB", "64")
+
+
+async def test_off_by_default_nothing_changes(tmp_path: Path, tiny_pack_dir: Path, monkeypatch: pytest.MonkeyPatch
+                                              ) -> None:
+    monkeypatch.delenv("PGW_BROWSER_NDM", raising=False)
+    async with browser(tmp_path, tiny_pack_dir) as b:
+        assert b.chan.ndm is None
+        assert "ndm" not in (await b.http.get("/c/config")).json()
+        tok = (await _signup(b))["token"]
+        r = await b.http.post("/c/ndm/key", content=_body({"fp": "x", "slots": 64}),
+                              headers={"authorization": f"Bearer {tok}"})
+        assert r.status_code in (404, 405)  # the path is reserved and answers like any unknown address
+
+
+async def test_on_needs_the_kernels(tmp_path: Path, tiny_pack_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PGW_BROWSER_NDM", "1")
+    monkeypatch.delenv("PGW_NDM_LIB", raising=False)
+    with pytest.raises(ConfigError, match="PGW_NDM_LIB"):
+        async with browser(tmp_path, tiny_pack_dir):
+            pass
+
+
+@needs_lib
+async def test_token_framing_and_shapes(tmp_path: Path, tiny_pack_dir: Path, ndm_env: None) -> None:
+    async with browser(tmp_path, tiny_pack_dir) as b:
+        cfg = (await b.http.get("/c/config")).json()
+        assert cfg["ndm"] is True
+        fp = cfg["fingerprint"]
+        key_bytes = 64 * 110592
+
+        async def post(op: str, body: bytes, token: str | None) -> Any:
+            h = {"authorization": f"Bearer {token}"} if token else {}
+            return await b.http.post(f"/c/ndm/{op}", content=body, headers=h)
+
+        r = await post("key", _body({"fp": fp, "slots": 64}, bytes(key_bytes)), None)
+        assert r.status_code == 401 and r.json()["error"] == "token_required"
+        r = await post("key", _body({"fp": fp, "slots": 64}, bytes(key_bytes)), "not-a-token")
+        assert r.status_code == 401
+        tok = (await _signup(b))["token"]
+        assert (await post("nothing", _body({}), tok)).status_code == 404
+        assert (await post("key", b"\x01", tok)).status_code == 400
+        assert (await post("key", struct.pack("<I", 9999) + b"{}", tok)).status_code == 400
+        assert (await post("key", _body({"slots": 64}), tok)).status_code == 400  # no model named
+        assert (await post("key", _body({"fp": "0" * 64, "slots": 64}), tok)).status_code == 403
+        assert (await post("key", _body({"fp": fp, "slots": 32}, bytes(key_bytes)), tok)).status_code == 400
+        assert (await post("key", _body({"fp": fp, "slots": 64}, bytes(100)), tok)).status_code == 400
+        # a session holds two reply keys; the oldest goes
+        kids = []
+        for _ in range(3):
+            r = await post("key", _body({"fp": fp, "slots": 64}, bytes(key_bytes)), tok)
+            assert r.status_code == 200, r.text
+            kids.append(r.json()["key"])
+        mid = b.chan.ndm._provider(fp).mats.decoder_ids[0]
+        _m, _n, _mp, n_pad = b.chan.ndm._provider(fp).pads(mid)
+        ok_len = bytes(n_pad * 15 * 7)
+        r = await post("masks", _body({"fp": fp, "key": kids[0], "matrix": mid, "slots": 15}, ok_len), tok)
+        assert r.status_code == 409 and r.json()["error"] == "no_key"
+        r = await post("masks", _body({"fp": fp, "key": kids[2], "matrix": "nope", "slots": 15}, ok_len), tok)
+        assert r.status_code == 400
+        r = await post("masks", _body({"fp": fp, "key": kids[2], "matrix": mid, "slots": 15}, ok_len[:-1]), tok)
+        assert r.status_code == 400
+        r = await post("masks", _body({"fp": fp, "key": kids[2], "matrix": mid, "slots": 65}, ok_len), tok)
+        assert r.status_code == 400
+        r = await post("apply", _body({"fp": fp, "matrix": mid, "rows": 1}, bytes(n_pad * 4)), tok)
+        assert r.status_code == 400  # lookups are for the embedding table only
+        # another session cannot use this session's key
+        tok2 = (await _signup(b, "bob@example.org"))["token"]
+        r = await post("masks", _body({"fp": fp, "key": kids[2], "matrix": mid, "slots": 15}, ok_len), tok2)
+        assert r.status_code == 409
+        assert (await post("drop", _body({"key": kids[2]}), tok)).status_code == 200
+        r = await post("masks", _body({"fp": fp, "key": kids[2], "matrix": mid, "slots": 15}, ok_len), tok)
+        assert r.status_code == 409
+
+
+@needs_lib
+async def test_a_mask_request_through_the_route_is_exact_and_charged(tmp_path: Path, tiny_pack_dir: Path,
+                                                                     ndm_env: None) -> None:
+    from pgw.service.ndm_provider import NdmLib
+
+    path = _lib_path()
+    assert path is not None
+    async with browser(tmp_path, tiny_pack_dir, rows_per_day=40, rows_per_minute=1000) as b:
+        fp = (await b.http.get("/c/config")).json()["fingerprint"]
+        tok = (await _signup(b))["token"]
+        auth = {"authorization": f"Bearer {tok}"}
+        prov = b.chan.ndm._provider(fp)
+        mid = prov.mats.decoder_ids[0]
+        m, n, _m_pad, _n_pad = prov.pads(mid)
+        w = prov.mats.get(mid).astype(np.int64)
+        hint = prov.hint(mid)  # the publisher's job; public
+        cl = Client(NdmLib(path), 64, 14, fp.encode())
+        h = cl.matrix(mid, m, n, hint, hashlib.sha256(hint).digest())
+        assert h >= 0
+        key = cl.group(bytes(range(32)))
+        r = await b.http.post("/c/ndm/key", content=_body({"fp": fp, "slots": 64}, key), headers=auth)
+        assert r.status_code == 200, r.text
+        kid = r.json()["key"]
+        bodies = cl.request(h, 3)
+        used0 = (await b.chan._account(b.chan.signer.verify(tok).account_id)).used
+        r = await b.http.post("/c/ndm/masks", content=_body({"fp": fp, "key": kid, "matrix": mid, "slots": 17}, bodies),
+                              headers=auth)
+        assert r.status_code == 200, r.text
+        head, reply = _parse(r.content)
+        assert set(head["ms"]) >= {"operand", "gemm", "keyswitch", "total"}
+        assert cl.finish(h, reply) == 0
+        rr, wr = cl.take(h)
+        assert np.array_equal(wr.astype(np.int64), (rr.astype(np.int64) @ w.T) % (1 << 32))
+        # charged by the stream's own counters: row_cost * max(slots, d / 2) * m_pad / decoder_rows budget rows
+        used1 = (await b.chan._account(b.chan.signer.verify(tok).account_id)).used
+        assert used1 - used0 == pytest.approx(4.0 * 32 * prov.pads(mid)[2] / prov.mats.decoder_rows)
+        # ... and refused when the day's allowance is used up
+        cl.ex.pgw_ndm_group_end()
+        last = None
+        for _ in range(200):
+            last = await b.http.post("/c/ndm/masks", content=_body({"fp": fp, "key": kid, "matrix": mid, "slots": 17},
+                                                                   bodies), headers=auth)
+            if last.status_code != 200:
+                break
+        assert last is not None and last.status_code == 429 and last.json()["error"] == "budget_exhausted"
+        assert "retry-after" in last.headers
+        cl.ex.pgw_ndm_close()

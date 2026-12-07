@@ -122,10 +122,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "pgw-ndm"
+version = "0.0.1"
+dependencies = [
+ "pgw-core-rs",
+ "sha2",
+]
+
+[[package]]
 name = "pgw-web-core"
 version = "0.0.1"
 dependencies = [
  "pgw-core-rs",
+ "pgw-ndm",
 ]
 
 [[package]]

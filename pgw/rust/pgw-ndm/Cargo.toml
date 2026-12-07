@@ -1,0 +1,21 @@
+[package]
+name = "pgw-ndm"
+version = "0.0.1"
+description = "UNREVIEWED DESIGN, experiment only. No-download masks (docs/research/no-download-masks.md): pks-v3's algebra with public hash-derived seeds, a public pinned hint and a slot count per group that is a parameter. Portable Rust (no intrinsics): builds for wasm32-unknown-unknown and natively. Client kernels (group keys, upload encryption, decryption, check slots), the provider's kernels (GEMM, key-switch operand, key switch) and the publisher's hint build. Bit-identical to the numpy prototype experiments/no-download-masks/nd_masks.py."
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+
+[lib]
+name = "pgw_ndm"
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+pgw-core-rs = { path = "../pgw-core-rs" }
+sha2 = "0.10"
+
+[profile.release]
+opt-level = 3
+overflow-checks = false
+
+[workspace]

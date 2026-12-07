@@ -93,7 +93,7 @@ _EMAIL_LOCAL_RE = re.compile(r"[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[A-Za-z0-9!#$
 _EMAIL_LABEL_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?")
 #: ``manifest.json`` and ``manifest.<model name>.json`` in the assets directory: never cached as immutable
 _MANIFEST_RE = re.compile(r"manifest(?:\.[A-Za-z0-9_][A-Za-z0-9._-]*)?\.json")
-_RESERVED = frozenset({"signup", "config", "stream", "assets"})
+_RESERVED = frozenset({"signup", "config", "stream", "assets", "ndm"})
 _MIME = {
     ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
     ".mjs": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8",
@@ -705,6 +705,13 @@ class BrowserChannel:
         ]
         self._wss = [o.replace("https://", "wss://").replace("http://", "ws://") for o in settings.origins]
         self._csp_host: contextvars.ContextVar[str] = contextvars.ContextVar("pgw_browser_csp_host", default="")
+        # The no-download masks experiment (``POST /c/ndm/<op>``): off, and not even imported, unless
+        # ``PGW_BROWSER_NDM=1`` (:mod:`pgw.service.browser_ndm`; an unreviewed design).
+        self.ndm: Any = None
+        if (os.environ.get("PGW_BROWSER_NDM") or "").strip().lower() in _TRUE:
+            from pgw.service.browser_ndm import ndm_route_from_env
+
+            self.ndm = ndm_route_from_env(self)
         log.info("browser client channel on %s/: model %s, %d stream(s) at most (%d per address), %d rows per "
                  "account and day, %d per minute, sessions of %d s, origins: %s, client address: %s", PREFIX,
                  ", ".join(settings.models) or settings.model or "(the first served)", settings.max_streams,
@@ -881,6 +888,9 @@ class BrowserChannel:
                 else:
                     await self._signup(scope, receive, send)
                 return
+            if self.ndm is not None and rel.startswith("ndm/") and method == "POST":
+                await self.ndm.handle(scope, receive, send, rel[len("ndm/"):])
+                return
             if method not in ("GET", "HEAD"):
                 await self._error(send, 405, "method_not_allowed", "This address answers GET only.",
                                   extra=[(b"allow", b"GET, HEAD")])
@@ -924,6 +934,8 @@ class BrowserChannel:
             "stream": f"{PREFIX}/stream", "signup": f"{PREFIX}/signup", "subprotocol": SUBPROTOCOL}
         if self.s.models:  # the page offers a choice; the top-level keys are the first entry's
             out["models"] = [entry(i, m) for i, m in enumerate(ms)]
+        if self.ndm is not None:  # the experiment's route is on (absent otherwise: the answer is unchanged)
+            out["ndm"] = True
         await self._json(send, 200, out, head=head)
 
     async def _signup(self, scope: Scope, receive: Receive, send: Send) -> None:

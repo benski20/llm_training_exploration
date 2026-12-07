@@ -12,6 +12,8 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 # The audited security core, unchanged: ring arithmetic, seed expansion (HKDF-SHA256 + ChaCha20), Freivalds.
 pgw-core-rs = { path = "../../../rust/pgw-core-rs" }
+# Unreviewed experiment: the client of the no-download masks scheme (`pgw_ndm_*` exports, NDM.md).
+pgw-ndm = { path = "../../../rust/pgw-ndm" }
 
 [profile.release]
 opt-level = 3

@@ -22,6 +22,7 @@
 pub mod draft;
 pub mod float;
 pub mod local;
+pub mod ndm_core;
 #[cfg(test)]
 mod flow_tests;
 
@@ -117,6 +118,8 @@ pub struct State {
     feat_rows: Vec<f32>,
     draft_feat: Vec<f32>,
     draft_head: Option<draft::DraftHead>,
+    /// The LM head as a remote linear (`ndm_core.rs`); unused unless `pgw_head_remote` was called.
+    pub(crate) rh: ndm_core::RemoteHead,
     pub stat_local_rows: u64,
     pub stat_rows_checked: u64,
     pub stat_bits_hist: [u32; 13],
@@ -248,7 +251,7 @@ impl State {
                 hs: Vec::new(), x: Vec::new(), sx: Vec::new(), xhat: Vec::new(), pending: false, pend_base: 0, pending_local: false,
                 in_pass: false, mask_cap: 64, out: Vec::new(),
                 logits: Vec::new(), poisoned: false, local: 0, feat_rows: Vec::new(), draft_feat: Vec::new(),
-                draft_head: None, stat_local_rows: 0, stat_rows_checked: 0, stat_bits_hist: [0; 13], cfg }
+                draft_head: None, rh: ndm_core::RemoteHead::default(), stat_local_rows: 0, stat_rows_checked: 0, stat_bits_hist: [0; 13], cfg }
     }
 
     pub fn set_small(&mut self, small: Vec<f32>, offs: &[u32]) {
@@ -525,6 +528,7 @@ impl State {
             // of an unfinished pass, drafts and filler rows among them, are not part of the conversation)
             self.pos = self.start;
         }
+        self.rh.abort(self.mask_cap);
         self.pending = false;
         self.pending_local = false;
         self.in_pass = false;
@@ -1011,6 +1015,9 @@ pub extern "C" fn pgw_set_mask_capacity(rows: u32) {
 
 #[no_mangle]
 pub extern "C" fn pgw_masks_left_of(li: u32) -> u32 {
+    if li as usize == st().lins.len() {
+        return st().head_masks_left() as u32; // the remote LM head
+    }
     st().masks_left_of(li as usize) as u32
 }
 
@@ -1067,6 +1074,12 @@ pub unsafe extern "C" fn pgw_make_checks_with(li: u32, w: *const u8, len: usize)
 #[no_mangle]
 pub unsafe extern "C" fn pgw_import_masks(li: u32, rows: u32, r: *const u32, wr: *const u32) -> u32 {
     let s = st();
+    if li as usize == s.lins.len() {
+        // the remote LM head (`ndm_core.rs`)
+        let Some((m, n)) = s.rh.lin.as_ref().map(|l| (l.m, l.n)) else { return 0 };
+        return s.head_import_masks(rows as usize, std::slice::from_raw_parts(r, rows as usize * n),
+                                   std::slice::from_raw_parts(wr, rows as usize * m)) as u32;
+    }
     let (m, n) = (s.lins[li as usize].m, s.lins[li as usize].n);
     s.import_masks(li as usize, rows as usize, std::slice::from_raw_parts(r, rows as usize * n),
                    std::slice::from_raw_parts(wr, rows as usize * m)) as u32
