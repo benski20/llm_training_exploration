@@ -86,7 +86,7 @@ MAX_TTL_MIN = 150
 JOB_SLOTS = 200
 SHARED = [*(f"bundle-{i:02d}" for i in range(1, 41)), *(f"blob-{i:02d}" for i in range(1, 9)),
           *(f"peer-{i:02d}" for i in range(1, 100))]
-URL_TTL_S = 12 * 3600
+URL_TTL_S = 7 * 24 * 3600  # the longest a signed link may live; an instance kept alive past it loses its job channel
 
 
 def load_state() -> dict[str, Any]:
