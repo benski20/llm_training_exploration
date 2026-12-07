@@ -492,10 +492,16 @@ browser manifest. The page's "No model download" mode and a native harness.
 | provider, one group of 50 positions, operand recomputed | 945 core-s (269 s on 4 cores): operand 97 % |
 | provider, the same with the operand in memory | 0.059 ms per output row (M on 4 layers): about 28 core-s for the model (A); the operand is 64 KB per output row, 31 GB for masks and 13 GB for check values |
 
-The estimate of section 8 ("10-20 ms of one GPU per position") is not confirmed or refuted: no GPU kernel
-exists for this layout. What is measured is the CPU: **0.57 core-seconds per position with 44 GB of operands
-in memory, 19 core-seconds without.** The operand per output row is 64 KB here, not the 32 KB section 4
-assumed (four key-switching residues of 4 bytes in transform form).
+What is measured on the CPU: **0.57 core-seconds per position with 44 GB of operands in memory, 19
+core-seconds without.** The operand per output row is 64 KB here, not the 32 KB section 4 assumed (four
+key-switching residues of 4 bytes in transform form).
+
+A GPU kernel for this layout now exists (`src/pgw/service/ndm_torch.py`, PyTorch, the same replies bit for
+bit; off unless `PGW_BROWSER_NDM_DEVICE=cuda`). Measured on one L40S for the whole 0.5B model (`NDM.md`,
+section 6a): **0.40 s of one GPU per position with nothing held (20 s per group of 50), 0.11 s with 23 GB of
+the 28.8 GB of mask operands in device memory**, and about 0.02 s with all of them (arithmetic). The estimate
+of section 8 ("10-20 ms of one GPU per position at 0.5B") is therefore about right only when the operands
+are held in device memory, which one 48 GB card can nearly do at 0.5B and cannot at 7B.
 
 ## 9. Proven here versus arithmetic
 
@@ -508,7 +514,7 @@ assumed (four key-switching residues of 4 bytes in transform form).
 | exact shift caught by check slots; other weights give noise under a pinned hint; an unpinned hint is fooled | **M** (one linear, one tampered weight) |
 | noise budget holds for 0.5B rows and columns at 16-256 slots | **M** (layers 0, 11, 23) |
 | sizes at 7B, download totals, bytes per position, tokens/s | **A** |
-| GPU times | **E**, no GPU kernel exists for this layout |
+| GPU times | **M** on one L40S for the whole 0.5B model, one visitor (`NDM.md` 6a); 7B and 32B are **A** from those rates |
 | wasm client in a page | **M** for one prompt (`NDM.md` section 8) |
 | embedding lookup as a masked linear, remote head, whole 0.5B model end to end with no weights in the client | **M** (section 8a) |
 | portable Rust kernels equal the numpy prototype; wasm build; provider route; page mode | **M** (section 8a) |

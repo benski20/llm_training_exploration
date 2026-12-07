@@ -328,15 +328,35 @@ What it adds when on (the page's "No model download" choice; the full download s
 | `PGW_BROWSER_NDM_CACHE_MB` | 1024 | memory for key-switch operands (64 KB per output row; see below) |
 | `PGW_BROWSER_NDM_ROW_COST` | 4 | budget rows per mask slot through a whole decoder |
 | `PGW_BROWSER_NDM_KEY_TTL_S`, `PGW_BROWSER_NDM_MAX_KEYS` | 900, 16 | reply keys (7.1 MB each) |
+| `PGW_BROWSER_NDM_DEVICE` | `cpu` | `cpu`: the Rust kernels, as before. `cuda` or `cuda:<n>`: mask requests on that GPU (`pgw.service.ndm_torch`; the same replies bit for bit). `torch-cpu`: that code on the CPU, for tests |
+| `PGW_BROWSER_NDM_STRATEGY` | `recompute` | GPU only: where key-switch operands live: `recompute` (nowhere), `disk`, `mix` (pinned in device memory, the rest from disk or recomputed) |
+| `PGW_BROWSER_NDM_VRAM_MB` | 0 | `mix`: device memory for pinned operands (64 KB per output row; 28.8 GB holds all mask operands of the 0.5B model). Leave room for the served models, 3 GB of working set and 25 MB per reply key |
+| `PGW_BROWSER_NDM_BATCH_MAX`, `PGW_BROWSER_NDM_BATCH_WAIT_MS` | 8, 500 | GPU only: mask requests of different sessions for one matrix answered with one pass over its operand (1: never), and the longest a request is held for another session's request to join it. A lone visitor is never held |
+| `PGW_BROWSER_NDM_STORE_DIR`, `PGW_BROWSER_NDM_STORE_GB` | none, 0 (no limit) | `disk` (required) and `mix` (optional): a local directory for operands, one subdirectory per model, written on first use; 44 GB for the 0.5B model with its check values |
 
 Files: `experiments/browser-client/tools/export_ndm.py --pack PACK --out ASSETS --manifest ASSETS/manifest.json`
 writes the hint files next to the model files and adds `hints` and `ndm` to the manifest (about ten minutes on
 four cores for the 0.5B model, 258 MB of hints).
 
-**Cost. Read this before turning it on.** CPU only. Making the masks of one 50-position group for the 0.5B
-model costs minutes of all cores unless the key-switch operands are held in memory, and holding them all
-takes about 44 GB for that model (`NDM.md`, "Provider cost"). With the default 1 GB cache every group is
-recomputed. This is an experiment for measuring, not a mode to offer to visitors on a small machine.
+**Cost. Read this before turning it on.** On the CPU (the default), making the masks of one 50-position group
+for the 0.5B model costs minutes of all cores unless the key-switch operands are held in memory, and holding
+them all takes about 44 GB for that model (`NDM.md`, "Provider cost"). With the default 1 GB cache every group
+is recomputed. This is an experiment for measuring, not a mode to offer to visitors on a small machine.
+
+**On a GPU** (`PGW_BROWSER_NDM_DEVICE=cuda`; still needs `PGW_NDM_LIB` for the reply keys, the public ring
+elements, the lookup product and the hints). Measured on one L40S for the whole 0.5B model: 20 s per group
+with `recompute` (6 GB of device memory at peak; the four cores need 269 s), 5.4 s with
+`PGW_BROWSER_NDM_STRATEGY=mix` and `PGW_BROWSER_NDM_VRAM_MB=24000` (29 GB at peak; pinning takes 32 s, on first
+use), about 1 s if all 28.8 GB of mask operands are pinned; the check values of a session take 10 to 12.5 s.
+`disk` reads 64 KB per output row and group: at 1.8 GB/s that was no faster than recomputing. The GPU is shared
+with the served models: one mask computation runs at a time and competes with inference for the device.
+Requests of several visitors for the same matrix share one pass over its operand
+(`PGW_BROWSER_NDM_BATCH_MAX`, `PGW_BROWSER_NDM_BATCH_WAIT_MS`); each is charged as alone. Pinned operands are
+filled on first use and never evicted; they are freed when the process ends. Nothing the provider receives
+changes (ciphertext bodies, reply keys, masked one-hot rows), and a wrong operand, from a damaged file or
+otherwise, gives a reply the page refuses. `speed/ndm_gpu_bench.py` (in `experiments/browser-client`)
+measures a machine and first verifies the GPU's replies against the Rust kernels. Larger models: `NDM.md`,
+sections 6a and 9 (arithmetic).
 
 ## What remains open for a public link
 
