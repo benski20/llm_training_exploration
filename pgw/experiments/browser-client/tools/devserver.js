@@ -6,6 +6,8 @@
 //                                          favicon.svg, pgw_web_core.wasm)
 //   GET  /c/assets/<file>               -> model files (immutable, Range supported); manifest.json is revalidated
 //   GET  /c/config                      -> {"model", "ring", "manifest": "/c/assets/manifest.json", "limits"}
+//                                          plus, when several models are on offer (every manifest*.json in the assets
+//                                          directory): "models": [{"model", "ring", "manifest"}, ...]
 //   WS   /c/stream (subprotocol pgw.v1) -> first text frame {"token"}; answer {"ok": true, "limits"} or close 1008;
 //                                          then binary frames are the provider's compute channel frames, both ways
 // Every /c/ response carries COOP same-origin, COEP require-corp, CORP same-origin and a CSP without inline
@@ -20,7 +22,7 @@ const crypto = require('crypto');
 
 const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8',
   '.json': 'application/json', '.wasm': 'application/wasm', '.svg': 'image/svg+xml', '.bin': 'application/octet-stream' };
-const PAGE_FILES = ['index.html', 'app.js', 'worker.js', 'client.js', 'tokenizer.js', 'style.css', 'favicon.svg', 'pgw_web_core.wasm'];
+const PAGE_FILES = ['index.html', 'app.js', 'worker.js', 'maskworker.js', 'store.js', 'client.js', 'tokenizer.js', 'style.css', 'favicon.svg', 'pgw_web_core.wasm'];
 const CSP = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self'; " +
   "style-src 'self'; img-src 'self'; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 const SECURITY = {
@@ -100,7 +102,9 @@ function startServer(o) {
   const limits = { ...DEFAULT_LIMITS, ...(o.limits || {}) };
   const tokens = new Map();       // token -> { email, expires, hooks }
   const stats = { asset_bytes: 0, asset_requests: 0, manifest_requests: 0, signups: 0, streams: 0, frames_up: 0, frames_down: 0 };
-  const manifest = () => JSON.parse(fs.readFileSync(path.join(ASSETS, 'manifest.json')));
+  // every manifest*.json in the assets directory is a model on offer; manifest.json (if present) is the default
+  const manifests = () => fs.readdirSync(ASSETS).filter((f) => /^manifest(\..+)?\.json$/.test(f)).sort((a, b) => a.length - b.length || a.localeCompare(b))
+    .map((f) => ({ file: f, m: JSON.parse(fs.readFileSync(path.join(ASSETS, f))) }));
 
   const json = (res, code, body) => {
     const b = Buffer.from(JSON.stringify(body));
@@ -156,12 +160,12 @@ function startServer(o) {
     }
     if (req.method !== 'GET' && req.method !== 'HEAD') { res.writeHead(405, SECURITY); res.end(); return; }
     if (rest === 'config') {
-      const m = manifest();
-      json(res, 200, { model: m.model, ring: m.ring, manifest: '/c/assets/manifest.json', limits }); return;
+      const all = manifests().map((x) => ({ model: x.m.model, ring: x.m.ring, manifest: '/c/assets/' + x.file }));
+      json(res, 200, { ...all[0], limits, ...(all.length > 1 ? { models: all } : {}) }); return;
     }
     if (rest.startsWith('assets/')) {
       const name = path.basename(rest);
-      if (name === 'manifest.json') { stats.manifest_requests++; file(req, res, path.join(ASSETS, name), 'no-cache'); return; }
+      if (/^manifest(\..+)?\.json$/.test(name)) { stats.manifest_requests++; file(req, res, path.join(ASSETS, name), 'no-cache'); return; }
       stats.asset_requests++;
       const bad = o.corruptAsset && name.startsWith(o.corruptAsset);
       file(req, res, path.join(ASSETS, name), 'public, max-age=31536000, immutable', bad ? (b) => { b[b.length >> 1] ^= 1; } : null,

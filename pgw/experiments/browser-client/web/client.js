@@ -5,10 +5,12 @@
 // count, model fingerprint, ring name), and the session token. Nothing else: no seed, no mask, no token id,
 // no text.
 import { Tokenizer } from './tokenizer.js';
+import { PieceStore, BlobReader, storageAvailable } from './store.js';
 
 const now = () => performance.now();
 const CACHE_NAME = 'pgw-model-files-v1';
 const IM_END = '<|im_end|>';
+const STREAM_ABOVE = 1.5e9;   // model files larger than this never sit in WebAssembly memory (32-bit: 4 GB in all)
 
 // Errors the page shows as they are. `code` tells the page what to do next.
 export class ClientError extends Error {
@@ -113,22 +115,27 @@ export class Client {
 
   // ---- model files: every piece is checked against the manifest before it is used or cached ----
 
-  async getPiece(cache, base, piece, onBytes) {
+  async getPiece(backend, base, piece, onBytes) {
     const url = base + piece.file;
-    if (cache) {
-      const hit = await cache.match(url).catch(() => null);
-      if (hit) {
-        const buf = new Uint8Array(await hit.arrayBuffer());
+    if (backend) {
+      const buf = await backend.get(piece, url).catch(() => null);
+      if (buf) {
         if (buf.length === piece.bytes && (await sha256Hex(buf)) === piece.sha256) {
           this.stats.cached_bytes += buf.length;
           onBytes(buf.length);
           return buf;
         }
-        await cache.delete(url).catch(() => {}); // a damaged cache entry: drop it and download again
+        await backend.drop(piece, url).catch(() => {}); // a damaged stored piece: drop it and download again
       }
     }
-    const res = await fetch(url, { cache: 'no-store' });
-    if (!res.ok) throw new ClientError('download', `A model file could not be downloaded (HTTP ${res.status}). Reload to try again.`);
+    let res = null;
+    for (let attempt = 0; attempt < 3 && !(res && res.ok); attempt++) {
+      if (attempt) await new Promise((r) => setTimeout(r, 1500 * attempt));
+      res = await fetch(url, { cache: 'no-store' }).catch(() => null);
+    }
+    if (!res || !res.ok) {
+      throw new ClientError('download', `A model file could not be downloaded${res ? ' (HTTP ' + res.status + ')' : ''}. Reload to continue; what is already here is kept.`);
+    }
     const buf = new Uint8Array(piece.bytes);
     const rd = res.body.getReader();
     let at = 0;
@@ -145,16 +152,11 @@ export class Client {
       throw new ClientError('asset_mismatch',
         'A downloaded model file does not match its published SHA-256 checksum. It was discarded and nothing was run. Reload to try again.');
     }
-    if (cache) {
-      // only verified bytes are stored; a full disk just means the next visit downloads again
-      await cache.put(url, new Response(buf, { headers: { 'Content-Type': 'application/octet-stream' } })).catch(() => {
-        this.stats.cache_write_failed = true;
-      });
-    }
+    if (backend) await backend.put(piece, url, buf);   // only verified bytes are stored
     return buf;
   }
 
-  async load({ config, assetsBase, wasmUrl, maxPos, torchVec, onProgress }) {
+  async load({ config, assetsBase, wasmUrl, maxPos, torchVec, stream, workers, local, onProgress }) {
     const S = this.stats;
     const t0 = now();
     const progress = onProgress || (() => {});
@@ -187,74 +189,231 @@ export class Client {
     this.eos = new Set(a.eos);
     this.system = (meta.chat && meta.chat.system) || '';
 
-    // -- download (or read from this browser's cache), 4 pieces at a time, each verified before use --
-    let cache = null;
-    try { cache = await caches.open(CACHE_NAME); } catch (e) { S.no_cache = true; }
-    if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
+    // Two ways to hold the model files, same checks, same results:
+    //  - in memory: everything in WebAssembly memory, pieces kept in the Cache API (small models);
+    //  - streaming: pieces in the origin-private file system, never whole in memory; embedding rows are read
+    //    when needed, check values are computed one linear at a time, masks are made by background workers.
+    this.stream = stream === undefined || stream === null ? meta.total_bytes > STREAM_ABOVE : !!stream;
+    if (this.stream && !storageAvailable()) {
+      if (meta.total_bytes > STREAM_ABOVE) throw new ClientError('storage', 'This browser cannot store a model of this size. Please choose the smaller model.');
+      this.stream = false;
+    }
+    S.mode = this.stream ? 'streaming' : 'memory';
     const B = meta.blobs;
-    const dest = {};
-    for (const k of ['small', 'embed', 'weights']) dest[k] = { ptr: ex.pgw_alloc(B[k].bytes) };
-    dest.tokenizer = { js: new Uint8Array(B.tokenizer.bytes) };
+    const L = a.layers, ix = meta.index;
+    const total = meta.total_bytes;
+    let done = 0;
+    const tick = (n) => { done += n; progress({ phase: 'files', done, total, network: S.download_bytes }); };
     const jobs = [];
     for (const k of ['tokenizer', 'small', 'embed', 'weights']) {
       let off = 0;
       for (const piece of B[k].pieces) { jobs.push({ k, off, piece }); off += piece.bytes; }
       if (off !== B[k].bytes) throw new ClientError('config', 'The model manifest is inconsistent. Nothing was run.');
     }
-    const total = meta.total_bytes;
-    let done = 0;
-    const tick = (n) => { done += n; progress({ phase: 'files', done, total, network: S.download_bytes }); };
+    if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
+    const dest = { tokenizer: { js: new Uint8Array(B.tokenizer.bytes) } };
+    let backend = null, store = null;
+    if (this.stream) {
+      store = await PieceStore.open(meta.fingerprint);
+      backend = {
+        get: async (piece) => { const f = await store.blob(piece); return f ? new Uint8Array(await f.arrayBuffer()) : null; },
+        drop: (piece) => store.remove(piece.file),
+        put: async (piece, url, buf) => {
+          try { await store.put(piece, buf); } catch (e) {
+            throw new ClientError('storage', `This browser does not have enough free storage for this model (${(total / 1e9).toFixed(1)} GB are needed). Free some disk space, or choose the smaller model.`);
+          }
+        },
+      };
+      dest.small = { js: new Uint8Array(B.small.bytes) };
+    } else {
+      let cache = null;
+      try { cache = await caches.open(CACHE_NAME); } catch (e) { S.no_cache = true; }
+      if (cache) {
+        backend = {
+          get: async (piece, url) => { const hit = await cache.match(url); return hit ? new Uint8Array(await hit.arrayBuffer()) : null; },
+          drop: (piece, url) => cache.delete(url),
+          // a full disk just means the next visit downloads again
+          put: (piece, url, buf) => cache.put(url, new Response(buf, { headers: { 'Content-Type': 'application/octet-stream' } }))
+            .catch(() => { S.cache_write_failed = true; }),
+        };
+        // drop pieces of older versions of this model
+        const keep = new Set(jobs.map((j) => new URL(assetsBase + j.piece.file, self.location.href).href));
+        cache.keys().then((ks) => ks.forEach((rq) => { if (rq.url.startsWith(new URL(assetsBase, self.location.href).href) && !keep.has(rq.url)) cache.delete(rq); })).catch(() => {});
+      }
+      for (const k of ['small', 'embed', 'weights']) dest[k] = { ptr: ex.pgw_alloc(B[k].bytes) };
+    }
+    // 4 pieces at a time; each is verified before it is stored or used
     let next = 0;
     const lane = async () => {
       while (next < jobs.length) {
         const j = jobs[next++];
-        const buf = await this.getPiece(cache, assetsBase, j.piece, tick);
-        if (dest[j.k].js) dest[j.k].js.set(buf, j.off);
-        else new Uint8Array(mem.buffer, dest[j.k].ptr + j.off, buf.length).set(buf);
+        const buf = await this.getPiece(backend, assetsBase, j.piece, tick);
+        const d = dest[j.k];
+        if (!d) continue;                           // streaming: weights and embeddings stay in storage
+        if (d.js) d.js.set(buf, j.off);
+        else new Uint8Array(mem.buffer, d.ptr + j.off, buf.length).set(buf);
       }
     };
     await Promise.all([lane(), lane(), lane(), lane()]);
     S.t.files_ms = now() - t0;
-    if (cache) {
-      // drop pieces of older model versions
-      const keep = new Set(jobs.map((j) => new URL(assetsBase + j.piece.file, self.location.href).href));
-      cache.keys().then((ks) => ks.forEach((rq) => { if (!keep.has(rq.url)) cache.delete(rq); })).catch(() => {});
-    }
+    if (store) store.prune(new Set(jobs.map((j) => j.piece.file))).catch(() => {});
 
     let t = now();
     progress({ phase: 'prepare', done: 0, total: 1 });
     this.tok = new Tokenizer(JSON.parse(new TextDecoder().decode(dest.tokenizer.js)));
     this.imEnd = this.tok.encode(IM_END)[0];
-    const L = a.layers, ix = meta.index;
     const offs = [ix.final_norm[0]];
     for (let i = 0; i < L; i++) offs.push(ix['in_norm.' + i][0]);
     for (let i = 0; i < L; i++) offs.push(ix['post_norm.' + i][0]);
     offs.push(ix.rope_cos[0], ix.rope_sin[0]);
     const offPtr = ex.pgw_alloc(offs.length * 4);
     new Uint32Array(mem.buffer, offPtr, offs.length).set(offs);
+    if (this.stream) {
+      dest.small.ptr = ex.pgw_alloc(B.small.bytes);
+      new Uint8Array(mem.buffer, dest.small.ptr, B.small.bytes).set(dest.small.js);
+    }
     ex.pgw_set_small(dest.small.ptr, B.small.bytes / 4, offPtr, offs.length);
     ex.pgw_free(offPtr, offs.length * 4);
-    ex.pgw_set_embed(dest.embed.ptr, B.embed.bytes / 2);
-    // Public int8 weights. Used for (1) the check values u^T W8 and (2) W8 r of the single-use masks.
-    ex.pgw_set_weights(dest.weights.ptr, B.weights.bytes);
-    this.chunk = 48;                    // rows per prompt pass
-    this.maskCap = 2 * this.chunk;      // unused mask rows kept per linear (bounds memory)
+    this.nl = meta.linears.length;
+    // Linears the page computes itself (bit k: kind k of 0 qkv, 1 o, 2 gate_up, 3 down). 11: the provider only
+    // computes gate_up, one round trip per layer; the results are the same bits. Needs the weights in this module.
+    this.local = this.stream ? 0 : (local === undefined || local === null ? 11 : local) & 11;
+    if (ex.pgw_set_local(this.local) !== 0) throw new ClientError('internal', 'The page could not be configured.');
+    const remote = (li) => ((this.local >> (li % 4)) & 1) === 0;
+    this.trips = meta.linears.filter((l, li) => remote(li)).length;            // round trips per pass
+    const slotBytes = meta.linears.reduce((x, l, li) => x + (remote(li) ? 4 * (l.m + l.n) : 0), 0);   // one mask row of every remote linear
+    this.chunk = 48;                                                           // rows per prompt pass
+    this.maskCap = slotBytes * 96 <= (256 << 20) ? 96 : 64;                    // unused mask rows kept (bounds memory)
+    this.chunk = Math.min(this.chunk, this.maskCap >> 1);
     ex.pgw_set_mask_capacity(this.maskCap);
     for (const l of meta.linears) {
       ex.pgw_add_linear(l.m, l.n, l.w_off, ix['scale.' + l.id][0], l.bias ? ix['bias.' + l.id][0] : -1, l.wnorm);
     }
-    this.nl = meta.linears.length;
-    ex.pgw_derive_head();
-    S.t.derive_head_ms = now() - t;
-    t = now();
-    for (let li = 0; li < this.nl; li++) {
-      ex.pgw_make_checks(li);
-      if (li % 8 === 7) { progress({ phase: 'prepare', done: li + 1, total: this.nl }); await new Promise((r) => setTimeout(r)); }
+    const copyParts = (parts, ptr) => { let at = 0; for (const p of parts) { new Uint8Array(mem.buffer, ptr + at, p.length).set(p); at += p.length; } };
+    if (!this.stream) {
+      ex.pgw_set_embed(dest.embed.ptr, B.embed.bytes / 2);
+      // Public int8 weights. Used for (1) the check values u^T W8 and (2) W8 r of the single-use masks.
+      ex.pgw_set_weights(dest.weights.ptr, B.weights.bytes);
+      ex.pgw_derive_head();
+      S.t.derive_head_ms = now() - t;
+      t = now();
+      for (let li = 0; li < this.nl; li++) {
+        ex.pgw_make_checks(li);
+        if (li % 8 === 7) { progress({ phase: 'prepare', done: li + 1, total: this.nl }); await new Promise((r) => setTimeout(r)); }
+      }
+    } else {
+      // masks first: the background workers start while this worker builds the head and the check values
+      this.startMaskWorkers(workers, wasmUrl);
+      // the int8 LM head, from the embedding rows read in chunks
+      this.embReader = new BlobReader(store, B.embed);
+      this.rowBytes = a.hidden * 2;
+      const rowsPer = Math.max(1, Math.floor((8 << 20) / this.rowBytes));
+      const tmp = ex.pgw_alloc(rowsPer * this.rowBytes);
+      ex.pgw_head_begin();
+      for (let row0 = 0; row0 < a.vocab; row0 += rowsPer) {
+        const cnt = Math.min(rowsPer, a.vocab - row0);
+        copyParts(await this.embReader.read(row0 * this.rowBytes, cnt * this.rowBytes), tmp);
+        if (ex.pgw_head_rows(row0, tmp, cnt * a.hidden) !== 0) throw new ClientError('internal', 'The page could not prepare the model.');
+      }
+      ex.pgw_free(tmp, rowsPer * this.rowBytes);
+      if (ex.pgw_head_end() !== 0) throw new ClientError('internal', 'The page could not prepare the model.');
+      S.t.derive_head_ms = now() - t;
+      t = now();
+      // the check values u^T W8: every linear's weights pass through once and are not kept
+      const wReader = new BlobReader(store, B.weights);
+      const wmax = Math.max(...meta.linears.map((l) => l.m * l.n));
+      const wtmp = ex.pgw_alloc(wmax);
+      for (let li = 0; li < this.nl; li++) {
+        const l = meta.linears[li];
+        copyParts(await wReader.read(l.w_off, l.m * l.n), wtmp);
+        if (ex.pgw_make_checks_with(li, wtmp, l.m * l.n) !== 0) throw new ClientError('internal', 'The page could not prepare the checks.');
+        progress({ phase: 'prepare', done: li + 1, total: this.nl });
+      }
+      ex.pgw_free(wtmp, wmax);
     }
     S.t.check_values_ms = now() - t;
     S.t.load_ms = now() - t0;
     S.wasm_memory_bytes = mem.buffer.byteLength;
     S.total_bytes = total;
+  }
+
+  // ---- streaming path: masks come from background workers (maskworker.js), each with its own seed ----
+
+  startMaskWorkers(count, wasmUrl) {
+    const hc = navigator.hardwareConcurrency || 4;
+    const k = Math.max(1, Math.min(count || Math.max(1, hc - 2), 4));
+    this.mw = [];
+    this.inflight = 0;
+    this.demand = 0;
+    this.maskWaiters = [];
+    this.batchRows = 16;
+    this.stats.mask_workers = k;
+    this.stats.mask_batches = [];
+    const wake = () => { const ws = this.maskWaiters; this.maskWaiters = []; ws.forEach((r) => r()); };
+    this.wakeMaskWaiters = wake;
+    for (let i = 0; i < k; i++) {
+      const w = { worker: new Worker(new URL('maskworker.js', import.meta.url), { type: 'module' }), ready: false, busy: false };
+      w.worker.onmessage = (ev) => {
+        const m = ev.data;
+        if (m.type === 'ready') { w.ready = true; this.pumpMasks(); }
+        else if (m.type === 'masks') {
+          const { ex, mem } = this;
+          const r = new Uint8Array(m.r), wr = new Uint8Array(m.wr);
+          const rPtr = ex.pgw_alloc(r.length), wrPtr = ex.pgw_alloc(wr.length);
+          new Uint8Array(mem.buffer, rPtr, r.length).set(r);
+          new Uint8Array(mem.buffer, wrPtr, wr.length).set(wr);
+          const took = ex.pgw_import_masks(m.li, m.rows, rPtr, wrPtr);
+          // wipe every copy outside the ring
+          new Uint8Array(mem.buffer, rPtr, r.length).fill(0);
+          new Uint8Array(mem.buffer, wrPtr, wr.length).fill(0);
+          r.fill(0); wr.fill(0);
+          ex.pgw_free(rPtr, r.length);
+          ex.pgw_free(wrPtr, wr.length);
+          if (took !== m.rows) this.stats.masks_dropped = (this.stats.masks_dropped || 0) + m.rows;
+          wake();
+        } else if (m.type === 'batch') {
+          w.busy = false;
+          this.inflight -= m.rows;
+          this.stats.mask_batches.push({ rows: m.rows, ms: Math.round(m.ms), read_ms: Math.round(m.read_ms) });
+          wake();
+          this.pumpMasks();
+        } else if (m.type === 'error') {
+          w.busy = false; w.ready = false;
+          this.maskError = new ClientError('internal', 'A background worker of this page stopped (' + m.message + '). Reload the page.');
+          wake();
+        }
+      };
+      w.worker.postMessage({ type: 'init', wasmUrl, fingerprint: this.meta.fingerprint, linears: this.meta.linears, weights: this.meta.blobs.weights });
+      this.mw.push(w);
+    }
+  }
+
+  // Ask idle mask workers for more rows while the ring has room (whole batches, unless a pass is waiting).
+  pumpMasks() {
+    if (!this.mw || !this.ex) return;
+    for (const w of this.mw) {
+      if (!w.ready || w.busy) continue;
+      const room = this.ex.pgw_mask_room() - this.inflight;
+      const short = this.ex.pgw_masks_left() + this.inflight < this.demand;
+      if (room < 1 || (room < this.batchRows && !short)) break;
+      const rows = Math.min(room, this.batchRows);
+      w.busy = true;
+      this.inflight += rows;
+      w.worker.postMessage({ type: 'make', rows });
+    }
+  }
+
+  async waitMasks(rows) {
+    const t = now();
+    while (this.ex.pgw_masks_left() < rows) {
+      if (this.maskError) throw this.maskError;
+      if (this.stopFlag) throw new ClientError('stopped', 'Stopped.');
+      this.demand = rows;
+      this.pumpMasks();
+      await new Promise((r) => this.maskWaiters.push(r));
+    }
+    this.demand = 0;
+    this.stats.t.mask_wait_ms = (this.stats.t.mask_wait_ms || 0) + now() - t;
   }
 
   // ---- masks: made ahead of use, in small units so the worker stays responsive ----
@@ -263,7 +422,7 @@ export class Client {
   ensureMasks(rows) {
     const t = now();
     for (let li = 0; li < this.nl; li++) {
-      const have = this.ex.pgw_masks_left_of(li);
+      const have = (this.ex.pgw_masks_left_of(li) >>> 0);
       if (have < rows) this.ex.pgw_make_masks(li, rows - have);
     }
     this.stats.t.masks_ms = (this.stats.t.masks_ms || 0) + now() - t;
@@ -274,7 +433,7 @@ export class Client {
     for (let i = 0; i < this.nl; i++) {
       const li = this.fillLi;
       this.fillLi = (this.fillLi + 1) % this.nl;
-      if (this.ex.pgw_masks_left_of(li) < this.maskCap) {
+      if ((this.ex.pgw_masks_left_of(li) >>> 0) < this.maskCap) {
         const t = now();
         this.ex.pgw_make_masks(li, rows);
         this.stats.t.masks_ms = (this.stats.t.masks_ms || 0) + now() - t;
@@ -286,6 +445,7 @@ export class Client {
 
   // Fill the pool while nothing else runs (the visitor is typing or reading).
   async idleFill() {
+    if (this.stream) { this.pumpMasks(); return; }
     if (this.filling) return;
     this.filling = true;
     try {
@@ -343,6 +503,7 @@ export class Client {
     this.stopFlag = true;
     for (const w of this.waiters.values()) w.bad(new ClientError('stopped', 'Stopped.'));
     this.waiters.clear();
+    if (this.wakeMaskWaiters) this.wakeMaskWaiters();
   }
 
   // One pass over `ids` (new rows of the conversation). With `wantLogits`, ends with the LM head and returns
@@ -350,10 +511,28 @@ export class Client {
   async pass(ids, wantLogits) {
     const { ex, mem, meta } = this;
     if (this.stopFlag) throw new ClientError('stopped', 'Stopped.');
-    this.ensureMasks(ids.length);
+    let rows = null;
+    if (this.stream) {
+      await this.waitMasks(ids.length);
+      // the embedding rows of these tokens, read from this browser's storage (a local read)
+      rows = await Promise.all(ids.map((id) => this.embReader.read(id * this.rowBytes, this.rowBytes)));
+    } else {
+      this.ensureMasks(ids.length);
+    }
     const idPtr = ex.pgw_alloc(ids.length * 4);
     new Uint32Array(mem.buffer, idPtr, ids.length).set(ids);
-    let rc = ex.pgw_pass_begin(idPtr, ids.length);
+    let rc;
+    if (rows) {
+      const eLen = ids.length * this.rowBytes;
+      const ePtr = ex.pgw_alloc(eLen);
+      let at = 0;
+      for (const parts of rows) for (const p of parts) { new Uint8Array(mem.buffer, ePtr + at, p.length).set(p); at += p.length; }
+      rc = ex.pgw_pass_begin_rows(idPtr, ids.length, ePtr, eLen / 2);
+      new Uint8Array(mem.buffer, ePtr, eLen).fill(0);
+      ex.pgw_free(ePtr, eLen);
+    } else {
+      rc = ex.pgw_pass_begin(idPtr, ids.length);
+    }
     ex.pgw_free(idPtr, ids.length * 4);
     if (rc === -5) throw integrityError();
     if (rc !== 0) throw new ClientError('internal', 'The page could not start this step (code ' + rc + ').');
@@ -374,7 +553,7 @@ export class Client {
         const waiting = new Promise((ok, bad) => { this.waiters.set(id, { ok, bad }); });
         this.ws.send(req);
         // while the request travels: one unit of mask work, so the pool is refilled as fast as it is used
-        if (ids.length === 1) this.maskUnit(1);
+        if (ids.length === 1 && !this.stream) this.maskUnit(1);
         const reply = await waiting;
         P.net_ms += now() - t;
         t = now();
@@ -409,6 +588,7 @@ export class Client {
     }
     P.total_ms = now() - t0;
     this.stats.passes.push(P);
+    if (this.stream) this.pumpMasks();
     return tok;
   }
 
@@ -504,6 +684,8 @@ export class Client {
         tokens: dec.length, tok_per_s: dec.length / (sum('total_ms') / 1e3), trips_per_token: sum('trips') / dec.length,
         wait_ms_per_trip: sum('net_ms') / sum('trips'), up_bytes_per_token: sum('up') / dec.length,
         down_bytes_per_token: sum('down') / dec.length,
+        head_ms_per_token: sum('head_ms') / dec.length, client_ms_per_trip: (sum('prep_ms') + sum('finish_ms')) / sum('trips'),
+        provider_ms_per_trip: sum('provider_ms') / sum('trips'),
       } : null,
     };
   }

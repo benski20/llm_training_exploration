@@ -18,7 +18,12 @@ async function init(m) {
   const base = m.base;
   const res = await fetch(base + 'config', { cache: 'no-store' });
   if (!res.ok) throw new ClientError('config', 'The service is not available right now. Please try again later.');
-  const config = await res.json();
+  let config = await res.json();
+  if (Array.isArray(config.models) && config.models.length) {
+    // several models on offer: the one the visitor picked (default: the first)
+    const pick = config.models.find((x) => x.model === m.model) || config.models[0];
+    config = { ...config, ...pick };
+  }
   config.manifest = new URL(config.manifest, base).href;
   const assetsBase = config.manifest.slice(0, config.manifest.lastIndexOf('/') + 1);
   const wsUrl = base.replace(/^http/, 'ws') + 'stream';
@@ -29,6 +34,7 @@ async function init(m) {
   await client.load({
     config, assetsBase, wasmUrl: base + 'pgw_web_core.wasm',
     maxPos: session.limits.max_context_tokens || 0,
+    stream: m.stream, workers: m.workers, local: m.local,
     torchVec: m.torchvec,   // float32 lanes of the native reference's final norm (16: AVX-512 build of torch, 8: AVX2)
     onProgress: (p) => {
       const now = performance.now();
@@ -40,9 +46,9 @@ async function init(m) {
   const S = client.stats;
   post({ type: 'ready', model: client.meta.model, ring: client.meta.ring, fingerprint: client.meta.fingerprint,
     manifest_sha256: S.manifest_sha256, limits: session.limits, max_pos: client.maxPos,
-    trips_per_token: client.nl, sampling: client.meta.sampling || {},
+    trips_per_token: client.trips, local: client.local, sampling: client.meta.sampling || {}, mode: S.mode, mask_workers: S.mask_workers || 0,
     stats: { startup_ms: performance.now() - t0, download_bytes: S.download_bytes, cached_bytes: S.cached_bytes,
-      total_bytes: S.total_bytes, t: S.t, wasm_memory_bytes: S.wasm_memory_bytes, isolated: self.crossOriginIsolated } });
+      total_bytes: S.total_bytes, t: S.t, wasm_memory_bytes: S.wasm_memory_bytes, layers: client.meta.arch.layers, isolated: self.crossOriginIsolated } });
   client.idleFill();
 }
 
@@ -53,6 +59,8 @@ async function chat(m) {
   if (r.first_logits) r.first_logits_sha256 = await sha256Hex(r.first_logits.buffer);
   delete r.first_logits;
   r.masks_left = client.masksLeft();
+  r.mask_wait_ms = client.stats.t.mask_wait_ms || 0;
+  r.mask_batches = client.stats.mask_batches || [];
   r.wasm_memory_bytes = client.stats.wasm_memory_bytes;
   r.position = client.ex.pgw_position();
   post({ type: 'done', id: m.id, result: r });

@@ -20,13 +20,13 @@ version: compare hashes only between builds made with the same toolchain.
 
 | what | SHA-256 |
 |---|---|
-| `pgw_web_core.wasm` (122739 bytes) | `6a9f9ab4a1f7c13732e1e6d38e9d1ea8e0f7da7e1ff63fcef52a1b8a0899c689` |
-| page bundle (the value the page shows under "About this preview") | `6accdfe7a40fc29551916d2d9c9df1dad18bd034e84813dda29f5ed8a1b857dc` |
+| `pgw_web_core.wasm` (131860 bytes) | `ba8b6bd90f0c0a895592cfcad0f9c8b88c949a38119375b4654636e0230ac23c` |
+| page bundle (the value the page shows under "About this preview") | `d8f018bdfd05aa8a4ba73e628468c63292f66d877f4440d0b20c4706cfb058cb` |
 
 The bundle value is the SHA-256 of the `sha256sum` lines of the page's files in name order:
 
 ```bash
-cd web && sha256sum app.js client.js favicon.svg index.html pgw_web_core.wasm style.css tokenizer.js worker.js | sha256sum
+cd web && sha256sum app.js client.js favicon.svg index.html maskworker.js pgw_web_core.wasm store.js style.css tokenizer.js worker.js | sha256sum
 ```
 
 It changes whenever any of those files changes; publish the value of the deployed version.

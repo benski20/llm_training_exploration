@@ -3,7 +3,9 @@
 const $ = (id) => document.getElementById(id);
 const BASE = new URL('./', location.href).href;          // the page lives at <origin>/c/
 const TOKEN_KEY = 'pgw.session';
-const BUNDLE = ['app.js', 'client.js', 'favicon.svg', 'index.html', 'pgw_web_core.wasm', 'style.css', 'tokenizer.js', 'worker.js'];
+const BUNDLE = ['app.js', 'client.js', 'favicon.svg', 'index.html', 'maskworker.js', 'pgw_web_core.wasm', 'store.js', 'style.css', 'tokenizer.js', 'worker.js'];
+const MODEL_KEY = 'pgw.model';
+const LARGE = 1.5e9;   // model files above this are kept on disk and streamed (see client.js)
 const q = new URLSearchParams(location.search);
 const num = (k) => (q.has(k) && q.get(k) !== '' && isFinite(Number(q.get(k))) ? Number(q.get(k)) : undefined);
 const MB = (b) => (b / 1e6).toFixed(b < 1e7 ? 1 : 0);
@@ -51,6 +53,9 @@ async function signup(ev) {
     }
     memoryToken = body.token;
     setToken(body.token);
+    const picked = document.querySelector('input[name="model"]:checked');
+    chosenModel = picked ? picked.value : null;
+    try { if (chosenModel) sessionStorage.setItem(MODEL_KEY, chosenModel); else sessionStorage.removeItem(MODEL_KEY); } catch (e) { /* memory only */ }
     startChat(body.token);
   } catch (e) {
     signupError('The server could not be reached. Check your connection and try again.');
@@ -59,17 +64,52 @@ async function signup(ev) {
   }
 }
 
+const GB = (b) => (b / 1e9).toFixed(1);
+function sizeNote(bytes) {
+  // an honest notice before the one-time download
+  if (bytes <= LARGE) return `${MB(bytes)} MB download on the first visit, kept in this browser afterwards.`;
+  return `${GB(bytes)} GB download on the first visit (about ${Math.ceil(bytes / 12.5e6 / 60)} minutes at 100 Mbit/s), kept in this browser afterwards. ` +
+    `Needs a desktop computer with ${Math.ceil(bytes * 1.1 / 1e9)} GB of free disk and 8 GB of memory. Every start takes a few minutes, and answers are slower.`;
+}
+
 async function signupNote() {
-  // tell the visitor about the one-time download before they start
+  // tell the visitor about the one-time download before they start; offer the larger model when there is one
   try {
     const cfg = await (await fetch(BASE + 'config', { cache: 'no-store' })).json();
-    const man = await (await fetch(new URL(cfg.manifest, BASE), { cache: 'no-store' })).json();
-    $('signup-note').textContent = `The first visit downloads the model files once (about ${MB(man.total_bytes)} MB) and keeps them in this browser. Best on a computer with a good connection.`;
+    const models = Array.isArray(cfg.models) && cfg.models.length ? cfg.models : [cfg];
+    const sizes = await Promise.all(models.map(async (m) => (await (await fetch(new URL(m.manifest, BASE), { cache: 'no-store' })).json()).total_bytes));
+    if (models.length === 1) {
+      $('signup-note').textContent = 'The model: ' + sizeNote(sizes[0]) + (sizes[0] <= LARGE ? ' Best on a computer with a good connection.' : '');
+      return;
+    }
+    let free = Infinity;
+    try { const e = await navigator.storage.estimate(); free = (e.quota || 0) - (e.usage || 0); } catch (e) { /* unknown */ }
+    const phone = /Android|iPhone|iPad|Mobile/i.test(navigator.userAgent);
+    const box = $('models');
+    models.forEach((m, i) => {
+      const large = sizes[i] > LARGE;
+      const why = !large ? '' : phone ? 'Not available on phones and tablets.' : !navigator.storage || !navigator.storage.getDirectory ? 'This browser cannot store it.'
+        : free < sizes[i] * 1.1 ? `This browser offers ${GB(Math.max(0, free))} GB of storage; ${GB(sizes[i] * 1.1)} GB are needed.` : '';
+      const label = document.createElement('label');
+      label.className = 'model' + (why ? ' off' : '');
+      const input = document.createElement('input');
+      input.type = 'radio'; input.name = 'model'; input.value = m.model; input.checked = i === 0; input.disabled = !!why;
+      const name = document.createElement('span');
+      name.className = 'model-name';
+      name.textContent = m.model;
+      const note = document.createElement('span');
+      note.className = 'model-note';
+      note.textContent = sizeNote(sizes[i]) + (why ? ' ' + why : '');
+      label.append(input, name, note);
+      box.appendChild(label);
+    });
+    box.hidden = false;
   } catch (e) { /* the note is optional */ }
 }
 
 // ---------------------------------------------------------------- chat
 let memoryToken = null;
+let chosenModel = null;
 
 function addMsg(cls, text) {
   const el = document.createElement('div');
@@ -99,12 +139,13 @@ function onProgress(p) {
       const rate = (p.network - netBytes0) / Math.max(1, now - netT0) * 1000;   // bytes per second
       const left = rate > 0 && now - netT0 > 1500 ? (p.total - p.done) / rate : NaN;
       const eta = !isFinite(left) ? 'estimating the time left' : left < 90 ? `about ${Math.ceil(left)} s left` : `about ${Math.ceil(left / 60)} min left`;
-      $('loading-text').textContent = `Downloading the model, one time only: ${MB(p.done)} of ${MB(p.total)} MB, ${eta}`;
+      const amount = p.total > LARGE ? `${GB(p.done)} of ${GB(p.total)} GB` : `${MB(p.done)} of ${MB(p.total)} MB`;
+      $('loading-text').textContent = `Downloading the model, one time only: ${amount}, ${eta}`;
     } else {
-      $('loading-text').textContent = 'Loading the model from this browser';
+      $('loading-text').textContent = p.total > LARGE ? `Checking the model files kept in this browser: ${GB(p.done)} of ${GB(p.total)} GB` : 'Loading the model from this browser';
     }
   } else {
-    bar.max = 1; bar.value = 1;
+    bar.max = p.total || 1; bar.value = p.total ? p.done : 1;
     $('loading-text').textContent = 'Preparing your key and the checks';
   }
 }
@@ -226,7 +267,8 @@ function startChat(token) {
   };
   worker.onerror = (e) => onError({ code: 'internal', during: info ? 'chat' : 'init',
     message: 'This browser could not run the page (' + (e.message || 'worker error') + '). A recent Chrome, Edge, Firefox or Safari is needed.' });
-  worker.postMessage({ type: 'init', token, base: BASE, torchvec: num('torchvec') });
+  worker.postMessage({ type: 'init', token, base: BASE, torchvec: num('torchvec'), model: chosenModel || q.get('model'),
+    stream: q.has('stream') ? q.get('stream') === '1' : undefined, workers: num('workers'), local: num('local') });
 }
 
 async function bundleHash() {
@@ -257,5 +299,6 @@ $('stop').addEventListener('click', () => { if (worker) worker.postMessage({ typ
 $('new-chat').addEventListener('click', () => { if (worker && info && !turn) worker.postMessage({ type: 'new' }); });
 
 const saved = getToken();
+try { chosenModel = sessionStorage.getItem(MODEL_KEY); } catch (e) { /* memory only */ }
 if (saved) { memoryToken = saved; startChat(saved); } else { show('signup'); signupNote(); }
 bundleHash();
