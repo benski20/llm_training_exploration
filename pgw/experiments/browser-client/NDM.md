@@ -290,11 +290,21 @@ switch each; the same bytes as alone). The route does this (`browser_ndm.py`): a
 one after the other, so the route holds a request for at most `PGW_BROWSER_NDM_BATCH_WAIT_MS` (500) while
 another session that just asked for an earlier matrix of the model can still arrive at this one, and not at
 all otherwise; at most `PGW_BROWSER_NDM_BATCH_MAX` (8) requests per pass, one per session, oldest first; each
-request is validated and charged before it waits, as alone. A lone visitor is never held. Tested on CPU torch
-(`test_browser_ndm.py`); on a GPU the bench's `--concurrent N` measures N groups per pass. By the figures
-above a pass for N visitors costs about `19.2 + 0.68 N` seconds at 0.5B with nothing held (A; not measured).
+request is validated and charged before it waits, as alone. A lone visitor is never held. The route's part is
+tested on CPU torch (`test_browser_ndm.py`); the passes themselves are measured on the L40S with the bench's
+`--concurrent N` (G, whole 0.5B model):
 
-Not measured: 7B, 32B, more than one visitor on a GPU.
+| N visitors' groups per pass | `recompute`, N = 4 | `recompute`, N = 8 | `mix` 24,000 MB, N = 4 |
+|---|---|---|---|
+| one pass | 23.4 s (operand 18.9, key switch 2.69, wire 1.19, GEMM 0.18) | 27.6 s (18.9 / 5.30 / 2.11 / 0.37) | 8.85 s (operand 4.31, key switch 2.71, wire 1.21) |
+| per group / per position | 5.86 s / 0.117 s | **3.44 s / 0.069 s** | **2.21 s / 0.044 s** |
+| device memory peak | 5.5 GB | 5.9 GB | 28.8 GB |
+
+So a pass is about `19 + 1.08 N` seconds with nothing held: the operand once, and per group 0.67 s of key
+switch and 0.3 s of wire work (unpacking bodies and packing replies, then done by the Rust library on one
+core; both are tensor operations on the device since, not measured again).
+
+Not measured: 7B, 32B; several visitors through the route on a GPU (the bench calls the provider directly).
 
 ## 7. Bytes, trips, client (0.5B, M unless marked)
 
@@ -367,7 +377,7 @@ model, the float matmul rate of `2.5 x 10^13` multiply-adds per second is an ass
 | all pinned (if it fitted): per group / per position | 1.0 s / 0.02 s | 3.4 s / 0.07 s | 10.6 s / 0.21 s |
 | `mix`, 48 GB card: pinned share, per position | 100 %, 0.02 s | 31 %, 1.0 s | 10 %, 4.2 s |
 | `mix`, 80 GB card: pinned share, per position | 100 %, 0.02 s | 64 %, 0.57 s | 21 %, 3.7 s |
-| the same with 8 visitors' groups per operand pass, 48 / 80 GB card, per position | 0.014 s | 0.17 / 0.11 s | 0.65 / 0.59 s |
+| the same with 8 visitors' groups per operand pass, 48 / 80 GB card, per position | 0.069 s with nothing pinned (G) | 0.17 / 0.11 s | 0.65 / 0.59 s |
 | check values per session, not pinned | 10 to 12.5 s (G) | 44 s | 151 s |
 
 Reading for 32B: the trips alone allow 0.2 to 0.8 tokens per second; each position moves 36 MB up and 47 MB
@@ -431,7 +441,8 @@ node tools/run_thin.js --provider http://127.0.0.1:18642/c/ --assets /dev/shm/nd
   check on a GPU. The exactness argument assumes a float GEMM that only adds products of the given entries.
 * No 7B or 32B run; no measurement over a real network.
 * One mask computation runs at a time. Visitors' requests share operand passes on the torch provider only
-  (section 6a; not measured on a GPU); on the CPU provider a second visitor waits behind the first.
+  (section 6a; the passes are measured on a GPU, the route's holding of requests only on CPU torch); on the
+  CPU provider a second visitor waits behind the first.
 * No fused transform kernel: the forward transforms are generic int64 tensor operations.
 * Operands pinned in device memory are chosen first come, not by cost; the lookup product (`apply`) and the
   hints stay on the CPU.

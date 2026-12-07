@@ -7,8 +7,8 @@ default provider (:class:`pgw.service.ndm_provider.NdmProvider`, the Rust kernel
 What is here is the provider's arithmetic of ``rust/pgw-ndm/src/provider.rs`` again, bit for bit, in tensor
 operations that exist for CUDA: the key-switch operand (``operand_ntt``), the GEMM on the bodies (``gemm``) and
 the key switch (``reply``). It sees what the Rust provider sees (public weights, public hash-derived ring
-elements, ciphertext bodies, reply keys) and nothing else. Wire packing, the public ring elements and the
-online lookup product stay with the Rust library.
+elements, ciphertext bodies, reply keys) and nothing else. The reply key's unpacking, the public ring elements,
+the online lookup product and the hints stay with the Rust library.
 
 Exactness (no floating-point rounding can reach a result):
 
@@ -254,6 +254,28 @@ class Kernels:
     def body_right(self, b: Tensor) -> Right:
         """The right factor of the GEMM on the bodies: ``b`` is ``n_pad x slots`` int64 below ``2^56``."""
         return lambda c0, c1: self.digits(b[c0:c1])
+
+    # ---- the wire ---------------------------------------------------------------------------------------------------
+    def unpack_bodies(self, wire: bytes, n_pad: int, slots: int) -> Tensor:
+        """Upload bodies (``n_pad * slots`` values of 7 bytes, little-endian; ``ndm_unpack_bodies``) as int64
+        ``(n_pad, slots)`` on the device."""
+        raw = torch.frombuffer(bytearray(wire), dtype=torch.uint8).to(self.device).view(-1, 7)
+        wide = torch.zeros((raw.shape[0], 8), dtype=torch.uint8, device=self.device)
+        wide[:, :7] = raw
+        return wide.view(-1).view(torch.int64).view(n_pad, slots)
+
+    @staticmethod
+    def pack_reply(vals: Tensor) -> bytes:
+        """Reply values below ``2^36`` (an even number of them) to the wire: value ``i`` at bit ``36 i``
+        (``ndm_pack_reply``). Two values are nine bytes."""
+        v = vals.reshape(-1, 2)
+        a, b = v[:, 0], v[:, 1]
+        out = torch.empty((v.shape[0], 9), dtype=torch.uint8, device=vals.device)
+        for i in range(4):
+            out[:, i] = (a >> (8 * i)) & 0xFF
+            out[:, 5 + i] = (b >> (4 + 8 * i)) & 0xFF
+        out[:, 4] = ((a >> 32) & 0xF) | ((b & 0xF) << 4)
+        return out.cpu().numpy().tobytes()
 
     # ---- transforms ---------------------------------------------------------------------------------------------
     @staticmethod
@@ -656,8 +678,7 @@ class TorchNdmProvider(NdmProvider):
             t0 = time.perf_counter()
             w = self._weights(mid)
             plan = self._plan(mid, w, n_pad)
-            b = torch.cat([torch.from_numpy(self.lib.unpack_bodies(bodies, n_pad * slots).view(np.int64))
-                           .view(n_pad, slots) for _key, bodies, slots in reqs], dim=1).to(k.device)
+            b = torch.cat([k.unpack_bodies(bodies, n_pad, slots) for _key, bodies, slots in reqs], dim=1)
             total = b.shape[1]
             right = self._cached(k.body_right(b))
             k.sync()
@@ -683,7 +704,7 @@ class TorchNdmProvider(NdmProvider):
                 gemm_s += t2 - t1
                 ks_s += time.perf_counter() - t2
             t3 = time.perf_counter()
-            replies = [self.lib.pack_reply(out.cpu().numpy().view(np.uint64)) for out in outs]
+            replies = [k.pack_reply(out) for out in outs]
             stats["load_s"] += time.perf_counter() - t3
             stats["gemm_s"], stats["keyswitch_s"] = gemm_s, ks_s
             stats["rows"] = float(m_pad)

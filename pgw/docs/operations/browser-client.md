@@ -343,7 +343,7 @@ for the 0.5B model costs minutes of all cores unless the key-switch operands are
 them all takes about 44 GB for that model (`NDM.md`, "Provider cost"). With the default 1 GB cache every group
 is recomputed. This is an experiment for measuring, not a mode to offer to visitors on a small machine.
 
-**On a GPU** (`PGW_BROWSER_NDM_DEVICE=cuda`; still needs `PGW_NDM_LIB` for the wire format, the public ring
+**On a GPU** (`PGW_BROWSER_NDM_DEVICE=cuda`; still needs `PGW_NDM_LIB` for the reply keys, the public ring
 elements, the lookup product and the hints). Measured on one L40S for the whole 0.5B model: 20 s per group
 with `recompute` (6 GB of device memory at peak; the four cores need 269 s), 5.4 s with
 `PGW_BROWSER_NDM_STRATEGY=mix` and `PGW_BROWSER_NDM_VRAM_MB=24000` (29 GB at peak; pinning takes 32 s, on first
