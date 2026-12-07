@@ -1,0 +1,69 @@
+{
+ "pack": "qwen2.5-0.5b-instruct",
+ "fingerprint": "004f351fefb5d766b1afdc211145a800ef33b6f6d7bcbaf7070981f3aaa1724d",
+ "layer": 0,
+ "slots_per_group": 64,
+ "rank": 64,
+ "rows_per_reply_block": 128,
+ "real_slots": 50,
+ "check_slots": 14,
+ "layer_out_rows": 12672,
+ "layer_in_features": 7552,
+ "values_compared": 811008,
+ "values_wrong": 0,
+ "bit_exact": true,
+ "bytes_layer_group": {
+  "upload_bodies": 3383296,
+  "reply": 3649536,
+  "reply_key_once_per_group_all_layers": 7077888,
+  "hint_once_per_model_this_layer": 4866048
+ },
+ "extrapolated_per_token_position_all_layers": {
+  "upload_bodies_MB": 1.62398208,
+  "reply_MB": 1.75177728,
+  "reply_key_MB": 0.14155776
+ },
+ "hint_all_layers_MB": 116.785152,
+ "provider_seconds_this_layer_numpy_cpu": {
+  "setup: hs = switch(W8 A), once per model": 23.155,
+  "setup: public hint, once per model": 36.5,
+  "maskgen: GEMM W8 b": 0.495,
+  "maskgen: switch, pack, key switch": 35.42
+ },
+ "client_seconds_this_layer_numpy_cpu": {
+  "setup: hash hints, expand public seeds": 0.056,
+  "group: keys and reply key": 0.582,
+  "masks: encrypt r": 0.393,
+  "masks: decrypt": 0.264,
+  "masks: linearity check": 0.008
+ },
+ "extrapolated_seconds_per_token_position_numpy_cpu": {
+  "provider": 17.239,
+  "client": 0.331
+ },
+ "work_per_group_all_layers": {
+  "gemm_macs_56bit": 22900899840,
+  "key_switch_modmuls": 4982833152,
+  "key_switch_operand_bytes_ntt_form": 17439916032
+ },
+ "transposed_check_values": {
+  "basis_vectors": 2,
+  "digit_slots": 8,
+  "cross_check_and_exact": true,
+  "upload_MB_all_layers": 17.031168,
+  "reply_MB_all_layers": 6.524928,
+  "hint_MB_all_layers": 69.599232,
+  "provider_seconds_this_layer_numpy_cpu": {
+   "setup: hs = switch(W8 A), once per model": 10.258,
+   "setup: public hint, once per model": 20.118,
+   "maskgen: GEMM W8 b": 0.061,
+   "maskgen: switch, pack, key switch": 20.827
+  },
+  "client_seconds_this_layer_numpy_cpu": {
+   "setup: hash hints, expand public seeds": 0.057,
+   "group: keys and reply key": 0.579,
+   "masks: encrypt r": 0.558,
+   "masks: decrypt": 0.15
+  }
+ }
+}
