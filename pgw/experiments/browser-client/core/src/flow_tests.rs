@@ -149,3 +149,76 @@ fn sampling() {
     }
     assert!(seen.len() > 10, "a hot temperature spreads over the vocabulary");
 }
+
+/// The streaming path (weights and embeddings not kept in the module, masks from a mask worker) gives the
+/// same tokens as the in-memory path.
+#[test]
+fn streaming_path_equals_in_memory_path() {
+    let mut a = tiny();
+    make(&mut a, 5);
+    let t1 = run_pass(&mut a, &[1, 2, 3]);
+    let t2 = run_pass(&mut a, &[t1 as u32]);
+
+    let mut b = tiny();
+    let weights = std::mem::take(&mut b.weights);
+    let embed = std::mem::take(&mut b.embed);
+    let h = b.cfg.hidden;
+    b.head_begin();
+    assert_eq!(b.head_end(), ERR_SHAPE, "every row is needed");
+    for (k, rows) in embed.chunks(3 * h).enumerate() {
+        assert_eq!(b.head_rows(k * 3, rows), 0);
+    }
+    assert_eq!(b.head_end(), 0);
+    assert_eq!(b.head_wnorm, a.head_wnorm);
+    assert_eq!(b.make_masks(0, 2), 0, "no weights here");
+    let mut gen = MaskGen::new(&[5u8; 32], 4);
+    for li in 0..4 {
+        let (m, n, off) = (b.lins[li].m, b.lins[li].n, b.lins[li].w_off);
+        let w = &weights[off..off + m * n];
+        assert_eq!(b.make_checks_with(li, w), 0);
+        for rows in [3usize, 1] {
+            let (mut r, mut wr) = (vec![0u32; rows * n], vec![0u32; rows * m]);
+            assert_eq!(gen.make(li, rows, m, n, w, &mut r, &mut wr), 0);
+            assert_eq!(b.import_masks(li, rows, &r, &wr), rows);
+        }
+        assert_eq!(b.import_masks(li, 2, &vec![0; 2 * n], &vec![0; 2 * m]), 0, "all or nothing when the ring is full");
+    }
+    assert_eq!(b.mask_room(), 1);
+    let rows_of = |ids: &[u32]| -> Vec<u16> { ids.iter().flat_map(|&i| embed[i as usize * h..(i as usize + 1) * h].to_vec()).collect() };
+    let pass = |b: &mut State, ids: &[u32]| -> i32 {
+        assert_eq!(b.pass_begin(ids), ERR_SHAPE, "no embedding table here");
+        assert_eq!(b.pass_begin_with(ids, Some(&rows_of(ids))), 0);
+        loop {
+            let li = b.trip_prepare();
+            if li as usize >= b.lins.len() {
+                break;
+            }
+            let lin = &b.lins[li as usize];
+            let x: Vec<u32> = b.out.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+            let mut y = vec![0u32; ids.len() * lin.m];
+            wr_u32(&weights[lin.w_off..lin.w_off + lin.m * lin.n], lin.m, lin.n, &x, ids.len(), &mut y);
+            let y: Vec<u8> = y.iter().flat_map(|v| v.to_le_bytes()).collect();
+            assert_eq!(b.trip_finish(&y), 0);
+        }
+        b.head()
+    };
+    assert_eq!(pass(&mut b, &[1, 2, 3]), t1);
+    assert_eq!(pass(&mut b, &[t1 as u32]), t2);
+    assert_eq!(a.logits, b.logits);
+}
+
+#[test]
+fn mask_workers_never_repeat_a_row() {
+    let w = vec![1u8; 4 * 6];
+    let mut g = MaskGen::new(&[5u8; 32], 2);
+    let (mut r1, mut r2, mut wr) = (vec![0u32; 12], vec![0u32; 12], vec![0u32; 8]);
+    assert_eq!(g.make(0, 2, 4, 6, &w, &mut r1, &mut wr), 0);
+    assert_eq!(g.make(0, 2, 4, 6, &w, &mut r2, &mut wr), 0);
+    assert_ne!(r1, r2);
+    assert_ne!(r1[..6], r1[6..]);
+    let mut other = MaskGen::new(&[6u8; 32], 2);
+    let mut r3 = vec![0u32; 12];
+    assert_eq!(other.make(0, 2, 4, 6, &w, &mut r3, &mut wr), 0);
+    assert_ne!(r1, r3, "another worker has another seed");
+    assert_eq!(wr[0], r3[..6].iter().fold(0u32, |a, &v| a.wrapping_add(v)));
+}

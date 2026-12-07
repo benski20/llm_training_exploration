@@ -69,7 +69,7 @@ const scenarios = {
   async main(browser, srv) {
     const page = await open(browser, srv.url + GREEDY);
     await page.waitForSelector('#signup:not([hidden])');
-    await page.waitForFunction(() => document.getElementById('signup-note').textContent.length > 0);
+    await page.waitForFunction(() => document.getElementById('signup-note').textContent.length > 0 || !document.getElementById('models').hidden);
     fs.mkdirSync(SHOTS, { recursive: true });
     await page.screenshot({ path: path.join(SHOTS, 'signup.png') });
     const t0 = Date.now();
@@ -118,6 +118,7 @@ const scenarios = {
     const d = speeds.filter((s) => s.decode).map((s) => s.decode).sort((a, b) => b.tokens - a.tokens)[0];
     if (d) {
       report.decode = { tokens: d.tokens, tok_per_s: r1(d.tok_per_s * 10) / 10, trips_per_token: d.trips_per_token, wait_ms_per_trip: Math.round(d.wait_ms_per_trip * 100) / 100,
+        head_ms_per_token: r1(d.head_ms_per_token), client_ms_per_trip: Math.round(d.client_ms_per_trip * 100) / 100, provider_ms_per_trip: Math.round(d.provider_ms_per_trip * 100) / 100,
         up_MB_per_token: Math.round(d.up_bytes_per_token / 1e4) / 100, down_MB_per_token: Math.round(d.down_bytes_per_token / 1e4) / 100 };
     }
     report.time_to_first_token = speeds.map((s) => ({ prompt_rows: s.rows, s: s.ttft_s }));
@@ -159,6 +160,46 @@ const scenarios = {
       `${stopped.tokens.length} tokens before stop; then ${after.turn ? JSON.stringify(after.turn.text.slice(0, 60)) : after.error.message}`);
     const pr = await problems(page);
     check('reload page: no CSP violations or console errors', pr.length === 0, pr.join(' | '));
+    await page.context().close();
+  },
+
+  // the streaming path that large models use, forced on this model: files in OPFS, weights and embeddings never
+  // whole in memory, masks from background workers; the tokens must still equal the native reference
+  async stream(browser, srv) {
+    const page = await open(browser, srv.url + GREEDY + '&stream=1');
+    const b0 = srv.stats.asset_bytes;
+    const t0 = Date.now();
+    await signup(page, 'stream@example.com');
+    const st = await waitReady(page);
+    check('streaming path: model ready from OPFS', !!st.ready && st.ready.mode === 'streaming', st.errors.map((e) => e.message).join(' | '));
+    if (!st.ready) return;
+    const first = { startup_s: r1((Date.now() - t0) / 1e3), download_MB: r1((srv.stats.asset_bytes - b0) / 1e6), wasm_memory_MB: Math.round(st.ready.stats.wasm_memory_bytes / 1e6),
+      derive_head_s: r1(st.ready.stats.t.derive_head_ms / 1e3), check_values_s: r1(st.ready.stats.t.check_values_ms / 1e3), mask_workers: st.ready.mask_workers };
+    let ok = true, last = null;
+    const texts = [];
+    for (const ci of [0, 1, 2]) {
+      if (ci > 0) await newChat(page);
+      for (const ref of REF.cases[ci].turns) {
+        const r = await ask(page, ref.user);
+        const same = r.turn ? sameAsRef(r.turn, ref) : {};
+        ok = ok && same.ids && same.tokens && same.logits;
+        texts.push(r.turn ? r.turn.text : r.error.message);
+        if (r.turn && r.turn.decode && (!last || r.turn.decode.tokens > last.decode.tokens)) last = r.turn;
+      }
+    }
+    check('streaming path: two prompts and the two-turn conversation equal the native reference', ok, JSON.stringify(texts));
+    const b1 = srv.stats.asset_bytes;
+    const t1 = Date.now();
+    await page.reload();
+    const st2 = await waitReady(page);
+    check('streaming path: reload downloads nothing', !!st2.ready && srv.stats.asset_bytes === b1 && st2.ready.stats.download_bytes === 0, `ready in ${r1((Date.now() - t1) / 1e3)} s`);
+    const r = await ask(page, REF.cases[1].turns[0].user);
+    check('streaming path: exact after reload', r.turn && sameAsRef(r.turn, REF.cases[1].turns[0]).tokens);
+    report.streaming = { first_visit: first, return_visit_s: r1((Date.now() - t1) / 1e3),
+      tok_per_s: last ? r1(last.decode.tok_per_s * 10) / 10 : null, wasm_memory_MB: r.turn ? Math.round(r.turn.wasm_memory_bytes / 1e6) : null,
+      mask_batches: r.turn ? r.turn.mask_batches.slice(0, 4) : null, mask_wait_ms: r.turn ? Math.round(r.turn.mask_wait_ms) : null };
+    const pr = await problems(page);
+    check('streaming path: no CSP violations or console errors', pr.length === 0, pr.join(' | '));
     await page.context().close();
   },
 

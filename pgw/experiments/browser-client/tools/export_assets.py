@@ -7,11 +7,14 @@ piece is used (and before it is cached); a mismatch stops the page.
 Layout of the output directory (serve it as ``/c/assets/``; every file except ``manifest.json`` is named by
 its content hash and can be cached forever)::
 
-    manifest.json                      model id, ring, pack fingerprint, shapes, piece list (file, bytes, sha256)
-    weights-000-<sha12>.bin ...        int8 weights of every masked linear, concatenated in manifest order
-    embed-000-<sha12>.bin ...          token embeddings as bfloat16 (lossless: the checkpoint is bf16)
-    small-000-<sha12>.bin              norms, scales, biases, RoPE table (float32)
-    tokenizer-000-<sha12>.bin          vocabulary, merges and added tokens (compact JSON)
+    manifest.json                           model id, ring, pack fingerprint, shapes, piece list (file, bytes, sha256)
+    <fp8>-weights-000-<sha12>.bin ...       int8 weights of every masked linear, concatenated in manifest order
+    <fp8>-embed-000-<sha12>.bin ...         token embeddings as bfloat16 (lossless: the checkpoint is bf16)
+    <fp8>-small-000-<sha12>.bin             norms, scales, biases, RoPE table (float32)
+    <fp8>-tokenizer-000-<sha12>.bin         vocabulary, merges and added tokens (compact JSON)
+
+(<fp8>: the first 8 hex digits of the pack fingerprint, so that several models can share one flat directory;
+a second model is exported with --manifest-name manifest.<model>.json.)
 
 Nothing is specific to one model size: all shapes come from the pack.
 
@@ -41,8 +44,8 @@ FORMAT = "pgw-browser-assets/1"
 class PieceWriter:
     """Cuts a byte stream into pieces named by their SHA-256."""
 
-    def __init__(self, out: Path, group: str, piece_bytes: int):
-        self.out, self.group, self.piece_bytes = out, group, piece_bytes
+    def __init__(self, out: Path, tag: str, group: str, piece_bytes: int):
+        self.out, self.tag, self.group, self.piece_bytes = out, tag, group, piece_bytes
         self.buf = bytearray()
         self.pieces: list[dict[str, object]] = []
         self.total = 0
@@ -57,7 +60,7 @@ class PieceWriter:
         chunk = bytes(self.buf[:n])
         del self.buf[:n]
         digest = hashlib.sha256(chunk).hexdigest()
-        name = f"{self.group}-{len(self.pieces):03d}-{digest[:12]}.bin"
+        name = f"{self.tag}-{self.group}-{len(self.pieces):03d}-{digest[:12]}.bin"
         (self.out / name).write_bytes(chunk)
         self.pieces.append({"file": name, "bytes": len(chunk), "sha256": digest})
 
@@ -74,6 +77,8 @@ def main() -> None:
     ap.add_argument("--out", required=True)
     ap.add_argument("--max-pos", type=int, default=1024, help="positions of the exported RoPE table (context limit)")
     ap.add_argument("--piece-mb", type=int, default=16, help="piece size; each piece is cached and checked on its own")
+    ap.add_argument("--manifest-name", default="manifest.json",
+                    help="manifest.json for the default model; manifest.<model>.json for a further model in the same directory")
     ap.add_argument("--system", default="", help="system prompt of the page ('' = none; each token is one prompt row)")
     a = ap.parse_args()
 
@@ -90,14 +95,15 @@ def main() -> None:
     L, hd = int(arch.num_layers), int(arch.head_dim)
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
-    for old in out.glob("*.bin"):
+    tag = base.fingerprint[:8]  # piece names start with it: two models can share one flat directory
+    for old in out.glob(f"{tag}-*.bin"):
         old.unlink()
     piece = a.piece_mb << 20
     blobs: dict[str, dict[str, object]] = {}
 
     # --- int8 weights, concatenated; offsets and the largest row norm go in the manifest ---
     linears = []
-    w = PieceWriter(out, "weights", piece)
+    w = PieceWriter(out, tag, "weights", piece)
     blob: list[np.ndarray] = []  # small public tensors, one float32 blob
     index: dict[str, list[int]] = {}
 
@@ -127,7 +133,7 @@ def main() -> None:
     cos, sin = model.rope.cos_sin(0, a.max_pos)
     put("rope_cos", cos.numpy())
     put("rope_sin", sin.numpy())
-    s = PieceWriter(out, "small", piece)
+    s = PieceWriter(out, tag, "small", piece)
     s.write(np.concatenate(blob).tobytes())
     blobs["small"] = s.close()
 
@@ -136,7 +142,7 @@ def main() -> None:
     bits = emb.view(np.uint32)
     if not bool((bits & 0xFFFF == 0).all()):
         raise SystemExit("embeddings are not bfloat16 values: this exporter (and the core) expect a bf16 checkpoint")
-    e = PieceWriter(out, "embed", piece)
+    e = PieceWriter(out, tag, "embed", piece)
     rows_per = max(1, (4 << 20) // (emb.shape[1] * 2))
     for r0 in range(0, emb.shape[0], rows_per):
         e.write((bits[r0:r0 + rows_per] >> 16).astype("<u2").tobytes())
@@ -148,7 +154,7 @@ def main() -> None:
         raise SystemExit("the page's tokenizer is a byte-level BPE")
     slim = {"model": {"vocab": tj["model"]["vocab"], "merges": tj["model"]["merges"]},
             "added_tokens": [{"id": t["id"], "content": t["content"], "special": t["special"]} for t in tj["added_tokens"]]}
-    t = PieceWriter(out, "tokenizer", 1 << 40)
+    t = PieceWriter(out, tag, "tokenizer", 1 << 40)
     t.write(json.dumps(slim, ensure_ascii=False, separators=(",", ":")).encode())
     blobs["tokenizer"] = t.close()
 
@@ -168,8 +174,8 @@ def main() -> None:
         "embed_dtype": "bf16", "index": index, "linears": linears, "blobs": blobs, "total_bytes": total,
     }
     mbytes = json.dumps(manifest, separators=(",", ":")).encode()
-    (out / "manifest.json").write_bytes(mbytes)
-    files = sorted(p for p in out.iterdir() if p.is_file())
+    (out / a.manifest_name).write_bytes(mbytes)
+    files = [out / a.manifest_name] + sorted(out.glob(f"{tag}-*.bin"))
     print(json.dumps({
         "out": str(out), "model": base.name, "ring": ring.name, "fingerprint": base.fingerprint,
         "manifest_sha256": hashlib.sha256(mbytes).hexdigest(), "manifest_bytes": len(mbytes),

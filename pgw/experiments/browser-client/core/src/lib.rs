@@ -84,6 +84,8 @@ pub struct State {
     head_w8: Vec<i8>,
     head_scale: Vec<f32>,
     head_wnorm: f64,
+    head_nmax: u64,
+    head_rows_done: usize,
     kc: Vec<Vec<f32>>,
     vc: Vec<Vec<f32>>,
     pos: usize,
@@ -157,6 +159,70 @@ pub fn wr_u32(w8: &[u8], m: usize, n: usize, r: &[u32], rows: usize, out: &mut [
     }
 }
 
+/// `sum_i w[i] * x[i]` in exact int32 arithmetic (|w| <= 127, |x| < 2^11, n < 2^13: no overflow in any order).
+#[cfg(target_arch = "wasm32")]
+#[inline]
+pub fn dot_i8_i16(w: &[i8], x: &[i16]) -> i32 {
+    use core::arch::wasm32::*;
+    let n = w.len().min(x.len());
+    let mut acc = i32x4_splat(0);
+    let mut i = 0;
+    // SAFETY: every load stays inside the slices (i + 16 <= n); unaligned loads are allowed.
+    unsafe {
+        while i + 16 <= n {
+            let wv = v128_load(w.as_ptr().add(i) as *const v128);
+            let x0 = v128_load(x.as_ptr().add(i) as *const v128);
+            let x1 = v128_load(x.as_ptr().add(i + 8) as *const v128);
+            let d0 = i32x4_dot_i16x8(i16x8_extend_low_i8x16(wv), x0);
+            let d1 = i32x4_dot_i16x8(i16x8_extend_high_i8x16(wv), x1);
+            acc = i32x4_add(acc, i32x4_add(d0, d1));
+            i += 16;
+        }
+    }
+    let mut s = i32x4_extract_lane::<0>(acc) + i32x4_extract_lane::<1>(acc) + i32x4_extract_lane::<2>(acc)
+        + i32x4_extract_lane::<3>(acc);
+    while i < n {
+        s += w[i] as i32 * x[i] as i32;
+        i += 1;
+    }
+    s
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
+pub fn dot_i8_i16(w: &[i8], x: &[i16]) -> i32 {
+    w.iter().zip(x).map(|(&a, &b)| a as i32 * b as i32).sum()
+}
+
+/// A mask maker for a background worker of the page: its own seed (from `crypto.getRandomValues` in that
+/// worker), the same derivation as `State::make_masks`, a counter per linear that only grows.
+pub struct MaskGen {
+    seed: SeedExpander,
+    made: Vec<u64>,
+}
+
+impl MaskGen {
+    pub fn new(seed: &[u8], linears: usize) -> MaskGen {
+        MaskGen { seed: SeedExpander::new(seed).expect("seed"), made: vec![0; linears] }
+    }
+
+    /// `rows` new mask rows of linear `li` (`m x n` weights `w8`): `r` and `W8 r mod 2^32`.
+    pub fn make(&mut self, li: usize, rows: usize, m: usize, n: usize, w8: &[u8], r: &mut [u32], wr: &mut [u32]) -> i32 {
+        if li >= self.made.len() || w8.len() != m * n || r.len() != rows * n || wr.len() != rows * m {
+            return ERR_SHAPE;
+        }
+        let mut r64 = self.seed.ring_uniform_rows(n, 32, self.made[li], rows, &[Label::from("web-r"), Label::from(li as i64)])
+            .expect("r");
+        self.made[li] += rows as u64; // before anything is handed out: a row index is never derived twice
+        for (o, &v) in r.iter_mut().zip(r64.iter()) {
+            *o = v as u32;
+        }
+        r64.iter_mut().for_each(|v| *v = 0);
+        wr_u32(w8, m, n, r, rows, wr);
+        0
+    }
+}
+
 impl State {
     pub fn new(cfg: Cfg, seed: &[u8]) -> State {
         let ring = RingParams::new(32, cfg.a).expect("ring");
@@ -164,7 +230,7 @@ impl State {
         State { ring, seed: SeedExpander::new(seed).expect("seed"), small: Vec::new(), final_norm: 0,
                 in_norm: vec![0; l], post_norm: vec![0; l], rope_cos: 0, rope_sin: 0, embed: Vec::new(),
                 weights: Vec::new(), lins: Vec::new(), head_w8: Vec::new(), head_scale: Vec::new(),
-                head_wnorm: 0.0, kc: Vec::new(), vc: Vec::new(), pos: 0, rows: 0, start: 0, stage: 0,
+                head_wnorm: 0.0, head_nmax: 0, head_rows_done: 0, kc: Vec::new(), vc: Vec::new(), pos: 0, rows: 0, start: 0, stage: 0,
                 hs: Vec::new(), x: Vec::new(), sx: Vec::new(), xhat: Vec::new(), pending: false, pend_base: 0,
                 in_pass: false, mask_cap: 64, out: Vec::new(),
                 logits: Vec::new(), poisoned: false, stat_rows_checked: 0, stat_bits_hist: [0; 13], cfg }
@@ -200,14 +266,34 @@ impl State {
     }
 
     /// The int8 LM head (`pgw.modelpack.masked_head.quantize_head`: `quantize_weight_rows` of the tied
-    /// embedding table) and its largest row norm.
+    /// embedding table) and its largest row norm, from the embedding table held in the module.
     pub fn derive_head(&mut self) {
+        self.head_begin();
+        let e = std::mem::take(&mut self.embed);
+        self.head_rows(0, &e);
+        self.embed = e;
+        self.head_end();
+    }
+
+    /// The same head built from embedding rows handed over in pieces (a model whose embedding table is not
+    /// kept in the module): `head_begin`, `head_rows` for every row once, `head_end`.
+    pub fn head_begin(&mut self) {
         let (v, h) = (self.cfg.vocab, self.cfg.hidden);
         self.head_w8 = vec![0i8; v * h];
         self.head_scale = vec![0f32; v];
-        let mut nmax = 0u64;
-        for j in 0..v {
-            let row = &self.embed[j * h..(j + 1) * h];
+        self.head_nmax = 0;
+        self.head_rows_done = 0;
+    }
+
+    pub fn head_rows(&mut self, row0: usize, bf: &[u16]) -> i32 {
+        let (v, h) = (self.cfg.vocab, self.cfg.hidden);
+        let count = bf.len() / h;
+        if bf.len() % h != 0 || row0 + count > v || self.head_w8.len() != v * h {
+            return ERR_SHAPE;
+        }
+        for k in 0..count {
+            let j = row0 + k;
+            let row = &bf[k * h..(k + 1) * h];
             let mut amax = 0f64;
             for &b in row {
                 let f = (bf16(b) as f64).abs();
@@ -223,25 +309,46 @@ impl State {
                 ns += (q as i64 * q as i64) as u64;
                 *o = q;
             }
-            nmax = nmax.max(ns);
+            self.head_nmax = self.head_nmax.max(ns);
         }
-        self.head_wnorm = (nmax as f64).sqrt();
+        self.head_rows_done += count;
+        0
+    }
+
+    pub fn head_end(&mut self) -> i32 {
+        if self.head_rows_done != self.cfg.vocab {
+            return ERR_SHAPE;
+        }
+        self.head_wnorm = (self.head_nmax as f64).sqrt();
+        0
     }
 
     /// Secret Freivalds vectors `u` (`checks` per linear, uniform in `Z_2^32`) and `u^T W8` (needs the public
     /// weights once; a weight-free client would do this while streaming them).
     pub fn make_checks(&mut self, li: usize) {
+        let lin = &self.lins[li];
+        let w = std::mem::take(&mut self.weights);
+        self.make_checks_with(li, &w[lin.w_off..lin.w_off + lin.m * lin.n]);
+        self.weights = w;
+    }
+
+    /// The same from this linear's weights handed over for the call (a model whose weights are not kept in
+    /// the module: each linear is streamed through once).
+    pub fn make_checks_with(&mut self, li: usize, w8: &[u8]) -> i32 {
         let c = self.cfg.checks;
         let lin = &self.lins[li];
         let (m, n) = (lin.m, lin.n);
+        if w8.len() != m * n {
+            return ERR_SHAPE;
+        }
         let u = self.seed.ring_uniform(c * m, 32, &[Label::from("web-u"), Label::from(li as i64)]).expect("u");
-        let w8: &[u8] = &self.weights[lin.w_off..lin.w_off + m * n];
         // SAFETY: u8 and i8 have the same layout.
         let w8i: &[i8] = unsafe { std::slice::from_raw_parts(w8.as_ptr() as *const i8, w8.len()) };
         let uw = freivalds_precompute(&u, c, w8i, m, n, &self.ring).expect("uw");
         let lin = &mut self.lins[li];
         lin.u = u;
         lin.uw = uw;
+        0
     }
 
     /// At most this many unused mask rows are kept per linear (bounds memory: `4 * (m + n)` bytes per row).
@@ -255,6 +362,9 @@ impl State {
     /// Up to `rows` more single-use mask rows for linear `li`: `r` from the seed stream at a never-repeated
     /// offset, `W8 r` from the public weights. Used (already wiped) rows are dropped first. Returns the rows made.
     pub fn make_masks(&mut self, li: usize, rows: usize) -> usize {
+        if self.weights.is_empty() {
+            return 0; // this module does not hold the weights: masks come from `import_masks`
+        }
         let pending_here = self.pending && self.stage == li;
         let keep_from = if pending_here { self.pend_base } else { self.lins[li].used };
         let cap = self.mask_cap;
@@ -281,6 +391,37 @@ impl State {
         wr.iter_mut().for_each(|v| *v = 0);
         lin.made += rows;
         rows
+    }
+
+    /// Take `rows` single-use mask rows (`r`, `W8 r`) made by a mask worker of the same page, which derived
+    /// them from its own seed (same derivation, `maskgen`). All or nothing; returns the rows taken. The
+    /// caller wipes its copies.
+    pub fn import_masks(&mut self, li: usize, rows: usize, r: &[u32], wr: &[u32]) -> usize {
+        let pending_here = self.pending && self.stage == li;
+        let keep_from = if pending_here { self.pend_base } else { self.lins[li].used };
+        let cap = self.mask_cap;
+        let lin = &mut self.lins[li];
+        let (m, n) = (lin.m, lin.n);
+        if r.len() != rows * n || wr.len() != rows * m || rows > cap.saturating_sub(lin.made - keep_from) {
+            return 0;
+        }
+        for t in 0..rows {
+            let slot = (lin.made + t) % cap;
+            lin.r[slot * n..(slot + 1) * n].copy_from_slice(&r[t * n..(t + 1) * n]);
+            lin.wr[slot * m..(slot + 1) * m].copy_from_slice(&wr[t * m..(t + 1) * m]);
+        }
+        lin.made += rows;
+        rows
+    }
+
+    /// Free ring slots of the fullest linear: how many more rows every linear can take.
+    pub fn mask_room(&self) -> usize {
+        let mut room = self.mask_cap;
+        for (li, l) in self.lins.iter().enumerate() {
+            let keep_from = if self.pending && self.stage == li { self.pend_base } else { l.used };
+            room = room.min(self.mask_cap.saturating_sub(l.made - keep_from));
+        }
+        room
     }
 
     pub fn masks_left(&self) -> usize {
@@ -334,11 +475,23 @@ impl State {
     }
 
     pub fn pass_begin(&mut self, ids: &[u32]) -> i32 {
+        self.pass_begin_with(ids, None)
+    }
+
+    /// `emb`: the bfloat16 embedding rows of `ids`, in order, when the table is not kept in the module.
+    pub fn pass_begin_with(&mut self, ids: &[u32], emb: Option<&[u16]>) -> i32 {
         if self.poisoned {
             return ERR_POISONED;
         }
         let rows = ids.len();
         let h = self.cfg.hidden;
+        let have = match emb {
+            Some(e) => e.len() == rows * h,
+            None => self.embed.len() == self.cfg.vocab * h,
+        };
+        if !have {
+            return ERR_SHAPE;
+        }
         if rows == 0 || self.pos + rows > self.cfg.max_pos || ids.iter().any(|&t| t as usize >= self.cfg.vocab) {
             return ERR_SHAPE;
         }
@@ -354,7 +507,10 @@ impl State {
         self.stage = 0;
         self.hs = vec![0f32; rows * h];
         for (t, &id) in ids.iter().enumerate() {
-            let e = &self.embed[id as usize * h..(id as usize + 1) * h];
+            let e = match emb {
+                Some(e) => &e[t * h..(t + 1) * h],
+                None => &self.embed[id as usize * h..(id as usize + 1) * h],
+            };
             for (o, &b) in self.hs[t * h..(t + 1) * h].iter_mut().zip(e) {
                 *o = bf16(b);
             }
@@ -589,11 +745,7 @@ impl State {
         self.logits.resize(v, 0.0);
         let (mut best, mut arg) = (f32::NEG_INFINITY, 0usize);
         for j in 0..v {
-            let wrow = &self.head_w8[j * h..(j + 1) * h];
-            let mut acc = 0i32;
-            for i in 0..h {
-                acc += wrow[i] as i32 * xq16[i] as i32;
-            }
+            let acc = dot_i8_i16(&self.head_w8[j * h..(j + 1) * h], &xq16);
             let lg = ((acc as f64 * sx) * self.head_scale[j] as f64) as f32;
             self.logits[j] = lg;
             if lg > best {
@@ -761,6 +913,74 @@ pub extern "C" fn pgw_masks_left_of(li: u32) -> u32 {
 #[no_mangle]
 pub extern "C" fn pgw_position() -> u32 {
     st().position() as u32
+}
+
+/// # Safety
+/// `ids` points to `n` u32, `emb` to `n * hidden` u16 (the embedding rows of `ids`).
+#[no_mangle]
+pub unsafe extern "C" fn pgw_pass_begin_rows(ids: *const u32, n: usize, emb: *const u16, emb_len: usize) -> i32 {
+    st().pass_begin_with(std::slice::from_raw_parts(ids, n), Some(std::slice::from_raw_parts(emb, emb_len)))
+}
+
+#[no_mangle]
+pub extern "C" fn pgw_head_begin() {
+    st().head_begin();
+}
+
+/// # Safety
+/// `bf` points to `count` u16.
+#[no_mangle]
+pub unsafe extern "C" fn pgw_head_rows(row0: u32, bf: *const u16, count: usize) -> i32 {
+    st().head_rows(row0 as usize, std::slice::from_raw_parts(bf, count))
+}
+
+#[no_mangle]
+pub extern "C" fn pgw_head_end() -> i32 {
+    st().head_end()
+}
+
+/// # Safety
+/// `w` points to `len` bytes: the int8 weights of linear `li`.
+#[no_mangle]
+pub unsafe extern "C" fn pgw_make_checks_with(li: u32, w: *const u8, len: usize) -> i32 {
+    st().make_checks_with(li as usize, std::slice::from_raw_parts(w, len))
+}
+
+/// # Safety
+/// `r` points to `rows * n` u32 and `wr` to `rows * m` u32 of linear `li`.
+#[no_mangle]
+pub unsafe extern "C" fn pgw_import_masks(li: u32, rows: u32, r: *const u32, wr: *const u32) -> u32 {
+    let s = st();
+    let (m, n) = (s.lins[li as usize].m, s.lins[li as usize].n);
+    s.import_masks(li as usize, rows as usize, std::slice::from_raw_parts(r, rows as usize * n),
+                   std::slice::from_raw_parts(wr, rows as usize * m)) as u32
+}
+
+#[no_mangle]
+pub extern "C" fn pgw_mask_room() -> u32 {
+    st().mask_room() as u32
+}
+
+static mut MG: Option<MaskGen> = None;
+
+/// # Safety
+/// `seed` points to 32 bytes (wiped here).
+#[no_mangle]
+#[allow(static_mut_refs)]
+pub unsafe extern "C" fn pgw_maskgen_init(seed: *mut u8, linears: u32) {
+    let s = std::slice::from_raw_parts_mut(seed, 32);
+    MG = Some(MaskGen::new(s, linears as usize));
+    s.iter_mut().for_each(|b| *b = 0);
+}
+
+/// # Safety
+/// `w` points to `m * n` bytes, `r` to `rows * n` u32, `wr` to `rows * m` u32.
+#[no_mangle]
+#[allow(static_mut_refs)]
+pub unsafe extern "C" fn pgw_maskgen(li: u32, rows: u32, m: u32, n: u32, w: *const u8, r: *mut u32, wr: *mut u32) -> i32 {
+    let (rows, m, n) = (rows as usize, m as usize, n as usize);
+    MG.as_mut().expect("maskgen init first").make(li as usize, rows, m, n, std::slice::from_raw_parts(w, m * n),
+        std::slice::from_raw_parts_mut(r, rows * n), std::slice::from_raw_parts_mut(wr, rows * m))
 }
 
 #[no_mangle]
