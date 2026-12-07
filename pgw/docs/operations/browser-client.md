@@ -298,6 +298,46 @@ disable caching for `/c/signup`, `/c/config` and `/c/stream`, and cache `/c/asse
 origin's headers (the manifests are `no-cache` there). The model files have content hashes in their names, so they may be cached for a
 year.
 
+## No-download masks (experiment, unreviewed design)
+
+**Unreviewed design: needs a cryptographer before it ships.** Design: `docs/research/no-download-masks.md`;
+interface and measurements: `experiments/browser-client/NDM.md`. Off unless `PGW_BROWSER_NDM=1`; with it unset
+nothing of it is imported, no route exists, `/c/config` is unchanged and the stream refuses the masked-head
+fingerprint as before.
+
+What it adds when on (the page's "No model download" choice; the full download stays the default):
+
+* `POST /c/ndm/<op>` (`key`, `masks`, `apply`, `drop`), `Authorization: Bearer <session token>`: the provider
+  computes, on ciphertexts of the page's one-time masks, the products a page without the weights cannot
+  compute itself, and the embedding rows by a masked lookup. It receives ciphertext bodies, reply keys and
+  masked one-hot rows: no mask, no key, no token id. Nothing of a request is logged or stored; reply keys
+  live in memory (at most two per session, `PGW_BROWSER_NDM_KEY_TTL_S`).
+* `/c/config` carries `"ndm": true`.
+* `/c/stream` accepts the masked-head fingerprint of a served model (needs `PGW_SERVICE_MASKED_HEAD=also`):
+  a page without the weights has no LM head. A head row is charged as half a budget row.
+* Budget: the stream's counters. A mask request costs `PGW_BROWSER_NDM_ROW_COST` (4) budget rows per slot for a
+  whole decoder, in proportion to the matrix's output rows, with at least half a group counted; a lookup its
+  share of one decoder pass per row.
+
+| setting | default | |
+|---|---|---|
+| `PGW_BROWSER_NDM` | off | the switch |
+| `PGW_NDM_LIB` | none (required) | `libpgw_ndm.so`: `cd rust/pgw-ndm && RUSTFLAGS="-C target-cpu=native" cargo build --release` |
+| `PGW_BROWSER_NDM_SLOTS` | 64 | slots per group; the hint files are built for one value |
+| `PGW_BROWSER_NDM_THREADS` | cores - 1 | threads of one mask request (one request is computed at a time) |
+| `PGW_BROWSER_NDM_CACHE_MB` | 1024 | memory for key-switch operands (64 KB per output row; see below) |
+| `PGW_BROWSER_NDM_ROW_COST` | 4 | budget rows per mask slot through a whole decoder |
+| `PGW_BROWSER_NDM_KEY_TTL_S`, `PGW_BROWSER_NDM_MAX_KEYS` | 900, 16 | reply keys (7.1 MB each) |
+
+Files: `experiments/browser-client/tools/export_ndm.py --pack PACK --out ASSETS --manifest ASSETS/manifest.json`
+writes the hint files next to the model files and adds `hints` and `ndm` to the manifest (about ten minutes on
+four cores for the 0.5B model, 258 MB of hints).
+
+**Cost. Read this before turning it on.** CPU only. Making the masks of one 50-position group for the 0.5B
+model costs minutes of all cores unless the key-switch operands are held in memory, and holding them all
+takes about 44 GB for that model (`NDM.md`, "Provider cost"). With the default 1 GB cache every group is
+recomputed. This is an experiment for measuring, not a mode to offer to visitors on a small machine.
+
 ## What remains open for a public link
 
 * The e-mail address is not verified, so a budget per account is a budget per made-up address. What

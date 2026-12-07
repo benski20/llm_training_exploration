@@ -1287,6 +1287,8 @@ def test_documented_settings_match_the_code() -> None:
     from tests.docs.test_code_consistency import _NON_FIELD_ENV
 
     doc = (Path(__file__).resolve().parents[2] / "docs/operations/browser-client.md").read_text(encoding="utf-8")
+    # the experiment's variables (PGW_BROWSER_NDM*) are read by pgw.service.browser_ndm, not settings fields
+    doc = re.sub(r"PGW_BROWSER_NDM[A-Z_]*", "", doc)
     table = dict(re.findall(r"^\| `(PGW_BROWSER_[A-Z_]+)` \| ([^|]+) \|", doc, flags=re.M))
     fields = {f.name: f.default for f in dataclasses.fields(BrowserSettings)}
     named = {("enabled" if k == "PGW_BROWSER_CLIENT" else k[len("PGW_BROWSER_"):].lower()): v.strip()

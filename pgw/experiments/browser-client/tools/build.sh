@@ -11,6 +11,10 @@ cp "$target/wasm32-unknown-unknown/release/pgw_web_core.wasm" "$here/web/pgw_web
 chmod 644 "$here/web/pgw_web_core.wasm"
 cd "$here/web"
 files="app.js client.js favicon.svg index.html localworker.js maskworker.js pgw_web_core.wasm store.js style.css tokenizer.js worker.js"
+# the remote weight source of the "no model download" mode (NDM.md): hashed by the page only where /c/config has "ndm": true
+files_ndm="app.js client.js favicon.svg index.html localworker.js maskworker.js ndm.js pgw_web_core.wasm store.js style.css tokenizer.js worker.js"
+ndm_row=""
+if [ -f ndm.js ]; then ndm_row="| page bundle on a server that offers \"No model download\" (the same list with \`ndm.js\`) | \`$(sha256sum $files_ndm | sha256sum | cut -d' ' -f1)\` |"; fi
 wasm_sha="$(sha256sum pgw_web_core.wasm | cut -d' ' -f1)"
 bundle_sha="$(sha256sum $files | sha256sum | cut -d' ' -f1)"
 cat > BUILD.md <<EOF
@@ -38,6 +42,7 @@ version: compare hashes only between builds made with the same toolchain.
 |---|---|
 | \`pgw_web_core.wasm\` ($(stat -c %s pgw_web_core.wasm) bytes) | \`$wasm_sha\` |
 | page bundle (the value the page shows under "About this preview") | \`$bundle_sha\` |
+$ndm_row
 
 The bundle value is the SHA-256 of the \`sha256sum\` lines of the page's files in name order:
 

@@ -29,7 +29,7 @@ function mpUint(out, v) {
   if (v < 128) out.push(v); else if (v < 65536) out.push(0xcd, v >> 8, v & 255);
   else out.push(0xce, (v >>> 24) & 255, (v >>> 16) & 255, (v >>> 8) & 255, v & 255);
 }
-function encodeRequest(id, fp, ring, linear, rows, xhat) {
+export function encodeRequest(id, fp, ring, linear, rows, xhat) {
   const h = [0x86];
   mpStr(h, 'v'); mpUint(h, 1);
   mpStr(h, 'type'); mpStr(h, 'compute');
@@ -160,7 +160,7 @@ export class Client {
     return buf;
   }
 
-  async load({ config, assetsBase, wasmUrl, maxPos, torchVec, stream, workers, localWorkers, local, rows, draft, onProgress }) {
+  async load({ config, assetsBase, wasmUrl, maxPos, torchVec, stream, workers, localWorkers, local, rows, draft, onProgress, mode, base, token, onMasks }) {
     const S = this.stats;
     const t0 = now();
     const progress = onProgress || (() => {});
@@ -211,6 +211,14 @@ export class Client {
     const ownHead = !!B.head;
     if ((a.tied_head === false) !== ownHead || (ownHead && (B.head.bytes !== a.vocab * a.hidden || !ix.head_scale || ix.head_scale[1] !== a.vocab))) {
       throw new ClientError('config', 'The model manifest is inconsistent. Nothing was run.');
+    }
+    // "No model download": no weights, no embedding table, no head in this page (see loadThin).
+    this.mode = mode === 'thin' ? 'thin' : 'full';
+    if (this.mode === 'thin') {
+      this.stream = false;
+      S.mode = 'thin';
+      await this.loadThin({ config, assetsBase, wasmUrl, base, token, progress, onMasks, t0 });
+      return;
     }
     // Rows per decode pass (public, fixed for the session): the pending token plus rows - 1 drafted tokens.
     // The drafts come from prompt lookup and, when the manifest lists one and the embeddings are in this
@@ -399,6 +407,294 @@ export class Client {
     S.total_bytes = total;
   }
 
+  // ---- "no model download" (MODES.md) ----
+  //
+  // The page fetches the tokenizer, the small tables, the head's public row scales and the hint files, and
+  // nothing else of the model. The provider computes all four linears of every layer and the LM head (the
+  // masked linear `<layers>.lm_head`). What the page would otherwise derive from the weights comes from the
+  // remote weight source (ndm.js, NDM.md): the single-use masks (r, W8 r), the check values (u, u^T W8) and
+  // the embedding rows, each verified inside the source before it is handed over. The online path is the one
+  // of the full mode: the same masking, the same two checks on every reply before it is used.
+
+  async loadThin({ config, assetsBase, wasmUrl, base, token, progress, onMasks, t0 }) {
+    const S = this.stats, meta = this.meta, ex = this.ex, mem = this.mem;
+    const a = meta.arch, B = meta.blobs, ix = meta.index, L = a.layers;
+    const unavailable = () => new ClientError('config', 'The mode without a model download is not available on this server. Start again and choose the full download.');
+    const double = config.ndm_test_double === true;        // development server only (tools/devserver.js --rws-double)
+    const m = meta.modes && meta.modes.thin;
+    const need = ['pgw_import_checks', 'pgw_head_remote', 'pgw_head_prepare', 'pgw_head_finish', 'pgw_set_lin_source'];
+    if (!m || !meta.head || !(config.ndm === true || double) || need.some((f) => typeof ex[f] !== 'function')) throw unavailable();
+    const hints = meta.hints || {};
+    if (!double && m.hints.some((h) => !hints[h])) throw unavailable();
+    const hintBytes = m.hints.reduce((x, h) => x + (hints[h] ? hints[h].bytes : 0), 0);
+    const total = m.blobs.reduce((x, k) => x + B[k].bytes, 0) + hintBytes;
+    let done = 0;
+    const tick = (n) => { done += n; progress({ phase: 'files', done, total, network: S.download_bytes }); };
+    let cache = null;
+    try { cache = await caches.open(CACHE_NAME); } catch (e) { S.no_cache = true; }
+    const backend = cache ? {
+      get: async (piece, url) => { const hit = await cache.match(url); return hit ? new Uint8Array(await hit.arrayBuffer()) : null; },
+      drop: (piece, url) => cache.delete(url),
+      put: (piece, url, buf) => cache.put(url, new Response(buf, { headers: { 'Content-Type': 'application/octet-stream' } }))
+        .catch(() => { S.cache_write_failed = true; }),
+    } : null;
+    const blob = async (b) => {
+      const out = new Uint8Array(b.bytes);
+      let off = 0;
+      for (const piece of b.pieces) { out.set(await this.getPiece(backend, assetsBase, piece, tick), off); off += piece.bytes; }
+      if (off !== b.bytes) throw new ClientError('config', 'The model manifest is inconsistent. Nothing was run.');
+      return out;
+    };
+    const got = {};
+    await Promise.all(m.blobs.map(async (k) => { got[k] = await blob(B[k]); }));
+    this.tok = new Tokenizer(JSON.parse(new TextDecoder().decode(got.tokenizer)));
+    this.imEnd = this.tok.encode(IM_END)[0];
+    // the small tables, with the head's row scales after them when they are a file of their own
+    const own = meta.head.scale === 'head_scale';
+    const scales = own ? got.head_scale : null;
+    if ((own && (!scales || scales.length !== a.vocab * 4)) || (!own && (!ix.head_scale || ix.head_scale[1] !== a.vocab))) {
+      throw new ClientError('config', 'The model manifest is inconsistent. Nothing was run.');
+    }
+    const smallBytes = B.small.bytes + (own ? scales.length : 0);
+    const sp = ex.pgw_alloc(smallBytes);
+    new Uint8Array(mem.buffer, sp, B.small.bytes).set(got.small);
+    if (own) new Uint8Array(mem.buffer, sp + B.small.bytes, scales.length).set(scales);
+    const offs = [ix.final_norm[0]];
+    for (let i = 0; i < L; i++) offs.push(ix['in_norm.' + i][0]);
+    for (let i = 0; i < L; i++) offs.push(ix['post_norm.' + i][0]);
+    offs.push(ix.rope_cos[0], ix.rope_sin[0]);
+    const offPtr = ex.pgw_alloc(offs.length * 4);
+    new Uint32Array(mem.buffer, offPtr, offs.length).set(offs);
+    ex.pgw_set_small(sp, smallBytes / 4, offPtr, offs.length);
+    ex.pgw_free(offPtr, offs.length * 4);
+    const nl = (this.nl = meta.linears.length);
+    this.local = 0;
+    this.rows = 1;                       // one row per decode pass in this mode
+    this.draftMode = 0;
+    this.trips = nl + 1;                 // every linear and the head
+    this.group = (meta.ndm && meta.ndm.group_rows) || 50;     // rows one mask group carries (NDM.md)
+    this.maskCap = 2 * this.group;       // room for a new group while one is in use
+    this.chunk = Math.min(48, this.group);
+    if (ex.pgw_set_local(0) !== 0) throw new ClientError('internal', 'The page could not be configured.');
+    ex.pgw_set_mask_capacity(this.maskCap);
+    for (const l of meta.linears) {
+      ex.pgw_add_linear(l.m, l.n, l.w_off, ix['scale.' + l.id][0], l.bias ? ix['bias.' + l.id][0] : -1, l.wnorm);
+    }
+    for (let li = 0; li < nl; li++) if (ex.pgw_set_lin_source(li, 1) !== 0) throw new ClientError('internal', 'The page could not be configured.');
+    if (ex.pgw_head_remote(own ? B.small.bytes / 4 : ix.head_scale[0], meta.head.wnorm) !== 0) throw new ClientError('internal', 'The page could not be configured.');
+    S.t.files_ms = now() - t0;
+
+    // the remote weight source
+    let t = now();
+    progress({ phase: 'source', done: 0, total: 1 });
+    let mod;
+    try { mod = await import('./ndm.js'); } catch (e) { throw unavailable(); }
+    const hintCache = new Map();
+    const ctx = {
+      meta, base, token, wasmUrl,
+      hint: (name) => {
+        if (!hints[name]) return Promise.reject(new ClientError('config', 'The model manifest lists no hint file "' + name + '".'));
+        if (!hintCache.has(name)) hintCache.set(name, blob(hints[name]));
+        return hintCache.get(name);
+      },
+    };
+    try { this.source = await mod.open(ctx); } catch (e) { throw this.sourceError(e, 'open'); }
+    S.source = mod.kind || 'ndm';
+    S.t.source_open_ms = now() - t;
+    this.onMasks = onMasks || (() => {});
+    this.maskWaiters = [];
+    this.mrows = { fetched: 0, head_fetched: 0, used: 0, head_used: 0, groups: 0, wait_ms: 0, fetch_ms: 0, dropped: 0, errors: 0 };
+    // masks first (they take the longest), then the check values; nothing can be sent before both are here
+    this.fillMasks();
+    if (this.source.prepare) Promise.resolve().then(() => this.source.prepare({ embed: this.group })).catch(() => {});
+    t = now();
+    progress({ phase: 'checks', done: 0, total: 1 });
+    const all = Array.from({ length: nl + 1 }, (_, i) => i);
+    let cv;
+    try { cv = await this.source.checks(all); } catch (e) { throw this.sourceError(e, 'checks'); }
+    const K = (meta.ndm && meta.ndm.checks) || 7;
+    if (K !== 7) throw new ClientError('config', 'This page and the model files are of different versions. Reload to try again.');
+    for (let li = 0; li <= nl; li++) {
+      const l = li < nl ? meta.linears[li] : { m: a.vocab, n: a.hidden };
+      const c = cv[li];
+      if (!c || c.u.length !== K * l.m || c.uw.length !== K * l.n) throw new ClientError('internal', 'The page could not prepare the checks.');
+      const up = this.putU32(c.u), wp = this.putU32(c.uw);
+      const rc = ex.pgw_import_checks(li, up.ptr, wp.ptr);
+      up.wipe(); wp.wipe();
+      c.u.fill(0); c.uw.fill(0);
+      if (rc !== 0) throw new ClientError('internal', 'The page could not prepare the checks.');
+    }
+    S.t.check_values_ms = now() - t;
+    S.rows = 1;
+    S.draft = 'off';
+    S.t.load_ms = now() - t0;
+    S.wasm_memory_bytes = mem.buffer.byteLength;
+    S.total_bytes = total;
+    S.hint_bytes = hintBytes;
+  }
+
+  // Copy a Uint32Array into the module; wipe() clears and frees the copy.
+  putU32(arr) {
+    const { ex, mem } = this;
+    const len = arr.length * 4;
+    const ptr = ex.pgw_alloc(len);
+    new Uint32Array(mem.buffer, ptr, arr.length).set(arr);
+    return { ptr, wipe: () => { new Uint8Array(this.mem.buffer, ptr, len).fill(0); ex.pgw_free(ptr, len); } };
+  }
+
+  // An error of the remote weight source as the page shows it. 'integrity': a verification inside the source
+  // failed. Nothing is used after that: the module is stopped for good, as after a failed reply check.
+  sourceError(e, during) {
+    if (e instanceof ClientError) return e;
+    const code = e && e.code;
+    if (code === 'integrity') {
+      if (this.ex && this.ex.pgw_poison) this.ex.pgw_poison();
+      this.sourceDead = integrityError();
+      return this.sourceDead;
+    }
+    if (code === 'limit') { const err = new ClientError('limit', (e && e.message) || 'A usage limit was reached.'); err.retry_after_s = e.retry_after_s; return err; }
+    if (code === 'unavailable') return new ClientError('config', 'The mode without a model download is not available on this server right now.');
+    return new ClientError('network', 'The server could not be reached' + (during ? ' (' + during + ')' : '') + '. Check your connection and try again.');
+  }
+
+  maskState(extra) {
+    const { ex, nl } = this;
+    let left = Infinity;
+    for (let li = 0; li < nl; li++) left = Math.min(left, ex.pgw_masks_left_of(li) >>> 0);
+    const st = { left, head_left: ex.pgw_masks_left_of(nl) >>> 0, fetching: !!this.filling, ...this.mrows, ...extra };
+    this.onMasks(st);
+    return st;
+  }
+
+  // Ask the source for mask groups ahead of use: whenever fewer than one group of rows is left for the layers'
+  // linears (they are used in step: one row per token position), and for the head when it runs low (one row
+  // per decode pass). One call at a time; a group is one request of `group` rows for every listed linear.
+  // A failed request is retried after a pause; an integrity failure ends everything.
+  async fillMasks() {
+    if (this.filling || !this.source || this.sourceDead || this.closed) return;
+    this.filling = true;
+    const { ex, nl } = this;
+    const G = this.group;
+    let pause = 2000;
+    try {
+      for (;;) {
+        if (this.sourceDead || this.closed) break;
+        const lins = [];
+        for (let li = 0; li < nl; li++) if ((ex.pgw_masks_left_of(li) >>> 0) < G && (ex.pgw_mask_room_of(li) >>> 0) >= G) lins.push(li);
+        const headLeft = ex.pgw_masks_left_of(nl) >>> 0;
+        const headRoom = this.maskCap - headLeft - 1 >= G;      // one row may be awaiting its reply
+        if (headRoom && (headLeft < 8 || (lins.length && headLeft < G / 2))) lins.push(nl);
+        if (!lins.length) break;
+        const t = now();
+        this.maskState({ requesting: true });
+        let got;
+        try {
+          got = await this.source.masks(lins, G);
+        } catch (e) {
+          const err = this.sourceError(e, 'masks');
+          this.mrows.errors++;
+          if (this.sourceDead) break;
+          this.maskError = err;
+          const wait = err.retry_after_s ? err.retry_after_s * 1000 : pause;
+          pause = Math.min(pause * 2, 30000);
+          this.maskState({ failed: err.message, retry_ms: wait });
+          this.wakeMasks();
+          await new Promise((r) => setTimeout(r, wait));
+          continue;
+        }
+        pause = 2000;
+        this.maskError = null;
+        for (let i = 0; i < lins.length; i++) {
+          const li = lins[i], g = got[i];
+          const l = li < nl ? this.meta.linears[li] : { m: this.meta.arch.vocab, n: this.meta.arch.hidden };
+          let took = 0;
+          if (g && g.r.length === G * l.n && g.wr.length === G * l.m) {
+            const rp = this.putU32(g.r), wp = this.putU32(g.wr);
+            took = ex.pgw_import_masks(li, G, rp.ptr, wp.ptr);
+            rp.wipe(); wp.wipe();
+          }
+          if (g) { g.r.fill(0); g.wr.fill(0); }                // every copy outside the ring is wiped
+          if (took !== G) this.mrows.dropped += G;
+          else if (li === nl) this.mrows.head_fetched += G; else if (li === 0) this.mrows.fetched += G;
+        }
+        this.mrows.groups++;
+        this.mrows.fetch_ms += now() - t;
+        this.stats.wasm_memory_bytes = this.mem.buffer.byteLength;
+        this.wakeMasks();
+      }
+    } finally {
+      this.filling = false;
+      this.wakeMasks();
+      if (!this.closed) this.maskState({});
+    }
+  }
+
+  wakeMasks() { const ws = this.maskWaiters || []; this.maskWaiters = []; ws.forEach((r) => r()); }
+
+  // Wait until `rows` rows of every linear (and `headRows` of the head) are ready. The page is told that it
+  // is waiting and for what; Stop ends the wait.
+  async needMasks(rows, headRows) {
+    const { ex, nl } = this;
+    const short = () => {
+      let left = Infinity;
+      for (let li = 0; li < nl; li++) left = Math.min(left, ex.pgw_masks_left_of(li) >>> 0);
+      return left < rows || (ex.pgw_masks_left_of(nl) >>> 0) < headRows;
+    };
+    if (!short()) { this.fillMasks(); return; }
+    const t = now();
+    while (short()) {
+      if (this.sourceDead) throw this.sourceDead;
+      if (this.stopFlag) throw new ClientError('stopped', 'Stopped.');
+      this.fillMasks();
+      this.maskState({ waiting: true, wanted: rows, failed: this.maskError ? this.maskError.message : undefined });
+      await new Promise((r) => this.maskWaiters.push(r));
+    }
+    this.mrows.wait_ms += now() - t;
+    this.maskState({});
+  }
+
+  // One request and its reply on the compute channel.
+  async trip(req, id) {
+    if (!this.connected()) throw this.serverError || new ClientError('network', 'The connection to the server was lost. Send your message again.');
+    const waiting = new Promise((ok, bad) => { this.waiters.set(id, { ok, bad }); });
+    this.ws.send(req);
+    const reply = await waiting;
+    const msg = reply.msg;
+    if (msg.type !== 'compute_result' || !msg.items || !msg.items[0] || !(msg.items[0].y_hat instanceof Uint8Array)) {
+      throw new ClientError('server', 'The server could not process this step' + (msg.message ? ': ' + msg.message : '.'));
+    }
+    return reply;
+  }
+
+  // The LM head as the provider's masked linear: the last row of the finished pass, masked; the reply is
+  // checked inside the module before any logit exists. Returns the greedy token; the pass is over.
+  async remoteHead(P) {
+    const { ex, mem, meta } = this;
+    let t = now();
+    const li = ex.pgw_head_prepare();
+    if (li === -5) throw integrityError();
+    if (li !== this.nl) throw new ClientError('internal', 'The page could not prepare the last step (code ' + li + ').');
+    const xhat = new Uint8Array(mem.buffer, ex.pgw_out_ptr(), ex.pgw_out_len());
+    const id = 'w' + (this.seq++);
+    const req = encodeRequest(id, meta.head.fingerprint, meta.ring, meta.head.linear, 1, xhat);
+    P.prep_ms += now() - t;
+    t = now();
+    this.mrows.head_used++;
+    const reply = await this.trip(req, id);
+    P.net_ms += now() - t;
+    t = now();
+    const y = reply.msg.items[0].y_hat;
+    if (reply.msg.timing && reply.msg.timing.compute_ms) P.provider_ms += reply.msg.timing.compute_ms + (reply.msg.timing.queue_ms || 0);
+    const yPtr = ex.pgw_alloc(y.length);
+    new Uint8Array(mem.buffer, yPtr, y.length).set(y);
+    const tok = ex.pgw_head_finish(yPtr, y.length);
+    ex.pgw_free(yPtr, y.length);
+    if (tok < 0) throw integrityError();
+    P.head_ms = now() - t;
+    P.trips++; P.up += req.length; P.down += reply.bytes;
+    return tok;
+  }
+
   // ---- streaming path: masks come from background workers (maskworker.js), each with its own seed ----
 
   // Local-linear workers: each holds one range of the output rows of every local linear (see localworker.js).
@@ -543,6 +839,7 @@ export class Client {
 
   // Make up to `rows` rows for every linear, now (blocks the worker; used when a pass needs them).
   ensureMasks(rows) {
+    if (this.mode === 'thin') return;
     const t = now();
     for (let li = 0; li < this.nl; li++) {
       const have = (this.ex.pgw_masks_left_of(li) >>> 0);
@@ -568,6 +865,7 @@ export class Client {
 
   // Fill the pool while nothing else runs (the visitor is typing or reading).
   async idleFill() {
+    if (this.mode === 'thin') { this.fillMasks(); return; }
     if (this.stream) { this.pumpMasks(); return; }
     if (this.filling) return;
     this.filling = true;
@@ -628,6 +926,7 @@ export class Client {
     for (const w of this.waiters.values()) w.bad(new ClientError('stopped', 'Stopped.'));
     this.waiters.clear();
     if (this.wakeMaskWaiters) this.wakeMaskWaiters();
+    if (this.mode === 'thin') this.wakeMasks();
   }
 
   // One pass over `ids` (new rows of the conversation). With `wantLogits`, ends with the LM head and returns
@@ -637,7 +936,18 @@ export class Client {
     const { ex, mem, meta } = this;
     if (this.stopFlag) throw new ClientError('stopped', 'Stopped.');
     let rows = null;
-    if (this.stream) {
+    const thin = this.mode === 'thin';
+    const tStart = now();
+    if (thin) {
+      await this.needMasks(ids.length, wantLogits ? 1 : 0);
+      // the embedding rows of these tokens, from the remote weight source (the ids never leave the page in the clear)
+      let e;
+      try { e = await this.source.embed(Uint32Array.from(ids)); } catch (err) { throw this.sourceError(err, 'embedding'); }
+      if (!(e instanceof Uint16Array) || e.length !== ids.length * this.meta.arch.hidden) throw new ClientError('internal', 'The page could not start this step.');
+      rows = [[new Uint8Array(e.buffer, e.byteOffset, e.byteLength)]];
+      this.rowBytes = this.meta.arch.hidden * 2;
+      if (this.stopFlag) { rows[0][0].fill(0); throw new ClientError('stopped', 'Stopped.'); }
+    } else if (this.stream) {
       await this.waitMasks(ids.length);
       // the embedding rows of these tokens, read from this browser's storage (a local read)
       rows = await Promise.all(ids.map((id) => this.embReader.read(id * this.rowBytes, this.rowBytes)));
@@ -655,6 +965,7 @@ export class Client {
       rc = ex.pgw_pass_begin_rows(idPtr, ids.length, ePtr, eLen / 2);
       new Uint8Array(mem.buffer, ePtr, eLen).fill(0);
       ex.pgw_free(ePtr, eLen);
+      if (thin) rows[0][0].fill(0);
     } else {
       rc = ex.pgw_pass_begin(idPtr, ids.length);
     }
@@ -684,7 +995,7 @@ export class Client {
         const waiting = new Promise((ok, bad) => { this.waiters.set(id, { ok, bad }); });
         this.ws.send(req);
         // while the request travels: one unit of mask work, so the pool is refilled as fast as it is used
-        if (ids.length <= this.rows && !this.stream) { const tm = now(); this.maskUnit(ids.length); P.mask_ms += now() - tm; }
+        if (ids.length <= this.rows && !this.stream && !thin) { const tm = now(); this.maskUnit(ids.length); P.mask_ms += now() - tm; }
         const reply = await waiting;
         P.net_ms += now() - t;
         t = now();
@@ -706,10 +1017,14 @@ export class Client {
       }
     } catch (e) {
       ex.pgw_pass_abort(); // consumed mask rows stay consumed; the cache position is unchanged
+      if (thin) this.mrows.used += ids.length;
       throw e;
     }
+    if (thin) this.mrows.used += ids.length;
     let tok = -1;
-    if (wantLogits === 'rows') {
+    if (thin && wantLogits) {
+      try { tok = await this.remoteHead(P); } catch (e) { ex.pgw_pass_abort(); throw e; }
+    } else if (wantLogits === 'rows') {
       P.open = true;
     } else if (wantLogits) {
       const t = now();
@@ -719,9 +1034,11 @@ export class Client {
     } else if (ex.pgw_pass_end() !== 0) {
       throw new ClientError('internal', 'The page could not finish this step.');
     }
-    P.total_ms = now() - t0;
+    P.total_ms = now() - (thin ? tStart : t0);       // without the weights: the wait for masks and the embedding lookup count
+    if (thin) P.pre_ms = t0 - tStart;
     this.stats.passes.push(P);
     if (this.stream) this.pumpMasks();
+    if (thin) this.fillMasks();
     return tok;
   }
 
@@ -878,6 +1195,7 @@ export class Client {
     let tFirst = 0, tLast = 0;
     let passes = 0, failed = false;      // decode passes of this turn that ran to their end
     const mark = this.stats.passes.length;
+    const rows0 = this.mrows ? { used: this.mrows.used, head_used: this.mrows.head_used, wait_ms: this.mrows.wait_ms } : null;
     const emit = (tk) => {
       out.push(tk);
       tLast = now();
@@ -949,6 +1267,10 @@ export class Client {
       prompt_ids: newIds, feed_rows: feed.length, tokens: out, text: this.tok.decode(out), finish,
       first_logits: firstLogits, ttft_ms: tFirst ? tFirst - t0 : null, total_ms: now() - t0,
       rows: R, draft: this.stats.draft, dummy_passes_owed: this.owed,
+      // without the weights: mask rows this turn consumed (one of every layer linear per token position, one of
+      // the head per pass that ended with the head) and the time it waited for masks
+      mask_rows: rows0 ? { layers: this.mrows.used - rows0.used, head: this.mrows.head_used - rows0.head_used,
+        wait_ms: this.mrows.wait_ms - rows0.wait_ms } : null,
       decode: dec.length ? {
         // the speed the visitor sees: tokens after the first over the time until the answer was complete
         tokens: R > 1 ? n : dec.length, tok_per_s: R > 1 ? n / ((tLast - tFirst) / 1e3) : dec.length / (sum('total_ms') / 1e3),

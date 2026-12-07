@@ -13,6 +13,8 @@ its content hash and can be cached forever)::
     <fp8>-small-000-<sha12>.bin             norms, scales, biases, RoPE table (float32)
     <fp8>-head-000-<sha12>.bin ...          the int8 LM head, ONLY for a model whose head is not tied to its embeddings
     <fp8>-tokenizer-000-<sha12>.bin         vocabulary, merges and added tokens (compact JSON)
+    <fp8>-head_scale-000-<sha12>.bin        the int8 head's per-row scales (float32), ONLY for a tied head and only
+                                            fetched by a page in the "no model download" mode
     <fp8>-draft-000-<sha12>.bin             optional: the model's draft head (int8), for several rows per pass
 
 (<fp8>: the first 8 hex digits of the pack fingerprint, so that several models can share one flat directory;
@@ -43,6 +45,7 @@ from pgw.sdk.draft_heads import PACKAGE_DIR, PINNED_DRAFT_HEADS, verify_draft_he
 
 FORMAT = "pgw-browser-assets/1"
 DRAFT_FORMAT = "pgw-web-draft-head/1"
+THIN_HINTS = ("attn", "gate_up", "down", "head", "embed", "t_attn", "t_gate_up", "t_down", "t_head", "t_embed")
 
 
 def draft_head_bytes(path: Path, hidden: int, vocab_size: int) -> tuple[bytes, dict[str, int]]:
@@ -174,17 +177,27 @@ def main() -> None:
     # (`quantize_head` of the pack's hash-checked `lm_head`) and its per-row scales. Deriving the head from the
     # embeddings of such a model gives wrong tokens.
     tied = bool(arch.tie_word_embeddings)
+    # The head as the provider's masked linear (service option `masked_head`), for a page that holds no head
+    # (the "no model download" mode): its linear id, the derived fingerprint it is served under, its largest row
+    # norm and its per-row scales. Tied models get the scales as a file of their own (`head_scale`), so that the
+    # other files keep their hashes; a head of its own already has them in the small blob.
+    hw = pack.load_linear(pack.head_id)
+    h8 = hw.w8.contiguous()
+    assert h8.dtype == torch.int8 and tuple(h8.shape) == (int(arch.vocab_size), int(arch.hidden_size))
+    head = {"linear": pack.head_id.key, "fingerprint": pack.fingerprint, "wnorm": math.sqrt(float(row_norm_sq_max(h8))),
+            "scale": "head_scale" if tied else "small"}
+    if tied:
+        hs = PieceWriter(out, tag, "head_scale", piece)
+        hs.write(np.ascontiguousarray(hw.scale.numpy(), dtype="<f4").tobytes())
+        head_scale_blob = hs.close()
     if not tied:
-        hw = pack.load_linear(pack.head_id)
-        h8 = hw.w8.contiguous()
-        assert h8.dtype == torch.int8 and tuple(h8.shape) == (int(arch.vocab_size), int(arch.hidden_size))
         put("head_scale", hw.scale.numpy())
         hp = PieceWriter(out, tag, "head", piece)
         rows_per = max(1, (4 << 20) // h8.shape[1])
         for r0 in range(0, h8.shape[0], rows_per):
             hp.write(memoryview(h8[r0:r0 + rows_per].numpy()).cast("B"))
         blobs["head"] = hp.close()
-        del hw, h8
+    del hw, h8
     cos, sin = model.rope.cos_sin(0, a.max_pos)
     put("rope_cos", cos.numpy())
     put("rope_sin", sin.numpy())
@@ -236,6 +249,10 @@ def main() -> None:
         g = json.loads(gc.read_text())
         gen = {k: g[k] for k in ("temperature", "top_p", "top_k") if k in g}
     total = sum(int(b["bytes"]) for b in blobs.values())  # type: ignore[call-overload]
+    thin_blobs = ["tokenizer", "small"]
+    if tied:  # not in total_bytes: only a page without the model files fetches it
+        blobs["head_scale"] = head_scale_blob
+        thin_blobs.append("head_scale")
     manifest = {
         "format": FORMAT, "model": base.name, "ring": ring.name, "fingerprint": base.fingerprint,
         "arch": {"family": str(getattr(arch, "arch", "qwen2")), "layers": L, "hidden": int(arch.hidden_size),
@@ -244,6 +261,11 @@ def main() -> None:
                  "eos": sorted(int(i) for i in tok.eos_token_ids)},
         "max_pos": a.max_pos, "chat": {"template": "chatml", "system": a.system}, "sampling": gen,
         "embed_dtype": "bf16", "index": index, "linears": linears, "blobs": blobs, "total_bytes": total,
+        # "No model download" (MODES.md): the page fetches these blobs and the listed hint files and nothing else.
+        # The hint files are added to this manifest under "hints" by tools/export_ndm.py (NDM.md); without them
+        # the mode is not offered.
+        "head": head,
+        "modes": {"thin": {"blobs": thin_blobs, "hints": list(THIN_HINTS)}},
     }
     if draft is not None:  # not in total_bytes: a page with one row per pass never fetches it
         manifest["draft"] = draft

@@ -105,7 +105,25 @@ def main() -> None:
     ap.add_argument("--piece-mb", type=int, default=16)
     ap.add_argument("--threads", type=int, default=0)
     ap.add_argument("--only", default="", help="comma-separated hint names (default: all ten); for tests")
+    ap.add_argument("--reuse", action="store_true", help="with --manifest: do not compute; add the keys of an "
+                    "earlier run (ndm.json and its hint files in --out, each piece checked against its hash)")
     a = ap.parse_args()
+
+    if a.reuse:
+        if not a.manifest:
+            raise SystemExit("--reuse needs --manifest")
+        old = json.loads((Path(a.out) / "ndm.json").read_text())
+        man = json.loads(Path(a.manifest).read_text())
+        if man.get("fingerprint") != old["fingerprint"]:
+            raise SystemExit("--manifest is of another model")
+        for h in old["hints"].values():
+            for piece in h["pieces"]:
+                if hashlib.sha256((Path(a.out) / piece["file"]).read_bytes()).hexdigest() != piece["sha256"]:
+                    raise SystemExit(f"{piece['file']} does not match ndm.json")
+        man["hints"], man["ndm"] = old["hints"], old["ndm"]
+        Path(a.manifest).write_bytes(json.dumps(man, separators=(",", ":")).encode())
+        print(json.dumps({"manifest": a.manifest, "hint_MB": {n: round(v["bytes"] / 1e6, 2) for n, v in old["hints"].items()}}))
+        return
 
     lib = load_lib()
     mats = PackMatrices(a.pack)

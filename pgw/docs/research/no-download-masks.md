@@ -5,9 +5,13 @@
 Question (owner): remove, or cut by a large factor, what a client must download, even at the price of a change
 to the cryptography, while we can still say "encrypted inference" and keep a comparable level of security.
 
-Status: a design and a native prototype of its mask path. **Nothing here is in the SDK, the service or the
-browser client, nothing is on by default, and nobody outside has reviewed it.** The integrity argument in
-section 5 is new and informal. Section 11 lists what a cryptographer must check first.
+Status: a design, a numpy prototype of its mask path, and since the same day an implementation as an
+experiment: portable Rust kernels (`rust/pgw-ndm`), a provider route that is off unless `PGW_BROWSER_NDM=1`,
+and a browser client mode behind an explicit choice (`experiments/browser-client/NDM.md`). **Nothing is on by
+default, nothing is in the SDK, and nobody outside has reviewed it.** The integrity argument in section 5 is
+new and informal. Section 11 lists what a cryptographer must check first. Section 8a says what was built and
+measured, and where the built form deviates from sections 4 to 7; the tables of sections 0 to 7 are the
+original arithmetic and are kept as written.
 
 Marks: **M** measured here (4 shared vCPUs, no GPU, numpy reference code), **R** taken from the repository's
 docs or code, **A** arithmetic from R and M figures (`experiments/no-download-masks/sizes.py` prints all of it),
@@ -447,6 +451,52 @@ Client estimate: pks-v3's native client needs 7.3 ms per slot at 0.5B and 32 ms 
 The per-slot work here is the same (fewer, larger blocks). In wasm without IFMA: 20-40 ms per position at
 0.5B (E), not measured; `rust/pgw-pks` uses x86 intrinsics and has no portable build for these layouts.
 
+## 8a. Built and measured (the no-weights mode, 0.5B)
+
+Details, commands and all figures: `experiments/browser-client/NDM.md`. Marks as above; M here is 4 shared
+vCPUs, CPU only, provider and client on one machine.
+
+**Built.** `rust/pgw-ndm`: client and provider kernels for any layout of 16 to 256 slots, no x86 intrinsics,
+native and `wasm32`; every stage equals this note's numpy prototype bit for bit (test). Provider: `POST
+/c/ndm/<op>` on the browser channel, same session token and budgets. Export of the hint files into the
+browser manifest. The page's "No model download" mode and a native harness.
+
+**Deviations from sections 4 to 7, each a question for the reviewer (section 11):**
+
+* **Check values (5.2).** Not a prime basis in byte digits. The client asks for `u W8 mod 2^32` with `u`
+  uniform in `Z_2^32`, as an ordinary mask request on the transposed matrix (7 rows and 14 check slots), and
+  the online check is the browser core's existing ring check over `Z_2^32` with 7 vectors followed by the
+  range check. Reason: the page's core has that verifier and no p31 one; the product is taken mod 2^32, so
+  no exactness condition on digits is needed. The transposed request uses the 64-slot layout too (its hints
+  are 76 MB at 0.5B instead of the 19 MB of a 16-slot layout).
+* **Cross-check (5.2, step 2), in the other direction too.** Once check values exist for a linear, every
+  later mask pair must satisfy `u . (W8 r) = (u W8) . r mod 2^32` for all 7 vectors before it is released.
+* **One check set per group**: 14 check slots in every 64-slot group (50 mask rows), not one set per 256 slots.
+* **Embedding lookup (3c).** Built as described, with the table's bytes in a 16,128 x 16,882 matrix (9 tokens
+  per column). The reply is checked with the lookup's own check values, then every unmasked value must be a
+  byte, then the wanted row is selected with a mask, not a branch. Padding rows of every reply must be zero.
+* **LM head.** The service's masked head on the stream, under its own derived fingerprint, which the browser
+  channel accepts only while the experiment is on.
+
+**Measured (M).**
+
+| | 0.5B, 64 slots |
+|---|---|
+| tokens against the native reference, all linears, head and lookup remote, no weights in the client | 8 of 8 equal, first logits bit-identical (native harness; and the page in headless Chromium) |
+| refused before use, real pack | flipped bit in a mask reply, a check-value reply, an online reply, a lookup reply, a hint file; masks, check values and an online reply made with other weights (one entry changed by one) |
+| download | 265 MB: hints 181 MB (masks) + 76 MB (check values), 7 MB of tokenizer and tables. Full mode: 637 MB |
+| per token, online | 0.81 MB up, 1.90 MB down, 97 + 1 trips |
+| per position, masks | 2.07 MB up, 2.72 MB down |
+| check values, once per session | 69 MB up, 19 MB down |
+| client, native | 88 ms per position for masks, 20 ms per token online |
+| provider, one group of 50 positions, operand recomputed | 945 core-s (269 s on 4 cores): operand 97 % |
+| provider, the same with the operand in memory | 0.059 ms per output row (M on 4 layers): about 28 core-s for the model (A); the operand is 64 KB per output row, 31 GB for masks and 13 GB for check values |
+
+The estimate of section 8 ("10-20 ms of one GPU per position") is not confirmed or refuted: no GPU kernel
+exists for this layout. What is measured is the CPU: **0.57 core-seconds per position with 44 GB of operands
+in memory, 19 core-seconds without.** The operand per output row is 64 KB here, not the 32 KB section 4
+assumed (four key-switching residues of 4 bytes in transform form).
+
 ## 9. Proven here versus arithmetic
 
 | statement | status |
@@ -458,8 +508,12 @@ The per-slot work here is the same (fewer, larger blocks). In wasm without IFMA:
 | exact shift caught by check slots; other weights give noise under a pinned hint; an unpinned hint is fooled | **M** (one linear, one tampered weight) |
 | noise budget holds for 0.5B rows and columns at 16-256 slots | **M** (layers 0, 11, 23) |
 | sizes at 7B, download totals, bytes per position, tokens/s | **A** |
-| GPU and wasm times | **E** |
-| embedding lookup as a masked linear, remote head, 7B | **A**, not run |
+| GPU times | **E**, no GPU kernel exists for this layout |
+| wasm client in a page | **M** for one prompt (`NDM.md` section 8) |
+| embedding lookup as a masked linear, remote head, whole 0.5B model end to end with no weights in the client | **M** (section 8a) |
+| portable Rust kernels equal the numpy prototype; wasm build; provider route; page mode | **M** (section 8a) |
+| provider CPU cost per group, operand recomputed and in memory | **M** (section 8a; in memory: on 4 layers, scaled by rows) |
+| 7B and 32B: sizes, bytes, provider work | **A**, not run (`NDM.md` section 9) |
 | every security statement in sections 4 and 5 | argument, not reviewed |
 
 ## 10. Staged plan
@@ -493,6 +547,9 @@ would cut the reply key 4 x and are deliberately not proposed: they give up most
 
 ## 11. For the cryptographer, in order
 
+Items 1 to 7 are the design's. Items 8 to 12 come from what was built (section 8a) and replace the parts of
+5.2 that speak of a prime basis and byte digits.
+
 1. **Hint binding (5.1).** Is "the result is the honest result plus a function of the provider's view" a
    sound way to state it? Is the counting argument for `D A != 0` enough, and what is the right statement for
    the term `(c1' - c1) t'`? Does anything change because `k` is public and shared?
@@ -504,6 +561,20 @@ would cut the reply key 4 x and are deliberately not proposed: they give up most
 6. **Transposed products**: noise by column norms (0.5B layers pass with margin, M; the head's columns were
    marginal in `weight-free-client-checks.md`), digits and exactness.
 7. The lattice estimator run that F5 still asks for, with the new sample counts.
+8. **Check values as built.** `u` uniform in `Z_2^32`, `u W8 mod 2^32` from a mask request on the transposed
+   matrix, checked by 14 check slots against the pinned transposed hint; then the online ring check over
+   `Z_2^32` with 7 such vectors and the range check. Is the 2-adic soundness of that online check (errors
+   that are multiples of high powers of two pass the ring check and must be caught by the range check)
+   acceptable, as it is argued for the full mode, when `u` now comes from the provider's computation?
+9. **The cross-check `u . (W8 r) = (u W8) . r`** on every mask pair: what it adds beyond the check slots, and
+   whether using the session's `u` there leaks about `u` through accept/reject (the verdict is one bit per
+   group, and a failure ends the session).
+10. **The lookup.** A masked one-hot row hides the token id only through the mask; the reply's check uses
+    check values that live for the session; the range check (every value a byte) and the zero padding rows.
+    Timing: the client's work is independent of the id by construction; the provider's is a fixed product.
+11. **One layout for everything** (64 slots; check-value requests fill 21), and 14 check slots in every group.
+12. **The masked-head fingerprint on the browser stream**: the head is served under a fingerprint derived from
+    the model's; the page takes it from the manifest it pinned.
 
 ## References
 

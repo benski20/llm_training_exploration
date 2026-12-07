@@ -3,15 +3,17 @@
 const $ = (id) => document.getElementById(id);
 const BASE = new URL('./', location.href).href;          // the page lives at <origin>/c/
 const TOKEN_KEY = 'pgw.session';
-const BUNDLE = ['app.js', 'client.js', 'favicon.svg', 'index.html', 'localworker.js', 'maskworker.js', 'pgw_web_core.wasm', 'store.js', 'style.css', 'tokenizer.js', 'worker.js'];
+const BUNDLE = ['app.js', 'client.js', 'favicon.svg', 'index.html', 'localworker.js', 'maskworker.js', 'ndm.js', 'pgw_web_core.wasm', 'store.js', 'style.css', 'tokenizer.js', 'worker.js'];
+const OPTIONAL = ['ndm.js'];   // fetched and hashed only where /c/config offers the mode without a model download
 const MODEL_KEY = 'pgw.model';
+const MODE_KEY = 'pgw.mode';
 const LARGE = 1.5e9;   // model files above this are kept on disk and streamed (see client.js)
 const q = new URLSearchParams(location.search);
 const num = (k) => (q.has(k) && q.get(k) !== '' && isFinite(Number(q.get(k))) ? Number(q.get(k)) : undefined);
 const MB = (b) => (b / 1e6).toFixed(b < 1e7 ? 1 : 0);
 
 // what automated tests read (everything here is already visible in the page)
-const T = (window.__pgw = { state: 'signup', ready: null, turns: [], errors: [], drains: [], bundle_sha256: null });
+const T = (window.__pgw = { state: 'signup', ready: null, turns: [], errors: [], drains: [], bundle_sha256: null, masks: null, mask_waits: 0, mask_failures: 0 });
 
 let worker = null;
 let info = null;          // from the worker when it is ready
@@ -57,6 +59,9 @@ async function signup(ev) {
     const picked = document.querySelector('input[name="model"]:checked');
     chosenModel = picked ? picked.value : null;
     try { if (chosenModel) sessionStorage.setItem(MODEL_KEY, chosenModel); else sessionStorage.removeItem(MODEL_KEY); } catch (e) { /* memory only */ }
+    const mode = document.querySelector('input[name="mode"]:checked');
+    chosenMode = mode ? mode.value : 'full';
+    try { sessionStorage.setItem(MODE_KEY, chosenMode); } catch (e) { /* memory only */ }
     startChat(body.token);
   } catch (e) {
     signupError('The server could not be reached. Check your connection and try again.');
@@ -73,12 +78,60 @@ function sizeNote(bytes) {
     `Needs a desktop computer with ${Math.ceil(bytes * 1.1 / 1e9)} GB of free disk and 8 GB of memory. Every start takes a few minutes, and answers are slower.`;
 }
 
+// The mode without a model download, when this server and this model offer it: the bytes the page would fetch
+// (from the manifest: the listed small files and the hint files). null: not offered.
+function thinOffer(cfg, meta) {
+  const m = meta.modes && meta.modes.thin;
+  if (!m || !meta.head || !Array.isArray(m.blobs) || !Array.isArray(m.hints) || m.blobs.some((k) => !meta.blobs[k])) return null;
+  const double = cfg.ndm_test_double === true;          // the development server's test double (it has no hint files)
+  const hints = meta.hints || {};
+  const haveHints = m.hints.every((h) => hints[h]);
+  if (!(cfg.ndm === true && haveHints) && !double) return null;
+  const bytes = m.blobs.reduce((x, k) => x + meta.blobs[k].bytes, 0) + m.hints.reduce((x, h) => x + (hints[h] ? hints[h].bytes : 0), 0);
+  return { bytes, double, hints: haveHints };
+}
+
+function modeChoice(cfg, metas, models) {
+  // offered for the model that is selected; the full download stays the default
+  const box = $('modes');
+  const picked = document.querySelector('input[name="model"]:checked');
+  const i = picked ? Math.max(0, models.findIndex((m) => m.model === picked.value)) : 0;
+  const meta = metas[i];
+  const offer = thinOffer(cfg, meta);
+  box.textContent = '';
+  box.hidden = !offer;
+  if (!offer) return;
+  const L = meta.arch.layers;
+  const add = (value, name, text, checked) => {
+    const label = document.createElement('label');
+    label.className = 'model';
+    const input = document.createElement('input');
+    input.type = 'radio'; input.name = 'mode'; input.value = value; input.checked = checked;
+    const n = document.createElement('span');
+    n.className = 'model-name';
+    n.textContent = name;
+    const note = document.createElement('span');
+    note.className = 'model-note';
+    note.textContent = text;
+    label.append(input, n, note);
+    box.appendChild(label);
+  };
+  add('full', 'Download the model', `${sizeNote(meta.total_bytes)} Fastest: ${L} round trips to our server for each word piece of an answer.`, true);
+  add('thin', 'No model download',
+    `${MB(offer.bytes)} MB download${offer.hints ? '' : ' (plus hint files, which this test server does not have)'}: none of the model's weights reach this browser. ` +
+    `Slower: ${4 * L + 1} round trips for each word piece, and our server has to prepare encrypted masks before and during every answer, which can take minutes. ` +
+    'This mode uses a newer part of the design that has not had an independent security review.', false);
+}
+
 async function signupNote() {
   // tell the visitor about the one-time download before they start; offer the larger model when there is one
   try {
     const cfg = await (await fetch(BASE + 'config', { cache: 'no-store' })).json();
     const models = Array.isArray(cfg.models) && cfg.models.length ? cfg.models : [cfg];
-    const sizes = await Promise.all(models.map(async (m) => (await (await fetch(new URL(m.manifest, BASE), { cache: 'no-store' })).json()).total_bytes));
+    const metas = await Promise.all(models.map(async (m) => (await (await fetch(new URL(m.manifest, BASE), { cache: 'no-store' })).json())));
+    const sizes = metas.map((m) => m.total_bytes);
+    try { modeChoice(cfg, metas, models); } catch (e) { $('modes').hidden = true; }
+    $('models').addEventListener('change', () => modeChoice(cfg, metas, models));
     if (models.length === 1) {
       $('signup-note').textContent = 'The model: ' + sizeNote(sizes[0]) + (sizes[0] <= LARGE ? ' Best on a computer with a good connection.' : '');
       return;
@@ -111,6 +164,22 @@ async function signupNote() {
 // ---------------------------------------------------------------- chat
 let memoryToken = null;
 let chosenModel = null;
+let chosenMode = null;
+
+// The mode without a model download: say what the page is doing about masks, and when an answer waits for them.
+function onMasks(m) {
+  T.masks = m;
+  const el = $('mask-status');
+  el.hidden = false;
+  if (m.waiting) T.mask_waits++;
+  if (m.failed) T.mask_failures++;
+  const ready = `${m.left} token position${m.left === 1 ? '' : 's'} ready`;
+  if (m.failed) el.textContent = `Masks: our server did not deliver the next batch (${ready}). Trying again${m.retry_ms ? ' in ' + Math.ceil(m.retry_ms / 1000) + ' s' : ''}.`;
+  else if (m.waiting) el.textContent = `Waiting for our server to prepare encrypted masks for the next step (${ready}, ${m.wanted} needed). This can take minutes.`;
+  else if (m.fetching) el.textContent = `Masks: ${ready}; our server is preparing the next batch.`;
+  else el.textContent = `Masks: ${ready}.`;
+  el.classList.toggle('waiting', !!m.waiting || !!m.failed);
+}
 
 function addMsg(cls, text) {
   const el = document.createElement('div');
@@ -148,7 +217,8 @@ function onProgress(p) {
     }
   } else {
     bar.max = p.total || 1; bar.value = p.total ? p.done : 1;
-    $('loading-text').textContent = 'Preparing your key and the checks';
+    $('loading-text').textContent = p.phase === 'source' ? 'Preparing your keys for the encrypted mask service'
+      : p.phase === 'checks' ? 'Asking our server for the check values, under encryption' : 'Preparing your key and the checks';
   }
 }
 
@@ -159,6 +229,12 @@ function onReady(m) {
   $('model-name').textContent = m.model;
   $('model-files').textContent = `Model files: ${MB(m.stats.total_bytes)} MB, kept in this browser after the first visit; each file is checked against its SHA-256 before use (manifest ${m.manifest_sha256.slice(0, 16)}…).`;
   $('speed-why').textContent = `Every token of an answer takes ${m.trips_per_token} round trips to the GPU, one after another: this browser encrypts each step, the GPU computes on masked data, and this browser checks and decrypts the result. The speed therefore follows your connection: its delay to our server, and its upload speed.`;
+  if (m.mode === 'thin') {
+    $('model-files').textContent = `No model weights are in this browser: it downloaded ${MB(m.stats.total_bytes)} MB of small tables${m.stats.hint_bytes ? ' and hint files' : ''}, each checked against its SHA-256 (manifest ${m.manifest_sha256.slice(0, 16)}…).`;
+    $('speed-why').textContent = `Every token of an answer takes ${m.trips_per_token} round trips to the GPU, one after another, because this browser holds none of the model: every step is computed there on masked data, and this browser checks and decrypts each result. Our server also has to prepare the masks ahead of time, under encryption; when they are not ready, the answer waits and this page says so.`;
+    $('mode-note').hidden = false;
+    $('mode-note-double').hidden = m.source !== 'test-double';
+  }
   $('new-chat').hidden = false;
   setBusy(false);
   $('input').focus();
@@ -268,11 +344,14 @@ function startChat(token) {
     else if (m.type === 'done') onDone(m);
     else if (m.type === 'error') onError(m);
     else if (m.type === 'drained') T.drains.push(m);
+    else if (m.type === 'masks') onMasks(m);
     else if (m.type === 'reset') { $('messages').textContent = ''; note('New chat. The previous conversation was erased from this page.'); }
   };
   worker.onerror = (e) => onError({ code: 'internal', during: info ? 'chat' : 'init',
     message: 'This browser could not run the page (' + (e.message || 'worker error') + '). A recent Chrome, Edge, Firefox or Safari is needed.' });
+  $('mask-status').hidden = true;
   worker.postMessage({ type: 'init', token, base: BASE, torchvec: num('torchvec'), model: chosenModel || q.get('model'),
+    mode: q.get('mode') || chosenMode || 'full',
     stream: q.has('stream') ? q.get('stream') === '1' : undefined, workers: num('workers'), lworkers: num('lworkers'), local: num('local'),
     rows: num('rows'), draft: q.get('draft') });
 }
@@ -283,7 +362,11 @@ async function bundleHash() {
   try {
     const hex = async (buf) => Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', buf))).map((b) => b.toString(16).padStart(2, '0')).join('');
     let lines = '';
+    // ndm.js is part of the page only on a server that offers the mode without a model download
+    let withSource = false;
+    try { const cfg = await (await fetch(BASE + 'config', { cache: 'no-store' })).json(); withSource = cfg.ndm === true || cfg.ndm_test_double === true; } catch (e) { /* without it */ }
     for (const name of BUNDLE) {
+      if (OPTIONAL.includes(name) && !withSource) continue;
       const res = await fetch(BASE + (name === 'index.html' ? '' : name));
       if (!res.ok) throw new Error(name);
       lines += (await hex(await res.arrayBuffer())) + '  ' + name + '\n';
@@ -305,6 +388,6 @@ $('stop').addEventListener('click', () => { if (worker) worker.postMessage({ typ
 $('new-chat').addEventListener('click', () => { if (worker && info && !turn) worker.postMessage({ type: 'new' }); });
 
 const saved = getToken();
-try { chosenModel = sessionStorage.getItem(MODEL_KEY); } catch (e) { /* memory only */ }
+try { chosenModel = sessionStorage.getItem(MODEL_KEY); chosenMode = sessionStorage.getItem(MODE_KEY); } catch (e) { /* memory only */ }
 if (saved) { memoryToken = saved; startChat(saved); } else { show('signup'); signupNote(); }
 bundleHash();

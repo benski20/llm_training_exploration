@@ -246,6 +246,9 @@ def main(argv: list[str] | None = None) -> int:
     for lin in lins:
         ex.pgw_add_linear(lin["m"], lin["n"], 0, ix[f"scale.{lin['id']}"],
                           ix[f"bias.{lin['id']}"] if lin["bias"] else -1, lin["wnorm"])
+    for li in range(nl):  # masks and check values of every linear come from the remote weight source
+        if ex.pgw_set_lin_source(li, 1) != 0:
+            raise SystemExit("pgw_set_lin_source refused")
     if ex.pgw_head_remote(ix["head_scale"], float(head["wnorm"])) != 0:
         raise SystemExit("pgw_head_remote refused")
 
@@ -271,7 +274,10 @@ def main(argv: list[str] | None = None) -> int:
     # which linears this run needs: all, or (a tamper run that stops at the first reply) the first only
     first_only = a.tamper is not None
     need = [0] if first_only else list(range(nl + 1))
-    mids = {li: (lins[li]["id"] if li < nl else head["linear"]) for li in need}
+    # the core begins a pass only with a mask row of every linear: the runs that tamper with an online reply
+    # need them all (and check values of the first linear only: its reply is the tampered one)
+    need_masks = list(range(nl)) if a.tamper in ("online", "weights-online") else need
+    mids = {li: (lins[li]["id"] if li < nl else head["linear"]) for li in need_masks}
     handles: dict[str, int] = {}
     tampered = [False]
 
@@ -306,9 +312,10 @@ def main(argv: list[str] | None = None) -> int:
         return other
 
     try:
-        for li in need:
-            f, t = register(mids[li]), register("t/" + mids[li])
-            assert ex.pgw_ndm_pair(f, t) == 0
+        for li in need_masks:
+            f = register(mids[li])
+            if li in need:
+                assert ex.pgw_ndm_pair(f, register("t/" + mids[li])) == 0
         hf, ht = register("embed"), register("t/embed")
         assert ex.pgw_ndm_pair(hf, ht) == 0
         assert ex.pgw_ndm_lookup_init(hf, V, H, int(ndm["embed"]["tokens_per_column"])) == 0
@@ -421,8 +428,8 @@ def main(argv: list[str] | None = None) -> int:
             before = {k: st[k] for k in ("prov_operand_ms", "prov_gemm_ms", "prov_keyswitch_ms", "prov_mask_total_ms",
                                          "up_masks", "down_masks", "up_key")}
             t0 = time.perf_counter()
-            got = group("masks", [(mids[li], rows) for li in need] + [("embed", rows)])
-            for li in need:
+            got = group("masks", [(mids[li], rows) for li in need_masks] + [("embed", rows)])
+            for li in need_masks:
                 r_, wr_ = got[mids[li]]  # type: ignore[misc]
                 if ex.pgw_import_masks(li, rows, r_.ctypes.data, wr_.ctypes.data) != rows:
                     raise SystemExit(f"import_masks({li}) refused")
@@ -438,7 +445,7 @@ def main(argv: list[str] | None = None) -> int:
             groups.append(g)
 
         def ensure(rows: int) -> None:
-            while min([int(ex.pgw_masks_left_of(li)) for li in need] + [int(ex.pgw_ndm_lookup_left())]) < rows:
+            while min([int(ex.pgw_masks_left_of(li)) for li in need_masks] + [int(ex.pgw_ndm_lookup_left())]) < rows:
                 fill(G)
 
         # ---- the stream -------------------------------------------------------------------------------------
@@ -446,14 +453,20 @@ def main(argv: list[str] | None = None) -> int:
         ws: Any = None
         seq = [0]
 
+        def open_stream() -> Any:
+            w = connect(ws_url, max_size=None, compression=None, origin=a.url)  # type: ignore[arg-type]
+            w.send(json.dumps({"token": token}))
+            hello = json.loads(w.recv())
+            if hello.get("ok") is not True:
+                raise SystemExit(f"stream refused: {hello}")
+            return w
+
+        open_stream().close()  # fail now, not after minutes of masks, if the stream is not available
+
         def stream(fp_: str, linear: str, rows: int, xhat: bytes) -> bytes:
             nonlocal ws
             if ws is None:
-                ws = connect(ws_url, max_size=None, compression=None)
-                ws.send(json.dumps({"token": token}))
-                hello = json.loads(ws.recv())
-                if hello.get("ok") is not True:
-                    raise SystemExit(f"stream refused: {hello}")
+                ws = open_stream()
             seq[0] += 1
             req = msgpack.packb({"v": 1, "type": "compute", "id": f"n{seq[0]}", "fp": fp_, "ring": a.ring,
                                  "items": [{"linear": linear, "rows": rows, "x_hat": xhat}]})
@@ -570,7 +583,7 @@ def main(argv: list[str] | None = None) -> int:
                             "hints_check_values": round(sum(int(hints[n]["bytes"]) for n in hints if n.startswith("t_")) / 1e6, 1),
                             "small_tensors": round(len(pub["small"]) / 1e6, 2)},
             "trips_per_token": {"stream": round(delta("trips") / dec, 2), "embedding_lookup": round(delta("apply_requests") / dec, 2),
-                                "masks_amortised": round((len(need) + 3) / G, 2)},
+                                "masks_amortised": round((len(need_masks) + 3) / G, 2)},
             "check_values": {"wall_s": round(checks_s, 1), "provider_cpu_s": cpu_checks and round(cpu_checks, 1),
                              "up_MB": round(st["up_checks"] / 1e6, 2), "down_MB": round(st["down_checks"] / 1e6, 2),
                              "client_cpu_s": round(st["client_check_s"], 2), "requests": int(st["check_requests"])},

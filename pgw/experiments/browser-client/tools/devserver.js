@@ -10,6 +10,10 @@
 //                                          directory): "models": [{"model", "ring", "manifest"}, ...]
 //   WS   /c/stream (subprotocol pgw.v1) -> first text frame {"token"}; answer {"ok": true, "limits"} or close 1008;
 //                                          then binary frames are the provider's compute channel frames, both ways
+//   --rws-double (DEVELOPMENT ONLY): the test double of the remote weight source for the "no model download" mode:
+//   GET  /c/ndm.js                      -> tools/rws_double.js (instead of web/ndm.js), /c/config adds "ndm": true and
+//                                          "ndm_test_double": true
+//   POST /c/dev/rws/<masks|checks|embed> (Authorization: Bearer <session token>) -> tools/rws_double_server.js
 // Every /c/ response carries COOP same-origin, COEP require-corp, CORP same-origin and a CSP without inline
 // scripts or third-party hosts.
 //
@@ -22,7 +26,8 @@ const crypto = require('crypto');
 
 const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8',
   '.json': 'application/json', '.wasm': 'application/wasm', '.svg': 'image/svg+xml', '.bin': 'application/octet-stream' };
-const PAGE_FILES = ['index.html', 'app.js', 'worker.js', 'maskworker.js', 'localworker.js', 'store.js', 'client.js', 'tokenizer.js', 'style.css', 'favicon.svg', 'pgw_web_core.wasm'];
+const PAGE_FILES = ['index.html', 'app.js', 'worker.js', 'maskworker.js', 'localworker.js', 'store.js', 'client.js', 'tokenizer.js', 'style.css', 'favicon.svg', 'pgw_web_core.wasm',
+  'ndm.js'];   // the remote weight source (NDM.md): 404 until it exists; the test double with --rws-double
 const CSP = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self'; " +
   "style-src 'self'; img-src 'self'; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 const SECURITY = {
@@ -102,6 +107,9 @@ function startServer(o) {
   const limits = { ...DEFAULT_LIMITS, ...(o.limits || {}) };
   const tokens = new Map();       // token -> { email, expires, hooks }
   const stats = { asset_bytes: 0, asset_requests: 0, manifest_requests: 0, signups: 0, streams: 0, frames_up: 0, frames_down: 0 };
+  // DEVELOPMENT ONLY: the test double of the remote weight source (computes from the model files in the clear)
+  const double = o.rwsDouble ? require('./rws_double_server.js').createDouble(ASSETS, o.wasm || path.join(WEB, 'pgw_web_core.wasm'), o.rwsThreads) : null;
+  if (double) stats.rws = double.stats;
   // every manifest*.json in the assets directory is a model on offer; manifest.json (if present) is the default
   const manifests = () => fs.readdirSync(ASSETS).filter((f) => /^manifest(\..+)?\.json$/.test(f)).sort((a, b) => a.length - b.length || a.localeCompare(b))
     .map((f) => ({ file: f, m: JSON.parse(fs.readFileSync(path.join(ASSETS, f))) }));
@@ -137,6 +145,37 @@ function startServer(o) {
     if (p === '/' || p === '/c') { res.writeHead(308, { Location: '/c/' }); res.end(); return; }
     if (!p.startsWith('/c/')) { res.writeHead(404); res.end(); return; }
     const rest = p.slice(3);
+    if (rest.startsWith('dev/rws/')) {
+      const s = tokens.get(String(req.headers.authorization || '').replace(/^Bearer /, ''));
+      if (!double || req.method !== 'POST') { res.writeHead(404, SECURITY); res.end(); return; }
+      if (!s || s.expires < Date.now()) { res.writeHead(401, SECURITY); res.end(); return; }
+      const op = rest.slice(8);
+      const chunks = [];
+      let size = 0;
+      req.on('data', (d) => { chunks.push(d); size += d.length; if (size > (64 << 20)) req.destroy(); });
+      req.on('end', async () => {
+        const h = s.hooks;
+        if (op === 'masks') {
+          h.rwsMasks = (h.rwsMasks || 0) + 1;
+          // rwsdown+...: the first two mask requests fail (the page must wait, say so, and retry)
+          if (h.rwsDown && h.rwsMasks <= 2) { res.writeHead(503, SECURITY); res.end(); return; }
+        }
+        try {
+          const payload = await double.handle(op, Buffer.concat(chunks));
+          const digest = crypto.createHash('sha256').update(payload).digest();
+          // rwsbad+...: one wrong bit in the second mask reply (rwsbad+at<N>: in the Nth), after the digest was
+          // made: the page double's verification fails, as the real source's would
+          if (op === 'masks' && h.rwsBad && h.rwsMasks === (h.rwsBadAt || 2)) payload[payload.length >> 1] ^= 1;
+          if (o.rwsDelayMs) await new Promise((r) => setTimeout(r, o.rwsDelayMs));
+          res.writeHead(200, { ...SECURITY, 'Content-Type': 'application/octet-stream', 'Content-Length': payload.length + 32, 'Cache-Control': 'no-store' });
+          res.write(payload);
+          res.end(digest);
+        } catch (e) {
+          res.writeHead(e && e.status ? e.status : 500, SECURITY); res.end();
+        }
+      });
+      return;
+    }
     if (rest === 'signup') {
       if (req.method !== 'POST') { json(res, 405, { error: 'method_not_allowed', message: 'Use POST.' }); return; }
       let body = '';
@@ -153,7 +192,8 @@ function startServer(o) {
         const token = crypto.randomBytes(24).toString('base64url');
         // tamper+...: one wrong bit in the first large reply; tamper+at<N>...: in the first large reply from reply N on
         const hooks = o.testHooks ? { tamper: email.startsWith('tamper+'), tamperAt: Number((/^tamper\+at(\d+)/.exec(email) || [0, 0])[1]),
-          budget: email.startsWith('budget+') ? 150 : 0 } : {};
+          budget: email.startsWith('budget+') ? 150 : 0,
+          rwsDown: email.startsWith('rwsdown+'), rwsBad: email.startsWith('rwsbad+'), rwsBadAt: Number((/^rwsbad\+at(\d+)/.exec(email) || [0, 0])[1]) } : {};
         tokens.set(token, { email, expires: Date.now() + 3600e3, hooks });
         stats.signups++;
         json(res, 200, { token, expires_in: 3600, limits });
@@ -163,7 +203,7 @@ function startServer(o) {
     if (req.method !== 'GET' && req.method !== 'HEAD') { res.writeHead(405, SECURITY); res.end(); return; }
     if (rest === 'config') {
       const all = manifests().map((x) => ({ model: x.m.model, ring: x.m.ring, manifest: '/c/assets/' + x.file }));
-      json(res, 200, { ...all[0], limits, ...(all.length > 1 ? { models: all } : {}) }); return;
+      json(res, 200, { ...all[0], limits, ...(all.length > 1 ? { models: all } : {}), ...(double ? { ndm: true, ndm_test_double: true } : {}) }); return;
     }
     if (rest.startsWith('assets/')) {
       const name = path.basename(rest);
@@ -176,7 +216,7 @@ function startServer(o) {
     }
     const name = rest === '' ? 'index.html' : rest;
     if (!PAGE_FILES.includes(name)) { res.writeHead(404, SECURITY); res.end(); return; }
-    file(req, res, name === 'pgw_web_core.wasm' && o.wasm ? o.wasm : path.join(WEB, name), 'no-cache');
+    file(req, res, name === 'pgw_web_core.wasm' && o.wasm ? o.wasm : name === 'ndm.js' && double ? path.join(__dirname, 'rws_double.js') : path.join(WEB, name), 'no-cache');
   });
 
   server.on('upgrade', (req, socket) => {
@@ -229,7 +269,7 @@ function startServer(o) {
   return new Promise((resolve) => {
     server.listen(o.port || 0, o.host || '127.0.0.1', () => {
       const port = server.address().port;
-      resolve({ options: o, server, port, url: `http://127.0.0.1:${port}/c/`, stats, tokens, limits, close: () => new Promise((r) => { server.closeAllConnections(); server.close(r); }) });
+      resolve({ options: o, server, port, url: `http://127.0.0.1:${port}/c/`, stats, tokens, limits, close: () => new Promise((r) => { if (double) double.close(); server.closeAllConnections(); server.close(r); }) });
     });
   });
 }
@@ -238,7 +278,8 @@ module.exports = { startServer, CSP, PAGE_FILES };
 
 if (require.main === module) {
   const arg = (k, d) => { const i = process.argv.indexOf('--' + k); return i < 0 ? d : process.argv[i + 1]; };
-  if (!arg('assets')) { console.error('usage: node tools/devserver.js --assets DIR [--port 8787] [--upstream ws://127.0.0.1:18555/pgw/v1/stream] [--wasm FILE]'); process.exit(2); }
-  startServer({ assets: arg('assets'), port: Number(arg('port', '8787')), upstream: arg('upstream'), wasm: arg('wasm') })
+  if (!arg('assets')) { console.error('usage: node tools/devserver.js --assets DIR [--port 8787] [--upstream ws://127.0.0.1:18555/pgw/v1/stream] [--wasm FILE] [--rws-double]'); process.exit(2); }
+  startServer({ assets: arg('assets'), port: Number(arg('port', '8787')), upstream: arg('upstream'), wasm: arg('wasm'),
+    rwsDouble: process.argv.includes('--rws-double'), testHooks: process.argv.includes('--test-hooks') })
     .then((s) => console.log('development server (not for production): ' + s.url));
 }

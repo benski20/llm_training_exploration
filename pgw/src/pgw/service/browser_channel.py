@@ -1086,9 +1086,21 @@ class BrowserChannel:
         if n is None:
             m = next((x for x in self._models() if x.fingerprint == fingerprint), None)
             if m is None:
+                if self.ndm is not None and self._is_masked_head(fingerprint):
+                    # The no-download masks experiment only: a page without the weights has no LM head, so the
+                    # masked-head entry of a served model (``masked_head = also``) is computed against too. A
+                    # head row has about half the output values of a whole decoder pass: charged as half a row.
+                    self._n_linears[fingerprint] = 2
+                    return 2
                 raise PGWError("this channel does not serve this model", code=ErrorCode.PERMISSION_DENIED)
             n = self._n_linears[fingerprint] = max(1, len(m.specs))
         return n
+
+    def _is_masked_head(self, fingerprint: str) -> bool:
+        """Whether ``fingerprint`` is the masked-head entry of a model this channel serves."""
+        served = {str(x.fingerprint) for x in self._models()}
+        return any(str(x.fingerprint) == fingerprint and str(getattr(x, "base_fingerprint", "") or "") in served
+                   for x in self.state.registry.models())
 
     def charge(self, live: _Live, request: Any) -> None:
         """Charge one compute request to its session's budget; called before the request is admitted.

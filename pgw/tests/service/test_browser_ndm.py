@@ -16,8 +16,11 @@ from typing import Any
 import numpy as np
 import pytest
 
+from pgw.core import RING_K40_A12
 from pgw.core.errors import ConfigError
-from tests.service.test_browser_channel import _signup, browser
+from pgw.wire import ComputeResponse, ErrorResponse
+from tests.service.conftest import make_req, rand_x
+from tests.service.test_browser_channel import WS, _ok, _signup, browser
 from tests.service.test_ndm_kernels import Client, _lib_path
 
 pytestmark = pytest.mark.asyncio
@@ -163,3 +166,42 @@ async def test_a_mask_request_through_the_route_is_exact_and_charged(tmp_path: P
         assert last is not None and last.status_code == 429 and last.json()["error"] == "budget_exhausted"
         assert "retry-after" in last.headers
         cl.ex.pgw_ndm_close()
+
+
+async def _head_request(b: Any) -> tuple[Any, Any, float]:
+    """One row for the masked LM head of the served model on the stream: the answer, and the budget rows charged."""
+    head = next(m for m in b.state.registry.models() if getattr(m, "base_fingerprint", None))
+    lid = next(k for k in (str(s.id.key) for s in head.specs) if k.endswith("lm_head"))
+    n = next(int(s.in_features) for s in head.specs if str(s.id.key) == lid)
+    tok = (await _signup(b))["token"]
+    account = b.chan.signer.verify(tok).account_id
+    ws = WS(b.surface)
+    _ok(await ws.hello(tok))
+    resp = await ws.call(make_req(str(head.fingerprint), RING_K40_A12, [(lid, rand_x(1, n, RING_K40_A12))], rid="h"))
+    await ws.close()
+    used = (await b.chan._account(account)).used
+    return resp, head, used
+
+
+async def test_the_stream_refuses_the_masked_head_unless_the_experiment_is_on(
+        tmp_path: Path, tiny_pack_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("PGW_BROWSER_NDM", raising=False)
+    async with browser(tmp_path, tiny_pack_dir, service={"masked_head": "also"}) as b:
+        resp, _head, used = await _head_request(b)
+        assert isinstance(resp, ErrorResponse) and resp.code == "permission_denied" and used == 0
+
+
+@needs_lib
+async def test_the_stream_serves_the_masked_head_when_the_experiment_is_on(
+        tmp_path: Path, tiny_pack_dir: Path, ndm_env: None) -> None:
+    async with browser(tmp_path, tiny_pack_dir, service={"masked_head": "also"}) as b:
+        resp, _head, used = await _head_request(b)
+        assert isinstance(resp, ComputeResponse)
+        assert used == pytest.approx(0.5)  # a head row: half a budget row
+        # a fingerprint nobody serves is refused as before
+        tok = (await _signup(b, "eve@example.org"))["token"]
+        ws = WS(b.surface)
+        _ok(await ws.hello(tok))
+        err = await ws.call(make_req("0" * 64, RING_K40_A12, [("0.down", rand_x(1, 128, RING_K40_A12))], rid="no"))
+        assert isinstance(err, ErrorResponse) and err.code == "permission_denied"
+        await ws.close()
