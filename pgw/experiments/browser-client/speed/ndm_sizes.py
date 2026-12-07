@@ -7,9 +7,9 @@ model on 4 shared vCPUs (AVX-512, no GPU): `speed/ndm_driver.py` and `speed/ndm_
 here was run at 7B or 32B.
 
 The key `gpu_provider_ARITHMETIC` is the torch provider (`pgw.service.ndm_torch`) projected from the kernel's
-operation counts and from rates MEASURED on one L40S at 0.5B on 4 decoder layers (`speed/ndm_gpu_bench.py`),
-except the float matmul rate, which is an ASSUMPTION (its share was too small at 0.5B to measure). Nothing of
-it was run on the whole 0.5B model, at 7B or at 32B.
+operation counts and from rates MEASURED on one L40S on the whole 0.5B model (`speed/ndm_gpu_bench.py --layers
+all`), except the float matmul rate, which is an ASSUMPTION (its share was too small at 0.5B to measure).
+Nothing of it was run at 7B or at 32B.
 
     python speed/ndm_sizes.py
 """
@@ -36,16 +36,18 @@ ONLINE_WALL_S_PER_WEIGHT = 0.228 / (357_826_560 + 151_936 * 896 + 16_128 * 16_88
 #: client CPU seconds per position for masks, per (input + output) value (native: 0.088 s at 0.5B)
 CLIENT_S_PER_VALUE = 0.088 / (181_248 + 16_896 + 1024 + 304_128 + 152_064 + 16_128)
 
-# ---- measured on one L40S at 0.5B, 4 decoder layers, 50,688 output rows (speed/ndm_gpu_bench.py; NDM.md 6a) ----
+# ---- measured on one L40S on the whole 0.5B model, 472,192 mask rows (speed/ndm_gpu_bench.py; NDM.md 6a) ----
 #: seconds per padded output row of the operand's elementwise part (digits, modulus switch, residues, 2 forward
-#: transforms of 8192 per row and prime pair): 1.91 s of operand for 50,688 rows, less the matmul at the assumed rate
-GPU_OPERAND_S_PER_ROW = 1.91 / 50_688 - 7 * 2.56e11 / 2.5e13 / 50_688
+#: transforms of 8192 per row and prime pair): 18.9 s of operand per group, less the matmul at the assumed rate
+GPU_OPERAND_S_PER_ROW = (18.9 - 7 * 3.14e12 / 2.5e13) / 472_192
 #: ASSUMED: float32 multiply-adds per second of the limb matmul (an L40S is about 4.6e13 at its nominal peak)
 GPU_FMA_PER_S = 2.5e13
 #: float matmuls per integer product: 7 digit planes of 8 bits for the 56-bit operand
 GPU_LIMBS = 7
-#: seconds per output row and group with the operand in device memory: GEMM, key switch, wire (0.118 s / 50,688)
-GPU_HELD_S_PER_ROW = 0.118 / 50_688
+#: seconds per output row and group with the operand in device memory: GEMM 0.12 s, wire 0.23 s (once per pass)
+#: and key switch 0.68 s (once per group) for the 472,192 rows
+GPU_HELD_S_PER_ROW = (0.12 + 0.23 + 0.68) / 472_192
+GPU_KEYSWITCH_S_PER_ROW = 0.68 / 472_192
 #: bytes of operand per output row (4 primes x 4096 values x 4 bytes)
 OPERAND_BYTES_PER_ROW = 65536
 #: device memory for pinned operands on a 48 GB and an 80 GB card: 12 GB for the live models, 6 GB for the working
@@ -113,7 +115,9 @@ def model(layers: int, hidden: int, inter: int, kv: int, vocab: int) -> dict[str
             r[card] = {"pinned_fraction": round(f, 2), "mix_s": round(mixed, 1),
                        "mix_s_per_position": round(mixed / per, 3),
                        # G groups of different visitors against one pass over the operand (masks_batch)
-                       "mix_s_per_position_8_groups_per_pass": round((held + (1 - f) * cold / 8) / per, 3)}
+                       "mix_s_per_position_8_groups_per_pass": round(
+                           (GPU_KEYSWITCH_S_PER_ROW * rows(ms) + ((held - GPU_KEYSWITCH_S_PER_ROW * rows(ms))
+                                                                  + (1 - f) * cold) / 8) / per, 3)}
         return r
 
     gpu_out = {"masks_per_group_of_50_positions": gpu(fwd, GROUP),

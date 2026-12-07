@@ -8,8 +8,9 @@ with the real implementation. Experiment only: off unless `PGW_BROWSER_NDM=1`, b
 page, the full download stays the default.
 
 Marks: **M** measured here (4 shared vCPUs with AVX-512, 15 GB of memory, no GPU, provider and client on one
-machine), **A** arithmetic from the public shapes and M figures (`speed/ndm_sizes.py` prints it), **E**
-estimate with stated inputs.
+machine), **G** measured on one L40S (48 GB, 36 GB free; torch 2.15 with CUDA) with `speed/ndm_gpu_bench.py`
+on the real 0.5B pack (4 decoder layers, and the whole model), **A** arithmetic from the public shapes and M or G figures
+(`speed/ndm_sizes.py` prints it), **E** estimate with stated inputs.
 
 ## 0. Result
 
@@ -24,6 +25,10 @@ estimate with stated inputs.
   positions costs 945 CPU-seconds (269 s on 4 cores) when the key-switch operand is not held in memory, and
   about 28 CPU-seconds when it is. Holding it takes 31 GB for the masks and 13 GB for the check values at 0.5B.
   Section 6.
+* **On one GPU the whole 0.5B model is 20 s per group with nothing held (G)**, 0.40 s per position, against
+  269 s on the four cores; 5.4 s per group (0.11 s per position) with 23 GB of the 29 GB of mask operands
+  pinned in device memory, and about 1 s with all of them (A). Check values of a session: 10 to 12.5 s. Same
+  replies, bit for bit; off unless `PGW_BROWSER_NDM_DEVICE=cuda`. Section 6a.
 
 ## 1. Decisions
 
@@ -75,7 +80,8 @@ On when `PGW_BROWSER_NDM=1` (and `PGW_BROWSER_CLIENT=1`); `/c/config` then carri
 `/c/stream` accepts the masked-head fingerprint (it needs `PGW_SERVICE_MASKED_HEAD=also`). Settings and the
 operator's view: `docs/operations/browser-client.md`, "No-download masks". Code:
 `src/pgw/service/browser_ndm.py` (route, token, budget), `src/pgw/service/ndm_provider.py` (computation),
-`rust/pgw-ndm` (kernels; CPU only).
+`rust/pgw-ndm` (kernels, CPU), `src/pgw/service/ndm_torch.py` (the mask requests on a GPU, only with
+`PGW_BROWSER_NDM_DEVICE=cuda`: the same replies bit for bit; section 6a).
 
 Every body is `u32 LE length` + that many bytes of JSON + the binary payload. Errors are JSON
 `{"error", "message"}` with 4xx (`429` with `Retry-After` for budgets). One mask computation runs at a time.
@@ -206,13 +212,89 @@ the question is only where it lives.
 | hold the operand in memory | 945 -> about 28 core-s per group at 0.5B. Needs 31 GB (masks) + 13 GB (check values) at 0.5B, 103 + 57 GB at 7B, 318 + 183 GB at 32B (A) | the provider has a bounded cache (`PGW_BROWSER_NDM_CACHE_MB`); with enough memory this is a setting, not new code |
 | keep it on fast local disk and map it | the same work as in memory when the page cache holds it; otherwise 31 GB read per group at 0.5B | not built |
 | keep the operand before the transform (48-bit coefficients, 24.6 KB per row instead of 64) | 2.6 x less memory, plus about 0.25 s of transforms per 128-row block and group on one core, about 3 x the cached cost (E) | not built |
-| GPU | the operand is an integer matrix product, `3.1 x 10^12` multiply-adds per group at 0.5B, `1.4 x 10^14` at 32B: the same kernel shape as the masked linears (int8 times wide integers, exact). At `10^11` to `10^12` exact multiply-adds per second (an assumption, not measured here) a group's operand is 3-30 s at 0.5B, and minutes at 32B: at 32B it has to be held, not recomputed. The key switch (number-theoretic transforms modulo 24- to 30-bit primes, and pointwise products) and the GEMM on the bodies are the kernels pks-v3's GPU path already has for another layout | not built; CPU only today |
+| GPU | built (section 6a): on one L40S the whole 0.5B model is 20 s per group with nothing held and 5.4 s with 23 GB of operands in device memory (G), about 1 s with all 29 GB (A) | `PGW_BROWSER_NDM_DEVICE=cuda`, off by default |
 | fewer check values | check values are once per session; their operand (13 GB at 0.5B) is the same problem again | |
 | smaller groups (32 slots) | halves the hint and the operand per output row is unchanged: no help for the provider | |
 | a different scheme with the same guarantee | none found that avoids a per-row public operand: it is the `a`-part of the product ciphertext, key-switched. A scheme without it sends that part with every reply (section 3a of the research note): more bytes, and weaker integrity | |
 
-Nothing in this list is a modest change that makes a small machine sufficient. With the operand in memory the
-provider's mask work per position (0.57 core-s at 0.5B) is still several times its online work.
+Nothing in this list is a modest change that makes a small CPU machine sufficient. With the operand in memory
+the CPU provider's mask work per position (0.57 core-s at 0.5B) is still several times its online work. The GPU
+provider changes the size of the problem, not its shape: section 6a.
+
+## 6a. The provider on a GPU (`PGW_BROWSER_NDM_DEVICE=cuda`)
+
+`src/pgw/service/ndm_torch.py`: the three kernels of a mask request (operand, GEMM on the bodies, key switch)
+in PyTorch tensor operations, for mask requests and for check-value requests (the transposed matrix) alike.
+Route, wire format, client, hints and every check are unchanged; the provider sees what the CPU provider sees.
+The default (`PGW_BROWSER_NDM_DEVICE=cpu`) is the Rust path, and then this module is not imported.
+
+**Bit-identical, and why no rounding can leak in.** CUDA has no integer matmul. The 56-bit factor of each
+matrix product is written in 7 signed 8-bit digits; each digit plane is one float32 matmul over a stretch of
+columns chosen from the weights so that `max over rows of sum |w| <= 2^17`; then every term and every partial
+sum is an integer of absolute value at most `2^24`, which float32 represents, so the classical GEMM is exact
+in any order, with or without FMA (TF32 is refused). The planes are recombined in int64 under masks. All the
+rest (modulus switch, residues, transforms with Shoup multiplication, key-switch sums, ModDown, CRT, rounding)
+is int64 with stated bounds below `2^63`. The argument with its bounds is the module's docstring and comments;
+`--selfcheck` of the bench asserts each bound on the data. Tested on CPU torch against the Rust kernels
+(`tests/service/test_ndm_torch.py`: replies byte for byte at 16, 32, 64 and 256 slots, padding, worst-case
+weights, a real layer shape with its transposed matrix, the three strategies, and the client accepting the
+result and refusing other weights), and on the L40S by the bench (`0.qkv` and `t/0.qkv` of the real pack equal
+to the Rust kernels in every run, also with `--selfcheck`) (G).
+
+**Where the operand lives** (`PGW_BROWSER_NDM_STRATEGY`):
+
+| strategy | what it does | settings |
+|---|---|---|
+| `recompute` (default) | the operand of every request is computed on the GPU and dropped | none |
+| `disk` | written once per model to local disk on first use (one file per matrix, named by its SHA-256, listed in `index.json`), then read for every request | `PGW_BROWSER_NDM_STORE_DIR`, `PGW_BROWSER_NDM_STORE_GB` |
+| `mix` | operands of forward matrices are pinned in device memory, first come, up to `PGW_BROWSER_NDM_VRAM_MB`; the rest (and all check values, which are once per session) comes from disk when a directory is set, else is recomputed | `PGW_BROWSER_NDM_VRAM_MB`, optionally the directory |
+
+An operand is a function of public data only. A damaged file gives a reply that fails the client's check slots
+like any wrong reply, so the store is not trusted for integrity (`OperandStore.verify` re-hashes a file).
+
+Measured on the L40S (G), one 64-slot group (50 positions). Whole model: every decoder linear, the head and
+the lookup table, 472,192 mask rows and their transposed matrices. CPU columns from section 6.
+
+| whole 0.5B model | CPU, 4 threads (M) | GPU `recompute` | GPU `mix`, `PGW_BROWSER_NDM_VRAM_MB=24000` |
+|---|---|---|---|
+| one group of 50 positions, wall | 269 s (945 core-s) | **20.0 s** | **5.41 s** |
+| of which operand / key switch / GEMM / wire | 97 % operand | 18.9 / 0.68 / 0.12 / 0.23 s | 4.31 (the 19 % of rows not pinned) / 0.68 / 0.115 / 0.21 s |
+| per position | 5.4 s wall, 18.9 core-s | 0.40 s | 0.108 s |
+| check values per session | 253 s wall | 12.5 s (operand 9.5, loading the matrices 2.3) | 10.2 s (not pinned) |
+| one-off preparation | | none | 32.4 s: 23.3 GB pinned (381,696 of 472,192 rows) |
+| device memory peak, allocated / reserved | | 6.0 / 8.9 GB | 29.4 / 34.0 GB |
+
+All mask operands pinned (28.8 GB; it did not fit next to the served models on this card): about 1.0 s per
+group, 0.02 s per position (A: the 5.41 s less its operand).
+
+| 4 decoder layers (50,688 mask rows) | CPU, 4 threads (M) | GPU `recompute` | GPU `mix`, all pinned (3.09 GB) | GPU `disk` |
+|---|---|---|---|---|
+| per group, wall | 22.4 s cold, 0.94 s held | 2.03 s | 0.118 s | 1.83 s |
+| operand / read | 76.7 core-s | 1.91 s | 0 | 1.70 s read (about 1.8 GB/s) |
+| GEMM / key switch / wire | 1.27 / 1.32 core-s | 0.013 / 0.076 / 0.017 s | 0.013 / 0.077 / 0.017 s | |
+| per output row | 0.44 ms wall, 1.56 ms core | 0.040 ms | 0.0023 ms | 0.036 ms |
+| one-off preparation | | none | 3.4 s (pinning) | 14.3 s (operand 3.1, write 10.9; 4.94 GB) |
+| check values, these layers | | 1.46 s | 1.30 s (not pinned) | 1.12 s |
+
+Reading: with nothing held the GPU is 13 times faster than the four cores (wall) and 47 times per
+core-second; with 24 GB pinned, 50 times (wall). `disk` on this machine's volume is no faster than recomputing
+(the read is the cost: 64 KB per row at 1.8 GB/s), so it only pays on storage several times faster. The
+operand is 94 % of a recomputed group, and its float matmul is about 5 % of that (A: `2.2 x 10^13`
+multiply-adds per group at an assumed `2.5 x 10^13` per second); the rest is elementwise int64, mostly the two
+forward transforms per row and prime pair (about `3.4 x 10^9` butterflies per second). With the operand
+pinned, the key switch is two thirds.
+
+**Several visitors.** The operand does not depend on the request, so requests of different sessions for the
+same matrix are answered with one pass over it (`TorchNdmProvider.masks_batch`: one operand, one GEMM, a key
+switch each; the same bytes as alone). The route does this (`browser_ndm.py`): a page asks for its matrices
+one after the other, so the route holds a request for at most `PGW_BROWSER_NDM_BATCH_WAIT_MS` (500) while
+another session that just asked for an earlier matrix of the model can still arrive at this one, and not at
+all otherwise; at most `PGW_BROWSER_NDM_BATCH_MAX` (8) requests per pass, one per session, oldest first; each
+request is validated and charged before it waits, as alone. A lone visitor is never held. Tested on CPU torch
+(`test_browser_ndm.py`); on a GPU the bench's `--concurrent N` measures N groups per pass. By the figures
+above a pass for N visitors costs about `19.2 + 0.68 N` seconds at 0.5B with nothing held (A; not measured).
+
+Not measured: 7B, 32B, more than one visitor on a GPU.
 
 ## 7. Bytes, trips, client (0.5B, M unless marked)
 
@@ -273,11 +355,27 @@ are seconds, which needs the memory of section 6.
 | the same at RTT 20 ms | 0.51 | 0.44 | 0.19 |
 | with this machine's CPU provider computing the online linears (0.23 / 2.4 / 10 s per token), RTT 5 / 20 ms | 1.4 / 0.46 | 0.33 / 0.21 | 0.09 / 0.07 |
 
+The torch provider on a GPU (A: `gpu_provider_ARITHMETIC` of `speed/ndm_sizes.py`; rates G on the whole 0.5B
+model, the float matmul rate of `2.5 x 10^13` multiply-adds per second is an assumption; nothing run at 7B or
+32B). "48 GB card": 30 GB for pinned operands (12 GB live models, 6 GB working set); "80 GB card": 62 GB.
+
+| one group of 50 positions, GPU | 0.5B | 7B | 32B |
+|---|---|---|---|
+| mask operands | 28.8 GB | 96.3 GB | 295.8 GB |
+| float multiply-adds of the operand (7 digit planes) | `2.2 x 10^13` | `2.3 x 10^14` | `9.6 x 10^14` |
+| `recompute`: per group / per position | 20 s / 0.40 s (G) | 73 s / 1.5 s | 234 s / 4.7 s |
+| all pinned (if it fitted): per group / per position | 1.0 s / 0.02 s | 3.4 s / 0.07 s | 10.6 s / 0.21 s |
+| `mix`, 48 GB card: pinned share, per position | 100 %, 0.02 s | 31 %, 1.0 s | 10 %, 4.2 s |
+| `mix`, 80 GB card: pinned share, per position | 100 %, 0.02 s | 64 %, 0.57 s | 21 %, 3.7 s |
+| the same with 8 visitors' groups per operand pass, 48 / 80 GB card, per position | 0.014 s | 0.17 / 0.11 s | 0.65 / 0.59 s |
+| check values per session, not pinned | 10 to 12.5 s (G) | 44 s | 151 s |
+
 Reading for 32B: the trips alone allow 0.2 to 0.8 tokens per second; each position moves 36 MB up and 47 MB
 down in total (a 1 Gbit/s line carries about 2.6 positions per second down), costs the client a second of
 CPU, and costs the provider 17 core-seconds with half a terabyte of operands in memory. On a 32-core provider
-with that memory: about 2 positions per second of mask making in all (A). A GPU implementation of the three
-kernels would be needed to serve more than one visitor; its speed is not measured.
+with that memory: about 2 positions per second of mask making in all (A). One GPU recomputing everything is at
+0.2 positions per second at 32B (A): there it lives on one operand pass shared by several visitors (built,
+section 6a) and would need a faster transform kernel (not built) for a visitor who is alone.
 
 ## 10. Commands
 
@@ -308,14 +406,33 @@ D="python speed/ndm_driver.py --lib /dev/shm/ndm-core-target/release/libpgw_web_
 $D --provider-pid <pid of the provider>
 for t in hint mask checks weights weights-checks apply online weights-online; do $D --ndm-lib $PGW_NDM_LIB --tamper $t; done
 
+python -m pytest ../../tests/service/test_ndm_torch.py                               # the GPU provider's code on CPU torch
+# the same harness against the GPU provider's code: start the provider with PGW_BROWSER_NDM_DEVICE=torch-cpu
+# (a GPU box: PGW_BROWSER_NDM_DEVICE=cuda PGW_BROWSER_NDM_STRATEGY=mix PGW_BROWSER_NDM_VRAM_MB=26000)
+
 python speed/ndm_provider_bench.py --pack $PACK --lib $PGW_NDM_LIB --layers 4       # provider cost per stage
+# on a GPU box (torch with CUDA, libpgw_ndm.so; no hint files): verifies against the Rust kernels, then times
+B="python speed/ndm_gpu_bench.py --pack $PACK --lib $PGW_NDM_LIB --device cuda"
+$B --strategy recompute --layers 1 --groups 1 --selfcheck                           # every bound asserted
+$B --strategy recompute --layers 4 --groups 3 --out /tmp/ndm_recompute4.json
+$B --strategy mix --vram-mb 4000 --layers 4 --groups 3 --out /tmp/ndm_mix4.json
+$B --strategy disk --store /workspace/ndm-store --layers 4 --groups 3 --out /tmp/ndm_disk4.json
+$B --strategy recompute --layers all --groups 2 --out /tmp/ndm_recompute_all.json    # whole model
+$B --strategy mix --vram-mb 24000 --layers all --groups 3 --out /tmp/ndm_mix_all.json
+$B --strategy recompute --layers all --groups 2 --concurrent 4 --no-checks --out /tmp/ndm_c4.json   # 4 visitors per pass
 python speed/ndm_sizes.py                                                          # the arithmetic of section 9
 node tools/run_thin.js --provider http://127.0.0.1:18642/c/ --assets /dev/shm/ndm/site --ref /dev/shm/ndm/ref.json
 ```
 
 ## 11. Not built, not safe to assume
 
-* No GPU provider; no 7B or 32B run; no measurement over a real network.
-* The provider holds or recomputes operands per request; nothing persists them.
-* A second visitor waits behind the first one's mask group (one computation at a time).
+* The GPU provider is measured on the 0.5B model on one L40S, one visitor; 7B and 32B figures are arithmetic.
+  It is not exercised on CUDA by the test suite (CPU torch only); the bench's verification is the
+  check on a GPU. The exactness argument assumes a float GEMM that only adds products of the given entries.
+* No 7B or 32B run; no measurement over a real network.
+* One mask computation runs at a time. Visitors' requests share operand passes on the torch provider only
+  (section 6a; not measured on a GPU); on the CPU provider a second visitor waits behind the first.
+* No fused transform kernel: the forward transforms are generic int64 tensor operations.
+* Operands pinned in device memory are chosen first come, not by cost; the lookup product (`apply`) and the
+  hints stay on the CPU.
 * Nobody outside has reviewed the design; the reviewer's questions are in section 11 of the research note.

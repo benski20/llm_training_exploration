@@ -14,8 +14,10 @@ What it does, in order:
    the torch provider and through the Rust provider: the replies must be equal byte for byte. Fatal otherwise.
 2. ``prepare`` (strategies ``disk`` and ``mix``): the one-off work, timed: writing the operands to ``--store``
    and/or pinning them in device memory.
-3. ``--groups`` mask groups over the chosen matrices (64 slots each: 50 positions), one after the other, or all
-   in one batch per matrix with ``--batch``; per-stage wall seconds for each group.
+3. ``--groups`` passes over the chosen matrices, per-stage wall seconds for each. A pass answers one mask
+   group (64 slots: 50 positions), or with ``--concurrent N`` the groups of N visitors at once: N requests per
+   matrix against one pass over its operand (``masks_batch``: what the route does when visitors' requests
+   meet). The cost per group is then the pass divided by N.
 4. the check values of one session (the transposed matrices, 21 slots), unless ``--no-checks``.
 
 With ``--layers N`` only the decoder linears of the first N layers are used and the whole model is ARITHMETIC
@@ -45,8 +47,8 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src"))
 
-from pgw.service.ndm_provider import CHECK_SLOTS, NdmProvider, PackMatrices, load_lib  # noqa: E402
-from pgw.service.ndm_torch import TorchNdmProvider  # noqa: E402
+from pgw.service.ndm_provider import CHECK_SLOTS, NdmProvider, PackMatrices, load_lib
+from pgw.service.ndm_torch import TorchNdmProvider
 
 #: measured on the CPU at 0.5B (NDM.md section 6; 4 vCPUs): per padded output row of the decoder, one 64-slot group
 CPU = {"cold_core_ms_per_row": 1.56, "cold_wall_ms_per_row_4_threads": 22.4e3 / 50688,
@@ -69,8 +71,9 @@ def main() -> None:
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--strategy", choices=("recompute", "disk", "mix"), default="recompute")
     ap.add_argument("--layers", default="4", help="decoder layers to run (N), or 'all' (plus head and lookup table)")
-    ap.add_argument("--groups", type=int, default=2, help="mask groups (50 positions each)")
-    ap.add_argument("--batch", action="store_true", help="all groups in one batch per matrix (one operand pass)")
+    ap.add_argument("--groups", type=int, default=2, help="passes over the matrices (each: one group per visitor)")
+    ap.add_argument("--concurrent", type=int, default=1, help="visitors whose groups share each pass (N requests "
+                    "per matrix in one batch, one pass over the operand)")
     ap.add_argument("--out", default="", help="write the JSON here as well")
     ap.add_argument("--store", default="", help="disk, mix: the operand directory (64 KB per output row)")
     ap.add_argument("--store-gb", type=float, default=0.0, help="largest size of --store (0: no limit)")
@@ -119,7 +122,8 @@ def main() -> None:
         "what": "ndm provider on a torch device (UNREVIEWED DESIGN, experiment)",
         "args": vars(a), "torch": torch.__version__, "device": a.device,
         "gpu": torch.cuda.get_device_name(k.device) if cuda else None,
-        "gpu_free_total_GB_at_start": [round(x / 2**30, 2) for x in torch.cuda.mem_get_info(k.device)] if cuda else None,
+        "gpu_free_total_GB_at_start": ([round(x / 2**30, 2) for x in torch.cuda.mem_get_info(k.device)]
+                                       if cuda else None),
         "matrices": len(fwd), "output_rows": {"masks": rows_f, "check_values": rows_t},
         "whole_model_output_rows": {"masks": model_rows_f, "check_values": model_rows_t},
         "operand_GB_for_these_rows": {"masks": round(rows_f * prov.block_bytes / prov.pack / 2**30, 2),
@@ -146,7 +150,7 @@ def main() -> None:
     def bodies(mid: str, slots: int) -> bytes:
         return rng.integers(0, 256, size=prov.pads(mid)[3] * slots * 7, dtype=np.uint8).tobytes()
 
-    wires = [key_wire(i) for i in range(a.groups + 1)]
+    wires = [key_wire(i) for i in range(a.concurrent + 1)]
     t0 = time.perf_counter()
     keys = [prov.unpack_key(w) for w in wires]
     k.sync()
@@ -212,25 +216,24 @@ def main() -> None:
     # 3. mask groups
     group_rows = a.slots - CHECK_SLOTS
     groups: list[dict[str, Any]] = []
-    if a.batch:
-        groups.append({"groups_in_batch": a.groups, **run(fwd, a.slots, keys[:a.groups])})
-    else:
-        for i in range(a.groups):
-            groups.append(run(fwd, a.slots, [keys[i]]))
-            print(f"group {i}: {groups[-1]}", flush=True)
-    out["mask_groups"] = groups
+    for i in range(a.groups):
+        groups.append({"groups_in_pass": a.concurrent, **run(fwd, a.slots, keys[:a.concurrent])})
+        print(f"pass {i}: {groups[-1]}", flush=True)
+    out["mask_passes"] = groups
     last = groups[-1]
-    per_group = last["wall_s"] / (a.groups if a.batch else 1)
+    per_group = last["wall_s"] / a.concurrent
     scale = model_rows_f / rows_f
     out["masks"] = {
-        "wall_s_per_group_these_rows_last_group": round(per_group, 3),
+        "groups_per_pass": a.concurrent, "wall_s_per_pass_these_rows_last_pass": last["wall_s"],
+        "wall_s_per_group_these_rows_last_pass": round(per_group, 3),
         "wall_ms_per_output_row": round(1e3 * per_group / rows_f, 5),
         "whole_model_wall_s_per_group" + ("" if everything else "_ARITHMETIC_by_rows"): round(per_group * scale, 2),
         "wall_s_per_position" + ("" if everything else "_ARITHMETIC_by_rows"): round(per_group * scale / group_rows, 4),
         "times_faster_than_cpu_per_row": {
             "vs_cold_wall_4_threads": round(CPU["cold_wall_ms_per_row_4_threads"] * rows_f / (1e3 * per_group), 1),
             "vs_cold_core_seconds": round(CPU["cold_core_ms_per_row"] * rows_f / (1e3 * per_group), 1),
-            "vs_held_in_44GB_wall_4_threads": round(CPU["held_wall_ms_per_row_4_threads"] * rows_f / (1e3 * per_group), 2),
+            "vs_held_in_44GB_wall_4_threads": round(
+                CPU["held_wall_ms_per_row_4_threads"] * rows_f / (1e3 * per_group), 2),
             "vs_held_in_44GB_core_seconds": round(CPU["held_core_ms_per_row"] * rows_f / (1e3 * per_group), 2)},
     }
 

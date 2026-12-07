@@ -273,3 +273,72 @@ async def test_the_torch_provider_behind_the_route_gives_what_the_client_accepts
         if strategy == "mix":
             assert prov.cached_rows() == prov.pads(mid)[2]
         cl.ex.pgw_ndm_close()
+
+
+@needs_lib
+async def test_mask_requests_of_two_sessions_share_one_pass_over_the_operand(
+        tmp_path: Path, tiny_pack_dir: Path, ndm_env: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    import asyncio
+    import time
+
+    from pgw.service.ndm_provider import NdmLib, NdmProvider
+
+    wait = 1.5
+    monkeypatch.setenv("PGW_BROWSER_NDM_DEVICE", "torch-cpu")
+    monkeypatch.setenv("PGW_BROWSER_NDM_BATCH_WAIT_MS", str(int(1e3 * wait)))
+    monkeypatch.setenv("PGW_BROWSER_NDM_BATCH_MAX", "2")
+    path = _lib_path()
+    assert path is not None
+    async with browser(tmp_path, tiny_pack_dir) as b:
+        fp = (await b.http.get("/c/config")).json()["fingerprint"]
+        route = b.chan.ndm
+        prov = route._provider(fp)
+        rust = NdmProvider(NdmLib(path), prov.mats, threads=2, cache_bytes=0)
+        mids = prov.mats.decoder_ids[:3]
+        cl = Client(NdmLib(path), 64, 14, fp.encode())
+        rng = np.random.default_rng(3)
+        people = []
+        for i, mail in enumerate(("ann@example.org", "bob@example.org", "cyd@example.org")):
+            auth = {"authorization": f"Bearer {(await _signup(b, mail))['token']}"}
+            wire = cl.group(bytes([i]) * 32)
+            cl.ex.pgw_ndm_group_end()
+            r = await b.http.post("/c/ndm/key", content=_body({"fp": fp, "slots": 64}, wire), headers=auth)
+            people.append((auth, r.json()["key"], rust.unpack_key(wire)))
+        ann, bob, cyd = people
+
+        async def ask(who: Any, mid: str, slots: int = 9, delay: float = 0.0) -> float:
+            """One mask request; the reply must be the Rust provider's bytes. Returns the seconds it took."""
+            auth, kid, beta = who
+            bodies = rng.integers(0, 256, size=prov.pads(mid)[3] * slots * 7, dtype=np.uint8).tobytes()
+            await asyncio.sleep(delay)
+            t0 = time.monotonic()
+            r = await b.http.post("/c/ndm/masks", headers=auth, content=_body(
+                {"fp": fp, "key": kid, "matrix": mid, "slots": slots}, bodies))
+            dt = time.monotonic() - t0
+            assert r.status_code == 200, r.text
+            assert _parse(r.content)[1] == rust.masks(mid, beta, bodies, slots)[0]
+            return dt
+
+        def passes() -> tuple[float, float]:
+            return route.seconds.get("mask_passes", 0.0), route.seconds.get("mask_requests_in_passes", 0.0)
+
+        # nobody else is on the way: answered at once, alone
+        assert await ask(bob, mids[0]) < wait and passes() == (1, 1)
+        # ann is at the second matrix, bob (who just had the first) arrives a moment later: one pass for both,
+        # and with different slot counts
+        took = await asyncio.gather(ask(ann, mids[1], 9), ask(bob, mids[1], 21, delay=0.3))
+        assert passes() == (2, 3) and max(took) < wait
+        # ann goes on; bob could still come but does not: she is held for the bounded wait, not longer
+        dt = await ask(ann, mids[2])
+        assert 0.8 * wait <= dt < wait + 3 and passes() == (3, 4)
+        # a request for an earlier matrix is never held (nobody is behind it); two requests of ONE session are
+        # two passes; and a pass takes at most PGW_BROWSER_NDM_BATCH_MAX requests
+        took = await asyncio.gather(ask(ann, mids[0]), ask(ann, mids[0], 5))
+        assert passes() == (5, 6) and max(took) < wait
+        took = await asyncio.gather(ask(ann, mids[0]), ask(bob, mids[0]), ask(cyd, mids[0]))
+        assert passes() == (7, 9)
+        # each request was charged as alone
+        for auth, _kid, _beta in people:
+            acct = await b.chan._account(b.chan.signer.verify(auth["authorization"].split()[1]).account_id)
+            assert acct.used > 0
+        cl.ex.pgw_ndm_close()
