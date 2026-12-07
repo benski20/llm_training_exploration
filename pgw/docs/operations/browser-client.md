@@ -1,0 +1,277 @@
+# Browser client channel (public preview)
+
+A web page can be the PGW client: keys, masks and plaintext stay in the visitor's tab and the provider
+receives masked rows only (`experiments/browser-client/README.md`). A browser cannot send an
+`Authorization` header on a WebSocket and has no client certificate, so it cannot open the compute
+channel `/pgw/v1/stream`. The browser channel is the provider's side of that page. It is an
+authentication and transport front on the web listener and nothing else: after a session token is
+checked, binary frames are handed unchanged to the same stream application and the same service
+handler that serve `/pgw/v1/stream`.
+
+It is off unless `PGW_BROWSER_CLIENT=1`. With it off, nothing is read, opened or created, and the
+web listener answers every path under `/c/` with `421` as before.
+
+Status: a preview for a public link on one GPU. Not reviewed by anyone outside the project.
+
+## What it serves
+
+All paths are on the web listener (`PGW_SERVICE_WEB_PORT`, default 8442), never on the main
+listener.
+
+| path | what |
+|---|---|
+| `POST /c/signup` | JSON `{"email": "..."}` gives `{"token", "expires_in", "limits"}`. One field, no password, no mail is sent |
+| `GET /c/config` | `{"model", "ring", "manifest", "limits", "fingerprint", "rings", "stream", "signup", "subprotocol"}` |
+| `GET /c/`, `GET /c/<file>` | the page from `PGW_BROWSER_CLIENT_DIR` (`index.html` for `/c/`), `Cache-Control: no-cache` |
+| `GET /c/assets/<file>` | public model files from `PGW_BROWSER_ASSETS_DIR`, streamed in 1 MiB pieces, `Range` supported, `Cache-Control: public, max-age=31536000, immutable`; `manifest.json`, which names the content-hashed files, is `no-cache` |
+| WebSocket `/c/stream` | first message: text `{"token": "..."}`; answer: text `{"ok": true, "limits": {...}}` or a close with code 1008. After that, binary frames in both directions are the frames of `/pgw/v1/stream` |
+
+Errors of the HTTP paths are JSON `{"error": "<code>", "message": "<sentence>"}` with status 400
+(`invalid_request`, `invalid_email`), 403 (`forbidden_origin`), 404, 405, 416, 429 (`rate_limited`,
+`busy`, with `Retry-After`) or 503 (`unavailable`: the model is still loading).
+
+Every answer under `/c/` carries `Cross-Origin-Opener-Policy: same-origin`,
+`Cross-Origin-Embedder-Policy: require-corp`, `Cross-Origin-Resource-Policy: same-origin`,
+`X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `X-Frame-Options: DENY` and this
+policy:
+
+```text
+default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self';
+connect-src 'self' wss://chat.example.org; style-src 'self'; img-src 'self'; font-src 'self';
+manifest-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'
+```
+
+Scripts, workers, styles and images come from the same origin only, with nothing inline and no
+`eval`; WebAssembly may be compiled. `connect-src` also spells out `wss://host` for browsers that
+do not match a WebSocket against `'self'`: the hosts of `PGW_BROWSER_ORIGINS`, or, when that is
+unset, the host the request named.
+
+File names are plain segments (letters, digits, `.`, `_`, `-`; none starts with a dot), at most
+eight deep. A name that leaves the directory, a hidden file, a directory and a link that points
+outside the directory all answer 404. Nothing is listed.
+
+### The stream
+
+* The handshake is refused (HTTP 403) unless `Origin` is one of `PGW_BROWSER_ORIGINS`, or, when that
+  is unset, the origin of the host the request named. This keeps other sites' pages out. A program
+  that is not a browser can send any `Origin`; the token and the limits are what bind it.
+* The subprotocol `pgw.v1` is selected when the client offers it.
+* The first message must arrive within `PGW_BROWSER_HELLO_TIMEOUT_S`. A missing or malformed first
+  message closes with 1008 and the reason `token_required` or `token_timeout`; a token that is not
+  ours with `invalid_token`; an expired one with `expired_token`.
+* A session that meets a limit receives a text frame `{"error": "<code>", "message": "...",
+  "retry_after_s": N}` and then a close with 1008 and the code as the reason. Codes: `stream_open`
+  (the session already has a connection), `too_many_streams` (this address), `busy` (all places
+  taken, or the daily total used up), `budget_exhausted` (the account's or the address's day),
+  `rate_limited` (the account's minute), `idle_timeout`, `session_expired`, `message_too_large`,
+  `protocol` (a text frame after the first message), `unavailable` (the service is stopping).
+* A compute request that is refused for a budget is first answered as the compute channel answers
+  any refused request (an error frame with the request id and `rate_limited`), then the session
+  ends as above. Other compute errors (unknown linear, bad shape) are ordinary error frames and the
+  session continues.
+* The channel serves one model (`PGW_BROWSER_MODEL`, default: the first served). A request for any
+  other fingerprint is refused with `permission_denied` and learns nothing about what else the
+  provider serves.
+
+## What it does not change
+
+* Authentication of every other route is what it was. `allow_unauthenticated` stays off. The
+  service's authenticator is not consulted on this path and gains no credential: the stream
+  application behind `/c/stream` is a second instance whose only accepted credential is a random
+  value made in the process for one connection, after that connection's session token was
+  verified. Sending a session token, or that scheme, to `/pgw/v1/compute`, `/pgw/v1/models` or
+  `/pgw/v1/stream` is refused as any unknown credential is.
+* Browser sessions run as the tenant `web:<account id>`. A tenant id with a colon cannot be written
+  in a tokens file, an mTLS map or an SDK key, so it cannot collide with a customer. The service's
+  own tenant limits (`PGW_SERVICE_TENANT_MAX_INFLIGHT`, `PGW_SERVICE_TENANT_ROWS_PER_S`) apply to
+  each such tenant as to any other. In the metrics all browser sessions are one series with the
+  tenant label `web`.
+* The provider learns nothing new about content. The channel reads of a request what the service
+  reads to admit and bill it: the model fingerprint and the row counts. It does not log, store or
+  decode a payload. The provider sees what it sees of any client: uniform masked rows, linear ids,
+  row counts, timing and the visitor's network address.
+
+## What is stored
+
+One SQLite file (`PGW_BROWSER_DB`, mode 0600) with two tables: `accounts` (an id, the e-mail
+address, when it was made and last used, how often) and `usage` per account and UTC day (`rows`:
+budget rows, `kernel_rows`, `trips`, `bytes_in`, `bytes_out`, `streams`). Network addresses are held
+in memory for the limits and are not written. Nothing is stored per session: a session is its
+token (the account id, a random session id and the expiry, with an HMAC-SHA256 under the key in
+`PGW_BROWSER_KEY_FILE`, mode 0600, made at the first start).
+
+The e-mail address is not verified. It names the account that the budget is counted against; it
+proves nothing about the visitor, and signing up with a known address gives a session of that
+account (which holds no data, only a budget).
+
+```bash
+sqlite3 /var/lib/pgw/browser_accounts.db \
+  "SELECT day, COUNT(*) AS accounts, ROUND(SUM(rows)) AS rows, SUM(trips) AS trips FROM usage GROUP BY day"
+```
+
+## Settings
+
+| variable | default | meaning |
+|---|---|---|
+| `PGW_BROWSER_CLIENT` | off | `1` turns the channel on |
+| `PGW_BROWSER_CLIENT_DIR` | none | directory of the page; unset: `/c/` answers 404 |
+| `PGW_BROWSER_ASSETS_DIR` | none | directory of the public model files and `manifest.json` |
+| `PGW_BROWSER_ORIGINS` | the request's host | comma-separated origins (`https://chat.example.org`) whose pages may sign up and connect |
+| `PGW_BROWSER_MODEL` | first served | name or fingerprint of the one model the channel serves |
+| `PGW_BROWSER_RING` | the model's first | ring named in `/c/config` |
+| `PGW_BROWSER_DB` | `browser_accounts.db` beside the accounts database, else in `~/.pgw` | accounts and usage |
+| `PGW_BROWSER_KEY_FILE` | the database's path with `.key` | session-signing key (0600); the service refuses a file others can read |
+| `PGW_BROWSER_SESSION_TTL_S` | 43200 | lifetime of a session token (12 h) |
+| `PGW_BROWSER_SIGNUPS_PER_HOUR` | 5 | sign-up requests per client address per hour (IPv6: per /64); malformed ones count |
+| `PGW_BROWSER_SIGNUPS_PER_HOUR_TOTAL` | 300 | sign-ups per hour over all addresses |
+| `PGW_BROWSER_MAX_STREAMS` | 8 | open streams in all |
+| `PGW_BROWSER_MAX_STREAMS_PER_ADDRESS` | 2 | open streams per client address |
+| `PGW_BROWSER_ROWS_PER_DAY` | 20000 | budget rows per account per UTC day |
+| `PGW_BROWSER_ROWS_PER_MINUTE` | 1500 | budget rows per account per minute (a bucket of that size) |
+| `PGW_BROWSER_ADDRESS_ROWS_PER_DAY` | 60000 | budget rows per client address per UTC day; 0: no limit. Kept in memory: a restart clears it |
+| `PGW_BROWSER_TOTAL_ROWS_PER_DAY` | 2000000 | budget rows of all browser accounts per UTC day; 0: no limit |
+| `PGW_BROWSER_IDLE_TIMEOUT_S` | 300 | a stream with no frame in either direction for this long is closed |
+| `PGW_BROWSER_HELLO_TIMEOUT_S` | 10 | time a new connection has to send its token |
+| `PGW_BROWSER_MAX_MESSAGE_BYTES` | 67108864 | largest frame; never above `PGW_SERVICE_MAX_REQUEST_BYTES` |
+| `PGW_BROWSER_FORWARDED_HOPS` | 0 | reverse proxies of yours in front; see below |
+| `PGW_BROWSER_MAX_PROMPT_TOKENS` | 256 | longest message the page accepts; sent to the page in `limits`, enforced by the page |
+| `PGW_BROWSER_MAX_NEW_TOKENS` | 200 | longest answer the page generates; sent to the page in `limits`, enforced by the page |
+| `PGW_BROWSER_MAX_CONTEXT_TOKENS` | 0 | longest conversation the page keeps; 0: not sent |
+
+A budget row is one sequence position through the whole model: the rows of a request divided by
+the number of linears of the model. One prompt token or one generated token costs about one, which
+is the unit the accounts meter calls a token for SDK keys. A request that names only some linears
+is charged its share, so the budget bounds kernel work whatever a client sends.
+
+The numbers the page may rely on are in `limits` of `/c/config`, of the sign-up answer and of the
+stream's first answer (`rows_left_today` in the last two).
+
+## Starting it
+
+On one machine, CPU, no TLS, for development (the page at `http://127.0.0.1:8442/c/`):
+
+```bash
+install -d -m 700 /dev/shm/pgw-browser
+pgw service token create --tenant ops --tokens-file /dev/shm/pgw-browser/tenants.txt --out /dev/shm/pgw-browser/ops.token
+PGW_SERVICE_HOST=127.0.0.1 PGW_SERVICE_PORT=8443 PGW_SERVICE_WEB_PORT=8442 PGW_SERVICE_DEVICE=cpu \
+PGW_SERVICE_TOKENS_FILE=/dev/shm/pgw-browser/tenants.txt \
+PGW_SERVICE_PACKS='["/srv/pgw/packs/qwen2.5-0.5b-instruct"]' PGW_SERVICE_RINGS='["K32A12C27"]' \
+PGW_BROWSER_CLIENT=1 PGW_BROWSER_CLIENT_DIR=/srv/pgw/browser/web PGW_BROWSER_ASSETS_DIR=/srv/pgw/browser/assets \
+PGW_BROWSER_DB=/dev/shm/pgw-browser/browser.db \
+pgw service serve
+```
+
+The tokens file is there because the service does not start without a way to authenticate its own
+clients; the browser channel does not use it.
+
+The web listener runs for the browser client also when the developer platform is not mounted and
+when the service has no TLS of its own. Without TLS it is meant for a TLS-terminating front only:
+bind it to loopback or a private address (`PGW_SERVICE_WEB_HOST`). A page served over `https`
+needs `wss`, a publicly trusted certificate and a DNS name; the front provides them.
+
+For a GPU provider behind CloudFront and nginx, add to the service's environment:
+
+```bash
+PGW_SERVICE_WEB_HOST=127.0.0.1
+PGW_SERVICE_WEB_PORT=8442
+PGW_BROWSER_CLIENT=1
+PGW_BROWSER_CLIENT_DIR=/srv/pgw/browser/web
+PGW_BROWSER_ASSETS_DIR=/srv/pgw/browser/assets
+PGW_BROWSER_ORIGINS=https://chat.example.org
+PGW_BROWSER_FORWARDED_HOPS=2
+PGW_BROWSER_DB=/var/lib/pgw/browser_accounts.db
+PGW_BROWSER_MAX_MESSAGE_BYTES=33554432
+```
+
+If the service has TLS with your private CA, the web listener presents that certificate and nginx
+proxies to `https://127.0.0.1:8442` with `proxy_ssl_trusted_certificate` set to the CA.
+
+### The client's address behind a front
+
+The limits per address need the visitor's address, not the proxy's.
+`PGW_BROWSER_FORWARDED_HOPS` is the number of your own reverse proxies in front, each of which
+appends the address it saw to `X-Forwarded-For`; the visitor is that entry from the right, and
+whatever the visitor wrote further left is ignored (the same rule as `pgw sdk serve`). nginx
+alone: 1. CloudFront, then nginx: 2. With 0, no header is believed and the connection's address
+counts. With a value above 0, the host for the `Origin` check is `X-Forwarded-Host` when present,
+else `Host`.
+
+When hops are set, nothing but the front may reach the web listener's port: anything that reaches
+it directly could write its own `X-Forwarded-For`.
+
+### nginx
+
+```nginx
+server {
+    listen 443 ssl;
+    http2 on;
+    server_name chat.example.org;
+    ssl_certificate     /etc/ssl/chat.example.org/fullchain.pem;
+    ssl_certificate_key /etc/ssl/chat.example.org/privkey.pem;
+
+    proxy_http_version 1.1;
+    proxy_set_header Host              $host;
+    proxy_set_header X-Forwarded-Host  $host;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
+
+    location = / { return 308 /c/; }
+
+    # sign-up and configuration: small JSON, never cached
+    location = /c/signup {
+        client_max_body_size 8k;
+        proxy_set_header Connection "";
+        proxy_pass http://127.0.0.1:8442;
+    }
+    location = /c/config {
+        proxy_set_header Connection "";
+        proxy_pass http://127.0.0.1:8442;
+    }
+
+    # the compute stream: WebSocket upgrade, no buffering, a read timeout above the idle timeout
+    location = /c/stream {
+        proxy_set_header Upgrade    $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_buffering off;
+        proxy_read_timeout 360s;
+        proxy_send_timeout 360s;
+        proxy_pass http://127.0.0.1:8442;
+    }
+
+    # the page and the model files: from the listener, which sets the headers and answers Range
+    location /c/ {
+        proxy_set_header Connection "";
+        proxy_buffering off;
+        proxy_pass http://127.0.0.1:8442;
+    }
+
+    location / { return 404; }
+}
+```
+
+The last `location /c/` may instead serve the two directories from disk (`alias`), which takes
+large downloads off the service's event loop. nginx must then send the same headers on every
+answer (the five isolation headers and the policy above, `no-cache` for the page and for
+`/c/assets/manifest.json`, `public, max-age=31536000, immutable` for the other files of
+`/c/assets/`) and `application/wasm` for `.wasm`; a page
+without them is not cross-origin isolated and its client will not start.
+
+In CloudFront: forward `Origin`, `Host` and the WebSocket headers to the origin for `/c/stream`
+(the managed origin request policy for all viewer headers does), allow `POST` for `/c/signup`,
+disable caching for `/c/signup`, `/c/config` and `/c/stream`, and cache `/c/assets/*` with the
+origin's headers (the manifest is `no-cache` there). The model files have content hashes in their names, so they may be cached for a
+year.
+
+## What remains open for a public link
+
+* The e-mail address is not verified, so a budget per account is a budget per made-up address. What
+  bounds one visitor is the sign-up limit and the row budget per network address, and what bounds
+  everyone is the daily total. Visitors behind one address (a campus, a mobile carrier) share
+  those.
+* The service keeps a small state per tenant for its own limits, so memory grows by one record per
+  browser account that computed since the start.
+* Large downloads through the listener share the event loop with compute. Serve `/c/assets/` from
+  nginx or the CDN when more than a few visitors arrive at once.
+* The visitor trusts the page on every visit (`experiments/browser-client/README.md`, section 6).
+  The headers keep other origins out of the page; they do not make the server that sends it
+  untrusted.

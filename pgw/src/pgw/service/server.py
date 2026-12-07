@@ -370,21 +370,37 @@ async def serve_async(settings: ServiceSettings, *, shutdown_event: asyncio.Even
             await stop.wait()
 
         tasks.append(asyncio.create_task(hyper_serve(create_metrics_app(state), mcfg, shutdown_trigger=mtrigger)))
-    if settings.web_listener_on(platform_prefix is not None):
+    from pgw.service.browser_channel import browser_channel_from_env
+
+    # The public browser client (PGW_BROWSER_CLIENT=1, off by default): served on the web listener only, which
+    # then runs also without the platform and without TLS (behind a TLS-terminating front on a private address).
+    browser = browser_channel_from_env(inner_app)
+    if browser is not None and (settings.web_listener is False or settings.web_port == 0):
+        raise ConfigError("PGW_BROWSER_CLIENT needs the web listener: do not set web_listener = false, and set "
+                          "web_port")
+    web_on = settings.web_listener_on(platform_prefix is not None)
+    if web_on or browser is not None:
         # Browsers get their own listener: the main one asks every connection for a client certificate, and a
         # browser answers that by prompting its user (pgw.service.web_listener). The main listener is untouched.
         from pgw.service.web_listener import WebSurface, build_web_config
 
         wcfg = build_web_config(settings)
-        web = WebSurface(inner_app, str(platform_prefix), api_url=settings.public_url, identity_headers=(
-            settings.trusted_client_cert_header, settings.trusted_client_cert_pem_header))
+        if browser is not None:  # the only WebSocket on this listener: the server itself reads no larger message
+            wcfg.websocket_max_message_size = browser.max_message_bytes
+        web = WebSurface(inner_app, str(platform_prefix) if web_on else None, api_url=settings.public_url,
+                         identity_headers=(settings.trusted_client_cert_header,
+                                           settings.trusted_client_cert_pem_header), browser=browser)
 
         async def wtrigger() -> None:
             await stop.wait()
 
         tasks.append(asyncio.create_task(hyper_serve(cast(Any, web), wcfg, shutdown_trigger=wtrigger)))
-        log.info("web listener on %s: the developer platform for browsers (no client-certificate request); "
-                 "links: %s", wcfg.bind[0], settings.web_base_url(True) or "set PGW_SERVICE_WEB_PUBLIC_URL")
+        if web_on:
+            log.info("web listener on %s: the developer platform for browsers (no client-certificate request); "
+                     "links: %s", wcfg.bind[0], settings.web_base_url(True) or "set PGW_SERVICE_WEB_PUBLIC_URL")
+        if browser is not None:
+            log.info("web listener on %s: the browser client at /c/ (%s)", wcfg.bind[0],
+                     "TLS" if settings.tls.enabled else "no TLS: for a TLS-terminating front only")
     elif settings.web_listener and platform_prefix is None:
         log.warning("web_listener is set but the developer platform is not mounted (PGW_PLATFORM_ENABLED): "
                     "no web listener started")
@@ -401,6 +417,9 @@ async def serve_async(settings: ServiceSettings, *, shutdown_event: asyncio.Even
         await asyncio.gather(*tasks)
     finally:
         stop.set()
+        if browser is not None:
+            with contextlib.suppress(Exception):
+                await browser.aclose()  # the last seconds of usage
         if bulk is not None:
             await asyncio.to_thread(bulk.close)
         for t in tasks:

@@ -211,6 +211,10 @@ has its own listener:
 * If the port cannot be bound the service does not start. Two providers on one host need different web ports.
 * Behind a TLS-terminating proxy (`trusted_client_cert_header`, no TLS on the service) there is no web listener: give
   the platform a server block in the proxy that does not ask for client certificates.
+* The browser client channel (`PGW_BROWSER_CLIENT=1`, off by default) is served on the web listener too, under
+  `/c/`, and starts the listener also without the platform and without TLS on the service
+  ([browser-client.md](../operations/browser-client.md)). Nothing else changes: the platform's paths and the
+  `421` for every other path are what they are without it.
 * Not built yet: choosing by server name on one port (the platform's own DNS name on 443, selected in the TLS
   handshake). Until then a deployment that wants the platform on 443 sets `PGW_SERVICE_WEB_PORT=443`.
 
