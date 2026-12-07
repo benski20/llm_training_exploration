@@ -21,9 +21,9 @@ listener.
 | path | what |
 |---|---|
 | `POST /c/signup` | JSON `{"email": "..."}` gives `{"token", "expires_in", "limits"}`. One field, no password, no mail is sent |
-| `GET /c/config` | `{"model", "ring", "manifest", "limits", "fingerprint", "rings", "stream", "signup", "subprotocol"}` |
+| `GET /c/config` | `{"model", "ring", "manifest", "limits", "fingerprint", "rings", "stream", "signup", "subprotocol"}`; with `PGW_BROWSER_MODELS` also `"models"` (see "Several models") |
 | `GET /c/`, `GET /c/<file>` | the page from `PGW_BROWSER_CLIENT_DIR` (`index.html` for `/c/`), `Cache-Control: no-cache` |
-| `GET /c/assets/<file>` | public model files from `PGW_BROWSER_ASSETS_DIR`, streamed in 1 MiB pieces, `Range` supported, `Cache-Control: public, max-age=31536000, immutable`; `manifest.json`, which names the content-hashed files, is `no-cache` |
+| `GET /c/assets/<file>` | public model files from `PGW_BROWSER_ASSETS_DIR`, streamed in 1 MiB pieces, `Range` supported, `Cache-Control: public, max-age=31536000, immutable`; `manifest.json` and `manifest.<name>.json`, which name the content-hashed files, are `no-cache` |
 | WebSocket `/c/stream` | first message: text `{"token": "..."}`; answer: text `{"ok": true, "limits": {...}}` or a close with code 1008. After that, binary frames in both directions are the frames of `/pgw/v1/stream` |
 
 Errors of the HTTP paths are JSON `{"error": "<code>", "message": "<sentence>"}` with status 400
@@ -68,9 +68,45 @@ outside the directory all answer 404. Nothing is listed.
 * A compute request that is refused for a budget gets no compute-channel answer: the text frame
   and the close are the answer, so the page shows the sentence. Other compute errors (unknown
   linear, bad shape) are ordinary error frames of the compute channel and the session continues.
-* The channel serves one model (`PGW_BROWSER_MODEL`, default: the first served). A request for any
-  other fingerprint is refused with `permission_denied` and learns nothing about what else the
-  provider serves.
+* The channel serves one model (`PGW_BROWSER_MODEL`, default: the first served) or the models of
+  `PGW_BROWSER_MODELS`. A request for any other fingerprint is refused with `permission_denied`
+  before any work and learns nothing about what else the provider serves.
+
+### Several models
+
+`PGW_BROWSER_MODELS` is a comma-separated list of model names or fingerprints. The first is the
+default. Every listed model must be served by the service (its pack in `PGW_SERVICE_PACKS`), and
+its manifest must be in `PGW_BROWSER_ASSETS_DIR`: `manifest.json` for the first model,
+`manifest.<name>.json` for each other one, `<name>` being the model's name. All models share the
+one flat assets directory. Once the packs are loaded the list is checked; a model that is not
+served, a model listed twice, or a missing manifest ends the start with a message that names it.
+Setting `PGW_BROWSER_MODELS` together with `PGW_BROWSER_MODEL` is refused.
+
+`/c/config` then has one more key, and the page offers the choice on its sign-up screen:
+
+```json
+{"model": "qwen2.5-0.5b-instruct", "ring": "K32A12C27", "manifest": "/c/assets/manifest.json",
+ "fingerprint": "...", "limits": {}, "rings": ["K32A12C27"], "stream": "/c/stream",
+ "signup": "/c/signup", "subprotocol": "pgw.v1",
+ "models": [
+  {"model": "qwen2.5-0.5b-instruct", "ring": "K32A12C27", "manifest": "/c/assets/manifest.json", "fingerprint": "..."},
+  {"model": "qwen2.5-7b-instruct", "ring": "K32A12C27", "manifest": "/c/assets/manifest.qwen2.5-7b-instruct.json", "fingerprint": "..."}]}
+```
+
+The top-level `model`, `ring`, `manifest`, `fingerprint` and `rings` are those of the first model.
+The ring of an entry is `PGW_BROWSER_RING` when that model is served on it, else the model's
+first ring. Without `PGW_BROWSER_MODELS` there is no `"models"` key and nothing about the
+manifest is checked at the start, as before.
+
+A session is not bound to a model: each compute request names its model by fingerprint, and any
+listed model is accepted. The limits are the same for all models and are counted together; a
+budget row of a request is its kernel rows divided by the number of linears of the model it names.
+
+```bash
+PGW_SERVICE_PACKS='["/srv/pgw/packs/qwen2.5-0.5b-instruct","/srv/pgw/packs/qwen2.5-7b-instruct"]'
+PGW_BROWSER_MODELS=qwen2.5-0.5b-instruct,qwen2.5-7b-instruct
+# in PGW_BROWSER_ASSETS_DIR: manifest.json (0.5B), manifest.qwen2.5-7b-instruct.json (7B), the files of both
+```
 
 ## What it does not change
 
@@ -117,7 +153,8 @@ sqlite3 /var/lib/pgw/browser_accounts.db \
 | `PGW_BROWSER_ASSETS_DIR` | none | directory of the public model files and `manifest.json` |
 | `PGW_BROWSER_ORIGINS` | the request's host | comma-separated origins (`https://chat.example.org`) whose pages may sign up and connect |
 | `PGW_BROWSER_MODEL` | first served | name or fingerprint of the one model the channel serves |
-| `PGW_BROWSER_RING` | the model's first | ring named in `/c/config` |
+| `PGW_BROWSER_MODELS` | none | comma-separated names or fingerprints of the models the channel offers, the default first; not together with `PGW_BROWSER_MODEL` |
+| `PGW_BROWSER_RING` | the model's first | ring named in `/c/config` (for every model served on it) |
 | `PGW_BROWSER_DB` | `browser_accounts.db` beside the accounts database, else in `~/.pgw` | accounts and usage |
 | `PGW_BROWSER_KEY_FILE` | the database's path with `.key` | session-signing key (0600); the service refuses a file others can read |
 | `PGW_BROWSER_SESSION_TTL_S` | 43200 | lifetime of a session token (12 h) |
@@ -138,7 +175,7 @@ sqlite3 /var/lib/pgw/browser_accounts.db \
 | `PGW_BROWSER_MAX_CONTEXT_TOKENS` | 0 | longest conversation the page keeps; 0: not sent |
 
 A budget row is one sequence position through the whole model: the rows of a request divided by
-the number of linears of the model. One prompt token or one generated token costs about one, which
+the number of linears of the model the request names. One prompt token or one generated token costs about one, which
 is the unit the accounts meter calls a token for SDK keys. A request that names only some linears
 is charged its share, so the budget bounds kernel work whatever a client sends.
 
@@ -251,14 +288,14 @@ server {
 The last `location /c/` may instead serve the two directories from disk (`alias`), which takes
 large downloads off the service's event loop. nginx must then send the same headers on every
 answer (the five isolation headers and the policy above, `no-cache` for the page and for
-`/c/assets/manifest.json`, `public, max-age=31536000, immutable` for the other files of
+`/c/assets/manifest.json` and `/c/assets/manifest.*.json`, `public, max-age=31536000, immutable` for the other files of
 `/c/assets/`) and `application/wasm` for `.wasm`; a page
 without them is not cross-origin isolated and its client will not start.
 
 In CloudFront: forward `Origin`, `Host` and the WebSocket headers to the origin for `/c/stream`
 (the managed origin request policy for all viewer headers does), allow `POST` for `/c/signup`,
 disable caching for `/c/signup`, `/c/config` and `/c/stream`, and cache `/c/assets/*` with the
-origin's headers (the manifest is `no-cache` there). The model files have content hashes in their names, so they may be cached for a
+origin's headers (the manifests are `no-cache` there). The model files have content hashes in their names, so they may be cached for a
 year.
 
 ## What remains open for a public link

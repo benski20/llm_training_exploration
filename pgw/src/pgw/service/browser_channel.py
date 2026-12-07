@@ -9,7 +9,9 @@ transport front and nothing else:
 ``POST /c/signup``            JSON ``{"email": ...}`` -> ``{"token", "expires_in", "limits"}``. One field, no
                               password, no mail is sent. The address is an identifier for the usage budget; it
                               proves nothing about the visitor.
-``GET  /c/config``            ``{"model", "ring", "manifest", "limits", ...}``.
+``GET  /c/config``            ``{"model", "ring", "manifest", "limits", ...}``; with ``PGW_BROWSER_MODELS`` also
+                              ``"models": [{"model", "ring", "manifest", "fingerprint"}, ...]``, the first being
+                              the default the top-level keys describe.
 ``GET  /c/``, ``/c/<file>``   the page (``PGW_BROWSER_CLIENT_DIR``), ``Cache-Control: no-cache``.
 ``GET  /c/assets/<file>``     public model files (``PGW_BROWSER_ASSETS_DIR``): streamed, ``Range``, immutable.
 ``WS   /c/stream``            first message: text ``{"token": ...}``; the answer is text ``{"ok": true,
@@ -89,6 +91,8 @@ _SEGMENT_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,127}")
 _ACCOUNT_RE = re.compile(r"[0-9a-f]{16}")
 _EMAIL_LOCAL_RE = re.compile(r"[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+)*")
 _EMAIL_LABEL_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?")
+#: ``manifest.json`` and ``manifest.<model name>.json`` in the assets directory: never cached as immutable
+_MANIFEST_RE = re.compile(r"manifest(?:\.[A-Za-z0-9_][A-Za-z0-9._-]*)?\.json")
 _RESERVED = frozenset({"signup", "config", "stream", "assets"})
 _MIME = {
     ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
@@ -152,6 +156,10 @@ class BrowserSettings:
     origins: tuple[str, ...] = ()
     #: ``PGW_BROWSER_MODEL``: name or fingerprint of the one model this channel serves; unset: the first served
     model: str | None = None
+    #: ``PGW_BROWSER_MODELS``: names or fingerprints of the models this channel offers, the default first (instead
+    #: of ``PGW_BROWSER_MODEL``); the manifest of the first is ``manifest.json``, of the others
+    #: ``manifest.<name>.json``, all in ``PGW_BROWSER_ASSETS_DIR``
+    models: tuple[str, ...] = ()
     #: ``PGW_BROWSER_RING``: the ring the page uses; unset: the model's first served ring
     ring: str | None = None
     #: ``PGW_BROWSER_DB``: SQLite file of accounts and usage (0600)
@@ -200,7 +208,8 @@ class BrowserSettings:
         (the accounts database's directory); else ``~/.pgw``.
 
         Raises:
-            ConfigError: a value that is not a number, an origin, or a directory.
+            ConfigError: a value that is not a number, an origin, or a directory; ``PGW_BROWSER_MODELS`` together
+                with ``PGW_BROWSER_MODEL``, with an empty entry, or naming a model twice.
         """
         e = os.environ if env is None else env
         d = cls()
@@ -216,11 +225,23 @@ class BrowserSettings:
                 raise ConfigError(f"{name} {p} is not a directory")
         db = path("PGW_BROWSER_DB") or (default_dir or Path.home() / ".pgw") / "browser_accounts.db"
         key = path("PGW_BROWSER_KEY_FILE") or db.with_name(db.name + ".key")
+        model = (e.get("PGW_BROWSER_MODEL") or "").strip() or None
+        models: tuple[str, ...] = ()
+        raw_models = (e.get("PGW_BROWSER_MODELS") or "").strip()
+        if raw_models:
+            if model is not None:
+                raise ConfigError("set PGW_BROWSER_MODELS or PGW_BROWSER_MODEL, not both (the first of "
+                                  "PGW_BROWSER_MODELS is the default model)")
+            models = tuple(x.strip() for x in raw_models.split(","))
+            if not all(models):
+                raise ConfigError("PGW_BROWSER_MODELS has an empty entry: write model names separated by commas")
+            if len(set(models)) != len(models):
+                raise ConfigError("PGW_BROWSER_MODELS names a model twice")
         return cls(
             enabled=on,
             client_dir=path("PGW_BROWSER_CLIENT_DIR"), assets_dir=path("PGW_BROWSER_ASSETS_DIR"),
             origins=tuple(_origin(o) for o in (e.get("PGW_BROWSER_ORIGINS") or "").split(",") if o.strip()),
-            model=(e.get("PGW_BROWSER_MODEL") or "").strip() or None,
+            model=model, models=models,
             ring=(e.get("PGW_BROWSER_RING") or "").strip() or None,
             db=db, key_file=key,
             session_ttl_s=_env_int(e, "PGW_BROWSER_SESSION_TTL_S", d.session_ttl_s, 60),
@@ -610,8 +631,8 @@ class _WebHandler:
         return ident
 
     def linear_dims(self, fingerprint: str, ring: str) -> Any:
-        """The shapes of the one model this channel serves. Any other fingerprint is refused here, before the
-        service is asked: a visitor learns nothing about what else this provider serves."""
+        """The shapes of a model this channel serves. Any other fingerprint is refused here, before the service
+        is asked: a visitor learns nothing about what else this provider serves."""
         self._channel.linears(fingerprint)
         return self._real.linear_dims(fingerprint, ring)
 
@@ -643,6 +664,8 @@ class BrowserChannel:
         self.s = settings
         self.state = state
         self._clock, self._mono = clock, mono
+        if getattr(state, "loaded", False):  # an application that is already running (tests, embedding)
+            self.check_models()  # before anything is opened or created
         svc = state.settings
         self.max_message_bytes = min(int(settings.max_message_bytes), int(svc.max_request_bytes))
         self.store = BrowserStore(settings.db)
@@ -684,7 +707,8 @@ class BrowserChannel:
         self._csp_host: contextvars.ContextVar[str] = contextvars.ContextVar("pgw_browser_csp_host", default="")
         log.info("browser client channel on %s/: model %s, %d stream(s) at most (%d per address), %d rows per "
                  "account and day, %d per minute, sessions of %d s, origins: %s, client address: %s", PREFIX,
-                 settings.model or "(the first served)", settings.max_streams, settings.max_streams_per_address,
+                 ", ".join(settings.models) or settings.model or "(the first served)", settings.max_streams,
+                 settings.max_streams_per_address,
                  settings.rows_per_day, settings.rows_per_minute, settings.session_ttl_s,
                  ", ".join(settings.origins) or "the request's own host", self.front.describe())
 
@@ -724,14 +748,73 @@ class BrowserChannel:
             out["rows_left_today"] = max(0, int(self.s.rows_per_day - used))
         return out
 
-    def _model(self) -> Any:
-        want = self.s.model
+    def _find(self, want: str | None) -> Any:
         for m in self.state.registry.models():
             if getattr(m, "base_fingerprint", None):
                 continue  # the masked-head entry of a pack is not what a page computes against
             if want is None or want in (m.name, m.fingerprint):
                 return m
         return None
+
+    def _model(self) -> Any:
+        """The default model (the only one without ``PGW_BROWSER_MODELS``), or ``None`` while it is not loaded."""
+        return self._find(self.s.models[0] if self.s.models else self.s.model)
+
+    def _models(self) -> list[Any]:
+        """The models this channel serves that are loaded, the default first."""
+        if not self.s.models:
+            m = self._model()
+            return [] if m is None else [m]
+        out: list[Any] = []
+        for want in self.s.models:
+            m = self._find(want)
+            if m is not None and all(m is not x for x in out):
+                out.append(m)
+        return out
+
+    @staticmethod
+    def manifest_name(model: Any, default: bool) -> str:
+        """The manifest's file name in the assets directory: ``manifest.json`` for the default model,
+        ``manifest.<name>.json`` for another."""
+        return "manifest.json" if default else f"manifest.{model.name}.json"
+
+    def check_models(self) -> None:
+        """With ``PGW_BROWSER_MODELS``: every listed model is served and has its manifest in the assets
+        directory. Called once the service has loaded its packs (:func:`pgw.service.server.serve_async`; at
+        construction for an application that is already running). Without ``PGW_BROWSER_MODELS`` nothing is
+        checked, as before.
+
+        Raises:
+            ConfigError: a listed model the service does not serve, two entries for one model, no assets
+                directory, or a manifest file that is missing.
+        """
+        if not self.s.models:
+            return
+        served = [m for m in self.state.registry.models() if not getattr(m, "base_fingerprint", None)]
+        found: list[Any] = []
+        for want in self.s.models:
+            m = self._find(want)
+            if m is None:
+                raise ConfigError(f"PGW_BROWSER_MODELS: the service does not serve {want!r} (it serves: "
+                                  f"{', '.join(str(x.name) for x in served) or 'nothing'}); add its pack to "
+                                  "PGW_SERVICE_PACKS or take it out of the list")
+            if any(m is x for x in found):
+                raise ConfigError(f"PGW_BROWSER_MODELS names the model {m.name} twice ({want!r} is its "
+                                  "name or fingerprint)")
+            found.append(m)
+        if self.s.assets_dir is None:
+            raise ConfigError("PGW_BROWSER_MODELS needs PGW_BROWSER_ASSETS_DIR: the directory of the models' "
+                              "manifests and files")
+        for i, m in enumerate(found):
+            name = self.manifest_name(m, i == 0)
+            opened = _open(self.s.assets_dir, name)
+            if opened is None:
+                raise ConfigError(f"PGW_BROWSER_MODELS: the manifest of {m.name} is missing: "
+                                  f"{self.s.assets_dir / name} (the first model's is manifest.json, the others' "
+                                  "manifest.<name>.json; tools/export_assets.py --manifest-name writes one)")
+            opened[0].close()
+        log.info("browser client channel: models %s (the first is the default)",
+                 ", ".join(str(m.name) for m in found))
 
     def _arrival(self, scope: Scope) -> tuple[Any, str]:
         from starlette.datastructures import Headers
@@ -824,17 +907,24 @@ class BrowserChannel:
                 await self._error(send, 500, "internal", "The server could not answer this request.", head=head)
 
     async def _config(self, send: Send, head: bool) -> None:
-        m = self._model()
-        if m is None:
+        ms = self._models()
+        if not ms or len(ms) < len(self.s.models):
             await self._error(send, 503, "unavailable", "The model is not loaded yet. Try again in a moment.",
                               retry_after=5, head=head)
             return
-        rings = list(m.rings)
-        ring = self.s.ring if self.s.ring in rings else (rings[0] if rings else None)
-        await self._json(send, 200, {
-            "model": str(m.name), "ring": ring, "manifest": f"{PREFIX}/assets/manifest.json",
-            "limits": self.limits(), "fingerprint": str(m.fingerprint), "rings": rings,
-            "stream": f"{PREFIX}/stream", "signup": f"{PREFIX}/signup", "subprotocol": SUBPROTOCOL}, head=head)
+
+        def entry(i: int, m: Any) -> dict[str, Any]:
+            rings = list(m.rings)
+            ring = self.s.ring if self.s.ring in rings else (rings[0] if rings else None)
+            return {"model": str(m.name), "ring": ring,
+                    "manifest": f"{PREFIX}/assets/{self.manifest_name(m, i == 0)}", "fingerprint": str(m.fingerprint)}
+
+        out: dict[str, Any] = {
+            **entry(0, ms[0]), "limits": self.limits(), "rings": list(ms[0].rings),
+            "stream": f"{PREFIX}/stream", "signup": f"{PREFIX}/signup", "subprotocol": SUBPROTOCOL}
+        if self.s.models:  # the page offers a choice; the top-level keys are the first entry's
+            out["models"] = [entry(i, m) for i, m in enumerate(ms)]
+        await self._json(send, 200, out, head=head)
 
     async def _signup(self, scope: Scope, receive: Receive, send: Send) -> None:
         from starlette.datastructures import Headers
@@ -900,8 +990,8 @@ class BrowserChannel:
         try:
             headers = Headers(scope=scope)
             etag = f'"{mtime_ns:x}-{size:x}"'
-            # the model files carry a content hash in their names; the manifest that names them does not
-            cache = "public, max-age=31536000, immutable" if asset and rel != "manifest.json" else "no-cache"
+            # the model files carry a content hash in their names; a manifest that names them does not
+            cache = "no-cache" if not asset or _MANIFEST_RE.fullmatch(rel) else "public, max-age=31536000, immutable"
             ctype = _MIME.get(Path(rel).suffix.lower(), "application/octet-stream")
             common = [(b"etag", etag.encode()), (b"accept-ranges", b"bytes")]
             inm = headers.get("if-none-match")
@@ -974,15 +1064,16 @@ class BrowserChannel:
             rec[k] = rec.get(k, 0) + v
 
     def linears(self, fingerprint: str) -> int:
-        """The number of linears of the model this channel serves, when ``fingerprint`` is that model.
+        """The number of linears of the model with ``fingerprint``, when this channel serves it (the one model,
+        or one of ``PGW_BROWSER_MODELS``).
 
         Raises:
             PGWError(permission_denied): any other fingerprint.
         """
         n = self._n_linears.get(fingerprint)
         if n is None:
-            m = self._model()
-            if m is None or m.fingerprint != fingerprint:
+            m = next((x for x in self._models() if x.fingerprint == fingerprint), None)
+            if m is None:
                 raise PGWError("this channel does not serve this model", code=ErrorCode.PERMISSION_DENIED)
             n = self._n_linears[fingerprint] = max(1, len(m.specs))
         return n
@@ -991,7 +1082,7 @@ class BrowserChannel:
         """Charge one compute request to its session's budget; called before the request is admitted.
 
         Raises:
-            PGWError(permission_denied): another model than the one this channel serves.
+            PGWError(permission_denied): a model this channel does not serve.
             RateLimitedError: a budget is used up. The session is then ended with a text frame naming the limit
                 (and the close); the request gets no other answer.
         """

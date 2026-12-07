@@ -378,6 +378,23 @@ async def serve_async(settings: ServiceSettings, *, shutdown_event: asyncio.Even
     if browser is not None and (settings.web_listener is False or settings.web_port == 0):
         raise ConfigError("PGW_BROWSER_CLIENT needs the web listener: do not set web_listener = false, and set "
                           "web_port")
+    browser_error: list[ConfigError] = []
+    if browser is not None and browser.s.models:
+        async def browser_models() -> None:
+            # PGW_BROWSER_MODELS can be checked once the packs are loaded: a listed model that is not served, or
+            # whose manifest is missing, ends the start here (the listeners are stopped in order, then the
+            # ConfigError is raised below)
+            while not (state.loaded or state.load_error or stop.is_set()):
+                await asyncio.sleep(0.05)
+            if state.loaded and not stop.is_set():
+                try:
+                    browser.check_models()
+                except ConfigError as exc:
+                    log.error("the browser client cannot start: %s", exc)
+                    browser_error.append(exc)
+                    stop.set()
+
+        tasks.append(asyncio.create_task(browser_models()))
     web_on = settings.web_listener_on(platform_prefix is not None)
     if web_on or browser is not None:
         # Browsers get their own listener: the main one asks every connection for a client certificate, and a
@@ -415,6 +432,8 @@ async def serve_async(settings: ServiceSettings, *, shutdown_event: asyncio.Even
                 stop.set()
                 raise exc
         await asyncio.gather(*tasks)
+        if browser_error:
+            raise browser_error[0]
     finally:
         stop.set()
         if browser is not None:

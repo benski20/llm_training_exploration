@@ -8,6 +8,8 @@
   budgets, the idle timeout;
 * a compute round trip through ``/c/stream`` is exact, runs as tenant ``web:<account id>``, and the service's own
   authentication is what it was (no unauthenticated access, the browser credential means nothing elsewhere);
+* several models (``PGW_BROWSER_MODELS``): the list in ``/c/config``, compute for each listed model and for no
+  other, the budget per model, the manifests' cache headers, and a list that cannot be served ends the start;
 * a real server: the same over real sockets, and the feature off leaves the listeners as they were.
 """
 
@@ -327,9 +329,16 @@ def test_settings_from_env(tmp_path: Path) -> None:
         tmp_path / "browser_accounts.db"
     for bad in ({"PGW_BROWSER_ORIGINS": "chat.example.org"}, {"PGW_BROWSER_ORIGINS": "https://a.example.org/x"},
                 {"PGW_BROWSER_MAX_STREAMS": "0"}, {"PGW_BROWSER_ROWS_PER_DAY": "many"},
-                {"PGW_BROWSER_CLIENT_DIR": str(tmp_path / "missing")}):
+                {"PGW_BROWSER_CLIENT_DIR": str(tmp_path / "missing")},
+                {"PGW_BROWSER_MODELS": "a,b", "PGW_BROWSER_MODEL": "a"}, {"PGW_BROWSER_MODELS": "a,,b"},
+                {"PGW_BROWSER_MODELS": "a,"}, {"PGW_BROWSER_MODELS": "a, b ,a"}):
         with pytest.raises(ConfigError):
             BrowserSettings.from_env({"PGW_BROWSER_CLIENT": "1", **bad})
+    assert s.models == () and s.model is None
+    s = BrowserSettings.from_env({"PGW_BROWSER_CLIENT": "1", "PGW_BROWSER_MODELS": " small , large-7b ,ab12 "})
+    assert s.models == ("small", "large-7b", "ab12") and s.model is None
+    assert BrowserSettings.from_env({"PGW_BROWSER_CLIENT": "1", "PGW_BROWSER_MODEL": "small",
+                                     "PGW_BROWSER_MODELS": " "}).model == "small"
 
 
 # ---- sign-up ------------------------------------------------------------------------------------------------------
@@ -576,6 +585,9 @@ async def test_config(tmp_path: Path, tiny_pack_dir: Path, pack_fp: str) -> None
         assert got["limits"]["max_prompt_tokens"] == 256 and got["limits"]["max_new_tokens"] == 200
         assert "max_context_tokens" not in got["limits"]
         assert got["stream"] == "/c/stream" and got["subprotocol"] == "pgw.v1"
+        assert "models" not in got  # one model: the answer is what it always was
+        assert set(got) == {"model", "ring", "manifest", "limits", "fingerprint", "rings", "stream", "signup",
+                            "subprotocol"}
     async with browser(tmp_path / "l", tiny_pack_dir, max_prompt_tokens=64, max_new_tokens=32,
                        max_context_tokens=512) as b:
         want = {"max_prompt_tokens": 64, "max_new_tokens": 32, "max_context_tokens": 512}
@@ -665,6 +677,192 @@ async def test_subprotocol_is_echoed_only_when_offered(tmp_path: Path, tiny_pack
         assert (await WS(b.surface, subprotocols=("x", "pgw.v1")).open())["subprotocol"] == "pgw.v1"
         assert (await WS(b.surface, subprotocols=("x",)).open())["subprotocol"] is None
         assert (await WS(b.surface).open())["subprotocol"] is None
+
+
+# ---- several models -----------------------------------------------------------------------------------------------
+def _other_pack(root: Path, name: str, layers: int, seed: int) -> SimpleNamespace:
+    """Another tiny pack: its directory, fingerprint and int8 weights."""
+    from transformers import Qwen2Config, Qwen2ForCausalLM
+
+    from pgw.modelpack import ModelPack, pack_checkpoint
+    from tests.conftest import TINY_ARCH, _save_byte_tokenizer
+
+    torch.manual_seed(seed)
+    hf = root / f"{name}-hf"
+    Qwen2ForCausalLM(Qwen2Config(**{**TINY_ARCH, "num_hidden_layers": layers})).save_pretrained(
+        hf, safe_serialization=True)
+    _save_byte_tokenizer(hf)
+    pack_checkpoint(hf, root / name, name=name)
+    pack = ModelPack.open(root / name, verify="full")
+    return SimpleNamespace(dir=root / name, name=name, fp=str(pack.fingerprint),
+                           weights={lw.id.key: lw.w8.clone() for lw in pack.iter_linears()})
+
+
+@pytest.fixture(scope="module")
+def more_packs(tmp_path_factory: pytest.TempPathFactory) -> SimpleNamespace:
+    """Two more packs beside the tiny one: ``tiny-one`` (one layer, so another number of linears) and
+    ``tiny-other`` (served by the provider in these tests, never offered to the page)."""
+    root = tmp_path_factory.mktemp("more_packs")
+    return SimpleNamespace(one=_other_pack(root, "tiny-one", 1, 11), other=_other_pack(root, "tiny-other", 2, 12))
+
+
+def _three(tiny_pack_dir: Path, more: Any) -> dict[str, Any]:
+    return {"packs": [more.other.dir, tiny_pack_dir, more.one.dir]}  # the unlisted one is the first served
+
+
+async def test_models_in_config(tmp_path: Path, tiny_pack_dir: Path, pack_fp: str, more_packs: Any, site: Any) -> None:
+    one = more_packs.one
+    (site.assets / "manifest.tiny-one.json").write_text('{"files": [], "model": "tiny-one"}')
+    # by name and by fingerprint, in the order given: the first is the default
+    async with browser(tmp_path, tiny_pack_dir, site, service=_three(tiny_pack_dir, more_packs),
+                       models=("tiny-qwen2", one.fp), ring="K40A12") as b:
+        r = await b.http.get("/c/config")
+        assert r.status_code == 200 and r.headers["cache-control"] == "no-store"
+        _check_headers(r)
+        got = r.json()
+        assert got["models"] == [
+            {"model": "tiny-qwen2", "ring": "K40A12", "manifest": "/c/assets/manifest.json", "fingerprint": pack_fp},
+            {"model": "tiny-one", "ring": "K40A12", "manifest": "/c/assets/manifest.tiny-one.json",
+             "fingerprint": one.fp}]
+        # the top-level keys are those of the default model, as with one model
+        assert {k: got[k] for k in ("model", "ring", "manifest", "fingerprint")} == got["models"][0]
+        assert set(got) == {"model", "ring", "manifest", "limits", "fingerprint", "rings", "stream", "signup",
+                            "subprotocol", "models"}
+        assert more_packs.other.fp not in r.text and "tiny-other" not in r.text  # served, not offered
+        # every manifest is revalidated; the hashed files stay immutable
+        for name in ("manifest.json", "manifest.tiny-one.json"):
+            r = await b.http.get(f"/c/assets/{name}")
+            assert r.status_code == 200 and r.headers["cache-control"] == "no-cache", name
+            assert r.headers["content-type"] == "application/json"
+            _check_headers(r)
+            r = await b.http.get(f"/c/assets/{name}", headers={"if-none-match": r.headers["etag"]})
+            assert r.status_code == 304 and r.headers["cache-control"] == "no-cache", name
+        r = await b.http.get("/c/assets/weights.bin", headers={"range": "bytes=0-9"})
+        assert r.status_code == 206 and r.headers["cache-control"] == "public, max-age=31536000, immutable"
+    # the other order: the second model is then the default, and its manifest is manifest.json
+    (site.assets / "manifest.tiny-qwen2.json").write_text("{}")
+    async with browser(tmp_path / "o", tiny_pack_dir, site, service=_three(tiny_pack_dir, more_packs),
+                       models=("tiny-one", "tiny-qwen2")) as b:
+        got = (await b.http.get("/c/config")).json()
+        assert [(m["model"], m["manifest"]) for m in got["models"]] == [
+            ("tiny-one", "/c/assets/manifest.json"), ("tiny-qwen2", "/c/assets/manifest.tiny-qwen2.json")]
+        assert got["model"] == "tiny-one" and got["fingerprint"] == one.fp
+        assert got["manifest"] == "/c/assets/manifest.json"
+    # a list of one is still a list
+    async with browser(tmp_path / "s", tiny_pack_dir, site, service=_three(tiny_pack_dir, more_packs),
+                       models=("tiny-qwen2",)) as b:
+        got = (await b.http.get("/c/config")).json()
+        assert [m["model"] for m in got["models"]] == ["tiny-qwen2"] and got["fingerprint"] == pack_fp
+
+
+async def test_models_compute_for_each_listed_model_and_no_other(
+        tmp_path: Path, tiny_pack_dir: Path, pack_fp: str, pack_weights: dict[str, torch.Tensor], more_packs: Any,
+        site: Any) -> None:
+    ring = RING_K40_A12
+    one, other = more_packs.one, more_packs.other
+    (site.assets / "manifest.tiny-one.json").write_text("{}")
+    async with browser(tmp_path, tiny_pack_dir, site, service=_three(tiny_pack_dir, more_packs),
+                       models=("tiny-qwen2", "tiny-one")) as b:
+        n_a, n_b = len(b.state.registry.get(pack_fp).specs), len(b.state.registry.get(one.fp).specs)
+        assert n_a != n_b and other.fp in b.state.registry
+        token = (await _signup(b))["token"]
+        account = b.chan.signer.verify(token).account_id
+        ws = WS(b.surface)
+        _ok(await ws.hello(token))
+        xa, xb = rand_x(3, 128, ring, seed=1), rand_x(5, 128, ring, seed=2)
+        resp = await ws.call(make_req(pack_fp, ring, [("1.down", xa)], rid="a"))
+        assert isinstance(resp, ComputeResponse)
+        assert torch.equal(unpack_ring(resp.items[0].y_hat, (3, 64), ring), expected(xa, pack_weights["1.down"], ring))
+        resp = await ws.call(make_req(one.fp, ring, [("0.down", xb)], rid="b"))
+        assert isinstance(resp, ComputeResponse)
+        assert torch.equal(unpack_ring(resp.items[0].y_hat, (5, 64), ring), expected(xb, one.weights["0.down"], ring))
+        # a model the provider serves but this channel does not offer, and one nobody serves: refused alike,
+        # before any work, with nothing that tells them apart
+        seen = []
+        for i, fp in enumerate((other.fp, "0" * 64)):
+            before = dict(b.chan._n_linears)
+            err = await ws.call(make_req(fp, ring, [("1.down", xa)], rid=f"no{i}"))
+            assert isinstance(err, ErrorResponse) and err.code == "permission_denied" and err.request_id == f"no{i}"
+            assert other.fp not in json.dumps(err.details) and "served" not in err.details
+            assert b.chan._n_linears == before
+            seen.append((err.code, err.message, {k: v for k, v in err.details.items() if k != "request_id"}))
+        assert seen[0] == seen[1]
+        with pytest.raises(Exception, match="does not serve this model"):
+            b.chan._handler.linear_dims(other.fp, ring.name)
+        assert b.chan._handler.linear_dims(one.fp, ring.name)
+        resp = await ws.call(make_req(one.fp, ring, [("0.down", xb)], rid="b2"))  # the session lives on
+        assert isinstance(resp, ComputeResponse)
+        await ws.close()
+        # a budget row is a kernel row divided by the number of linears of the model it was for
+        (u,) = b.chan.store.usage(account_id=account)
+        assert u["kernel_rows"] == 3 + 5 + 5 and u["trips"] == 3
+        assert u["rows"] == pytest.approx(3 / n_a + 10 / n_b)
+        assert u["rows"] != pytest.approx(13 / n_a) and u["rows"] != pytest.approx(13 / n_b)
+    # the day's budget counts both models in the one unit
+    async with browser(tmp_path / "d", tiny_pack_dir, site, service=_three(tiny_pack_dir, more_packs),
+                       models=("tiny-qwen2", "tiny-one"), rows_per_day=2) as b:
+        ws = WS(b.surface)
+        _ok(await ws.hello((await _signup(b))["token"]))
+        xa, xb = rand_x(n_a, 128, ring), rand_x(n_b, 128, ring)  # one budget row each
+        assert isinstance(await ws.call(make_req(pack_fp, ring, [("1.down", xa)], rid="a")), ComputeResponse)
+        assert isinstance(await ws.call(make_req(one.fp, ring, [("0.down", xb)], rid="b")), ComputeResponse)
+        assert await ws.call(make_req(one.fp, ring, [("0.down", xb)], rid="over")) is None
+        await ws.expect_end("budget_exhausted")
+    # with one model (no list) the second model is refused as before
+    async with browser(tmp_path / "1", tiny_pack_dir, site, service=_three(tiny_pack_dir, more_packs),
+                       model="tiny-qwen2") as b:
+        ws = WS(b.surface)
+        _ok(await ws.hello((await _signup(b))["token"]))
+        err = await ws.call(make_req(one.fp, ring, [("0.down", xb)], rid="no"))
+        assert isinstance(err, ErrorResponse) and err.code == "permission_denied"
+        assert isinstance(await ws.call(make_req(pack_fp, ring, [("1.down", xa)], rid="yes")), ComputeResponse)
+        await ws.close()
+
+
+async def test_models_that_cannot_be_served_end_the_start(tmp_path: Path, tiny_pack_dir: Path, pack_fp: str,
+                                                          more_packs: Any, site: Any) -> None:
+    async with running_app(_settings(tmp_path, tiny_pack_dir, **_three(tiny_pack_dir, more_packs))) as app:
+        def make(**kw: Any) -> BrowserChannel:
+            bs = BrowserSettings(enabled=True, db=tmp_path / "never.db", client_dir=site.page,
+                                 assets_dir=site.assets)
+            return BrowserChannel(replace(bs, **kw), app.state.pgw, key=KEY)
+
+        with pytest.raises(ConfigError, match=r"does not serve 'tiny-nine'.*tiny-other, tiny-qwen2, tiny-one"):
+            make(models=("tiny-qwen2", "tiny-nine"))
+        with pytest.raises(ConfigError, match=r"manifest of tiny-one is missing: .*manifest\.tiny-one\.json"):
+            make(models=("tiny-qwen2", "tiny-one"))
+        with pytest.raises(ConfigError, match=r"names the model tiny-qwen2 twice"):
+            make(models=("tiny-qwen2", pack_fp))
+        with pytest.raises(ConfigError, match="PGW_BROWSER_ASSETS_DIR"):
+            make(models=("tiny-qwen2",), assets_dir=None)
+        (site.assets / "manifest.tiny-one.json").write_text("{}")
+        (site.assets / "manifest.json").unlink()
+        with pytest.raises(ConfigError, match=r"manifest of tiny-qwen2 is missing: .*manifest\.json"):
+            make(models=("tiny-qwen2", "tiny-one"))
+        assert not (tmp_path / "never.db").exists()  # refused before anything was opened or created
+        # without the list nothing is asked of the assets directory, as before
+        chan = make(model="tiny-qwen2", db=tmp_path / "one.db")
+        await chan.aclose()
+        (site.assets / "manifest.json").write_text("{}")
+        chan = make(models=("tiny-qwen2", "tiny-one"), db=tmp_path / "two.db")
+        await chan.aclose()
+
+
+def test_live_start_fails_for_a_model_that_is_not_served(tiny_pack_dir: Path, tmp_path: Path,
+                                                         monkeypatch: pytest.MonkeyPatch) -> None:
+    """The real server loads its packs after the channel is made: the list is checked then, and the start ends."""
+    assets = tmp_path / "assets"
+    assets.mkdir()
+    (assets / "manifest.json").write_text("{}")
+    for k, v in {"PGW_BROWSER_CLIENT": "1", "PGW_BROWSER_ASSETS_DIR": str(assets),
+                 "PGW_BROWSER_DB": str(tmp_path / "browser.db"), "PGW_BROWSER_MODELS": "tiny-qwen2,tiny-nine"}.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.delenv("PGW_PLATFORM_ENABLED", raising=False)
+    srv = _ServerThread(_settings(tmp_path, tiny_pack_dir, port=_free_port(), web_port=_free_port()))
+    srv.start()
+    srv.thread.join(timeout=60)
+    assert not srv.thread.is_alive()
+    assert isinstance(srv.error, ConfigError) and "does not serve 'tiny-nine'" in str(srv.error)
 
 
 # ---- the stream: compute ---------------------------------------------------------------------------------------------
@@ -1066,14 +1264,16 @@ def test_live_usage_is_in_the_database(live: dict[str, Any]) -> None:
     import sqlite3
     import time
 
+    # Each stream's counters are written when the server has seen it end, which is after the client saw the
+    # close: wait for both streams of the test above, not for the first row.
     deadline = time.monotonic() + 10
     rows: list[Any] = []
-    while time.monotonic() < deadline and not rows:
+    while time.monotonic() < deadline and not (rows and rows[0][2] == 2):
         c = sqlite3.connect(live["dir"] / "browser.db")
         rows = c.execute("SELECT u.trips, u.kernel_rows, u.streams, u.bytes_in, u.bytes_out FROM usage u JOIN accounts a "
                          "ON a.account_id = u.account_id WHERE a.email = 'live@example.org'").fetchall()
         c.close()
-        if not rows:
+        if not (rows and rows[0][2] == 2):
             time.sleep(0.2)
     assert rows and rows[0][0] == 3 and rows[0][1] == 6 and rows[0][2] == 2 and rows[0][3] > 0 and rows[0][4] > 0
 

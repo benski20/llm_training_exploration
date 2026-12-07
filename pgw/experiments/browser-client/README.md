@@ -80,7 +80,8 @@ Under `/c/` (all with COOP same-origin, COEP require-corp, CORP same-origin and 
 
 Asked of the contract, all optional: `limits` keys `max_prompt_tokens`, `max_new_tokens`, `max_context_tokens`
 (the page falls back to 256 / 200 / the manifest's `max_pos`); `/c/config` may add
-`"models":[{"model","ring","manifest"},...]` to offer more than one model (the first is the default).
+`"models":[{"model","ring","manifest"},...]` to offer more than one model (the first is the default); the
+provider writes it when `PGW_BROWSER_MODELS` is set (`docs/operations/browser-client.md`, "Several models").
 
 ## 7B
 
