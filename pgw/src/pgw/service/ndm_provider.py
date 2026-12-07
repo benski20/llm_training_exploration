@@ -9,7 +9,9 @@ sees bodies and reply keys only: no mask, no key, no token id, no plaintext. The
 hints (the publisher's job: anyone with the public weights can redo it and compare).
 
 The kernels are ``rust/pgw-ndm`` (portable Rust, a C ABI loaded with ``ctypes``; build it with
-``cargo build --release`` in that directory and point ``PGW_NDM_LIB`` at ``libpgw_ndm.so``). CPU only.
+``cargo build --release`` in that directory and point ``PGW_NDM_LIB`` at ``libpgw_ndm.so``). This module is the
+CPU provider; :func:`make_provider` returns the torch one (:mod:`pgw.service.ndm_torch`, for a GPU: same
+requests, same replies bit for bit) when a torch device is asked for, and imports it only then.
 
 Cost, and why there is a cache: the key switch needs, per output row, the *operand* (the row's product with
 the public upload ring elements, switched to the reply modulus, in transform form: ``16 * 4096`` bytes per
@@ -33,8 +35,8 @@ import numpy as np
 
 from pgw.core.errors import ConfigError
 
-__all__ = ["CHECK_SLOTS", "FORMAT", "NR", "NU", "SLOTS", "NdmLib", "NdmProvider", "PackMatrices", "embed_layout",
-           "embed_matrix", "load_lib"]
+__all__ = ["CHECK_SLOTS", "DEVICES", "FORMAT", "NR", "NU", "SLOTS", "NdmLib", "NdmProvider", "PackMatrices",
+           "embed_layout", "embed_matrix", "load_lib", "make_provider"]
 
 FORMAT = "pgw-ndm/0"
 NU, NR = 4096, 8192
@@ -370,3 +372,31 @@ class NdmProvider:
     def cached_rows(self) -> int:
         return self._ops_bytes // self.block_bytes * self.pack
 
+
+
+#: ``cpu``: the Rust kernels (default). ``cuda`` / ``cuda:<n>``: the torch kernels on that GPU. ``torch-cpu``: the
+#: torch kernels on the CPU (for tests: the GPU code path without a GPU).
+DEVICES = ("cpu", "cuda", "cuda:<n>", "torch-cpu")
+
+
+def make_provider(lib: NdmLib, mats: PackMatrices, *, d: int = SLOTS, threads: int = 0, cache_bytes: int = 1 << 30,
+                  device: str = "cpu", strategy: str = "recompute", vram_bytes: int = 0,
+                  store_dir: str | Path | None = None, store_bytes: int = 0) -> NdmProvider:
+    """The provider for ``device``: :class:`NdmProvider` (``"cpu"``, the default: nothing else is imported) or
+    :class:`pgw.service.ndm_torch.TorchNdmProvider`. ``strategy``, ``vram_bytes``, ``store_dir`` and
+    ``store_bytes`` are the torch provider's (where the key-switch operands live); the operands of one model
+    and layout go to their own directory under ``store_dir``.
+
+    Raises:
+        ConfigError: an unknown device or strategy, or no such device.
+    """
+    dev = (device or "cpu").strip().lower()
+    if dev == "cpu":
+        return NdmProvider(lib, mats, d=d, threads=threads, cache_bytes=cache_bytes)
+    if dev != "torch-cpu" and dev != "cuda" and not (dev.startswith("cuda:") and dev[5:].isdigit()):
+        raise ConfigError(f"ndm: device must be one of {', '.join(DEVICES)}, not {device!r}")
+    from pgw.service.ndm_torch import TorchNdmProvider
+
+    sub = Path(store_dir) / f"{mats.fingerprint[:16]}-d{d}" if store_dir else None
+    return TorchNdmProvider(lib, mats, d=d, device="cpu" if dev == "torch-cpu" else dev, strategy=strategy,
+                            vram_bytes=vram_bytes, store_dir=sub, store_bytes=store_bytes, threads=threads)

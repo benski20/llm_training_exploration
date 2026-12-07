@@ -6,6 +6,11 @@ Everything printed is ARITHMETIC from the shapes and from the constants below, w
 model on 4 shared vCPUs (AVX-512, no GPU): `speed/ndm_driver.py` and `speed/ndm_provider_bench.py`. Nothing
 here was run at 7B or 32B.
 
+The key `gpu_provider_ARITHMETIC` is the torch provider (`pgw.service.ndm_torch`) projected from the kernel's
+operation counts and from rates MEASURED on one L40S at 0.5B on 4 decoder layers (`speed/ndm_gpu_bench.py`),
+except the float matmul rate, which is an ASSUMPTION (its share was too small at 0.5B to measure). Nothing of
+it was run on the whole 0.5B model, at 7B or at 32B.
+
     python speed/ndm_sizes.py
 """
 
@@ -30,6 +35,22 @@ KEYSWITCH_CORE_S_PER_ROW = 2.6e-5
 ONLINE_WALL_S_PER_WEIGHT = 0.228 / (357_826_560 + 151_936 * 896 + 16_128 * 16_882)
 #: client CPU seconds per position for masks, per (input + output) value (native: 0.088 s at 0.5B)
 CLIENT_S_PER_VALUE = 0.088 / (181_248 + 16_896 + 1024 + 304_128 + 152_064 + 16_128)
+
+# ---- measured on one L40S at 0.5B, 4 decoder layers, 50,688 output rows (speed/ndm_gpu_bench.py; NDM.md 6a) ----
+#: seconds per padded output row of the operand's elementwise part (digits, modulus switch, residues, 2 forward
+#: transforms of 8192 per row and prime pair): 1.91 s of operand for 50,688 rows, less the matmul at the assumed rate
+GPU_OPERAND_S_PER_ROW = 1.91 / 50_688 - 7 * 2.56e11 / 2.5e13 / 50_688
+#: ASSUMED: float32 multiply-adds per second of the limb matmul (an L40S is about 4.6e13 at its nominal peak)
+GPU_FMA_PER_S = 2.5e13
+#: float matmuls per integer product: 7 digit planes of 8 bits for the 56-bit operand
+GPU_LIMBS = 7
+#: seconds per output row and group with the operand in device memory: GEMM, key switch, wire (0.118 s / 50,688)
+GPU_HELD_S_PER_ROW = 0.118 / 50_688
+#: bytes of operand per output row (4 primes x 4096 values x 4 bytes)
+OPERAND_BYTES_PER_ROW = 65536
+#: device memory for pinned operands on a 48 GB and an 80 GB card: 12 GB for the live models, 6 GB for the working
+#: set, keys and weights
+GPU_CARDS_GB = {"48GB_card": 30, "80GB_card": 62}
 
 MODELS = {
     "qwen2.5-0.5b": dict(layers=24, hidden=896, inter=4864, kv=128, vocab=151936),
@@ -75,6 +96,29 @@ def model(layers: int, hidden: int, inter: int, kv: int, vocab: int) -> dict[str
     online_wall_s = ONLINE_WALL_S_PER_WEIGHT * (weights + vocab * hidden + embed[0] * embed[1])
     trips = 4 * layers + 2
     client_mask_s = CLIENT_S_PER_VALUE * (cols(fwd) + rows(fwd))
+    # ---- the torch provider on a GPU: ARITHMETIC (see the constants) ----
+    def gpu_operand_s(ms: list[tuple[int, int]]) -> float:
+        return GPU_OPERAND_S_PER_ROW * rows(ms) + GPU_LIMBS * operand(ms) / GPU_FMA_PER_S
+
+    def gpu(ms: list[tuple[int, int]], per: int) -> dict[str, object]:
+        held, cold = GPU_HELD_S_PER_ROW * rows(ms), gpu_operand_s(ms)
+        need = rows(ms) * OPERAND_BYTES_PER_ROW / 2**30
+        r: dict[str, object] = {
+            "operand_GB": round(need, 1), "float_muladds_of_the_operand": f"{GPU_LIMBS * operand(ms):.2e}",
+            "recompute_s": round(cold + held, 1), "recompute_s_per_position": round((cold + held) / per, 3),
+            "all_pinned_s": round(held, 2), "all_pinned_s_per_position": round(held / per, 4)}
+        for card, gb in GPU_CARDS_GB.items():
+            f = min(1.0, gb / need)
+            mixed = held + (1 - f) * cold
+            r[card] = {"pinned_fraction": round(f, 2), "mix_s": round(mixed, 1),
+                       "mix_s_per_position": round(mixed / per, 3),
+                       # G groups of different visitors against one pass over the operand (masks_batch)
+                       "mix_s_per_position_8_groups_per_pass": round((held + (1 - f) * cold / 8) / per, 3)}
+        return r
+
+    gpu_out = {"masks_per_group_of_50_positions": gpu(fwd, GROUP),
+               "check_values_once_per_session_not_pinned_s": round(
+                   gpu_operand_s(tr) + GPU_HELD_S_PER_ROW * rows(tr), 1)}
     out: dict[str, object] = {
         "int8_weights_GB": round(weights / 1e9, 2),
         "hint_download_GB": {"masks": round(hint_f / 1e9, 3), "check_values": round(hint_t / 1e9, 3),
@@ -103,6 +147,7 @@ def model(layers: int, hidden: int, inter: int, kv: int, vocab: int) -> dict[str
             f"rtt_{r}ms": {"trips_only_upper_bound": round(1 / (trips * r / 1e3), 2),
                            "with_online_compute_of_this_4vcpu_cpu_provider": round(1 / (trips * r / 1e3 + online_wall_s), 2)}
             for r in (5, 20)},
+        "gpu_provider_ARITHMETIC": gpu_out,
     }
     return out
 

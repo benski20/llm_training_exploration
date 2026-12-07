@@ -205,3 +205,71 @@ async def test_the_stream_serves_the_masked_head_when_the_experiment_is_on(
         err = await ws.call(make_req("0" * 64, RING_K40_A12, [("0.down", rand_x(1, 128, RING_K40_A12))], rid="no"))
         assert isinstance(err, ErrorResponse) and err.code == "permission_denied"
         await ws.close()
+
+
+async def test_device_settings() -> None:
+    from pgw.service.browser_ndm import NdmSettings
+
+    base = {"PGW_NDM_LIB": "/nowhere/libpgw_ndm.so"}
+    s = NdmSettings.from_env(base)
+    assert (s.device, s.strategy, s.vram_mb, s.store_dir, s.store_gb) == ("cpu", "recompute", 0, "", 0.0)
+    s = NdmSettings.from_env({**base, "PGW_BROWSER_NDM_DEVICE": "cuda:1", "PGW_BROWSER_NDM_STRATEGY": "mix",
+                              "PGW_BROWSER_NDM_VRAM_MB": "24000", "PGW_BROWSER_NDM_STORE_DIR": "/data/ndm",
+                              "PGW_BROWSER_NDM_STORE_GB": "60"})
+    assert (s.device, s.strategy, s.vram_mb, s.store_dir, s.store_gb) == ("cuda:1", "mix", 24000, "/data/ndm", 60.0)
+    for bad in ({"PGW_BROWSER_NDM_DEVICE": "gpu"}, {"PGW_BROWSER_NDM_DEVICE": "cuda", "PGW_BROWSER_NDM_STRATEGY": "ram"},
+                {"PGW_BROWSER_NDM_DEVICE": "cuda", "PGW_BROWSER_NDM_STRATEGY": "disk"},  # no directory
+                {"PGW_BROWSER_NDM_STRATEGY": "mix"},  # the CPU provider has no strategies
+                {"PGW_BROWSER_NDM_DEVICE": "cuda", "PGW_BROWSER_NDM_VRAM_MB": "-1"}):
+        with pytest.raises(ConfigError):
+            NdmSettings.from_env({**base, **bad})
+
+
+@needs_lib
+@pytest.mark.parametrize("strategy", ["recompute", "disk", "mix"])
+async def test_the_torch_provider_behind_the_route_gives_what_the_client_accepts(
+        tmp_path: Path, tiny_pack_dir: Path, ndm_env: None, monkeypatch: pytest.MonkeyPatch, strategy: str) -> None:
+    # PGW_BROWSER_NDM_DEVICE=torch-cpu: the GPU provider's code on CPU torch; route, framing and client unchanged
+    from pgw.service.ndm_provider import NdmLib, NdmProvider
+    from pgw.service.ndm_torch import TorchNdmProvider
+
+    monkeypatch.setenv("PGW_BROWSER_NDM_DEVICE", "torch-cpu")
+    monkeypatch.setenv("PGW_BROWSER_NDM_STRATEGY", strategy)
+    if strategy == "mix":
+        monkeypatch.setenv("PGW_BROWSER_NDM_VRAM_MB", "64")
+    if strategy != "recompute":
+        monkeypatch.setenv("PGW_BROWSER_NDM_STORE_DIR", str(tmp_path / "operands"))
+    path = _lib_path()
+    assert path is not None
+    async with browser(tmp_path, tiny_pack_dir) as b:
+        fp = (await b.http.get("/c/config")).json()["fingerprint"]
+        auth = {"authorization": f"Bearer {(await _signup(b))['token']}"}
+        prov = b.chan.ndm._provider(fp)
+        assert isinstance(prov, TorchNdmProvider) and prov.strategy == strategy
+        rust = NdmProvider(NdmLib(path), prov.mats, threads=2, cache_bytes=0)
+        mid = prov.mats.decoder_ids[0]
+        m, n, _m_pad, _n_pad = prov.pads(mid)
+        w = prov.mats.get(mid).astype(np.int64)
+        hint = rust.hint(mid)
+        cl = Client(NdmLib(path), 64, 14, fp.encode())
+        h = cl.matrix(mid, m, n, hint, hashlib.sha256(hint).digest())
+        for seed in (bytes(range(32)), bytes(range(1, 33))):  # the second group uses what the first one left
+            key = cl.group(seed)
+            r = await b.http.post("/c/ndm/key", content=_body({"fp": fp, "slots": 64}, key), headers=auth)
+            assert r.status_code == 200, r.text
+            bodies = cl.request(h, 3)
+            r = await b.http.post("/c/ndm/masks", headers=auth, content=_body(
+                {"fp": fp, "key": r.json()["key"], "matrix": mid, "slots": 17}, bodies))
+            assert r.status_code == 200, r.text
+            head, reply = _parse(r.content)
+            assert set(head["ms"]) >= {"operand", "gemm", "keyswitch", "total"}
+            assert reply == rust.masks(mid, rust.unpack_key(key), bodies, 17)[0]  # the Rust provider's bytes
+            assert cl.finish(h, reply) == 0
+            rr, wr = cl.take(h)
+            assert np.array_equal(wr.astype(np.int64), (rr.astype(np.int64) @ w.T) % (1 << 32))
+            cl.ex.pgw_ndm_group_end()
+        if strategy == "disk":
+            assert prov.store is not None and mid in prov.store.files
+        if strategy == "mix":
+            assert prov.cached_rows() == prov.pads(mid)[2]
+        cl.ex.pgw_ndm_close()

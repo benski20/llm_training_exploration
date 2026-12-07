@@ -49,7 +49,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from pgw.core.errors import ConfigError
-from pgw.service.ndm_provider import SLOTS, NdmProvider, PackMatrices, load_lib
+from pgw.service.ndm_provider import SLOTS, NdmProvider, PackMatrices, load_lib, make_provider
 
 __all__ = ["MAX_KEYS_PER_SESSION", "NdmRoute", "NdmSettings", "ndm_route_from_env"]
 
@@ -79,6 +79,17 @@ class NdmSettings:
     key_ttl_s: float = 900.0
     #: ``PGW_BROWSER_NDM_MAX_KEYS``: reply keys held for all sessions (8.4 MB each at 64 slots)
     max_keys: int = 16
+    #: ``PGW_BROWSER_NDM_DEVICE``: ``cpu`` (the Rust kernels, the default), ``cuda`` or ``cuda:<n>`` (the torch
+    #: kernels of :mod:`pgw.service.ndm_torch`), ``torch-cpu`` (those on the CPU, for tests)
+    device: str = "cpu"
+    #: ``PGW_BROWSER_NDM_STRATEGY`` (torch devices): where key-switch operands live: ``recompute``, ``disk``, ``mix``
+    strategy: str = "recompute"
+    #: ``PGW_BROWSER_NDM_VRAM_MB`` (``mix``): device memory for pinned operands
+    vram_mb: int = 0
+    #: ``PGW_BROWSER_NDM_STORE_DIR`` (``disk``, ``mix``): local directory for operands (64 KB per output row)
+    store_dir: str = ""
+    #: ``PGW_BROWSER_NDM_STORE_GB``: largest size of that directory per model (0: no limit)
+    store_gb: float = 0.0
 
     @classmethod
     def from_env(cls, env: Mapping[str, str]) -> NdmSettings:
@@ -102,7 +113,21 @@ class NdmSettings:
         lib = (env.get("PGW_NDM_LIB") or "").strip()
         if not lib:
             raise ConfigError("PGW_BROWSER_NDM=1 needs PGW_NDM_LIB: the path of libpgw_ndm.so (build rust/pgw-ndm)")
-        return cls(lib=lib, slots=int(num("PGW_BROWSER_NDM_SLOTS", d.slots, 16)),
+        device = (env.get("PGW_BROWSER_NDM_DEVICE") or d.device).strip().lower()
+        strategy = (env.get("PGW_BROWSER_NDM_STRATEGY") or d.strategy).strip().lower()
+        store_dir = (env.get("PGW_BROWSER_NDM_STORE_DIR") or "").strip()
+        if device not in ("cpu", "torch-cpu", "cuda") and not (device.startswith("cuda:") and device[5:].isdigit()):
+            raise ConfigError(f"PGW_BROWSER_NDM_DEVICE must be cpu, cuda, cuda:<n> or torch-cpu, not {device!r}")
+        if strategy not in ("recompute", "disk", "mix"):
+            raise ConfigError(f"PGW_BROWSER_NDM_STRATEGY must be recompute, disk or mix, not {strategy!r}")
+        if device == "cpu" and (strategy != "recompute" or store_dir):
+            raise ConfigError("PGW_BROWSER_NDM_STRATEGY and PGW_BROWSER_NDM_STORE_DIR are for a torch device "
+                              "(PGW_BROWSER_NDM_DEVICE=cuda); the CPU provider has PGW_BROWSER_NDM_CACHE_MB")
+        if strategy == "disk" and not store_dir:
+            raise ConfigError("PGW_BROWSER_NDM_STRATEGY=disk needs PGW_BROWSER_NDM_STORE_DIR")
+        return cls(device=device, strategy=strategy, store_dir=store_dir,
+                   vram_mb=int(num("PGW_BROWSER_NDM_VRAM_MB", d.vram_mb, 0)),
+                   store_gb=num("PGW_BROWSER_NDM_STORE_GB", d.store_gb, 0.0), lib=lib, slots=int(num("PGW_BROWSER_NDM_SLOTS", d.slots, 16)),
                    threads=int(num("PGW_BROWSER_NDM_THREADS", d.threads, 0)),
                    cache_mb=int(num("PGW_BROWSER_NDM_CACHE_MB", d.cache_mb, 0)),
                    row_cost=num("PGW_BROWSER_NDM_ROW_COST", d.row_cost, 0.0),
@@ -133,7 +158,8 @@ class NdmRoute:
         self._busy = asyncio.Lock()  # one mask computation at a time: it uses every core it is given
         self.seconds: dict[str, float] = {}
         log.info("browser ndm route on (UNREVIEWED experiment): %d slots per group, operand cache %d MB, "
-                 "%s budget rows per mask slot", settings.slots, settings.cache_mb, settings.row_cost)
+                 "%s budget rows per mask slot, device %s%s", settings.slots, settings.cache_mb, settings.row_cost,
+                 settings.device, "" if settings.device == "cpu" else f" (operands: {settings.strategy})")
 
     # ---- pieces ------------------------------------------------------------------------------------------------
     def _provider(self, fp: str) -> NdmProvider:
@@ -142,9 +168,11 @@ class NdmRoute:
             m = next((x for x in self.ch._models() if str(x.fingerprint) == fp), None)
             if m is None or getattr(m, "pack_path", None) is None:
                 raise _Refused(403, "permission_denied", "This channel does not serve this model.")
-            p = self._providers[fp] = NdmProvider(
+            p = self._providers[fp] = make_provider(
                 self.lib, PackMatrices(m.pack_path), d=self.s.slots, threads=self.s.threads,
-                cache_bytes=self.s.cache_mb << 20)
+                cache_bytes=self.s.cache_mb << 20, device=self.s.device, strategy=self.s.strategy,
+                vram_bytes=self.s.vram_mb << 20, store_dir=self.s.store_dir or None,
+                store_bytes=int(self.s.store_gb * 2**30))
         return p
 
     async def _charge(self, account_id: str, addr: str, rows: float, kernel_rows: int) -> None:
@@ -313,7 +341,7 @@ class NdmRoute:
         await self._charge(sess.account_id, addr, cost, m_pad)
         async with self._busy:
             reply, stats = await asyncio.to_thread(prov.masks, mid, entry[0], payload, slots)
-        for name in ("operand_s", "gemm_s", "keyswitch_s", "load_s", "total_s"):
+        for name in ("operand_s", "gemm_s", "keyswitch_s", "load_s", "total_s", "read_s", "write_s"):
             self._add(name, stats.get(name, 0.0))
         self._add("mask_rows", stats.get("rows", 0.0))
         return self._frame({"ms": {n[:-2]: round(1e3 * v, 2) for n, v in stats.items() if n.endswith("_s")}}, reply)

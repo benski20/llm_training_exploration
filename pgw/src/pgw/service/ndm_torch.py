@@ -615,7 +615,7 @@ class TorchNdmProvider(NdmProvider):
     def prepare(self, mids: Sequence[str]) -> dict[str, float]:
         """Fill the tiers for ``mids`` ahead of requests (pins and disk files); returns the seconds per stage."""
         stats: dict[str, float] = {}
-        with self._tlock, torch.inference_mode():
+        with self._tlock, torch.no_grad():
             for mid in mids:
                 _m, _n, m_pad, n_pad = self.pads(mid)
                 w = self._weights(mid)
@@ -631,7 +631,7 @@ class TorchNdmProvider(NdmProvider):
         beta = self.lib.unpack_key(wire, self.d)
         if beta is None:
             return None
-        with torch.inference_mode():
+        with torch.no_grad():
             return self.k.key(beta)
 
     def masks(self, mid: str, beta: Any, bodies: bytes, slots: int) -> tuple[bytes, dict[str, float]]:
@@ -652,7 +652,7 @@ class TorchNdmProvider(NdmProvider):
                 raise ValueError("ndm: wrong slot count or body length")
         k = self.k
         stats: dict[str, float] = {"operand_s": 0.0}
-        with self._tlock, torch.inference_mode():
+        with self._tlock, torch.no_grad():
             t0 = time.perf_counter()
             w = self._weights(mid)
             plan = self._plan(mid, w, n_pad)
