@@ -243,11 +243,11 @@ export class Client {
       for (const k of ['small', 'embed', 'weights']) dest[k] = { ptr: ex.pgw_alloc(B[k].bytes) };
     }
     // 4 pieces at a time; each is verified before it is stored or used
-    let next = 0;
+    let next = 0, failed = false;
     const lane = async () => {
-      while (next < jobs.length) {
+      while (next < jobs.length && !failed) {
         const j = jobs[next++];
-        const buf = await this.getPiece(backend, assetsBase, j.piece, tick);
+        const buf = await this.getPiece(backend, assetsBase, j.piece, tick).catch((e) => { failed = true; throw e; });
         const d = dest[j.k];
         if (!d) continue;                           // streaming: weights and embeddings stay in storage
         if (d.js) d.js.set(buf, j.off);

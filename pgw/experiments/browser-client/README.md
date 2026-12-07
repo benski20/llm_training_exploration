@@ -1,77 +1,140 @@
-# Browser client: feasibility spike (2026-12-07)
+# Browser client: a page that is the PGW client (2026-12-07)
 
-Question: can a visitor's **browser be the PGW client** (no installation; keys, masks and plaintext only in the
-page; our servers see masked data only)? This directory is a time-boxed spike, **not a product**.
+A visitor's **browser is the PGW client**: no installation; keys, masks and plaintext stay in the page; the
+provider sees masked data only. This directory holds the page for a public preview link (Qwen2.5-0.5B), the
+path for models too large for one WebAssembly memory (7B shapes), and their tests. It is a preview, **not a
+product**, and has had no independent security review.
 
 Marks: **M** measured here (4 shared vCPUs, CPU provider on localhost, headless Chromium), **R** from the
 repository's docs or code, **A** arithmetic from R and M figures.
 
-## Verdict
+## State
 
-* **Feasible, and it runs.** Qwen2.5-0.5B generates in headless Chromium against the unmodified compute service
-  (`/pgw/v1/stream`, WebSocket): prompt token ids equal the native tokenizer's, generated tokens equal the native
-  engine's (24 of 24, and a 2-token answer), and the first step's 151,936 logits are **bit-identical**
-  (SHA-256) (M). A reply with one flipped bit is refused by the Freivalds check before it is used (M).
-* **Architecture: (b) a Rust core compiled to WebAssembly with a thin JavaScript shell.** 100 KB of wasm, no
-  wasm-bindgen, no Emscripten. It reuses the audited `rust/pgw-core-rs` unchanged (seed expansion, ring, Freivalds)
-  and the pinned float kernels of `pgw-fast` (copied: `layer.rs`, `attn.rs` v1). (a) Pyodide is out: the client
-  path imports torch (`pyproject.toml` base dependencies: numpy, torch, cryptography, pydantic, msgpack,
-  safetensors, httpx, transformers, tokenizers, jinja2), and `pgw-fast` links pyo3, rustls and AWS-LC. (c)
-  TypeScript/WebGPU would re-derive the bit-exact float path for no gain: the client's float work is 0.2 ms per
-  round trip (M).
-* **Speed is set by the network, not by the browser.** Localhost: 4.0-4.4 tokens/s at 0.5B, of which the browser
-  spends 0.2 ms per round trip plus 65 ms per token on the LM head; the rest is the CPU provider and the socket
-  (M). Over a WAN (A, same formula as `benchmarks/wan_model.py`; R: 0.35 tok/s measured natively at RTT 20 ms on
-  100/20 Mbit/s): 0.5B about 0.45 tok/s at RTT 20 ms, 1.1-1.5 at RTT 5 ms. 7B: 0.25-0.34 tok/s at RTT 20 ms.
-* **The thin client the owner asked for ("virtually no work", no weights in the page) does not exist yet.** See
-  "Masks" below: `pks-v3`'s hint is per client today (it depends on a private seed), building it needs the weights
-  or tens of GB of streaming, and the check values need one pass over the weights. This prototype makes masks with
-  the `plain` scheme in the page (74 ms per mask slot at 0.5B, single thread, M), which needs the 359 MB of public
-  int8 weights and costs the page as many integer multiply-adds per token as running the int8 model itself.
-  That is honest to state on the page: at 0.5B the visitor's device could run the model alone.
+* **0.5B runs and is exact.** Sign-up, chat, multi-turn on the kept KV cache, sampling, stop. With greedy
+  decoding the prompt ids, the tokens (two prompts and a two-turn conversation) and the first step's logits
+  (SHA-256) equal the native reference (M, 33 driver checks, all pass).
+* **Local linears are the default** (`SPEED.md`): the page computes qkv, o and down itself from the public int8
+  weights, the provider computes gate_up only: 24 round trips per token at 0.5B (28 at 7B) instead of 96 (112).
+  `?local=0` keeps the old schedule. Masks, checks and wire format are unchanged.
+* **Fail closed.** Every model file is checked against the manifest's SHA-256 before use (a file with one
+  flipped bit is discarded, nothing runs, the download resumes on the next visit). A tampered reply fails its
+  Freivalds check, is not used, and the conversation stops. A mask row is used once: cursors only grow, they
+  advance before anything is sent, rows are wiped after use, and "New chat" keeps the cursors.
+* **Two ways to hold the model.** *memory* (below 1.5 GB: files in the Cache API, everything in one wasm
+  memory) and *streaming* (files in the browser's private file system (OPFS), never whole in wasm; head and
+  check values built by streaming; masks made by background workers, each with its own seed from
+  `crypto.getRandomValues`; local linears in workers that each hold a range of output rows). `?stream=1` forces
+  streaming; the tests run 0.5B through it and it is exact (M). A synthetic model with 7B layer shapes (6 of 28
+  layers, 2.5 GB) loads through it (M, `tools/run_synth.js`). **Real 7B has not been run**: see "7B".
+
+Measured, localhost, 0.5B (M): 5.5 tokens/s (4.4-5.6 across runs), 0.09 MB up and 0.94 MB down per token, first
+token 1.1-2.0 s, first visit 636.9 MB and ready in 7.5-9.4 s, return visit ready in 5-6 s with no model bytes
+fetched, wasm memory 0.9-1.0 GB (streaming: 287 MB in the client plus the workers), two tabs 4.4 + 4.5 tokens/s.
+Away from localhost the speed is about `1 / (24 x round-trip time)`: `SPEED.md` measured 1.13 tokens/s at RTT
+20 ms on a 20/100 Mbit/s line.
 
 ## What is here
 
 | path | what |
 |---|---|
-| `core/` | `pgw-web-core`: the client as one wasm module (C ABI). Embedding, RMSNorm, RoPE, attention, SiLU (pinned formulation), capped quantization (K32A12C27), masking, Freivalds (7 vectors) + range check before use, unmask, int8 LM head, greedy. Single-use masks: monotonic cursors, rows wiped when used; any failed check poisons the state |
-| `web/` | `index.html` (minimal chat), `client.js` (fetch, WebSocket, msgpack framing), `tokenizer.js` (byte-level BPE + ChatML template) |
-| `tools/reference.py` | the native reference (gateway engine, `PlainBackend`, `float_ops="native"`, int8 head) and the export of the public files the page downloads |
-| `tools/run.js` | static server with cross-origin isolation headers + headless Chromium driver, compares with the reference |
+| `core/` | `pgw-web-core`: the client as one wasm module (C ABI, no wasm-bindgen). Reuses `rust/pgw-core-rs` (seed expansion, ring, Freivalds). `cargo test --release`: 10 flow tests |
+| `web/` | the page: `index.html`, `style.css`, `favicon.svg`, `app.js` (screens), `worker.js` + `client.js` (the client, in a Web Worker), `store.js` (verified files), `maskworker.js`, `localworker.js`, `tokenizer.js`, `pgw_web_core.wasm` (committed; `BUILD.md` has the build command and hashes). No inline script, no third-party host |
+| `tools/export_assets.py` | pack -> public model files in 16 MB pieces + `manifest.json` (file, bytes, SHA-256, model, ring, pack fingerprint) |
+| `tools/reference.py` | native reference tokens and logits hashes (gateway engine, `PlainBackend`) |
+| `tools/devserver.js` | development server with the `/c/` contract (sign-up, config, assets, WebSocket relay to a compute service) |
+| `tools/run.js` | headless Chromium checks against the dev server; `tools/run_public.js`: the same comparison against a deployed URL |
+| `tools/synth_assets.py`, `tools/run_synth.js`, `tools/bench_shapes.js` | load test and kernel timings at a large model's shapes, no pack needed |
+| `SPEED.md`, `speed/` | the round-trip study that led to local linears |
 
 ## Reproduce
 
 ```bash
 cd pgw && export PYTHONPATH=$PWD/src PACK=/root/.pgw-client-demo/packs/qwen2.5-0.5b-instruct
 # provider (CPU, loopback, no credentials: development only)
-PGW_SERVICE_ALLOW_UNAUTHENTICATED=true PGW_SERVICE_HOST=127.0.0.1 PGW_SERVICE_PORT=18555 PGW_SERVICE_DEVICE=cpu \
+PGW_SERVICE_ALLOW_UNAUTHENTICATED=true PGW_SERVICE_HOST=127.0.0.1 PGW_SERVICE_PORT=18571 PGW_SERVICE_DEVICE=cpu \
   PGW_SERVICE_PACKS="[\"$PACK\"]" PGW_SERVICE_RINGS='["K32A12C27"]' python -m pgw.cli service serve &
-# native reference + public files
-python experiments/browser-client/tools/reference.py --pack $PACK --assets /dev/shm/bc/assets --tokens 24 \
-  --prompt "Write two sentences about the sea." --out /dev/shm/bc/ref2.json
-# wasm (rustup target add wasm32-unknown-unknown)
-cd experiments/browser-client/core && cargo test --release && \
-  CARGO_TARGET_DIR=/dev/shm/bc/target RUSTFLAGS="-C target-feature=+simd128" \
-  cargo build --release --target wasm32-unknown-unknown && cd ..
-node tools/run.js --assets /dev/shm/bc/assets --ref /dev/shm/bc/ref2.json --tokens 24 \
-  --prompt "Write two sentences about the sea." \
-  --wasm /dev/shm/bc/target/wasm32-unknown-unknown/release/pgw_web_core.wasm
-node tools/run.js --assets /dev/shm/bc/assets --tokens 4 --tamper --wasm ...     # must fail closed
+cd experiments/browser-client
+python tools/export_assets.py --pack $PACK --out /dev/shm/bc/assets
+python tools/reference.py --pack $PACK --tokens 24 --out /dev/shm/bc/ref.json \
+  --case "What is the capital of France? Answer in one word." --case "Write two sentences about the sea." \
+  --case "Name one large city in Italy.|||What country is it in? One word."
+(cd core && CARGO_TARGET_DIR=/dev/shm/bc/target cargo test --release)
+tools/build.sh                                   # only after a change in core/
+node tools/run.js --assets /dev/shm/bc/assets --ref /dev/shm/bc/ref.json \
+  --upstream ws://127.0.0.1:18571/pgw/v1/stream  # [--only main,reload,stream,two_tabs,tamper,limits,corrupt_asset,picker,phone]
 ```
 
-Output (M, abridged):
+The page takes test options in the URL: `temperature, top_p, top_k, max_tokens, chunk, logits=1, torchvec,
+stream=1, local, workers, lworkers, model`.
 
-```text
-"text": "The sea is vast and boundless, a vast expanse of blue and white, where the waves crash against the shore"
-"prompt_ids_equal": true, "tokens_equal_native": true, "first_logits_bit_identical": true
-"decode": {"tokens": 23, "trips_per_token": 96, "tok_per_s": 4.37, "ms_per_token": 228.6,
-           "client_ms_per_trip": 0.194, "head_ms_per_token": 65, "wait_ms_per_trip": 1.51,
-           "provider_ms_per_trip": 0.791, "up_MB_per_token": 0.739, "down_MB_per_token": 1.229}
-first prompt ("capital of France", 41 prompt rows): startup 5.2 s after a 640 MB download from localhost
-  (int8 head 1.7 s, check values 2.2 s), 48 mask slots 3.5 s, first token 2.2 s (29.7 MB up, 49.9 MB down),
-  wasm memory 913 MB, JS heap 37 MB, crossOriginIsolated true
---tamper: "ok": false, "error": "Error: integrity_check_failed (code -1): the reply was not used"
+## What a server must host
+
+Under `/c/` (all with COOP same-origin, COEP require-corp, CORP same-origin and the CSP of the contract):
+
+* `/c/` -> `web/index.html`, and next to it `app.js client.js favicon.svg localworker.js maskworker.js
+  pgw_web_core.wasm store.js style.css tokenizer.js worker.js` (wasm as `application/wasm`). Not immutable:
+  the page is trusted anew at each visit. Their bundle SHA-256 is in `web/BUILD.md` and under "About this preview".
+* `/c/assets/` -> every file of the export directory, flat: `manifest.json` (**not** immutable, `no-cache`) and
+  the `<fp8>-<group>-<nnn>-<sha12>.bin` pieces (immutable; the name carries the hash). 0.5B: 41 pieces, 636.9 MB.
+* `/c/config`, `/c/signup`, `/c/stream` as in the contract.
+
+Asked of the contract, all optional: `limits` keys `max_prompt_tokens`, `max_new_tokens`, `max_context_tokens`
+(the page falls back to 256 / 200 / the manifest's `max_pos`); `/c/config` may add
+`"models":[{"model","ring","manifest"},...]` to offer more than one model (the first is the default).
+
+## 7B
+
+Not run: there is no 7B pack or provider here. What exists is the code path (streaming, exact on 0.5B) and a
+load at 7B shapes. Hard limits a browser sets: one wasm memory is 32-bit (4 GB), so weights can never sit in one
+memory beyond about 3B: hence OPFS files, an int8 head (545 MB at 7B) and local-linear weights split across
+workers; storage quota (Chromium grants up to about 60 % of the disk; the picker reads
+`navigator.storage.estimate()` and refuses a model that does not fit); phones are out for 7B (memory).
+
+```bash
+# (a) public files of a 7B pack, into the same flat directory as the 0.5B files (about 7.6 GB, a few minutes)
+python tools/export_assets.py --pack <7B pack> --out <assets dir> --manifest-name manifest.qwen2.5-7b-instruct.json
+#     then list it in /c/config: "models":[{0.5B entry},{"model":"qwen2.5-7b-instruct","ring":"K32A12C27",
+#     "manifest":"/c/assets/manifest.qwen2.5-7b-instruct.json"}]; the provider must serve the 7B pack on that ring
+# (b) native reference, on any machine with the pack
+python tools/reference.py --pack <7B pack> --tokens 8 --case "What is the capital of France? Answer in one word." --out ref7b.json
+# (c) headless run against the public link; exit code 0 only if prompt ids and tokens equal the reference
+node tools/run_public.js --url https://HOST/c/ --email you@example.com --model qwen2.5-7b-instruct \
+  --ref ref7b.json --profile /data/pgw-profile --torchvec 16     # 8 if ref7b.json was made on a CPU without AVX-512
 ```
+
+(d) Test machine: 8 cores, 16 GB memory, 20 GB free disk for the browser profile (the files take 7.6 GB), Node
+with Playwright's Chromium. Expect (A from M at these shapes, one mask worker and two local-linear workers):
+
+| | 7B expectation | from |
+|---|---|---|
+| first-visit download | 7.6 GB: 11 min at 100 Mbit/s, 1-2 min at 1 Gbit/s (hashing and writing ran at 170 MB/s here) | M synthetic |
+| every start | 1-2 min: read and hash 7.6 GB, head 6 s, check values 30 s (1.07 s per layer), load 2.7 GB into the local workers | M synthetic, A |
+| memory | client wasm about 1.2 GB, local workers 2.7 GB, mask worker 0.3 GB: 5-6 GB for the browser | M 0.8 GB client and 2.7 GB browser at 6 layers, A |
+| masks | 0.58 s per token on one thread (gate_up only), in the background; 64 tokens of masks kept ready (297 MB) | M `bench_shapes.js` |
+| page work per token | local linears 0.46 s on one thread (0.23 s on two workers), head 0.17 s | M `bench_shapes.js`, A |
+| bytes per token | 0.40 MB up, 4.24 MB down | A |
+| tokens/s, 1 Gbit/s line | RTT 5 ms: 1.6; 20 ms: 1.0; 50 ms: 0.5 | A: 28 x (RTT + 1 ms) + 0.40 s + transfer |
+| tokens/s, 20/100 Mbit/s line | RTT 5 ms: 0.9; 20 ms: 0.65; 50 ms: 0.4 | A |
+
+One mask worker makes a token's masks in 0.58 s, so above about 1.7 tokens/s a second worker is needed
+(`?workers=2`). What remains for 7B: a pack, a provider serving it, and one run of (c). Untested risks: OPFS
+throughput and quota on real disks, memory pressure with 5-6 GB in one browser, the final norm's `torchvec`.
+
+## Remaining risks for a public link
+
+* The page's code is served by us and trusted at each visit; the manifest is fetched from the same server and
+  is not pinned in the bundle. A changed server can change both. The bundle SHA-256 shown on the page only helps
+  a visitor who compares it with `web/BUILD.md` out of band.
+* No independent security review. The provider still sees network address, timing, lengths, and the email.
+* The dev server's test hooks (`tamper+`, `budget+`, `busy+` email prefixes) exist only in `tools/devserver.js`.
+* Only headless Chromium was tested. Safari: `connect-src 'self'` has not always covered `wss:` on the same
+  host; workers started from a worker and OPFS sync handles need recent versions. Phones: 1 GB of wasm memory
+  at 0.5B may be refused or the tab killed.
+* Mask workers draw independent seeds from `crypto.getRandomValues`: same derivation as the core, not reviewed.
+* A visitor at 0.5B downloads the whole public model (637 MB): their device could run it alone.
+
+The sections below are the record of the first feasibility spike (96 round trips per token, greedy only);
+figures there predate local linears.
 
 ## Findings
 
@@ -200,15 +263,3 @@ slot 1.93 + 1.37 MB at 0.5B and 6.60 + 6.26 MB at 7B (R) unless made while idle.
 * The provider sees what it sees today: uniform `x_hat`, linear ids, row counts, timing, the visitor's address.
 * Not reviewed by anyone. pks-v3 remains pending external review (R).
 
-## Remaining work (ordered)
-
-1. Provider: anonymous browser channel on the web listener (session token without an account, WebSocket route,
-   Origin check, per-address rate / concurrency / token caps, static files with COOP/COEP and immutable caching),
-   public TLS certificate. About 4 h.
-2. Page: pinned SHA-256 of every model file, Cache API / OPFS caching, a Web Worker around the core, multi-turn
-   chat on the kept KV cache, sampling beyond greedy, masks made while the visitor types. About 4 h.
-3. End-to-end tests in headless Chromium in CI (`tools/run.js`): tokens, tamper, two tabs, reload. About 2 h.
-4. Pin the final norm and RoPE table in the native reference. About 2 h plus a reference change.
-5. Thin client: port the `pks-v3` client kernels to wasm, measure per-slot work, decide the public-hint question
-   with a cryptographer, weight-streaming check values. Weeks, with a review in the path.
-6. fused2, speculation and a narrower wire in the browser core. Weeks.

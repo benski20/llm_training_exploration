@@ -260,21 +260,68 @@ const scenarios = {
     await page.context().close();
   },
 
-  // a model file with one flipped bit (fresh origin, empty cache): refused, nothing runs, nothing is cached
+  // a model file with one flipped bit (fresh origin, empty cache): refused, nothing runs, nothing is cached;
+  // then the interrupted download resumes with the pieces already here. Both ways of holding the files.
   async corrupt_asset(browser) {
     const manifest = JSON.parse(fs.readFileSync(path.join(ASSETS, 'manifest.json')));
     const victim = manifest.blobs.weights.pieces[1].file;
-    const srv = await startServer({ assets: ASSETS, upstream: arg('upstream'), wasm: arg('wasm'), testHooks: true, corruptAsset: victim });
+    for (const mode of ['memory', 'streaming']) {
+      const srv = await startServer({ assets: ASSETS, upstream: arg('upstream'), wasm: arg('wasm'), testHooks: true, corruptAsset: victim });
+      const page = await open(browser, srv.url + GREEDY + (mode === 'streaming' ? '&stream=1' : ''));
+      await signup(page, 'corrupt@example.com');
+      const st = await waitReady(page);
+      const text = await page.textContent('#loading-text');
+      const kept = await page.evaluate(async (f) => {
+        if (await (await caches.open('pgw-model-files-v1')).match(new URL('assets/' + f, location.href).href)) return true;
+        try {
+          const top = await (await navigator.storage.getDirectory()).getDirectoryHandle('pgw-model-files');
+          for await (const dir of top.values()) { try { await dir.getFileHandle(f); return true; } catch (e) { /* not there */ } }
+        } catch (e) { /* no store */ }
+        return false;
+      }, victim);
+      check(`corrupted model file is refused, ${mode} (fail closed, clear message, not kept)`,
+        !st.ready && st.errors[0] && st.errors[0].code === 'asset_mismatch' && /SHA-256/.test(text) && !kept && srv.stats.frames_up === 0 &&
+        (await page.isDisabled('#send')), (st.errors[0] ? st.errors[0].message : 'page became ready') + ` [kept ${kept}, frames ${srv.stats.frames_up}, text ${/SHA-256/.test(text)}]`);
+      await page.waitForTimeout(1500);             // let the other download lanes finish their pieces
+      srv.options.corruptAsset = null;             // the server is repaired
+      const b0 = srv.stats.asset_bytes;
+      await page.reload();
+      const st2 = await waitReady(page);
+      const again = srv.stats.asset_bytes - b0;
+      check(`interrupted download resumes, ${mode} (only the missing pieces are fetched)`,
+        !!st2.ready && st2.ready.mode === mode && again > 0 && again < manifest.total_bytes && st2.ready.stats.cached_bytes > 0 &&
+        st2.ready.stats.download_bytes + st2.ready.stats.cached_bytes === manifest.total_bytes,
+        `${r1(again / 1e6)} MB of ${r1(manifest.total_bytes / 1e6)} MB fetched on the second visit`);
+      await page.context().close();
+      await srv.close();
+    }
+  },
+
+  // two models on offer: the sign-up screen lets the visitor pick; the pick is used
+  async picker(browser) {
+    const dir = ASSETS.replace(/\/+$/, '') + '-picker';
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.mkdirSync(dir);
+    for (const f of fs.readdirSync(ASSETS)) fs.symlinkSync(path.join(ASSETS, f), path.join(dir, f));
+    const m = JSON.parse(fs.readFileSync(path.join(ASSETS, 'manifest.json')));
+    m.model += '-second';
+    fs.writeFileSync(path.join(dir, 'manifest.second.json'), JSON.stringify(m));
+    const srv = await startServer({ assets: dir, upstream: arg('upstream'), wasm: arg('wasm'), testHooks: true });
     const page = await open(browser, srv.url + GREEDY);
-    await signup(page, 'corrupt@example.com');
+    await page.waitForSelector('#models:not([hidden])');
+    const names = await page.$$eval('#models input', (els) => els.map((e) => [e.value, e.checked, e.disabled]));
+    await page.check(`#models input[value="${m.model}"]`);
+    fs.mkdirSync(SHOTS, { recursive: true });
+    await page.screenshot({ path: path.join(SHOTS, 'signup-models.png') });
+    await signup(page, 'picker@example.com');
     const st = await waitReady(page);
-    const text = await page.textContent('#loading-text');
-    const cached = await page.evaluate(async (f) => !!(await (await caches.open('pgw-model-files-v1')).match(new URL('assets/' + f, location.href).href)), victim);
-    check('corrupted model file is refused (fail closed, clear message, not cached)',
-      !st.ready && st.errors[0] && st.errors[0].code === 'asset_mismatch' && /SHA-256/.test(text) && !cached && srv.stats.frames_up === 0 &&
-      (await page.isDisabled('#send')), st.errors[0] ? st.errors[0].message : 'page became ready');
+    const r = st.ready ? await ask(page, REF.cases[0].turns[0].user) : {};
+    check('model picker: two models offered, the first is the default, the picked one runs',
+      names.length === 2 && names[0][1] && !names[1][1] && !!st.ready && st.ready.model === m.model && r.turn && sameAsRef(r.turn, REF.cases[0].turns[0]).tokens,
+      JSON.stringify(names));
     await page.context().close();
     await srv.close();
+    fs.rmSync(dir, { recursive: true, force: true });
   },
 
   // phone width screenshot (not part of the checks)

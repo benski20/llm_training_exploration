@@ -18,6 +18,7 @@ let info = null;          // from the worker when it is ready
 let turn = null;          // the answer being generated: { id, el, t0 }
 let turnSeq = 0;
 let sawNetwork = false, netT0 = 0, netBytes0 = 0;
+let initFailed = false;
 
 function show(which) {
   $('signup').hidden = which !== 'signup';
@@ -129,6 +130,7 @@ function setBusy(busy) {
 }
 
 function onProgress(p) {
+  if (initFailed) return;       // the message of a failed start stays on screen
   const bar = $('bar');
   if (p.phase === 'files') {
     bar.max = p.total;
@@ -214,6 +216,7 @@ function onError(m) {
     return;
   }
   if (m.during === 'init') {
+    initFailed = true;
     $('loading-text').textContent = m.message;
     $('loading-text').classList.add('error');
     return;
@@ -255,6 +258,7 @@ function startChat(token) {
   $('loading-text').textContent = 'Starting';
   $('messages').textContent = '';
   sawNetwork = false;
+  initFailed = false;
   worker = new Worker('worker.js', { type: 'module' });
   worker.onmessage = (ev) => {
     const m = ev.data;

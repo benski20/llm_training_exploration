@@ -226,7 +226,7 @@ function startServer(o) {
   return new Promise((resolve) => {
     server.listen(o.port || 0, o.host || '127.0.0.1', () => {
       const port = server.address().port;
-      resolve({ server, port, url: `http://127.0.0.1:${port}/c/`, stats, tokens, limits, close: () => new Promise((r) => { server.closeAllConnections(); server.close(r); }) });
+      resolve({ options: o, server, port, url: `http://127.0.0.1:${port}/c/`, stats, tokens, limits, close: () => new Promise((r) => { server.closeAllConnections(); server.close(r); }) });
     });
   });
 }
