@@ -1,88 +1,263 @@
-// Serve the page (with cross-origin isolation headers) and drive it in headless Chromium.
-//   node tools/run.js --assets /dev/shm/bc/assets --wasm /dev/shm/bc/target/wasm32-unknown-unknown/release/pgw_web_core.wasm \
-//        --ws ws://127.0.0.1:18555/pgw/v1/stream [--prompt "..."] [--tokens 8] [--tamper] [--ref ref.json]
-const http = require('http');
+// End-to-end tests of the page in headless Chromium, through the contract routes of tools/devserver.js
+// (which proxies the compute channel to a locally started provider).
+//
+//   node tools/run.js --assets /dev/shm/bc/assets --ref /dev/shm/bc/ref.json [--shots shots] [--only name,name]
+//                     [--upstream ws://127.0.0.1:18555/pgw/v1/stream] [--wasm FILE]
+//
+// ref.json comes from tools/reference.py with three cases: two single prompts and one two-turn conversation.
+// Exit code 0 only if every check passed.
 const fs = require('fs');
 const path = require('path');
 const { chromium } = require('playwright');
+const { startServer } = require('./devserver.js');
 
 const arg = (k, d) => { const i = process.argv.indexOf('--' + k); return i < 0 ? d : process.argv[i + 1]; };
-const flag = (k) => process.argv.includes('--' + k);
-const WEB = path.join(__dirname, '..', 'web');
 const ASSETS = arg('assets');
-const WASM = arg('wasm');
-const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.json': 'application/json', '.wasm': 'application/wasm' };
+const REF = JSON.parse(fs.readFileSync(arg('ref')));
+const SHOTS = arg('shots', path.join(__dirname, '..', 'shots'));
+const ONLY = arg('only') ? arg('only').split(',') : null;
+const GREEDY = `?temperature=0&max_tokens=${REF.max_tokens}&logits=1`;
+const eq = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+const r1 = (x) => Math.round(x * 10) / 10;
+const checks = [];
+const report = {};
+function check(name, ok, detail) {
+  checks.push({ name, ok: !!ok });
+  console.log((ok ? 'PASS  ' : 'FAIL  ') + name + (detail ? '  ' + detail : ''));
+}
 
-const server = http.createServer((req, res) => {
-  const u = new URL(req.url, 'http://x');
-  let f;
-  if (u.pathname === '/pgw_web_core.wasm') f = WASM;
-  else if (u.pathname.startsWith('/assets/')) f = path.join(ASSETS, path.basename(u.pathname));
-  else f = path.join(WEB, u.pathname === '/' ? 'index.html' : path.basename(u.pathname));
-  fs.stat(f, (err, st) => {
-    if (err) { res.writeHead(404); res.end(); return; }
-    res.writeHead(200, {
-      'Content-Type': TYPES[path.extname(f)] || 'application/octet-stream',
-      'Content-Length': st.size,
-      'Cross-Origin-Opener-Policy': 'same-origin',
-      'Cross-Origin-Embedder-Policy': 'require-corp',
-      'Cross-Origin-Resource-Policy': 'same-origin',
-      'Cache-Control': 'no-store',
-    });
-    fs.createReadStream(f).pipe(res);
+async function open(browser, url, opts = {}) {
+  const ctx = opts.context || await browser.newContext({ viewport: opts.viewport || { width: 1100, height: 800 }, deviceScaleFactor: 2 });
+  const page = await ctx.newPage();
+  page.problems = [];
+  page.on('console', (m) => { if (m.type() === 'error' || /Content Security Policy|Refused to/i.test(m.text())) page.problems.push(m.text()); });
+  page.on('pageerror', (e) => page.problems.push('pageerror: ' + String(e)));
+  await page.addInitScript(() => {
+    window.__csp = [];
+    document.addEventListener('securitypolicyviolation', (e) => window.__csp.push(e.violatedDirective + ' ' + e.blockedURI));
   });
-});
+  await page.goto(url);
+  return page;
+}
+async function signup(page, email) {
+  await page.fill('#email', email);
+  await page.click('#start');
+}
+async function waitReady(page) {
+  await page.waitForFunction(() => window.__pgw && (window.__pgw.ready || window.__pgw.errors.length), null, { timeout: 20 * 60e3 });
+  return page.evaluate(() => window.__pgw);
+}
+async function ask(page, text) {
+  const before = await page.evaluate(() => [window.__pgw.turns.length, window.__pgw.errors.length]);
+  await page.fill('#input', text);
+  await page.press('#input', 'Enter');
+  await page.waitForFunction(([t, e]) => window.__pgw.turns.length > t || window.__pgw.errors.length > e, before, { timeout: 20 * 60e3 });
+  const s = await page.evaluate(() => window.__pgw);
+  return s.turns.length > before[0] ? { turn: s.turns[s.turns.length - 1] } : { error: s.errors[s.errors.length - 1] };
+}
+async function newChat(page) {
+  await page.click('#new-chat');
+  await page.waitForFunction(() => document.querySelectorAll('#messages .msg').length === 1);
+}
+function sameAsRef(turn, ref) {
+  return { ids: eq(turn.prompt_ids, ref.prompt_ids), tokens: eq(turn.tokens, ref.tokens), logits: turn.first_logits_sha256 === ref.logits_sha256[0] };
+}
+const problems = async (page) => page.problems.concat(await page.evaluate(() => window.__csp || []));
+
+const scenarios = {
+  // sign-up, first-visit download, two prompts and a two-turn conversation equal to the native reference
+  async main(browser, srv) {
+    const page = await open(browser, srv.url + GREEDY);
+    await page.waitForSelector('#signup:not([hidden])');
+    await page.waitForFunction(() => document.getElementById('signup-note').textContent.length > 0);
+    fs.mkdirSync(SHOTS, { recursive: true });
+    await page.screenshot({ path: path.join(SHOTS, 'signup.png') });
+    const t0 = Date.now();
+    await signup(page, 'first@example.com');
+    const st = await waitReady(page);
+    check('sign-up then model ready through /c/ routes', !!st.ready, st.errors.map((e) => e.message).join(' | '));
+    if (!st.ready) return;
+    const S = st.ready.stats;
+    report.first_visit = { startup_s: r1((Date.now() - t0) / 1e3), download_MB: r1(S.download_bytes / 1e6), cached_MB: r1(S.cached_bytes / 1e6),
+      files_s: r1(S.t.files_ms / 1e3), derive_head_s: r1(S.t.derive_head_ms / 1e3), check_values_s: r1(S.t.check_values_ms / 1e3),
+      wasm_memory_MB: Math.round(S.wasm_memory_bytes / 1e6), cross_origin_isolated: S.isolated, server_asset_MB: r1(srv.stats.asset_bytes / 1e6) };
+    check('first visit downloaded every model file', S.download_bytes === S.total_bytes && S.cached_bytes === 0, `${S.download_bytes} bytes`);
+    check('token kept in sessionStorage only', await page.evaluate(() => !!sessionStorage.getItem('pgw.session') && localStorage.length === 0 && document.cookie === ''));
+
+    const speeds = [];
+    for (const ci of [0, 1]) {
+      const ref = REF.cases[ci].turns[0];
+      if (ci > 0) await newChat(page);
+      const r = await ask(page, ref.user);
+      const same = r.turn ? sameAsRef(r.turn, ref) : {};
+      check(`prompt ${ci + 1}: prompt ids, tokens and first logits equal the native reference`, same.ids && same.tokens && same.logits,
+        r.turn ? JSON.stringify(r.turn.text) + ' ' + JSON.stringify(same) : r.error.message);
+      if (r.turn) speeds.push({ rows: r.turn.feed_rows, ttft_s: r1(r.turn.ttft_ms / 1e3), decode: r.turn.decode });
+      if (ci === 1) await page.screenshot({ path: path.join(SHOTS, 'chat.png') });
+    }
+    await newChat(page);
+    const conv = REF.cases[2].turns;
+    let ok = true;
+    const texts = [];
+    for (const ref of conv) {
+      const r = await ask(page, ref.user);
+      const same = r.turn ? sameAsRef(r.turn, ref) : {};
+      ok = ok && same.ids && same.tokens && same.logits && r.turn.feed_rows === ref.feed_ids.length;
+      texts.push(r.turn ? r.turn.text : r.error.message);
+    }
+    check('two-turn conversation on the kept cache equals the native reference', ok, JSON.stringify(texts));
+    // the same conversation with the prompt fed in passes of 5 rows: same tokens
+    await page.goto(srv.url + GREEDY + '&chunk=5');
+    const st2 = await waitReady(page);
+    let ok2 = !!st2.ready;
+    for (const ref of ok2 ? conv : []) {
+      const r = await ask(page, ref.user);
+      ok2 = ok2 && r.turn && sameAsRef(r.turn, ref).tokens && sameAsRef(r.turn, ref).logits;
+    }
+    check('a prompt fed in several passes gives the same tokens', ok2);
+    const d = speeds.filter((s) => s.decode).map((s) => s.decode).sort((a, b) => b.tokens - a.tokens)[0];
+    if (d) {
+      report.decode = { tokens: d.tokens, tok_per_s: r1(d.tok_per_s * 10) / 10, trips_per_token: d.trips_per_token, wait_ms_per_trip: Math.round(d.wait_ms_per_trip * 100) / 100,
+        up_MB_per_token: Math.round(d.up_bytes_per_token / 1e4) / 100, down_MB_per_token: Math.round(d.down_bytes_per_token / 1e4) / 100 };
+    }
+    report.time_to_first_token = speeds.map((s) => ({ prompt_rows: s.rows, s: s.ttft_s }));
+    report.memory = { wasm_MB: Math.round((await page.evaluate(() => window.__pgw.turns.at(-1).wasm_memory_bytes)) / 1e6),
+      page_js_heap_MB: Math.round((await page.evaluate(() => (performance.memory ? performance.memory.usedJSHeapSize : 0))) / 1e6) };
+    report.bundle_sha256 = await page.evaluate(() => window.__pgw.bundle_sha256);
+    check('bundle SHA-256 is shown', /^[0-9a-f]{64}$/.test(report.bundle_sha256 || '') && (await page.textContent('#bundle-hash')) === report.bundle_sha256);
+    const pr = await problems(page);
+    check('no CSP violations or console errors', pr.length === 0, pr.join(' | '));
+    await page.context().close();
+  },
+
+  // a return visit: nothing is downloaded again; sampling and stop work
+  async reload(browser, srv) {
+    const page = await open(browser, srv.url + '?max_tokens=40');
+    await signup(page, 'again@example.com');
+    await waitReady(page);
+    const bytes0 = srv.stats.asset_bytes, req0 = srv.stats.asset_requests;
+    const t0 = Date.now();
+    await page.reload();
+    const st = await waitReady(page);
+    const startup = (Date.now() - t0) / 1e3;
+    check('reload: still signed in, model ready', !!st.ready && st.state === 'chat');
+    check('reload uses the cache: no asset bytes fetched', srv.stats.asset_bytes === bytes0 && srv.stats.asset_requests === req0 && st.ready.stats.download_bytes === 0,
+      `${srv.stats.asset_bytes - bytes0} bytes, ready in ${r1(startup)} s`);
+    report.return_visit = { startup_s: r1(startup), files_s: r1(st.ready.stats.t.files_ms / 1e3), download_MB: 0 };
+    const r = await ask(page, 'Give me three ideas for a weekend trip.');
+    check('sampled answer (temperature and top-p from crypto.getRandomValues)', r.turn && r.turn.tokens.length > 3 && r.turn.text.length > 0, r.turn ? JSON.stringify(r.turn.text.slice(0, 80)) : r.error.message);
+    // stop in the middle of an answer, then continue the conversation
+    await page.fill('#input', 'Write a long story about a lighthouse.');
+    await page.press('#input', 'Enter');
+    await page.waitForFunction(() => document.querySelector('#messages .msg.assistant.pending') && document.querySelector('#messages .msg.assistant.pending').textContent.length > 12);
+    const n = await page.evaluate(() => window.__pgw.turns.length);
+    await page.click('#stop');
+    await page.waitForFunction((k) => window.__pgw.turns.length > k, n);
+    const stopped = await page.evaluate(() => window.__pgw.turns.at(-1));
+    const after = await ask(page, 'Thanks. Say goodbye in one short sentence.');
+    check('stop cancels the answer and the conversation continues', stopped.finish === 'cancelled' && stopped.tokens.length < 40 && after.turn && after.turn.text.length > 0,
+      `${stopped.tokens.length} tokens before stop; then ${after.turn ? JSON.stringify(after.turn.text.slice(0, 60)) : after.error.message}`);
+    const pr = await problems(page);
+    check('reload page: no CSP violations or console errors', pr.length === 0, pr.join(' | '));
+    await page.context().close();
+  },
+
+  // two visitors at once, each with their own key, both exact
+  async two_tabs(browser, srv) {
+    const ref = REF.cases[1].turns[0];
+    const pages = await Promise.all([0, 1].map(() => open(browser, srv.url + GREEDY)));
+    await Promise.all(pages.map((p, i) => signup(p, `tab${i}@example.com`)));
+    await Promise.all(pages.map(waitReady));
+    const t0 = Date.now();
+    const rs = await Promise.all(pages.map((p) => ask(p, ref.user)));
+    const ok = rs.every((r) => r.turn && sameAsRef(r.turn, ref).tokens && sameAsRef(r.turn, ref).logits);
+    check('two tabs at once: both equal the native reference', ok, rs.map((r) => (r.turn ? r1(r.turn.decode.tok_per_s) + ' tok/s' : r.error.message)).join(', '));
+    report.two_tabs = { tok_per_s_each: rs.map((r) => (r.turn ? r1(r.turn.decode.tok_per_s) : null)), wall_s: r1((Date.now() - t0) / 1e3) };
+    for (const p of pages) await p.context().close();
+  },
+
+  // an active provider flips one bit of one reply: refused before use, the visitor is told, nothing more is sent
+  async tamper(browser, srv) {
+    const page = await open(browser, srv.url + GREEDY);
+    await signup(page, 'tamper+1@example.com');
+    await waitReady(page);
+    const r = await ask(page, REF.cases[0].turns[0].user);
+    const up0 = srv.stats.frames_up;
+    const shown = await page.textContent('#messages .msg.note.bad').catch(() => '');
+    const answers = await page.$$eval('#messages .msg.assistant', (els) => els.map((e) => e.textContent));
+    const again = await ask(page, 'hello');
+    check('tampered reply fails closed (not used, visitor told, session stopped)',
+      r.error && r.error.code === 'integrity' && /integrity check/.test(shown) && answers.join('') === '' &&
+      again.error && again.error.code === 'integrity' && srv.stats.frames_up === up0,
+      r.error ? r.error.message : 'answered: ' + JSON.stringify(r.turn.text));
+    await page.context().close();
+  },
+
+  // limits are shown plainly
+  async limits(browser, srv) {
+    const page = await open(browser, srv.url + '?temperature=0&max_tokens=8');
+    await signup(page, 'not-an-email');
+    check('invalid email is refused on the page', /valid email/.test(await page.textContent('#signup-error')));
+    await signup(page, 'busy+1@example.com');
+    await page.waitForFunction(() => /Too many/.test(document.getElementById('signup-error').textContent));
+    check('sign-up limit (429) message is shown', true);
+    await signup(page, 'budget+1@example.com');
+    await waitReady(page);
+    const long = await ask(page, 'word '.repeat(400));
+    check('prompt too long is shown plainly', long.error && long.error.code === 'prompt_too_long' && /too long/.test(await page.textContent('#messages .msg.note.bad')), long.error && long.error.message);
+    const r = await ask(page, 'Write two sentences about the sea.');
+    check('daily budget message from the server is shown', r.error && r.error.code === 'limit' && /allowance/.test(r.error.message) &&
+      (await page.$$eval('#messages .msg.note.bad', (els) => els.map((e) => e.textContent).join(' '))).includes(r.error.message), r.error ? r.error.message : 'no error');
+    // an unknown token: back to the first screen
+    await page.evaluate(() => sessionStorage.setItem('pgw.session', 'not-a-token'));
+    await page.reload();
+    await page.waitForSelector('#signup:not([hidden])');
+    check('an expired session returns to sign-up', /session has ended/.test(await page.textContent('#signup-error')));
+    await page.context().close();
+  },
+
+  // a model file with one flipped bit (fresh origin, empty cache): refused, nothing runs, nothing is cached
+  async corrupt_asset(browser) {
+    const manifest = JSON.parse(fs.readFileSync(path.join(ASSETS, 'manifest.json')));
+    const victim = manifest.blobs.weights.pieces[1].file;
+    const srv = await startServer({ assets: ASSETS, upstream: arg('upstream'), wasm: arg('wasm'), testHooks: true, corruptAsset: victim });
+    const page = await open(browser, srv.url + GREEDY);
+    await signup(page, 'corrupt@example.com');
+    const st = await waitReady(page);
+    const text = await page.textContent('#loading-text');
+    const cached = await page.evaluate(async (f) => !!(await (await caches.open('pgw-model-files-v1')).match(new URL('assets/' + f, location.href).href)), victim);
+    check('corrupted model file is refused (fail closed, clear message, not cached)',
+      !st.ready && st.errors[0] && st.errors[0].code === 'asset_mismatch' && /SHA-256/.test(text) && !cached && srv.stats.frames_up === 0 &&
+      (await page.isDisabled('#send')), st.errors[0] ? st.errors[0].message : 'page became ready');
+    await page.context().close();
+    await srv.close();
+  },
+
+  // phone width screenshot (not part of the checks)
+  async phone(browser, srv) {
+    const page = await open(browser, srv.url + GREEDY, { viewport: { width: 390, height: 780 } });
+    await page.screenshot({ path: path.join(SHOTS, 'signup-phone.png') });
+    await signup(page, 'phone@example.com');
+    await waitReady(page);
+    await ask(page, REF.cases[1].turns[0].user);
+    await page.screenshot({ path: path.join(SHOTS, 'chat-phone.png') });
+    const overflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth);
+    check('phone width: no horizontal overflow', !overflow);
+    await page.context().close();
+  },
+};
 
 (async () => {
-  await new Promise((r) => server.listen(0, '127.0.0.1', r));
-  const port = server.address().port;
+  const srv = await startServer({ assets: ASSETS, upstream: arg('upstream'), wasm: arg('wasm'), testHooks: true });
   const browser = await chromium.launch({ headless: true });
-  const page = await browser.newPage();
-  page.on('console', (m) => console.error('[page]', m.text()));
-  page.on('pageerror', (e) => console.error('[pageerror]', String(e)));
-  const qs = new URLSearchParams({ auto: '1', ws: arg('ws', 'ws://127.0.0.1:18555/pgw/v1/stream'),
-    tokens: arg('tokens', '8'), prompt: arg('prompt', 'What is the capital of France? Answer in one word.'),
-    torchvec: arg('torchvec', '16'), maxpos: arg('maxpos', '160') });
-  if (flag('tamper')) qs.set('tamper', '1');
-  const t0 = Date.now();
-  await page.goto(`http://127.0.0.1:${port}/?${qs}`);
-  await page.waitForFunction(() => window.__result !== undefined, null, { timeout: 30 * 60 * 1000 });
-  const out = await page.evaluate(() => window.__result);
-  out.wall_ms = Date.now() - t0;
+  for (const [name, fn] of Object.entries(scenarios)) {
+    if (ONLY && !ONLY.includes(name)) continue;
+    console.log('--- ' + name);
+    try { await fn(browser, srv); } catch (e) { check(name + ': completed', false, String(e).split('\n')[0]); }
+  }
   await browser.close();
-  server.close();
-  const s = out.stats;
-  const trips = s.trips || [];
-  const dec = trips.filter((p) => p.rows === 1);
-  const sum = (a, k) => a.reduce((x, p) => x + p[k], 0);
-  const summary = { ok: out.ok, error: out.error, isolated: out.isolated, wall_ms: out.wall_ms, t: s.t,
-    download_MB: +(s.download_bytes / 1e6).toFixed(1), wasm_KB: +(s.wasm_bytes / 1e3).toFixed(1),
-    wasm_memory_MB: +(s.wasm_memory_bytes / 1e6).toFixed(0), js_heap_MB: out.js_heap ? +(out.js_heap / 1e6).toFixed(0) : null,
-    mask_slots: s.mask_slots, passes: trips.length };
-  if (trips.length) {
-    const p0 = trips[0];
-    summary.prompt_pass = { rows: p0.rows, trips: p0.trips, total_ms: +p0.total_ms.toFixed(0), client_ms: +(p0.prep_ms + p0.finish_ms + p0.head_ms).toFixed(0),
-      up_MB: +(p0.up / 1e6).toFixed(2), down_MB: +(p0.down / 1e6).toFixed(2) };
-  }
-  if (dec.length) {
-    const n = dec.length, tr = sum(dec, 'trips');
-    summary.decode = { tokens: n, trips_per_token: tr / n, tok_per_s: +(n / (sum(dec, 'total_ms') / 1e3)).toFixed(2),
-      ms_per_token: +(sum(dec, 'total_ms') / n).toFixed(1),
-      client_ms_per_trip: +((sum(dec, 'prep_ms') + sum(dec, 'finish_ms')) / tr).toFixed(3),
-      head_ms_per_token: +(sum(dec, 'head_ms') / n).toFixed(1),
-      wait_ms_per_trip: +(sum(dec, 'net_ms') / tr).toFixed(3), provider_ms_per_trip: +(sum(dec, 'provider_ms') / tr).toFixed(3),
-      up_MB_per_token: +(sum(dec, 'up') / n / 1e6).toFixed(3), down_MB_per_token: +(sum(dec, 'down') / n / 1e6).toFixed(3) };
-  }
-  if (out.ok) {
-    summary.tokens = out.result.tokens; summary.text = out.result.text;
-    const refFile = arg('ref');
-    if (refFile) {
-      const ref = JSON.parse(fs.readFileSync(refFile));
-      summary.prompt_ids_equal = JSON.stringify(ref.prompt_ids) === JSON.stringify(out.result.prompt_ids);
-      summary.tokens_equal_native = JSON.stringify(ref.tokens) === JSON.stringify(out.result.tokens);
-      summary.first_logits_bit_identical = ref.logits_sha256[0] === out.result.first_logits_sha256;
-    }
-  }
-  console.log(JSON.stringify(summary, null, 1));
-  process.exit(out.ok ? 0 : 1);
+  await srv.close();
+  const failed = checks.filter((c) => !c.ok);
+  console.log(JSON.stringify({ passed: checks.length - failed.length, failed: failed.map((c) => c.name), ...report }, null, 1));
+  process.exit(failed.length ? 1 : 0);
 })().catch((e) => { console.error(e); process.exit(2); });

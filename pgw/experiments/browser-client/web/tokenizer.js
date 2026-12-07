@@ -1,7 +1,7 @@
 // Byte-level BPE for the Qwen2.5 tokenizer.json (HF `tokenizers` format), in the page: NFC, the GPT-2 style
 // split pattern, ByteLevel bytes -> symbols, BPE merges by rank, added (special) tokens matched first.
-// Spike quality: checked against the native tokenizer on the test prompts (ids must be equal), not a
-// general reimplementation of `tokenizers`.
+// Checked against the native tokenizer on the test prompts (ids must be equal); not a general
+// reimplementation of `tokenizers`.
 
 const SPLIT = /'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD]|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+/gu;
 
@@ -90,9 +90,4 @@ export class Tokenizer {
     }
     return new TextDecoder('utf-8', { fatal: false }).decode(new Uint8Array(out));
   }
-}
-
-// Qwen2.5-Instruct chat template (ChatML with the model's default system prompt), one user turn.
-export function chatPrompt(user, system = 'You are Qwen, created by Alibaba Cloud. You are a helpful assistant.') {
-  return `<|im_start|>system\n${system}<|im_end|>\n<|im_start|>user\n${user}<|im_end|>\n<|im_start|>assistant\n`;
 }
