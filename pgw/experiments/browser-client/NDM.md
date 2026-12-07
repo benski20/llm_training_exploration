@@ -21,6 +21,9 @@ on the real 0.5B pack (4 decoder layers, and the whole model), **A** arithmetic 
 * **Refused before use (M, real pack).** One flipped bit in a mask reply, in a check-value reply, in a
   linear's online reply, in an embedding lookup's reply, in a hint file; mask products, check values and an
   online reply computed with other weights (one int8 entry changed by one).
+* **The same with the GPU provider's code (M, on CPU torch).** `speed/ndm_driver.py` against a provider started
+  with `PGW_BROWSER_NDM_DEVICE=torch-cpu` (`mix`, 3 GB pinned): the 8 tokens equal the native reference, the
+  first logits are bit-identical, and the eight tampered runs are refused as above.
 * **The provider's cost decides whether this is usable, and here it is not (M).** One group of 50 token
   positions costs 945 CPU-seconds (269 s on 4 cores) when the key-switch operand is not held in memory, and
   about 28 CPU-seconds when it is. Holding it takes 31 GB for the masks and 13 GB for the check values at 0.5B.
