@@ -65,10 +65,9 @@ outside the directory all answer 404. Nothing is listed.
   taken, or the daily total used up), `budget_exhausted` (the account's or the address's day),
   `rate_limited` (the account's minute), `idle_timeout`, `session_expired`, `message_too_large`,
   `protocol` (a text frame after the first message), `unavailable` (the service is stopping).
-* A compute request that is refused for a budget is first answered as the compute channel answers
-  any refused request (an error frame with the request id and `rate_limited`), then the session
-  ends as above. Other compute errors (unknown linear, bad shape) are ordinary error frames and the
-  session continues.
+* A compute request that is refused for a budget gets no compute-channel answer: the text frame
+  and the close are the answer, so the page shows the sentence. Other compute errors (unknown
+  linear, bad shape) are ordinary error frames of the compute channel and the session continues.
 * The channel serves one model (`PGW_BROWSER_MODEL`, default: the first served). A request for any
   other fingerprint is refused with `permission_denied` and learns nothing about what else the
   provider serves.

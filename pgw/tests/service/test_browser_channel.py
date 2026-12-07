@@ -158,6 +158,7 @@ class WS:
         self.inbox: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
         self.out: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
         self.task: asyncio.Task[None] | None = None
+        self.stash: list[dict[str, Any]] = []
 
     async def _receive(self) -> dict[str, Any]:
         return await self.inbox.get()
@@ -173,6 +174,8 @@ class WS:
         return await self.next()
 
     async def next(self, timeout: float = 10.0) -> dict[str, Any]:
+        if self.stash:
+            return self.stash.pop(0)
         return await asyncio.wait_for(self.out.get(), timeout)
 
     async def text(self, obj: Any) -> None:
@@ -189,9 +192,14 @@ class WS:
         return await self.next()
 
     async def call(self, req: Any) -> Any:
+        """The compute channel's answer to ``req``; ``None`` when the answer is a text frame (a limit: it is
+        kept for :meth:`expect_end`)."""
         await self.binary(encode_message(req))
         msg = await self.next()
-        assert msg["type"] == "websocket.send" and msg.get("bytes") is not None, msg
+        assert msg["type"] == "websocket.send", msg
+        if msg.get("bytes") is None:
+            self.stash.append(msg)
+            return None
         return decode_any(msg["bytes"])
 
     async def close(self) -> None:
@@ -200,12 +208,9 @@ class WS:
             await asyncio.wait_for(self.task, 10)
 
     async def expect_end(self, code: str) -> dict[str, Any]:
-        """The text error frame naming ``code``, then the close with 1008 (binary replies before it are skipped)."""
-        while True:
-            msg = await self.next()
-            if msg["type"] == "websocket.send" and msg.get("text") is not None:
-                break
-            assert msg["type"] == "websocket.send", msg
+        """The text error frame naming ``code`` as the next frame, then the close with 1008."""
+        msg = await self.next()
+        assert msg["type"] == "websocket.send" and msg.get("text") is not None, msg
         err = json.loads(msg["text"])
         assert err["error"] == code and isinstance(err["message"], str) and err["message"], err
         closed = await self.next()
@@ -788,13 +793,10 @@ async def test_daily_budget_ends_the_session_and_is_kept(tmp_path: Path, tiny_pa
         x = rand_x(n_lin, 128, ring)  # one budget row: as many kernel rows as the model has linears
         for i in range(3):
             assert isinstance(await ws.call(make_req(pack_fp, ring, [("1.down", x)], rid=f"b{i}")), ComputeResponse)
-        await ws.binary(encode_message(make_req(pack_fp, ring, [("1.down", x)], rid="over")))
-        first = await ws.next()
-        # the refused request is answered as the compute channel answers a refused request ...
-        refused = decode_any(first["bytes"])
-        assert isinstance(refused, ErrorResponse) and refused.request_id == "over" and refused.code == "rate_limited"
-        # ... and the session ends with the text frame and the close
+        # the refused request gets one answer: the text frame that names the limit, then the close
+        assert await ws.call(make_req(pack_fp, ring, [("1.down", x)], rid="over")) is None
         err = await ws.expect_end("budget_exhausted")
+        assert "allowance" in err["message"]
         assert 0 < err["retry_after_s"] <= 86400
         (u,) = b.chan.store.usage(account_id=account)
         assert u["rows"] == pytest.approx(3.0) and u["trips"] == 3 and u["kernel_rows"] == 3 * n_lin

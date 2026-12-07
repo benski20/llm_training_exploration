@@ -992,7 +992,8 @@ class BrowserChannel:
 
         Raises:
             PGWError(permission_denied): another model than the one this channel serves.
-            RateLimitedError: a budget is used up. The session is then ended with a text frame naming the limit.
+            RateLimitedError: a budget is used up. The session is then ended with a text frame naming the limit
+                (and the close); the request gets no other answer.
         """
         n = self.linears(str(request.fingerprint))
         kernel_rows = int(request.total_rows)
@@ -1026,6 +1027,9 @@ class BrowserChannel:
                            wait)
         if refusal is not None:
             code, message, retry = refusal
+            # The session ends here: from now on nothing of the compute channel is sent on it (the refused
+            # request's own error frame included), so the text frame that names the limit is what the page gets.
+            live.closed = True
             if live.end is not None:
                 self._spawn(live.end(code, message, retry))
             raise RateLimitedError(message, details={"retry_after_s": round(retry, 3), "limit": code})
