@@ -12,6 +12,10 @@
 //
 //   node tools/run_thin.js --provider http://127.0.0.1:18642/c/ --assets ASSETS --ref REF.json
 //
+// With --ondemand as well: the same, with nothing derived from the model fetched before the first message
+// (?hints=demand, NDM.md section 12): hint parts by Range requests, short bodies, a first group of the
+// prompt's rows plus --ahead (default 8). --cache 1 keeps the hint parts in this browser (Cache API).
+//
 // Exit code 0 only if every check passed.
 const fs = require('fs');
 const { chromium } = require('playwright');
@@ -229,7 +233,7 @@ const scenarios = {
 };
 
 // The real source against a real provider: the first prompt of the reference, start to answer.
-async function real(browser, url) {
+async function real(browser, url, demand) {
   const manifest = JSON.parse(fs.readFileSync(ASSETS + '/manifest.json'));
   const L = manifest.arch.layers;
   const thinBytes = manifest.modes.thin.blobs.reduce((x, k) => x + manifest.blobs[k].bytes, 0);
@@ -240,6 +244,11 @@ async function real(browser, url) {
   check('the provider offers both modes, the full download is the default', offered.length === 2 && offered[0].on && offered[1].v === 'thin' && !offered[1].on);
   check('the mode states its download (small files plus hints) and that it is not reviewed',
     offered[1] && offered[1].text.includes(Math.round((thinBytes + hintBytes) / 1e6) + ' MB') && /has not had an independent security review/.test(offered[1].text), offered[1] && offered[1].text);
+  if (demand) {
+    // the same page with ?hints=demand: the choice is in the URL, the session is new
+    await page.context().close();
+    return realDemand(browser, url, manifest, thinBytes);
+  }
   await page.check('input[name="mode"][value="thin"]');
   const t0 = Date.now();
   await signup(page, 'thin-real@example.com');
@@ -275,10 +284,65 @@ async function real(browser, url) {
   await page.context().close();
 }
 
+const MBs = (x) => r2(x / 1e6);
+const netMB = (n) => n && ({ files_down_MB: MBs(n.files_down), of_which_hint_parts_MB: MBs(n.hints_down), hint_parts_from_this_browser_MB: MBs(n.hints_from_cache),
+  source_up_MB: MBs(n.source_up), source_down_MB: MBs(n.source_down), stream_up_MB: MBs(n.stream_up), stream_down_MB: MBs(n.stream_down),
+  up_MB: MBs(n.source_up + n.stream_up), down_MB: MBs(n.files_down + n.source_down + n.stream_down), source_requests: n.source_requests, groups: n.groups });
+
+// On demand: ready with the small files only; the first message fetches what it needs.
+async function realDemand(browser, url, manifest, thinBytes) {
+  const L = manifest.arch.layers;
+  const seen = { hint: 0, hintBytes: 0, ndm: 0 };
+  const ctx = await browser.newContext({ viewport: { width: 1100, height: 800 } });
+  const page = await open(browser, url + '?mode=thin&hints=demand&ahead=' + arg('ahead', '8') + (arg('cache') ? '&warm=1' : '') + '&' + GREEDY, ctx);
+  page.on('response', (r) => {
+    const u = r.url();
+    if (r.request().headers().range && u.includes('/assets/')) { seen.hint += 1; seen.hintBytes += Number(r.headers()['content-length'] || 0); }
+    if (u.includes('/ndm/')) seen.ndm += 1;
+  });
+  const t0 = Date.now();
+  await signup(page, 'thin-demand@example.com');
+  const st = await waitReady(page);
+  check('on demand: ready with the real source', !!st.ready && st.ready.mode === 'thin' && st.ready.source === 'ndm' && st.ready.ondemand === true, st.errors.map((e) => e.message).join(' | '));
+  if (!st.ready) return;
+  const S = st.ready.stats;
+  report.start = { ready_s: r1((Date.now() - t0) / 1e3), download_MB: r2(S.download_bytes / 1e6), from_this_browser_MB: r2((S.cached_bytes || 0) / 1e6), hint_MB: r2((S.hint_bytes || 0) / 1e6),
+    hint_requests_seen: seen.hint, mask_service_requests_seen: seen.ndm };
+  check('on demand: ready after the tokenizer, the small tables and the head scales only; no hint byte fetched',
+    S.download_bytes + (S.cached_bytes || 0) === thinBytes && (S.hint_bytes || 0) === 0 && seen.hint === 0,
+    `${S.download_bytes} bytes downloaded; ${seen.hint} hint requests, ${seen.ndm} mask service requests before the first message`);
+  check(`every linear and the head are remote: ${4 * L + 1} round trips per token`, st.ready.trips_per_token === 4 * L + 1 && st.ready.local === 0);
+  const ref = REF.cases[0].turns[0];
+  const t = Date.now();
+  const r = await ask(page, ref.user);
+  const same = r.turn ? sameAsRef(r.turn, ref) : {};
+  check('on demand: prompt ids, tokens and first logits equal the native reference', allSame(same), r.turn ? JSON.stringify(r.turn.text) + ' ' + JSON.stringify(same) : r.error.message);
+  if (r.turn) {
+    const n = r.turn.tokens.length;
+    check('mask rows used = prompt rows + tokens - 1 for the layers, one head row per token',
+      r.turn.mask_rows.layers === r.turn.feed_rows + n - 1 && r.turn.mask_rows.head === n, JSON.stringify(r.turn.mask_rows));
+    report.turn = { prompt_rows: r.turn.feed_rows, tokens: n, mask_wait_s: r1(r.turn.mask_rows.wait_ms / 1e3), ttft_s: r1(r.turn.ttft_ms / 1e3), total_s: r1((Date.now() - t) / 1e3),
+      tok_per_s: r.turn.decode ? r2(r.turn.decode.tok_per_s) : null,
+      up_MB_per_token: r.turn.decode ? r2(r.turn.decode.up_bytes_per_token / 1e6) : null, down_MB_per_token: r.turn.decode ? r2(r.turn.decode.down_bytes_per_token / 1e6) : null,
+      wasm_MB: Math.round(r.turn.wasm_memory_bytes / 1e6) };
+    report.to_first_token = netMB(r.turn.net_first_token);
+    report.to_end_of_answer = netMB(r.turn.net_end);
+    report.hint_range_requests = { count: seen.hint, MB: MBs(seen.hintBytes) };
+    check('the hint parts came by Range requests after the first message', seen.hint > 0 || (r.turn.net_first_token && r.turn.net_first_token.hints_from_cache > 0), `${seen.hint} requests, ${MBs(seen.hintBytes)} MB`);
+  }
+  const last = await page.evaluate(() => window.__pgw);
+  report.masks = { rows_fetched: last.masks.fetched, head_rows_fetched: last.masks.head_fetched, rows_used: last.masks.used, head_rows_used: last.masks.head_used,
+    groups: last.masks.groups, fetch_s: r1(last.masks.fetch_ms / 1e3), waits_shown: last.mask_waits, dropped: last.masks.dropped };
+  check('no mask row was dropped', last.masks.dropped === 0);
+  const pr = await problems(page);
+  check('no CSP violations or console errors', pr.length === 0, pr.join(' | '));
+  await ctx.close();
+}
+
 (async () => {
   if (arg('provider')) {
     const browser = await chromium.launch({ headless: true });
-    try { await real(browser, arg('provider')); } finally { await browser.close(); }
+    try { await real(browser, arg('provider'), process.argv.includes('--ondemand')); } finally { await browser.close(); }
     const failed = checks.filter((c) => !c.ok);
     console.log(JSON.stringify(report, null, 1));
     console.log(`${checks.length - failed.length} of ${checks.length} checks passed`);

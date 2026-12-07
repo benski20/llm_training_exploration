@@ -313,6 +313,13 @@ What it adds when on (the page's "No model download" choice; the full download s
   masked one-hot rows: no mask, no key, no token id. Nothing of a request is logged or stored; reply keys
   live in memory (at most two per session, `PGW_BROWSER_NDM_KEY_TTL_S`).
 * `/c/config` carries `"ndm": true`.
+* A `masks` request may carry `"short": <rows>` in its header: the first `<rows>` slots then come with 3 bytes
+  per value instead of 7 and the provider restores the 7-byte values by zero extension before the unchanged
+  computation (same reply, same charge). Requests without the field are handled as before. The page uses it
+  only when opened with `?hints=demand`: it then fetches nothing derived from the model before the first
+  message, and takes the parts of the hint files it needs by HTTP Range requests on `/c/assets/` (the hint
+  files and the manifest are the same). Unreviewed like the rest; design study:
+  `docs/research/no-download-masks.md` section 12.
 * `/c/stream` accepts the masked-head fingerprint of a served model (needs `PGW_SERVICE_MASKED_HEAD=also`):
   a page without the weights has no LM head. A head row is charged as half a budget row.
 * Budget: the stream's counters. A mask request costs `PGW_BROWSER_NDM_ROW_COST` (4) budget rows per slot for a

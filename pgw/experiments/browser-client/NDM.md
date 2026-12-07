@@ -24,6 +24,11 @@ on the real 0.5B pack (4 decoder layers, and the whole model), **A** arithmetic 
 * **The same with the GPU provider's code (M, on CPU torch).** `speed/ndm_driver.py` against a provider started
   with `PGW_BROWSER_NDM_DEVICE=torch-cpu` (`mix`, 3 GB pinned): the 8 tokens equal the native reference, the
   first logits are bit-identical, and the eight tampered runs are refused as above.
+* **Nothing fetched before the first message (M, off by default).** With `?hints=demand` the page is ready
+  after 7.4 MB (tokenizer and small tables) and fetches hint parts, check values and masks when a message
+  needs them, each checked against the pinned hashes; mask rows go up with 3 bytes per value instead of 7.
+  Same tokens, same first logits; ten tampered runs refused. The first message still moves 363 MB down and
+  115 MB up at 0.5B: the hints are fetched later, not avoided. Section 12.
 * **The provider's cost decides whether this is usable, and here it is not (M).** One group of 50 token
   positions costs 945 CPU-seconds (269 s on 4 cores) when the key-switch operand is not held in memory, and
   about 28 CPU-seconds when it is. Holding it takes 31 GB for the masks and 13 GB for the check values at 0.5B.
@@ -93,6 +98,7 @@ Every body is `u32 LE length` + that many bytes of JSON + the binary payload. Er
 |---|---|---|---|
 | `key` | `{fp, slots}` | reply key: `4096 / slots` components of 8192 coefficients, residues modulo the four key-switching primes packed at 24, 24, 30, 30 bits (110,592 bytes per component) | JSON `{"key": "<id>", "ttl_s"}`. Two keys per session; the oldest goes. |
 | `masks` | `{fp, key, matrix, slots}` | bodies: `n_pad x slots` values of 56 bits, 7 bytes each | header `{"ms": {operand, gemm, keyswitch, load, total}}`, then `m_pad x slots` values of 36 bits, bit-packed |
+| `masks`, short bodies | `{fp, key, matrix, slots, short}` with `0 <= short <= slots` | `n_pad x short` values of 3 bytes (feature-major), then `n_pad x (slots - short)` values of 7 bytes | as `masks`; the provider zero-extends the short values and computes the same reply (section 12) |
 | `apply` | `{fp, matrix: "embed", rows}` | `rows x n_pad` uint32 (masked one-hot rows) | header `{"ms": {apply}}`, then `rows x m_pad` uint32 |
 | `drop` | `{key}` | | the key is forgotten |
 
@@ -450,3 +456,85 @@ node tools/run_thin.js --provider http://127.0.0.1:18642/c/ --assets /dev/shm/nd
 * Operands pinned in device memory are chosen first come, not by cost; the lookup product (`apply`) and the
   hints stay on the CPU.
 * Nobody outside has reviewed the design; the reviewer's questions are in section 11 of the research note.
+
+## 12. Nothing fetched before the first message (`?hints=demand`)
+
+**Unreviewed design: needs a cryptographer before it ships.** Off by default: the page uses it only when its
+URL has `hints=demand`, the route accepts short bodies only in requests that ask for them, and the file-based
+mode of sections 2 to 8 is unchanged (same manifest, same hint files). Design study, the options that are not
+switched on, and the arithmetic for 7B and 32B: `docs/research/no-download-masks.md` section 12.
+
+What changes for the page:
+
+* **Ready** after the tokenizer and the small tables (`modes.thin.blobs`). No hint file, no check value, no
+  mask, no request to `/c/ndm/` before a message is sent.
+* **First message.** For every matrix the message passes through, its part of the hint file by an HTTP Range
+  request on `/c/assets/<piece>` (`ndm.matrices[id]`: `hint`, `off`, `bytes`, `sha256`), four at a time. The
+  page checks the part's SHA-256 against the manifest and the module checks it again when the matrix is
+  registered; a part that does not match is not used and the session stops (`integrity`). Then the check
+  values (as before, 14 check slots against the pinned transposed hints), then one mask group that carries
+  the prompt's rows plus `ahead` (URL `ahead=N`, default 8) for the layers and the lookup and `1 + ahead`
+  rows for the head.
+* **Generation.** Whole groups, asked for ahead of use, never more than the turn can still consume.
+* **Short bodies.** Mask rows go out with 3 bytes per value (`pgw_ndm_request_short`, header `short`, section 3).
+  The client takes each mask row as minus the high 32 bits of the group's own pad plus noise, so the body's
+  high bits are zero; the check slots keep 7-byte bodies. The provider's reply and the client's checks are
+  those of a whole-body request.
+* **Storage (optional).** With `warm=1` verified hint parts are kept in the browser's Cache storage and read
+  from there next time (checked again). Nothing depends on it.
+* The compute channel is opened again if the provider closed it as idle while the first message waited.
+
+`web/ndm.js`: `ctx.part(mid, entry) -> Promise<Uint8Array>` switches the source to on demand; `ctx.short`
+asks for short bodies; `masksFor([{ li, rows }], embedRows)` makes one group with exactly those rows;
+`lookupLeft()`. Core C ABI: `pgw_ndm_request_short(h, rows)`, same results and codes as `pgw_ndm_request`.
+
+### Measured (M, 0.5B, CPU provider on 4 shared vCPUs, one prompt of 15 rows, 8 tokens, `ahead` 8)
+
+Native harness (`speed/ndm_driver.py --ondemand`) against the file-based run of the same harness:
+
+| | file-based | on demand |
+|---|---|---|
+| model-derived bytes before a prompt is accepted | 257.7 MB (21 hint files) | 0 |
+| up, prompt sent to first token | 184.7 MB | 114.9 MB |
+| of it: reply key / masks / check values / lookup / compute channel | 14.2 / 89.2 / 69.4 / 1.0 / 10.9 | 14.2 / 32.6 / 56.2 / 1.0 / 10.9 |
+| down, prompt sent to first token | 174.7 MB (432.4 MB with the hint files) | 363.3 MB |
+| of it: hint parts / masks / check values / lookup / compute channel | 0 / 136.0 / 18.8 / 1.0 / 18.9 | 257.8 (196 parts) / 66.9 / 18.8 / 1.0 / 18.9 |
+| rows in the first group (layers, head) | 50, 50 | 22, 8 |
+| compute channel per generated token, up / down | 0.81 / 1.90 MB | 0.81 / 1.90 MB |
+| a whole group of 50 later (layers and head; the file-based one also carries 50 lookup rows): up / down | 96.3 / 136.0 MB, 1.93 / 2.72 MB per position | 52.3 / 131.4 MB, 1.05 / 2.63 MB per position |
+| tokens equal native, first logits bit-identical | yes | yes |
+| wall time to the first token (provider recomputes its operands) | 535 s | 538 s |
+
+Refused before use, on demand (M): the eight cases of section 0, a hint part with one wrong bit (`--tamper
+part`: not the pinned hint, not used) and one wrong bit in the reply to a short-body request (`--tamper
+short`: the group is discarded). File-based mode after the change: exact as before.
+
+The page in headless Chromium (`tools/run_thin.js --provider URL --ondemand`), **10 of 10 checks pass**:
+
+| | |
+|---|---|
+| ready after sign-up | 0.8 s; 7,389,499 bytes (tokenizer, small tables, head scales); 0 hint requests, 0 mask service requests |
+| up, message sent to first token | 114.9 MB (mask service 104.0, compute channel 10.9) |
+| down, message sent to first token | 363.3 MB: 207 Range requests for 257.75 MB of hint parts, mask service 86.7, compute channel 18.9 |
+| first token after sending | 544 s (the CPU provider recomputes the operands for the check values and for the group, section 6) |
+| the 8 tokens once masks are there | 3.2 tokens/s; 0.74 MB up, 1.84 MB down per token on the compute channel |
+| prompt ids, tokens, first logits | equal to the native reference |
+| wasm memory | 331 MB |
+
+The file-based page after the change (`tools/run_thin.js --provider URL`, section 8): 9 of 9 checks pass.
+
+What this does not change: the bytes of the hints are fetched during the first message instead of before the
+page opens (every position passes through every matrix, so the first message needs all 196 parts), and the
+provider's cost per group is that of section 6. A visitor who never sends a message costs neither side
+anything beyond the page.
+
+Commands (provider as in section 10):
+
+```bash
+$D --ondemand --provider-pid <pid>                         # exactness, bytes to the first token
+$D --ondemand --full-group --provider-pid <pid>            # and the bytes of a whole group with short bodies
+for t in part short hint mask checks weights weights-checks apply online weights-online; do
+  $D --ondemand --ndm-lib $PGW_NDM_LIB --tamper $t; done
+node tools/run_thin.js --provider http://127.0.0.1:18642/c/ --assets /dev/shm/ndm/site --ref /dev/shm/ndm/ref.json --ondemand
+python speed/ndm_sizes.py     # key downloadless_ARITHMETIC_prompt_of_20_positions: 0.5B, 7B, 32B (arithmetic)
+```

@@ -12,6 +12,7 @@
 //!                                                   check values made on h_transposed
 //! pgw_ndm_group_begin(seed)                         out: the reply key (POST /c/ndm/key)
 //!   pgw_ndm_request(h, rows)                        out: bodies (POST /c/ndm/masks); once per matrix and group
+//!   pgw_ndm_request_short(h, rows)                  the same with 3-byte bodies for the mask rows
 //!   pgw_ndm_finish(h, reply)                        decrypt, check slots (and the cross-check) BEFORE anything
 //!                                                   is released; a failure poisons the state
 //!   pgw_ndm_take(h, r, wr)                          the verified rows, once; or pgw_ndm_lookup_keep(h)
@@ -183,6 +184,16 @@ impl Client {
 
     /// Encrypt `rows` fresh uniform rows of matrix `h` (plus the check slots); `out` holds the bodies.
     pub fn request(&mut self, h: usize, rows: usize) -> i32 {
+        self.request_as(h, rows, false)
+    }
+
+    /// The same with short bodies for the mask rows (`Group::request_short`): the rows are derived from the
+    /// group's own pads, 3 bytes per value go out instead of 7; the check slots keep whole bodies.
+    pub fn request_short(&mut self, h: usize, rows: usize) -> i32 {
+        self.request_as(h, rows, true)
+    }
+
+    fn request_as(&mut self, h: usize, rows: usize, short: bool) -> i32 {
         if self.poisoned {
             return ERR_POISONED;
         }
@@ -191,7 +202,12 @@ impl Client {
         if mat.pending.is_some() || mat.done.is_some() {
             return ERR_SHAPE;
         }
-        match g.request(&self.pb, &mat.id, mat.n, rows, self.check_slots) {
+        let made = if short {
+            g.request_short(&self.pb, &mat.id, mat.n, rows, self.check_slots)
+        } else {
+            g.request(&self.pb, &mat.id, mat.n, rows, self.check_slots)
+        };
+        match made {
             Ok((p, bodies)) => {
                 mat.pending = Some(p);
                 self.out = bodies;
@@ -508,6 +524,13 @@ pub extern "C" fn pgw_ndm_group_end() {
 #[no_mangle]
 pub extern "C" fn pgw_ndm_request(h: u32, rows: u32) -> i32 {
     cl().map_or(ERR_SHAPE, |c| c.request(h as usize, rows as usize))
+}
+
+/// As `pgw_ndm_request`, with short bodies for the mask rows: `out` holds `n_pad x rows` values of 3 bytes,
+/// then `n_pad x check_slots` values of 7 bytes (POST /c/ndm/masks with `"short": rows`).
+#[no_mangle]
+pub extern "C" fn pgw_ndm_request_short(h: u32, rows: u32) -> i32 {
+    cl().map_or(ERR_SHAPE, |c| c.request_short(h as usize, rows as usize))
 }
 
 #[no_mangle]

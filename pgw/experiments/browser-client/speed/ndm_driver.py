@@ -26,6 +26,15 @@ bit-identical (SHA-256). `--tamper WHAT`: the run must stop with a refusal befor
                     with the provider's kernels, `--ndm-lib`)
     weights-checks  check values computed with other weights (same)
     weights-online  an online reply computed with other weights (one entry changed by one)
+    part            (with --ondemand) one bit of a hint part fetched by a Range request (the pin refuses it)
+    short           (with --ondemand) a provider that does not read the missing high bits of a short body as
+                    zero (computed here with the provider's kernels, `--ndm-lib`)
+
+`--ondemand` (research note section 12, NDM.md section 12): nothing of the model is fetched before the prompt;
+each matrix's hint part comes by an HTTP Range request from the provider's `/c/assets/`, checked against its
+pin; mask rows go out with short bodies (3 bytes per value); the first group carries the prompt's rows plus
+`--ahead`, later groups are whole. The result then has `first_token` (bytes up and down until the first token,
+by kind) and, with `--full-group`, one whole group's bytes after the run.
 
     PYTHONPATH=pgw/src python tools/reference.py --pack $PACK --tokens 8 --out /dev/shm/ndm/ref.json
     PYTHONPATH=pgw/src python speed/ndm_driver.py --lib .../libpgw_web_core.so --pack $PACK \
@@ -52,7 +61,8 @@ import msgpack
 import numpy as np
 from websockets.sync.client import connect
 
-TAMPERS = ("mask", "checks", "online", "apply", "hint", "weights", "weights-checks", "weights-online")
+TAMPERS = ("mask", "checks", "online", "apply", "hint", "weights", "weights-checks", "weights-online", "part",
+           "short")
 
 
 class Refused(RuntimeError):
@@ -106,6 +116,7 @@ class Lib:
         ex.pgw_ndm_take.argtypes = [u, p, p]
         ex.pgw_ndm_out_ptr.restype = p
         ex.pgw_ndm_out_len.restype = z
+        ex.pgw_ndm_request_short.argtypes = [u, u]
         ex.pgw_ndm_lookup_prepare.argtypes = [p, z]
         ex.pgw_ndm_lookup_finish.argtypes = [C.c_char_p, z, p, z]
 
@@ -187,6 +198,16 @@ class OtherWeights:
         return w  # type: ignore[no-any-return]
 
 
+def expand_short(short: bytes, n_pad: int, real: int, slots: int) -> bytes:
+    """Whole 7-byte bodies from the short wire form (the provider's `expand_short_bodies`)."""
+    out = np.zeros((n_pad, slots, 7), dtype=np.uint8)
+    raw = np.frombuffer(short, dtype=np.uint8)
+    cut = n_pad * real * 3
+    out[:, :real, :3] = raw[:cut].reshape(n_pad, real, 3)
+    out[:, real:, :] = raw[cut:].reshape(n_pad, slots - real, 7)
+    return out.tobytes()
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--lib", required=True, help="libpgw_web_core.so (cargo build --release in core/)")
@@ -201,7 +222,14 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--tamper", choices=TAMPERS, default=None)
     ap.add_argument("--ndm-lib", default=os.environ.get("PGW_NDM_LIB", ""), help="libpgw_ndm.so, for --tamper weights*")
     ap.add_argument("--out", default=None, help="write the result JSON here too")
+    ap.add_argument("--ondemand", action="store_true", help="hint parts by Range requests when first needed, short "
+                    "bodies, the first group carries the prompt's rows plus --ahead")
+    ap.add_argument("--ahead", type=int, default=8, help="--ondemand: rows beyond the prompt in the first group")
+    ap.add_argument("--full-group", action="store_true", help="--ondemand: after the run, one whole group for every "
+                    "matrix, to measure a group's bytes (its rows are not used)")
     a = ap.parse_args(argv)
+    if a.tamper in ("part", "short") and not a.ondemand:
+        raise SystemExit("--tamper part / short need --ondemand")
 
     side = json.loads((Path(a.hints) / "ndm.json").read_text())
     ndm, hints, head = side["ndm"], side["hints"], side["head"]
@@ -225,7 +253,7 @@ def main(argv: list[str] | None = None) -> int:
     lib = Lib(a.lib)
     ex = lib.ex
     st: dict[str, float] = {k: 0.0 for k in (
-        "up_key", "up_masks", "down_masks", "up_checks", "down_checks", "up_apply", "down_apply", "up_stream",
+        "down_hints", "hint_parts", "up_key", "up_masks", "down_masks", "up_checks", "down_checks", "up_apply", "down_apply", "up_stream",
         "down_stream", "trips", "mask_requests", "check_requests", "apply_requests", "key_requests",
         "client_mask_s", "client_check_s", "client_lookup_s", "client_core_s", "wait_masks_s", "wait_checks_s",
         "wait_apply_s", "wait_stream_s", "prov_operand_ms", "prov_gemm_ms", "prov_keyswitch_ms", "prov_mask_total_ms",
@@ -255,7 +283,32 @@ def main(argv: list[str] | None = None) -> int:
     # ---- the source: pinned hints -------------------------------------------------------------------------
     hint_files: dict[str, bytes] = {}
 
+    def part_of(mid: str) -> tuple[bytes, bytes]:
+        """On demand: the matrix's part of its hint file by Range requests on the pieces the provider serves,
+        checked against the manifest's SHA-256 for this matrix (the module checks the same pin again)."""
+        e = ndm["matrices"][mid]
+        out, off = bytearray(), 0
+        for p in hints[e["hint"]]["pieces"]:
+            lo, hi = max(e["off"], off), min(e["off"] + e["bytes"], off + int(p["bytes"]))
+            if lo < hi:
+                rr = http.get("/c/assets/" + p["file"], headers={"Range": f"bytes={lo - off}-{hi - off - 1}"})
+                if rr.status_code != 206 or len(rr.content) != hi - lo:
+                    raise SystemExit(f"range request on {p['file']}: {rr.status_code}, {len(rr.content)} bytes")
+                st["down_hints"] += len(rr.content)
+                out += rr.content
+            off += int(p["bytes"])
+        st["hint_parts"] += 1
+        part = bytes(out)
+        if a.tamper == "part" and not tampered[0]:
+            part = part[:100] + bytes([part[100] ^ 4]) + part[101:]
+            tampered[0] = True
+        if hashlib.sha256(part).hexdigest() != e["sha256"]:
+            raise Refused("hint_part_refused: the part is not the pinned hint of this matrix; it was not used")
+        return part, bytes.fromhex(e["sha256"])
+
     def hint_of(mid: str) -> tuple[bytes, bytes]:
+        if a.ondemand:
+            return part_of(mid)
         e = ndm["matrices"][mid]
         name = e["hint"]
         if name not in hint_files:
@@ -268,6 +321,9 @@ def main(argv: list[str] | None = None) -> int:
             hint_files[name] = b"".join(parts)
         return hint_files[name][e["off"]:e["off"] + e["bytes"]], bytes.fromhex(e["sha256"])
 
+    http = httpx.Client(base_url=a.url, timeout=3600.0)
+    result: dict[str, Any] = {"ok": False, "tamper": a.tamper}
+    t_ready = time.perf_counter()  # the core is configured: a page would accept a prompt now (--ondemand)
     fp = side["fingerprint"].encode()
     if ex.pgw_ndm_init(fp, len(fp), d, cs) != 0:
         raise SystemExit("pgw_ndm_init refused")
@@ -296,8 +352,6 @@ def main(argv: list[str] | None = None) -> int:
         handles[mid] = rc
         return rc
 
-    http = httpx.Client(base_url=a.url, timeout=3600.0)
-    result: dict[str, Any] = {"ok": False, "tamper": a.tamper}
     other: Any = None
 
     def other_provider() -> Any:
@@ -364,21 +418,41 @@ def main(argv: list[str] | None = None) -> int:
             for mid, rows in jobs:
                 h, e = handles[mid], ndm["matrices"][mid]
                 t0 = time.process_time()
-                if (rc := ex.pgw_ndm_request(h, rows)) != 0:
+                if (rc := (ex.pgw_ndm_request_short if a.ondemand else ex.pgw_ndm_request)(h, rows)) != 0:
                     raise SystemExit(f"request({mid}): {rc}")
                 bodies = lib.ndm_out()
                 st[ck] += time.process_time() - t0
                 slots = rows + cs
+                mhead = {"fp": side["fingerprint"], "key": kid, "matrix": mid, "slots": slots}
+                if a.ondemand:  # short bodies: 3 bytes per value for the mask rows, 7 for the check slots
+                    mhead["short"] = rows
+                    whole = expand_short(bodies, len(bodies) // (rows * 3 + cs * 7), rows, slots)
+                else:
+                    whole = bodies
+                if a.tamper == "short" and not tampered[0] and kind == "masks":
+                    # a provider that puts a value into high bits the client did not send (true weights)
+                    from pgw.service.ndm_provider import NdmProvider, PackMatrices, load_lib
+
+                    if not a.ndm_lib:
+                        raise SystemExit("--tamper short needs --ndm-lib (libpgw_ndm.so)")
+                    prov = NdmProvider(load_lib(a.ndm_lib), PackMatrices(a.pack), d=d, cache_bytes=0)
+                    raw = bytearray(whole)
+                    raw[5 * slots * 7 + 4] ^= 1  # feature 5, slot 0, bit 32 of the body
+                    reply, _ = prov.masks(mid, prov.unpack_key(key), bytes(raw), slots)
+                    tampered[0] = True
+                    rc = int(ex.pgw_ndm_finish(h, reply, len(reply)))
+                    if rc != 0:
+                        raise Refused(f"mask_reply_refused (code {rc}) for {mid}: nothing of it was released")
+                    raise SystemExit("a reply made from changed short bodies was accepted")
                 if a.tamper in ("weights", "weights-checks") and not tampered[0] and \
                         (kind == "checks") == (a.tamper == "weights-checks"):
                     # a provider computing with other weights: the same kernels on a matrix with one entry changed
                     prov = other_provider()
                     beta = prov.unpack_key(key)
-                    reply, _ = prov.masks(mid, beta, bodies, slots)
+                    reply, _ = prov.masks(mid, beta, whole, slots)
                     tampered[0] = True
                 else:
-                    hd, reply = post("masks", {"fp": side["fingerprint"], "key": kid, "matrix": mid, "slots": slots},
-                                     bodies, kind)
+                    hd, reply = post("masks", mhead, bodies, kind)
                     ms = hd.get("ms", {})
                     st["prov_operand_ms"] += ms.get("operand", 0.0)
                     st["prov_gemm_ms"] += ms.get("gemm", 0.0)
@@ -423,19 +497,28 @@ def main(argv: list[str] | None = None) -> int:
         # ---- masks: groups of G rows for every linear, the head and the lookup -----------------------------
         groups: list[dict[str, float]] = []
 
-        def fill(rows: int) -> None:
+        def fill(rows: int, head_rows: int = -1, embed_rows: int = -1, keep: bool = True) -> None:
+            head_rows = rows if head_rows < 0 else head_rows
+            embed_rows = rows if embed_rows < 0 else embed_rows
             c0 = proc_cpu(a.provider_pid) if a.provider_pid else 0.0
             before = {k: st[k] for k in ("prov_operand_ms", "prov_gemm_ms", "prov_keyswitch_ms", "prov_mask_total_ms",
                                          "up_masks", "down_masks", "up_key")}
             t0 = time.perf_counter()
-            got = group("masks", [(mids[li], rows) for li in need_masks] + [("embed", rows)])
+            jobs = [(mids[li], rows if li < nl else head_rows) for li in need_masks if (rows if li < nl else head_rows) > 0]
+            if embed_rows > 0 and keep:
+                jobs.append(("embed", embed_rows))
+            got = group("masks", jobs)
             for li in need_masks:
+                if mids[li] not in got:
+                    continue
                 r_, wr_ = got[mids[li]]  # type: ignore[misc]
-                if ex.pgw_import_masks(li, rows, r_.ctypes.data, wr_.ctypes.data) != rows:
+                n_ = rows if li < nl else head_rows
+                if keep and ex.pgw_import_masks(li, n_, r_.ctypes.data, wr_.ctypes.data) != n_:
                     raise SystemExit(f"import_masks({li}) refused")
                 r_[:] = 0
                 wr_[:] = 0
-            g = {"rows": rows, "wall_s": round(time.perf_counter() - t0, 2)}
+            g = {"rows": rows, "head_rows": head_rows, "embed_rows": embed_rows if keep else 0,
+                 "wall_s": round(time.perf_counter() - t0, 2)}
             g.update({k[5:-3] + "_s": round((st[k] - v) / 1e3, 2) for k, v in before.items() if k.startswith("prov_")})
             g["up_MB"] = round((st["up_masks"] + st["up_key"] - before["up_masks"] - before["up_key"]) / 1e6, 2)
             g["down_MB"] = round((st["down_masks"] - before["down_masks"]) / 1e6, 2)
@@ -444,9 +527,28 @@ def main(argv: list[str] | None = None) -> int:
                 g["provider_rss_MB"], g["provider_peak_rss_MB"] = (round(x) for x in proc_rss_mb(a.provider_pid))
             groups.append(g)
 
+        todo = {"rows": len(ids) + ntok - 1, "head": ntok}  # what the run may still use (the page: the turn)
+
         def ensure(rows: int) -> None:
-            while min([int(ex.pgw_masks_left_of(li)) for li in need_masks] + [int(ex.pgw_ndm_lookup_left())]) < rows:
-                fill(G)
+            if not a.ondemand:
+                while min([int(ex.pgw_masks_left_of(li)) for li in need_masks] + [int(ex.pgw_ndm_lookup_left())]) < rows:
+                    fill(G)
+                return
+            # the page's plan (client.js, planDemand): a pass that lacks rows gets its rows plus --ahead; later
+            # groups are whole, bounded by what the run may still use
+            dec_ids = [li for li in need_masks if li < nl]
+            left = min([int(ex.pgw_masks_left_of(li)) for li in dec_ids] or [0])
+            head_left = int(ex.pgw_masks_left_of(nl)) if nl in need_masks else G
+            first = not groups
+            if left >= rows and head_left >= 1 and int(ex.pgw_ndm_lookup_left()) >= rows:
+                return
+            if first:
+                dec_t = min(G, max(rows, min(todo["rows"], rows + a.ahead)))
+                head_t = min(G, max(1, min(todo["head"], 1 + a.ahead)))
+            else:
+                dec_t, head_t = min(G, max(rows, todo["rows"])), min(G, max(1, todo["head"]))
+            fill(max(0, dec_t - left), max(0, head_t - head_left) if nl in need_masks else 0,
+                 max(0, dec_t - int(ex.pgw_ndm_lookup_left())))
 
         # ---- the stream -------------------------------------------------------------------------------------
         ws_url = a.url.replace("http", "ws", 1) + cfg.get("stream", "/c/stream")
@@ -488,6 +590,8 @@ def main(argv: list[str] | None = None) -> int:
         def run_pass(row_ids: list[int]) -> int:
             n = len(row_ids)
             ensure(n)
+            todo["rows"] -= n
+            todo["head"] -= 1
             t0 = time.process_time()
             arr = (C.c_uint32 * n)(*row_ids)
             if (rc := ex.pgw_ndm_lookup_prepare(arr, n)) != 0:
@@ -546,6 +650,7 @@ def main(argv: list[str] | None = None) -> int:
 
         out: list[int] = []
         ensure(len(ids))
+        todo["rows"] += 0
         ttfm_s = time.perf_counter() - t_all
         snap0 = dict(st)
         t_gen = time.perf_counter()
@@ -563,6 +668,10 @@ def main(argv: list[str] | None = None) -> int:
         t_end = time.perf_counter()
         if a.tamper:
             raise SystemExit("a tampered reply was accepted")
+        full: dict[str, Any] | None = None
+        if a.ondemand and a.full_group:
+            fill(G, G, G, keep=False)
+            full = groups.pop()
 
         equal = out == want
         logits_ok = first_sha == turn["logits_sha256"][0]
@@ -605,6 +714,16 @@ def main(argv: list[str] | None = None) -> int:
                 "wall_ms_without_mask_waits": round(1e3 * (t_end - t_first - g_wall_decode) / dec, 1)},
             "prompt_pass": {"wall_s": round(t_first - t_gen, 2), "up_MB": round((delta("up_stream", snap0) - delta("up_stream") + delta("up_apply", snap0) - delta("up_apply")) / 1e6, 2)},
             "time_to_first_masks_s": round(ttfm_s, 1), "total_s": round(t_end - t_all, 1),
+            # everything this client moved until the first token existed (snap1), by kind
+            "first_token": {
+                "wall_s_since_ready": round(t_first - t_ready, 1),
+                "up_MB": round(sum(v for k, v in snap1.items() if k.startswith("up_")) / 1e6, 2),
+                "down_MB": round(sum(v for k, v in snap1.items() if k.startswith("down_")) / 1e6, 2),
+                "up_by_kind_MB": {k[3:]: round(v / 1e6, 2) for k, v in snap1.items() if k.startswith("up_")},
+                "down_by_kind_MB": {k[5:]: round(v / 1e6, 2) for k, v in snap1.items() if k.startswith("down_")},
+                "hint_parts": int(snap1["hint_parts"]), "mask_groups": gcount0},
+            "ondemand": bool(a.ondemand), "short_bodies": bool(a.ondemand), "ahead": a.ahead if a.ondemand else None,
+            "whole_group_after_the_run": full,
             "matrices": len(mats_all),
         })
         if a.provider_pid:

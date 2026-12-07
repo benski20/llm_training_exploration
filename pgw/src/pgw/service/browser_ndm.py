@@ -19,6 +19,8 @@ op          header                      payload                                 
 ``masks``   ``{fp, key, matrix,         bodies, ``n_pad * slots`` values of 7 bytes  ``{"ms": {...}}`` and
             slots}``                                                                 ``m_pad * slots`` values
                                                                                      of 36 bits
+``masks``   ``{..., short: k}``         ``n_pad * k`` values of 3 bytes, then        the same
+                                        ``n_pad * (slots - k)`` values of 7 bytes
 ``apply``   ``{fp, matrix, rows}``      ``rows * n_pad`` uint32                      ``{}`` and ``rows * m_pad``
                                                                                      uint32 (``embed`` only)
 ``drop``    ``{key}``                   none                                         JSON ``{}``
@@ -58,7 +60,15 @@ from dataclasses import dataclass
 from typing import Any
 
 from pgw.core.errors import ConfigError
-from pgw.service.ndm_provider import SLOTS, NdmProvider, PackMatrices, load_lib, make_provider
+from pgw.service.ndm_provider import (
+    SLOTS,
+    NdmProvider,
+    PackMatrices,
+    expand_short_bodies,
+    load_lib,
+    make_provider,
+    short_bodies_len,
+)
 
 __all__ = ["MAX_KEYS_PER_SESSION", "NdmRoute", "NdmSettings", "ndm_route_from_env"]
 
@@ -454,7 +464,17 @@ class NdmRoute:
         entry = self._keys.get((sid, str(head.get("key"))))
         if entry is None or entry[2] != fp:
             raise _Refused(409, "no_key", "This session has no such reply key (it may have expired).")
-        if not isinstance(slots, int) or not 1 <= slots <= prov.d or len(payload) != n_pad * slots * 7:
+        if not isinstance(slots, int) or isinstance(slots, bool) or not 1 <= slots <= prov.d:
+            raise _Refused(400, "invalid_request", "Bodies are n_pad x slots values of 7 bytes.")
+        short = head.get("short")
+        if short is not None:
+            # the first `short` slots carry the low 3 bytes of a body whose high 32 bits are zero
+            if not isinstance(short, int) or isinstance(short, bool) or not 0 <= short <= slots or \
+                    len(payload) != short_bodies_len(n_pad, short, slots):
+                raise _Refused(400, "invalid_request", "Short bodies are n_pad x short values of 3 bytes, then "
+                               "n_pad x (slots - short) values of 7 bytes.")
+            payload = await asyncio.to_thread(expand_short_bodies, payload, n_pad, short, slots)
+        if len(payload) != n_pad * slots * 7:
             raise _Refused(400, "invalid_request", "Bodies are n_pad x slots values of 7 bytes.")
         cost = self.s.row_cost * max(slots, prov.d // 2) * m_pad / max(1, mats.decoder_rows)
         await self._charge(sess.account_id, addr, cost, m_pad)

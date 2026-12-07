@@ -15,6 +15,12 @@
 //   embed(ids)          ring check with the lookup's own check values, then the range of every byte
 //
 // A failed verification rejects with Error.code = 'integrity' and the source refuses all further work.
+//
+// On demand (ctx.part, research note section 12): no hint file is fetched ahead. A matrix's part of its hint
+// file is fetched when a group first needs it (ctx.part(mid, entry): an HTTP Range request, checked by the
+// page against the manifest's SHA-256 for that matrix; the module checks it against the same pin again). Mask
+// rows then go out with short bodies (ctx.short: 3 bytes per value instead of 7, pgw_ndm_request_short), and
+// a group carries only the rows the caller asks for (masksFor).
 
 export const kind = 'ndm';
 
@@ -59,6 +65,9 @@ class Source {
     this.queue = [];                 // slot groups wait here: one group at a time, check values first
     this.running = false;
     this.lookupChecks = false;       // the lookup has its check values
+    this.short = !!ctx.short && typeof ex.pgw_ndm_request_short === 'function';   // 3-byte bodies for mask rows
+    this.lean = typeof ctx.part === 'function';                                    // hints and rows on demand
+    this.parts = new Map();          // on demand: matrix id -> Promise of its hint part (until it is registered)
     this.embedChain = Promise.resolve();
     this.dead = null;
     this.closed = false;
@@ -103,16 +112,24 @@ class Source {
     if (this.handles.has(mid)) return this.handles.get(mid);
     const e = this.N.matrices[mid];
     if (!e) throw fail('unavailable', 'The manifest has no hint for ' + mid + '.');
-    const file = await this.ctx.hint(e.hint);
+    let part;
+    if (this.lean) {
+      try { part = await this.part(mid); } catch (err) { this.parts.delete(mid); throw err; }
+    } else {
+      const file = await this.ctx.hint(e.hint);
+      part = file.subarray(e.off, e.off + e.bytes);
+    }
     if (this.handles.has(mid)) return this.handles.get(mid);
+    if (part.length !== e.bytes) throw fail('unavailable', 'The hint of ' + mid + ' has the wrong length.');
     const t0 = performance.now();
     const { ex } = this;
     const id = new TextEncoder().encode(mid);
-    const ip = this.put(id), hp = this.put(file.subarray(e.off, e.off + e.bytes)), sp = this.put(unhex(e.sha256));
-    const h = ex.pgw_ndm_matrix(ip, id.length, e.m, e.n, hp, e.bytes, sp);
+    const ip = this.put(id), hp = this.put(part), sp = this.put(unhex(e.sha256));
+    const h = ex.pgw_ndm_matrix(ip, id.length, e.m, e.n, hp, e.bytes, sp);   // kept only if it has the pinned SHA-256
     ex.pgw_ndm_free(ip, id.length); ex.pgw_ndm_free(hp, e.bytes); ex.pgw_ndm_free(sp, 32);
     this.check(h, 'hint of ' + mid);
     this.handles.set(mid, h);
+    this.parts.delete(mid);              // the module has its copy
     this.S.client_ms += performance.now() - t0;
     if (pair && !mid.startsWith('t/') && this.N.matrices['t/' + mid]) {
       const t = await this.handle('t/' + mid, false);
@@ -123,6 +140,23 @@ class Source {
       }
     }
     return h;
+  }
+
+  // On demand: the part of a hint file that belongs to one matrix (a promise, shared until it is registered).
+  part(mid) {
+    if (!this.parts.has(mid)) this.parts.set(mid, Promise.resolve().then(() => this.ctx.part(mid, this.N.matrices[mid])));
+    return this.parts.get(mid);
+  }
+
+  // On demand: start fetching the hint parts of these matrices (and of their transposed matrices) now, so that
+  // a group does not fetch them one after the other. Failures surface when the matrix is registered.
+  want(mids) {
+    if (!this.lean) return;
+    for (const mid of mids) {
+      for (const id of mid.startsWith('t/') ? [mid, mid.slice(2)] : [mid, 't/' + mid]) {
+        if (this.N.matrices[id] && !this.handles.has(id)) this.part(id).catch(() => {});
+      }
+    }
   }
 
   // ---- transport ----
@@ -182,6 +216,7 @@ class Source {
   async group(jobs) {
     const { ex } = this;
     const hs = [];
+    this.want(jobs.map((j) => j.mid));
     for (const j of jobs) hs.push(await this.handle(j.mid));
     let t0 = performance.now();
     const seed = new Uint8Array(32);
@@ -200,10 +235,13 @@ class Source {
       for (let i = 0; i < jobs.length; i++) {
         const j = jobs[i], h = hs[i], e = this.N.matrices[j.mid];
         t0 = performance.now();
-        this.check(ex.pgw_ndm_request(h, j.rows), 'request');
+        // short: the mask rows are taken from the group's own pads, so only 3 of a body's 7 bytes go out
+        this.check(this.short ? ex.pgw_ndm_request_short(h, j.rows) : ex.pgw_ndm_request(h, j.rows), 'request');
         const bodies = this.out();
         this.S.client_ms += performance.now() - t0;
-        const reply = (await this.post('masks', { fp: this.fp, key: kid, matrix: j.mid, slots: j.rows + this.cs }, bodies)).payload;
+        const head = { fp: this.fp, key: kid, matrix: j.mid, slots: j.rows + this.cs };
+        if (this.short) head.short = j.rows;
+        const reply = (await this.post('masks', head, bodies)).payload;
         t0 = performance.now();
         const rp = this.put(reply);
         const frc = ex.pgw_ndm_finish(h, rp, reply.length);   // decrypt, check slots, cross-check: before anything is released
@@ -266,6 +304,23 @@ class Source {
     });
   }
 
+  // On demand: one group that carries exactly what is asked for. `list`: [{ li, rows }] (rows <= group_rows,
+  // each linear once); `embedRows`: rows of the lookup's masks to make in the same group (0: none; they need
+  // the lookup's check values, which checks() makes). Returns { r, wr } per entry of `list`.
+  masksFor(list, embedRows) {
+    return this.enqueue(2, async () => {
+      const jobs = list.map((x) => ({ mid: this.matrixId(x.li), rows: x.rows }));
+      if (jobs.some((j) => !(j.rows >= 1 && j.rows <= this.G))) throw fail('unavailable', 'A group carries at most ' + this.G + ' rows.');
+      const er = Math.min(this.G, embedRows || 0);
+      if (er > 0 && this.N.matrices.embed && this.lookupChecks) jobs.push({ mid: 'embed', rows: er, keep: true });
+      if (!jobs.length) return [];
+      const got = await this.group(jobs);
+      return list.map((_, i) => ({ r: got[i].r, wr: got[i].wr }));
+    });
+  }
+
+  lookupLeft() { return this.closed ? 0 : this.ex.pgw_ndm_lookup_left(); }
+
   // Check values of every listed linear, once per session: { u: K x m, uw: K x n }.
   checks(lins) {
     return this.enqueue(0, async () => {
@@ -288,7 +343,12 @@ class Source {
         await this.group([{ mid: 't/embed', rows: this.K, keep: true }]);
         this.lookupChecks = true;
       }
-      while (this.ex.pgw_ndm_lookup_left() < rows) await this.group([{ mid: 'embed', rows: this.G, keep: true }]);
+      for (;;) {
+        const left = this.ex.pgw_ndm_lookup_left();
+        if (left >= rows) break;
+        // on demand: only the rows that are missing; otherwise a whole group
+        await this.group([{ mid: 'embed', rows: this.lean ? Math.min(this.G, rows - left) : this.G, keep: true }]);
+      }
     });
   }
 

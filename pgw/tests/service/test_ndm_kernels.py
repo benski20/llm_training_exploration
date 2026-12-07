@@ -94,6 +94,11 @@ class Client:
         assert rc == 0, rc
         return self.out()
 
+    def request_short(self, h: int, rows: int) -> bytes:
+        rc = self.ex.pgw_ndm_request_short(h, rows)
+        assert rc == 0, rc
+        return self.out()
+
     def finish(self, h: int, reply: bytes) -> int:
         return int(self.ex.pgw_ndm_finish(h, reply, len(reply)))
 
@@ -225,6 +230,80 @@ def test_a_tampered_mask_reply_is_refused_and_poisons_the_client(lib: Any, case:
     assert rc == (-3 if case == "truncated" else -7)
     if case != "truncated":
         assert cl.ex.pgw_ndm_done_rows(hs["a"]) == 0  # nothing was released
+        buf = C.create_string_buffer(os.urandom(32), 32)
+        assert cl.ex.pgw_ndm_group_begin(buf) == -5  # poisoned: no further work
+
+
+@pytest.mark.parametrize("d,m,n,real", [(64, 300, 100, 20), (32, 256, 128, 9), (16, 512, 300, 2)])
+def test_short_bodies_give_the_same_exact_masks_with_3_bytes_per_value(lib: Any, d: int, m: int, n: int,
+                                                                       real: int) -> None:
+    # Research note 12.3: a mask row is minus the high 32 bits of its own pad, so only the low 3 bytes of its
+    # body go out. The provider expands them and computes as always; hint, reply, check slots are unchanged.
+    from pgw.service.ndm_provider import expand_short_bodies, short_bodies_len
+
+    prov, cl, hs, ws = _setup(lib, {"a": (m, n)}, d=d)
+    w = ws["a"].astype(np.int64)
+    n_pad = prov.pads("a")[3]
+    beta = prov.unpack_key(cl.group(os.urandom(32)))
+    short = cl.request_short(hs["a"], real)
+    assert len(short) == short_bodies_len(n_pad, real, real + 14) == n_pad * (real * 3 + 14 * 7)
+    bodies = expand_short_bodies(short, n_pad, real, real + 14)
+    b = np.frombuffer(bodies, np.uint8).reshape(n_pad, real + 14, 7)
+    assert not b[:, :real, 3:].any()  # the high 32 bits of every mask row's body are zero
+    assert b[:, real:, 3:].any()  # the check slots carry whole bodies
+    assert cl.ex.pgw_ndm_request(hs["a"], real) == -3  # a request for this matrix is pending: no second one
+    assert cl.finish(hs["a"], prov.masks("a", beta, bodies, real + 14)[0]) == 0
+    r, wr = cl.take(hs["a"])
+    assert np.array_equal(wr.astype(np.int64), (r.astype(np.int64) @ w.T) & 0xFFFFFFFF)
+    # the rows are the high bits of ring-LWE pads: every bit position is set about half the time
+    bits = np.unpackbits(r.view(np.uint8)).reshape(-1, 32).mean(axis=0) if r.size >= 512 else np.full(32, 0.5)
+    assert np.all(np.abs(bits - 0.5) < 6 * 0.5 / np.sqrt(max(512, r.size)))
+    # check values in the same form (the transposed matrix), then cross-checked masks under a new key
+    cl.ex.pgw_ndm_group_end()
+    beta = prov.unpack_key(cl.group(os.urandom(32)))
+    t = hs["t/a"]
+    m_pad_t = prov.pads("t/a")[3]
+    if 7 + 14 <= d:
+        got = prov.masks("t/a", beta, expand_short_bodies(cl.request_short(t, 7), m_pad_t, 7, 21), 21)[0]
+        assert cl.finish(t, got) == 0
+        u, uw = cl.take(t)
+        assert np.array_equal(uw.astype(np.int64), (u.astype(np.int64) @ w) & 0xFFFFFFFF)
+        short = cl.request_short(hs["a"], real)
+        assert cl.finish(hs["a"], prov.masks("a", beta, expand_short_bodies(short, n_pad, real, real + 14),
+                                             real + 14)[0]) == 0
+    with pytest.raises(ValueError):
+        expand_short_bodies(short[:-1], n_pad, real, real + 14)
+    with pytest.raises(ValueError):
+        expand_short_bodies(short, n_pad, real + 15, real + 14)
+
+
+@pytest.mark.parametrize("case", ["shift", "weights", "high_bits", "as_whole"])
+def test_a_tampered_reply_to_short_bodies_is_refused(lib: Any, case: str) -> None:
+    from pgw.service.ndm_provider import NdmProvider, expand_short_bodies
+
+    prov, cl, hs, ws = _setup(lib, {"a": (256, 128)})
+    beta = prov.unpack_key(cl.group(os.urandom(32)))
+    short = cl.request_short(hs["a"], 6)
+    bodies = expand_short_bodies(short, 128, 6, 20)
+    if case == "shift":  # one mask entry moved by exactly one unit
+        raw = bytearray(prov.masks("a", beta, bodies, 20)[0])
+        raw[0] = (raw[0] + 16) & 255
+        reply = bytes(raw)
+    elif case == "weights":  # other weights, consistently: noise against the pinned hint
+        other = ws["a"].copy()
+        other[7, 3] ^= 1
+        reply, _ = NdmProvider(lib, Mats({"a": other}), threads=2).masks("a", beta, bodies, 20)  # type: ignore[arg-type]
+    elif case == "high_bits":  # a provider that puts something into the high bits the client did not send
+        raw = bytearray(bodies)
+        raw[5 * 20 * 7 + 2 * 7 + 4] = 1  # feature 5, slot 2: adds 2^8 to that mask entry's plaintext
+        reply, _ = prov.masks("a", beta, bytes(raw), 20)
+    else:  # the short wire read as if it were whole bodies of fewer slots
+        cut = (len(short) // (128 * 7)) * 128 * 7
+        reply, _ = prov.masks("a", beta, short[:cut], cut // (128 * 7))
+    rc = cl.finish(hs["a"], reply)
+    assert rc == (-3 if case == "as_whole" else -7)
+    assert cl.ex.pgw_ndm_done_rows(hs["a"]) == 0  # nothing was released
+    if case != "as_whole":
         buf = C.create_string_buffer(os.urandom(32), 32)
         assert cl.ex.pgw_ndm_group_begin(buf) == -5  # poisoned: no further work
 

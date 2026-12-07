@@ -9,7 +9,8 @@ Status: a design, a numpy prototype of its mask path, and since the same day an 
 experiment: portable Rust kernels (`rust/pgw-ndm`), a provider route that is off unless `PGW_BROWSER_NDM=1`,
 and a browser client mode behind an explicit choice (`experiments/browser-client/NDM.md`). **Nothing is on by
 default, nothing is in the SDK, and nobody outside has reviewed it.** The integrity argument in section 5 is
-new and informal. Section 11 lists what a cryptographer must check first. Section 8a says what was built and
+new and informal. Section 11 lists what a cryptographer must check first. Section 12 is the study of a client that downloads
+nothing before the first message, and what of it is built. Section 8a says what was built and
 measured, and where the built form deviates from sections 4 to 7; the tables of sections 0 to 7 are the
 original arithmetic and are kept as written.
 
@@ -581,6 +582,224 @@ Items 1 to 7 are the design's. Items 8 to 12 come from what was built (section 8
 11. **One layout for everything** (64 slots; check-value requests fill 21), and 14 check slots in every group.
 12. **The masked-head fingerprint on the browser stream**: the head is served under a fingerprint derived from
     the model's; the page takes it from the manifest it pinned.
+
+## 12. A client that downloads nothing before the first message (design study, 2026-12-07)
+
+**Unreviewed design: needs a cryptographer before it ships.** Everything in this section is off by default
+(the page takes it only with `?hints=demand`; the route accepts short bodies only when a request asks for
+them); the file-based mode of section 8a is unchanged and uses the same manifest.
+
+Question (owner): the mode of section 8a downloads 265 MB of public hint files (181 MB for the mask hints,
+76 MB for the hints of the check values, 7 MB of small files) before the first token at 0.5B. Can the client
+download nothing beyond the page (code and tokenizer, about 7 MB), with the same security argument?
+
+Answer in three sentences. **The blocking download can go to zero and that is built** (12.6): the page is
+ready after the tokenizer and the small tables, and fetches hint parts, check values and masks when a message
+needs them, each verified against the pinned hashes before use. **The hint bytes themselves cannot be removed
+inside this scheme** (12.1): the first message still moves them, because every position passes through every
+matrix; what was a 258 MB wait before the page opens becomes part of the first message's wait. Removing them
+needs either a smaller layout (32 slots: hints halve, keys double, 12.2) or a different trust model (12.5),
+and both are decisions for the owner.
+
+Marks as in the rest of the note. All tables in 12.4 are **A** (`experiments/browser-client/speed/ndm_sizes.py`,
+key `downloadless_ARITHMETIC_prompt_of_20_positions`); the measured figures are in 12.6 and in
+`experiments/browser-client/NDM.md` section 12.
+
+### 12.1 The hint `c1`: what it is, and how far it shrinks
+
+The hint of a matrix is the `c1` half of the reply ciphertexts: 48 bits (`q1`, two 24-bit primes) for every
+(output row, slot), that is `6 d` bytes per output row in a layout of `d` slots. It is a deterministic public
+function of the weights and the public seeds; that is what makes it pinnable (5.1) and what makes it large.
+
+* **Derive it from a seed: no.** In the upload direction `a` is derived from a seed because it is uniform and
+  independent of everything. `c1` is the image of `W8` under a public linear map (it contains `W8 a`); a
+  client that could expand it from a short seed would hold a short description of that image, which
+  determines the matrices that matter by the counting of 5.1. The 6 bytes per row and slot are information
+  about the weights that the client's decryption needs.
+* **Send only the slots a group uses: no, as built.** Decryption multiplies `c1` by `t'` in the reply ring;
+  every coefficient of the product depends on all coefficients of `c1` in that block. A group that carries 23
+  rows instead of 50 needs the same hint.
+* **Fewer bits per value.** Dropping the low `b` bits of `c1` adds an error `e_b t'` with `|e_b| < 2^(b-1)` to
+  the decryption. With the repository's noise rule (the Hoeffding bound with tail parameter 24 that `pgw-ndm`'s
+  parameter check uses) the term "ModDown of `c1` times `t'`" is 2^10.08 today against a budget of 2^14.98,
+  and the whole sum leaves room for about 3 bits. **A**: 45 bits instead of 48 still passes the rule; the
+  room is the same at 64, 32 and 16 slots, because the term does not depend on the layout. That is 6 % of the hint (258 MB to 242 MB at 0.5B). Only with a weaker
+  rule (a failure probability of 2^-60 instead of the repository's bound) could 5 to 6 bits go (12 %); that
+  lowers today's margin and stays off. Not built: 6 % does not
+  pay for a second hint format.
+* **Bit-packing and compression: nothing.** The values are residues modulo `q1` that look uniform, and the
+  files are already packed to 6 bytes per value.
+* **Fewer slots.** The hint is proportional to `d`: 258 MB at 64 slots, 132 MB at 32, 66 MB at 16 (0.5B, both
+  hint families). The reply key is `rank x 110,592` bytes with `rank = 4096 / d`: 7.1 MB, 14.2 MB, 28.3 MB
+  per group; a group carries `d - 14` rows: 50, 18, 2. At 16 slots a group is useless; at 32 slots a prompt of
+  20 positions needs two groups (rows C1 and C2 of 12.4).
+
+### 12.2 Check slots and the size of a group
+
+* **14 check slots.** They cost 14 of 64 slots of upload in every request and are the reason a 32-slot group
+  carries 18 rows. 5.1 gives `2^-(32 - t)` per slot for an error of 2-adic valuation `t`, 2^-42 with 14
+  slots for `t <= 29`, and hands multiples of 2^30 to the range check. With 11 slots the same bound holds for
+  `t <= 28` (2^-44), **if** the range check is credited with every multiple of 2^29, not 2^30. For the forward
+  matrices the window argument should give that (the ring `K32A12C27` caps values at 27 bits), but nobody
+  has written that argument down for 2^29; for the
+  transposed requests that make the check values there is no range check to credit, so they keep 14. Row B1:
+  3 to 5 % of the per-token bytes. **Not switched on**: it moves a boundary of the soundness argument that
+  the reviewer has not seen (section 11, item 2), for a small gain.
+* **A schedule of group sizes.** The upload of a request is proportional to the rows it carries; the reply and
+  the provider's operand pass are not (the reply always has `pack` output rows per ciphertext, the operand
+  pass is per matrix). So the first group should carry the prompt's rows plus a few (built: `ahead`, default
+  8) and later groups should be whole. A smaller first group saves upload only: row A1 against A0, 189 MB to
+  147 MB up at 0.5B.
+* **The 7.1 MB key.** One reply key per group, whatever the group carries. It is the reason many small groups
+  are worse than one: a group per generated token would cost 7.1 MB per token for the key alone. The schedule
+  above sends one key before the first token and one per 50 positions after it.
+
+### 12.3 Bodies and check values
+
+* **Short bodies (built).** A body is 7 bytes: a value mod 2^56 whose top 32 bits carry the message
+  `pad + e + 2^24 r`. For a mask row the client does not need a particular `r`, only a uniform one that it
+  knows. It therefore takes `r := -hi32(pad + e)`: the body's top 32 bits are zero and only the low 3 bytes
+  go out. The provider restores the 7-byte value by zero extension and computes exactly what it computes
+  today. What the provider sees: before, `(a, a t + e + 2^24 r)` with uniform `r`, which is uniform; now, the
+  low 24 bits of `a t + e`. That is a strict part of the same samples of the same secret: nothing it could
+  not compute from a view it is already allowed to have (take the old body, drop the top bits, with `r`
+  uniform and independent the dropped bits were uniform). `r` is uniform because `pad = a t` is, under the
+  same assumption as before. The check slots keep 7-byte bodies: their plaintexts are fixed combinations of
+  the real slots' values, not free. Saving: 4/7 of the upload of the real slots (rows A2: 2.72 to 1.92 MB up
+  per generated token at 0.5B). Exactness and the refusals are tested against the Rust kernels
+  (`short_bodies_are_exact_and_checked`, `test_short_bodies_give_the_same_exact_masks_with_3_bytes_per_value`,
+  `test_a_tampered_reply_to_short_bodies_is_refused`).
+  For the reviewer: (a) is "the provider's view is a function of its old view" the right statement when the
+  check slots of the same request still carry full bodies whose plaintexts are combinations of the now
+  derived `r`? The check plaintexts are `sum alpha_u r_u` with secret uniform `alpha`, and the check bodies
+  are hidden by their own pads; (b) the high bits of `pad + e` now decide `r`: any bias of `hi32(a t + e)` is
+  a bias of the masks.
+* **Check values (76 MB of hints, 77 MB up and 19 MB down before the first token).** They are `u W8` for 7
+  secret vectors `u` per matrix, made by mask requests on the transposed matrices and verified by 14 check
+  slots against the transposed hints. Alternatives:
+  - *Verify them against mask pairs instead of check slots* (row B2). A verified mask pair `(r, W8 r)` gives
+    the test `u . (W8 r) = (u W8) . r`; with 40 pairs a wrong check value passes with at most 2^-40 per
+    2-adic level, as in 5.2. The transposed requests then carry 7 slots, not 21, and the transposed hint is
+    still needed to decrypt. Upload 63 to 17 MB; but 40 pairs are 40 mask rows before the first check value is
+    trusted, more than a short prompt needs, so download rises (362 to 405 MB). Not built.
+  - *A 32-slot layout for the transposed requests only* (row B3): they use 21 slots, so a 32-slot layout
+    halves their hints (76 to 38 MB) for a doubled key on those requests. Needs a second layout in the
+    manifest and in the provider's operand store. Not built.
+  - *No check values: check slots on the online products.* The online product is on masked activations, not
+    on values the client is free to choose; a check slot there would have to be an extra activation row
+    through the same matrix with a known answer, which is what a mask pair is. This is the cross-check the
+    design already has; it does not replace `u W8` without spending one mask row per check.
+  - *Fetch them later.* They are needed before the first online reply is used; they cannot move behind the
+    first token. Built: they are made when the first message is sent, not when the page opens.
+
+### 12.4 The options in numbers (A, nothing here is measured)
+
+Prompt of 20 positions. "Blocking": bytes before the page accepts a prompt, beyond the page itself (code,
+tokenizer, small tables: about 7 MB at 0.5B). "First token": everything moved between sending the prompt and
+the first token, hint parts included. Three numbers in a cell are 0.5B / 7B / 32B, in MB.
+
+| Option | Blocking | First token up | First token down | Per generated token up / down | Provider work | Integrity |
+|---|---|---|---|---|---|---|
+| A0 today (8a) | 258 / 939 / 2934 | 189 / 703 / 2202 | 439 / 1590 / 4970 | 2.72 / 4.61, 11.36 / 15.41, 36.37 / 47.30 | as measured in NDM.md 6 | 5.1 kept |
+| A1 on demand, rows as needed (**built**) | 0 | 147 / 521 / 1615 | 362 / 1364 / 4303 | as A0 | same per group; nothing for visitors who never send a message | 5.1 kept: every hint part against its pinned SHA-256 |
+| A2 = A1 + short bodies (**built**) | 0 | 118 / 408 / 1256 | as A1 | 1.92 / 4.61, 7.90 / 15.41, 25.19 / 47.30 | + one zero extension per request | 5.1 kept; 12.3 for the reviewer |
+| A3 = A2 + 8 rows ahead (**built, the page's default with `?hints=demand`**) | 0 | 122 / 428 / 1323 | 379 / 1420 / 4478 | as A2 | as A2 | as A2 |
+| B1 = A2 + 11 check slots forward | 0 | 113 / 389 / 1197 | 356 / 1342 / 4238 | 1.82 / 4.45, 7.45 / 14.89, 23.76 / 45.72 | slightly less | kept only if the range check is credited from 2^29 (12.2): off |
+| B2 = A2 + check values against 40 mask pairs | 0 | 83 / 305 / 949 | 405 / 1464 / 4576 | as A2 | fewer transposed slots, more mask rows | 2^-40 instead of 2^-42 on check values: off |
+| B3 = A2 + 32-slot layout for check values | 0 | 125 / 415 / 1263 | 327 / 1197 / 3767 | as A2 | a second operand layout | kept |
+| B4 = A2 + `c1` at 45 bits | 0 | as A2 | 346 / 1305 / 4120 | as A2 | none | kept; uses the noise rule's last 3 bits |
+| C1 = A2 with 32 slots everywhere | 0 | 165 / 521 / 1558 | 270 / 994 / 3142 | 3.26 / 5.74, 11.56 / 18.94, 35.58 / 58.15 | twice the groups | kept |
+| C2 = B1 + B2 + B4 at 32 slots | 0 | 123 / 382 / 1134 | 291 / 1022 / 3192 | 2.80 / 5.19, 9.91 / 17.14, 30.49 / 52.61 | twice the groups | as B1 and B2: off |
+| D two operators that do not collude | 0 | 16 / 69 / 223 | 58 / 254 / 831 | 0.80 / 3.78, 3.46 / 12.63, 11.18 / 38.77 | no encrypted mask work at all | **5.1 lost**, other trust model (12.5) |
+
+Reading: inside the scheme, the first message costs 0.3 to 0.4 GB down at 0.5B and 3 to 4.5 GB at 32B whatever
+is switched on, because the hints are 258 MB / 939 MB / 2.9 GB and every option keeps at least half of them.
+Only D removes them.
+
+### 12.5 Constructions with a different claim (not built)
+
+* **Two operators that do not collude (a dealer).** A second operator holds the weights, draws `r`, computes
+  `W8 r` in the clear and sends the pair to the client over a channel the first operator cannot read; the
+  first operator sees only masked activations, as today. No hints, no reply keys, no check slots; the bytes of
+  row D. The claim changes from "the provider learns nothing under ring-LWE" to "neither operator alone
+  learns the prompt; together they learn everything". Integrity changes too: a dealer that sends a wrong
+  pair cannot be caught by a pinned hash, only by check values from a party the client trusts for integrity.
+  **The pinned-hash binding of 5.1 is lost.** If both operators are the same company the statement is
+  organisational, not cryptographic, and must be worded that way.
+* **Protected hardware as the dealer.** The dealer runs inside an attested environment at the same provider.
+  The claim becomes "encrypted in transit, processed inside hardware whose vendor and attestation the client
+  trusts". Bytes as row D. This is a different product from the one this repository argues for.
+* **The visitor's own second device as the dealer.** A desktop or phone that holds the weights makes masks for
+  the browser. Keeps today's claim completely (the dealer is the client) and removes hints and encrypted mask
+  work, but it is not a client without the weights; it moves the download to another device of the same
+  person.
+* **Correlated randomness from short seeds (pseudorandom correlation generators).** Constructions that expand
+  short seeds into pairs `(r, W r)`-like correlations exist for fixed public correlations under
+  learning-parity-with-noise assumptions. Here the correlation depends on the provider's secret `W8`, the
+  expansion would cost the client work proportional to the matrix sizes, and we know no construction with a
+  pinned binding of the weights. A research direction, a different assumption, no numbers.
+* **Truncating the ring to lower the per-position floor.** Sending 28 or 29 bits instead of 32 per masked
+  value would cut the online bytes by about 10 %. It does not work: the 2-adic soundness of the check values
+  and check slots needs the full 2^32 ring (an error of valuation `t` passes with 2^-(32 - t); a 2^28 ring
+  leaves 2^-(28 - t)) and the range check's window is tied to 2^32. Rejected.
+
+### 12.6 Built and measured
+
+Built (code: `rust/pgw-ndm` `request_short`, `pgw.service.ndm_provider.expand_short_bodies`, the `short`
+header of `POST /c/ndm/masks`, `web/ndm.js` `masksFor` and `part`, `web/client.js` `hintPart` and
+`planDemand`; interface and commands in `experiments/browser-client/NDM.md` section 12):
+
+* The page with `?hints=demand` is ready after the tokenizer and the small tables. It has then fetched no
+  hint byte and sent nothing to the mask service.
+* When the first message is sent: the hint part of each matrix by an HTTP Range request on the same hint
+  files the file-based mode uses (same manifest, same pinned SHA-256 per matrix; checked by the page and
+  again by the module before use; a part that does not match is not used and the session stops); the check
+  values; one group with the prompt's rows plus `ahead`, short bodies.
+* During generation: whole groups, asked for ahead of use and bounded by what the turn can still consume.
+* Hint parts can be kept in the browser's Cache storage (`warm=1`); nothing depends on it.
+
+Measured (**M**, 0.5B, CPU provider on 4 shared vCPUs, native harness, prompt of 15 positions, 8 tokens,
+`ahead` 8; the page in headless Chromium is in NDM.md section 12):
+
+| | file-based (8a) | on demand |
+|---|---|---|
+| Model-derived bytes before the client accepts a prompt | 257.7 MB | 0 |
+| Small files (tokenizer excluded) | 2.1 MB | 2.1 MB |
+| Up, prompt sent to first token | 184.7 MB (key 14.2, masks 89.2 for a whole group of 50, check values 69.4, lookup 1.0, compute channel 10.9) | 114.9 MB (key 14.2, masks 32.6, check values 56.2, lookup 1.0, compute channel 10.9) |
+| Down, prompt sent to first token | 174.7 MB after the 257.7 MB above: 432.4 MB in all (masks 136.0, check values 18.8, lookup 1.0, compute channel 18.9) | 363.3 MB (hint parts 257.8, masks 66.9, check values 18.8, lookup 1.0, compute channel 18.9) |
+| A whole group of 50 during generation, up / down per position | 1.93 / 2.72 MB (with 50 lookup rows) | 1.05 / 2.63 MB (short bodies; lookup rows not in this group) |
+| Compute channel per generated token, up / down | 0.81 / 1.90 MB | 0.81 / 1.90 MB |
+| Tokens equal the native reference; first logits bit-identical | yes | yes |
+
+The page in headless Chromium (**M**, `tools/run_thin.js --provider URL --ondemand`, 10 of 10 checks): ready
+0.8 s after sign-up with 7,389,499 bytes fetched (tokenizer, small tables, head scales), no hint request and
+no request to the mask service; then, for the same prompt, 114.9 MB up and 363.3 MB down to the first token
+(207 Range requests for 257.75 MB of hint parts), tokens and first logits equal to the native reference. The
+first token came 544 s after sending, because this CPU provider recomputes its operands (NDM.md section 6);
+the file-based page spends the same time before it is ready. The file-based page still passes its 9 checks.
+
+The ten refusals (the eight of 8a in on-demand mode, plus a hint part with one wrong bit and a wrong bit in
+the reply to a short-body request) all stop before anything of the reply is used.
+
+What the measurement says plainly: the bytes to the first token are those of row A3. The gain is where they
+fall (nothing before the page opens, nothing at all for a visitor who does not send a message) and 4/7 of the
+mask upload; the hint bytes are moved, not removed.
+
+### 12.7 Recommendation and what only the owner can decide
+
+Recommended and built: A3 (on demand, short bodies, 8 rows ahead), off by default until the reviewer has
+answered section 11 and the two questions of 12.3.
+
+For the owner:
+
+1. Is "nothing before the page accepts a prompt, about 0.36 GB during the first message at 0.5B" the goal, or
+   must the first message itself be small? If the second, nothing inside this scheme reaches it at 7B or 32B
+   (1.4 GB and 4.3 GB); the choice is then the trust model of 12.5.
+2. The 32-slot layout (C1): 92 MB less on the first message at 0.5B, 20 to 25 % more per generated token,
+   twice the keys. A layout is an export setting; it changes every hint file.
+3. Whether B1, B2 and B4 go to the cryptographer together with the items of section 11. Each moves a bound.
+4. Whether the wording "nothing is downloaded" may be used. It is accurate for "before you send a message"
+   only; the page says so.
 
 ## References
 

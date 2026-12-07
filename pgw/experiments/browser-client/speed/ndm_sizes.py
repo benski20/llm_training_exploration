@@ -156,8 +156,159 @@ def model(layers: int, hidden: int, inter: int, kv: int, vocab: int) -> dict[str
     return out
 
 
+# ---- "downloadless": bytes before the first token and per generated token (ARITHMETIC) ----------------------
+#
+# Research note section 12 (docs/research/no-download-masks.md). Every figure below is ARITHMETIC from the
+# public shapes and the wire formats; the 0.5B column of the options marked "built" is also MEASURED
+# (NDM.md section 12). A prompt of PROMPT token positions, then one generated token at a time.
+
+PROMPT = 20
+REPLY_BYTES = 4.5  # 36 bits per reply value
+
+
+def downloadless(layers: int, hidden: int, inter: int, kv: int, vocab: int, *, slots: int = SLOTS,
+                 t_slots: int = SLOTS, check_slots: int = CHECK_SLOTS, t_check_slots: int = CHECK_SLOTS,
+                 short: bool = False, on_demand: bool = True, ahead: int = 0, min_first: int = 0,
+                 c1_bits: int = 48, group_rows: int = 0) -> dict[str, object]:
+    """Bytes for one option.
+
+    ``slots`` / ``t_slots``: the layout of mask requests / of check-value requests. ``check_slots`` /
+    ``t_check_slots``: check slots per request (``t_check_slots = 0``: check values verified against verified
+    mask pairs instead; then ``min_first`` rows are needed first). ``short``: real slots upload 3 bytes per
+    value instead of 7 (section 12.3). ``on_demand``: nothing is fetched before the prompt and the first group
+    carries only the prompt's rows (plus ``ahead``); otherwise today's file mode: every hint file and the check
+    values before the page is ready, groups of ``group_rows`` rows for every matrix.
+    """
+    layer = [(hidden + 2 * kv, hidden), (hidden, hidden), (2 * inter, hidden), (hidden, inter)]
+    per = max(1, round((vocab / (2 * hidden)) ** 0.5))
+    embed = (per * 2 * hidden, -(-vocab // per))
+    head = (vocab, hidden)
+    dec = layer * layers
+    fwd = [*dec, head, embed]
+
+    def cols(ms: list[tuple[int, int]], d: int) -> int:
+        return sum(pad(n, NU // d) for _, n in ms)
+
+    def rows(ms: list[tuple[int, int]], d: int) -> int:
+        return sum(pad(m, NR // d) for m, _ in ms)
+
+    def key(d: int) -> int:
+        return (NU // d) * NR * 108 // 8
+
+    real = 3 if short else 7
+    cap = slots - check_slots
+    tr = [(n, m) for m, n in fwd]
+
+    def request(ms: list[tuple[int, int]], r: int) -> tuple[float, float]:
+        """(up, down) of one mask request of ``r`` real rows on each matrix of ``ms``."""
+        return (cols(ms, slots) * (r * real + check_slots * 7), rows(ms, slots) * (r + check_slots) * REPLY_BYTES)
+
+    hints_f = 6 * slots * rows(fwd, slots) * c1_bits / 48
+    hints_t = 6 * t_slots * rows(tr, t_slots) * c1_bits / 48
+    cv_up = key(t_slots) + cols(tr, t_slots) * (CHECKS * real + t_check_slots * 7)
+    cv_down = rows(tr, t_slots) * (CHECKS + t_check_slots) * REPLY_BYTES
+    online_row_up = 4 * (sum(n for _, n in dec) + pad(embed[1], NU // slots))
+    online_row_down = 4 * (sum(m for m, _ in dec) + pad(embed[0], NR // slots))
+    head_up, head_down = 4 * hidden, 4 * vocab
+
+    # ---- before the first token ----
+    first = max(PROMPT + ahead, min_first) if on_demand else 0
+    up = float(cv_up)
+    down = float(cv_down)
+    groups = 0
+    if on_demand:
+        left, head_left = first, max(1 + ahead, min_first)
+        while left > 0:
+            r = min(left, cap)
+            u1, d1 = request([*dec, embed], r)
+            u2, d2 = request([head], min(max(head_left, 1), cap))
+            up += key(slots) + u1 + u2
+            down += d1 + d2
+            left -= r
+            head_left -= cap
+            groups += 1
+    else:
+        g = group_rows or cap
+        need = PROMPT
+        while need > 0:
+            u1, d1 = request(fwd, g)
+            up += key(slots) + u1
+            down += d1
+            need -= g
+            groups += 1
+    up += PROMPT * online_row_up + head_up
+    down += PROMPT * online_row_down + head_down
+
+    # ---- per generated token, groups full ----
+    g = cap if on_demand else (group_rows or cap)
+    gu, gd = request(fwd, g)
+    tok_up = (key(slots) + gu) / g + online_row_up + head_up
+    tok_down = gd / g + online_row_down + head_down
+    MB = 1e6
+    return {
+        "before_the_page_accepts_a_prompt_MB": 0.0 if on_demand else round((hints_f + hints_t) / MB, 1),
+        "first_token_up_MB": round(up / MB, 1),
+        "first_token_down_MB": round((down + hints_f + hints_t) / MB, 1),
+        "of_which_hints_MB": round((hints_f + hints_t) / MB, 1),
+        "of_which_check_values_up_down_MB": [round(cv_up / MB, 1), round(cv_down / MB, 1)],
+        "mask_groups_before_the_first_token": groups,
+        "per_generated_token_up_MB": round(tok_up / MB, 2),
+        "per_generated_token_down_MB": round(tok_down / MB, 2),
+        "reply_key_MB": round(key(slots) / MB, 1),
+    }
+
+
+def two_providers(layers: int, hidden: int, inter: int, kv: int, vocab: int) -> dict[str, object]:
+    """NOT BUILT, a different trust model (section 12.5): a second operator that does not collude with the
+    first makes the masks in the clear from a seed and sends ``W r`` and ``u W``; no lattice cryptography."""
+    layer = [(hidden + 2 * kv, hidden), (hidden, hidden), (2 * inter, hidden), (hidden, inter)]
+    per = max(1, round((vocab / (2 * hidden)) ** 0.5))
+    embed = (per * 2 * hidden, -(-vocab // per))
+    dec = layer * layers
+    m_dec, n_dec = sum(m for m, _ in dec), sum(n for _, n in dec)
+    row_up = 4 * (n_dec + embed[1])
+    row_down = 2 * 4 * (m_dec + embed[0])          # W r from the second operator, W (x + r) from the first
+    cv_down = CHECKS * 4 * (n_dec + hidden + embed[1])
+    MB = 1e6
+    return {
+        "before_the_page_accepts_a_prompt_MB": 0.0,
+        "first_token_up_MB": round((PROMPT * row_up + 4 * hidden) / MB, 1),
+        "first_token_down_MB": round((cv_down + PROMPT * row_down + 2 * 4 * vocab) / MB, 1),
+        "of_which_hints_MB": 0.0,
+        "per_generated_token_up_MB": round((row_up + 4 * hidden) / MB, 2),
+        "per_generated_token_down_MB": round((row_down + 2 * 4 * vocab) / MB, 2),
+    }
+
+
+#: The options of section 12 of the research note. "built": in this repository, off by default.
+OPTIONS: dict[str, dict[str, object]] = {
+    "A0 today: hint files and check values before the page is ready (built)":
+        dict(on_demand=False, group_rows=GROUP),
+    "A1 on demand, rows as the prompt needs them (built)": dict(),
+    "A2 = A1 + short bodies for mask rows (built; what the page's on-demand mode does)": dict(short=True),
+    "A3 = A2 + 8 more rows in the first group (the page's default: the next 8 tokens need no new group)":
+        dict(short=True, ahead=8),
+    "B1 = A2 + 11 check slots on forward requests (not on: needs the range-check argument of 12.2)":
+        dict(short=True, check_slots=11),
+    "B2 = A2 + check values verified against 40 mask pairs, no check slots there (not on: 12.3)":
+        dict(short=True, t_check_slots=0, min_first=40),
+    "B3 = A2 + check values in a 32-slot layout (not built)": dict(short=True, t_slots=32),
+    "B4 = A2 + c1 stored with 45 bits (not built: 12.1)": dict(short=True, c1_bits=45),
+    "C1 = A2 with 32 slots per group everywhere (an export setting; hints halve, keys double)":
+        dict(short=True, slots=32, t_slots=32),
+    "C2 = B1 + B2 + B4 with 32 slots (not on)":
+        dict(short=True, slots=32, t_slots=32, check_slots=11, t_check_slots=0, min_first=40, c1_bits=45),
+}
+
+
 def main() -> None:
-    print(json.dumps({name: model(**m) for name, m in MODELS.items()}, indent=1))
+    out: dict[str, object] = {name: model(**m) for name, m in MODELS.items()}
+    out["downloadless_ARITHMETIC_prompt_of_20_positions"] = {
+        name: {**{o: downloadless(**m, **kw) for o, kw in OPTIONS.items()},  # type: ignore[arg-type]
+               "D two operators that do not collude, masks in the clear at the second (NOT BUILT, other trust "
+               "model)": two_providers(**m)}
+        for name, m in MODELS.items()}
+    print(json.dumps(out, indent=1))
 
 
 if __name__ == "__main__":

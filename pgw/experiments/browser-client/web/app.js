@@ -175,6 +175,7 @@ function onMasks(m) {
   if (m.failed) T.mask_failures++;
   const ready = `${m.left} token position${m.left === 1 ? '' : 's'} ready`;
   if (m.failed) el.textContent = `Masks: our server did not deliver the next batch (${ready}). Trying again${m.retry_ms ? ' in ' + Math.ceil(m.retry_ms / 1000) + ' s' : ''}.`;
+  else if (m.preparing) el.textContent = 'Preparing your first message: fetching the public hint files it needs and asking our server for the check values, under encryption. Nothing of the model was fetched before you sent it. This can take minutes.';
   else if (m.waiting) el.textContent = `Waiting for our server to prepare encrypted masks for the next step (${ready}, ${m.wanted} needed). This can take minutes.`;
   else if (m.fetching) el.textContent = `Masks: ${ready}; our server is preparing the next batch.`;
   else el.textContent = `Masks: ${ready}.`;
@@ -232,6 +233,7 @@ function onReady(m) {
   if (m.mode === 'thin') {
     $('model-files').textContent = `No model weights are in this browser: it downloaded ${MB(m.stats.total_bytes)} MB of small tables${m.stats.hint_bytes ? ' and hint files' : ''}, each checked against its SHA-256 (manifest ${m.manifest_sha256.slice(0, 16)}…).`;
     $('speed-why').textContent = `Every token of an answer takes ${m.trips_per_token} round trips to the GPU, one after another, because this browser holds none of the model: every step is computed there on masked data, and this browser checks and decrypts each result. Our server also has to prepare the masks ahead of time, under encryption; when they are not ready, the answer waits and this page says so.`;
+    if (m.ondemand) $('model-files').textContent = `No model weights are in this browser, and nothing derived from them was fetched yet: it downloaded ${MB(m.stats.total_bytes)} MB of small tables. The public hint files are fetched in parts when your first message needs them, each part checked against its SHA-256 (manifest ${m.manifest_sha256.slice(0, 16)}…).`;
     $('mode-note').hidden = false;
     $('mode-note-double').hidden = m.source !== 'test-double';
   }
@@ -352,6 +354,8 @@ function startChat(token) {
   $('mask-status').hidden = true;
   worker.postMessage({ type: 'init', token, base: BASE, torchvec: num('torchvec'), model: chosenModel || q.get('model'),
     mode: q.get('mode') || chosenMode || 'full',
+    // experiment (NDM.md section 12): with "No model download", fetch nothing of the model before the first message
+    ondemand: q.get('hints') === 'demand', ahead: num('ahead'), warm: q.get('warm') === '1',
     stream: q.has('stream') ? q.get('stream') === '1' : undefined, workers: num('workers'), lworkers: num('lworkers'), local: num('local'),
     rows: num('rows'), draft: q.get('draft') });
 }

@@ -152,8 +152,28 @@ async def test_a_mask_request_through_the_route_is_exact_and_charged(tmp_path: P
         assert cl.finish(h, reply) == 0
         rr, wr = cl.take(h)
         assert np.array_equal(wr.astype(np.int64), (rr.astype(np.int64) @ w.T) % (1 << 32))
+        # the same request with short bodies (3 bytes per value for the mask rows): exact, charged the same
+        cl.ex.pgw_ndm_group_end()
+        key = cl.group(bytes(range(1, 33)))
+        kid2 = (await b.http.post("/c/ndm/key", content=_body({"fp": fp, "slots": 64}, key), headers=auth)).json()["key"]
+        short = cl.request_short(h, 3)
+        assert len(short) == _n_pad * (3 * 3 + 14 * 7)
+        for bad_head, bad_body in (({"short": 18}, short), ({"short": 3}, short[:-1]), ({"short": True}, short),
+                                   ({"short": 2}, short), ({}, short)):
+            rb = await b.http.post("/c/ndm/masks", content=_body({"fp": fp, "key": kid2, "matrix": mid, "slots": 17,
+                                                                  **bad_head}, bad_body), headers=auth)
+            assert rb.status_code == 400, (bad_head, rb.text)
+        rs = await b.http.post("/c/ndm/masks", content=_body({"fp": fp, "key": kid2, "matrix": mid, "slots": 17,
+                                                              "short": 3}, short), headers=auth)
+        assert rs.status_code == 200, rs.text
+        assert cl.finish(h, _parse(rs.content)[1]) == 0
+        rr, wr = cl.take(h)
+        assert np.array_equal(wr.astype(np.int64), (rr.astype(np.int64) @ w.T) % (1 << 32))
+        used_short = (await b.chan._account(b.chan.signer.verify(tok).account_id)).used
         # charged by the stream's own counters: row_cost * max(slots, d / 2) * m_pad / decoder_rows budget rows
-        used1 = (await b.chan._account(b.chan.signer.verify(tok).account_id)).used
+        assert used_short - used0 == pytest.approx(2 * 4.0 * 32 * prov.pads(mid)[2] / prov.mats.decoder_rows)
+        used0 = used_short - (used_short - used0) / 2
+        used1 = used_short
         assert used1 - used0 == pytest.approx(4.0 * 32 * prov.pads(mid)[2] / prov.mats.decoder_rows)
         # ... and refused when the day's allowance is used up
         cl.ex.pgw_ndm_group_end()

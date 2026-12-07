@@ -36,7 +36,8 @@ import numpy as np
 from pgw.core.errors import ConfigError
 
 __all__ = ["CHECK_SLOTS", "DEVICES", "FORMAT", "NR", "NU", "SLOTS", "NdmLib", "NdmProvider", "PackMatrices",
-           "embed_layout", "embed_matrix", "load_lib", "make_provider"]
+           "embed_layout", "embed_matrix", "expand_short_bodies", "load_lib", "make_provider",
+           "short_bodies_len"]
 
 FORMAT = "pgw-ndm/0"
 NU, NR = 4096, 8192
@@ -133,6 +134,33 @@ class NdmLib:
         y = np.empty(rows * m, dtype=np.uint32)
         self.ex.ndm_apply32(self._v(w), m, n, self._v(x), rows, self._v(y), threads)
         return y
+
+
+def short_bodies_len(n_pad: int, short: int, slots: int) -> int:
+    """Bytes of a request whose first ``short`` slots carry 3-byte bodies and the other slots 7-byte ones."""
+    return n_pad * (short * 3 + (slots - short) * 7)
+
+
+def expand_short_bodies(payload: bytes, n_pad: int, short: int, slots: int) -> bytes:
+    """The short wire form of a mask request as whole bodies (``n_pad x slots`` values of 7 bytes).
+
+    Wire: ``n_pad x short`` values of 3 bytes (feature-major), then ``n_pad x (slots - short)`` values of 7
+    bytes. A short body is a body whose high 32 bits are zero: the client chose that slot's mask row so
+    (research note, section 12.3). The provider computes exactly what it computes on whole bodies; it learns
+    which slots are mask rows and which are check slots, which the header's ``slots`` and the public number of
+    check slots already told it.
+
+    Raises:
+        ValueError: a slot split or a length that cannot be right.
+    """
+    if not 0 <= short <= slots or len(payload) != short_bodies_len(n_pad, short, slots):
+        raise ValueError("ndm: wrong short-body split or length")
+    out = np.zeros((n_pad, slots, 7), dtype=np.uint8)
+    cut = n_pad * short * 3
+    raw = np.frombuffer(payload, dtype=np.uint8)
+    out[:, :short, :3] = raw[:cut].reshape(n_pad, short, 3)
+    out[:, short:, :] = raw[cut:].reshape(n_pad, slots - short, 7)
+    return out.tobytes()
 
 
 def load_lib(path: str | None = None) -> NdmLib:

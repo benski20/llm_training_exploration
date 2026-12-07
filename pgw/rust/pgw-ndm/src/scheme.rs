@@ -16,6 +16,8 @@ pub const A_LABEL: &str = "pgw/hemask/pks-v3/A";
 pub const KS_LABEL: &str = "pgw/hemask/pks-v3/ksk-a";
 /// Bytes of one upload body value (56 bits) and bits of one reply value on the wire.
 pub const BODY_BYTES: usize = 7;
+/// Bytes of a short body: the low 24 bits (the high 32 bits are zero by the choice of the mask row).
+pub const SHORT_BYTES: usize = 3;
 pub const REPLY_BITS: usize = 36;
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -344,13 +346,80 @@ impl Group {
         Ok((Pending { linear: linear.to_string(), n, real, checks, r, alpha }, bodies))
     }
 
+    /// Encrypt `real` mask rows of an `n`-wide matrix plus `checks` check slots, with SHORT bodies for the mask
+    /// rows (research note, section 12.3). A mask row is not drawn: it is minus the high 32 bits of the slot's
+    /// own pad-plus-noise, `r[u, f] = -((pad + e)[f, u] >> 24) mod 2^32`, so the body `pad + e + 2^24 r` has
+    /// zero high bits and only its low 3 bytes are sent. The check slots are the same secret combinations of
+    /// the mask rows as in [`Group::request`] and keep whole bodies.
+    ///
+    /// Wire: `n_pad x real` values of 3 bytes (feature-major), then `n_pad x checks` values of 7 bytes. The
+    /// provider's product is that of the whole bodies with zero high bits: the reply, the hint, the check slots
+    /// and every later check are those of [`Group::request`].
+    pub fn request_short(&mut self, pb: &Public, linear: &str, n: usize, real: usize, checks: usize)
+                         -> Result<(Pending, Vec<u8>), NdmError> {
+        let lay = pb.lay;
+        let slots = real + checks;
+        if real == 0 || slots > lay.d || n == 0 {
+            return Err(NdmError::Shape);
+        }
+        if self.used.iter().any(|u| u == linear) {
+            return Err(NdmError::Reuse);
+        }
+        self.used.push(linear.to_string());
+        let np = lay.n_pad(n);
+        let mut r = vec![0u32; real * n];
+        let mut held = vec![0u64; np * checks]; // pad + e of the check slots
+        let mut out = Vec::with_capacity(np * (real * SHORT_BYTES + checks * BODY_BYTES));
+        self.pads(pb, linear, n, slots, |f, u, s| {
+            if u < real {
+                if f < n {
+                    r[u * n + f] = ((s >> 24) as u32).wrapping_neg();
+                }
+                out.extend_from_slice(&s.to_le_bytes()[..SHORT_BYTES]);
+            } else {
+                held[f * checks + (u - real)] = s;
+            }
+        });
+        let alpha = uniform_u32(&self.sx, checks * real, &format!("ndm-alpha/{linear}"));
+        let mut comb = vec![0u32; checks * n];
+        for cix in 0..checks {
+            for u in 0..real {
+                let a = alpha[cix * real + u];
+                for (o, &x) in comb[cix * n..(cix + 1) * n].iter_mut().zip(&r[u * n..(u + 1) * n]) {
+                    *o = o.wrapping_add(a.wrapping_mul(x));
+                }
+            }
+        }
+        for f in 0..np {
+            for cix in 0..checks {
+                let m = if f < n { comb[cix * n + f] as u64 } else { 0 };
+                let b = held[f * checks + cix].wrapping_add(m << 24) & M56;
+                out.extend_from_slice(&b.to_le_bytes()[..BODY_BYTES]);
+            }
+        }
+        wipe(&mut comb);
+        wipe(&mut held);
+        Ok((Pending { linear: linear.to_string(), n, real, checks, r, alpha }, out))
+    }
+
     /// Bodies `b[f, u] = pad[f, u] + e[f, u] + 2^24 msg(u, f)` for `u < slots`, features padded with zeros.
     fn encrypt(&self, pb: &Public, linear: &str, n: usize, slots: usize, msg: impl Fn(usize, usize) -> u32) -> Vec<u8> {
+        let mut out = Vec::with_capacity(pb.lay.n_pad(n) * slots * BODY_BYTES);
+        self.pads(pb, linear, n, slots, |f, u, s| {
+            let m = if f < n { msg(u, f) as u64 } else { 0 };
+            let b = s.wrapping_add(m << 24) & M56;
+            out.extend_from_slice(&b.to_le_bytes()[..BODY_BYTES]);
+        });
+        out
+    }
+
+    /// `(pad + e)[f, u] mod 2^56` for every padded feature `f` and slot `u < slots`, features first: the
+    /// ring-LWE sample of each slot before its message is added.
+    fn pads(&self, pb: &Public, linear: &str, n: usize, slots: usize, mut each: impl FnMut(usize, usize, u64)) {
         let c = ctx();
         let lay = pb.lay;
         let rank = lay.rank();
         let np = lay.n_pad(n);
-        let mut out = Vec::with_capacity(np * slots * BODY_BYTES);
         let elabel = format!("pks-e/{linear}");
         let mut res = [vec![0u32; NU], vec![0u32; NU], vec![0u32; NU]];
         let mut pad = vec![0u64; NU];
@@ -375,9 +444,7 @@ impl Group {
             for k in 0..rank {
                 let f = cb * rank + k;
                 for u in 0..slots {
-                    let m = if f < n { msg(u, f) as u64 } else { 0 };
-                    let b = pad[rank * u + k].wrapping_add(e[k * slots + u] as i64 as u64).wrapping_add(m << 24) & M56;
-                    out.extend_from_slice(&b.to_le_bytes()[..BODY_BYTES]);
+                    each(f, u, pad[rank * u + k].wrapping_add(e[k * slots + u] as i64 as u64) & M56);
                 }
             }
             wipe(&mut e);
@@ -386,7 +453,6 @@ impl Group {
         for r in res.iter_mut() {
             wipe(r);
         }
-        out
     }
 
     /// Decrypt a reply (`m_pad x slots` values of 36 bits) with the pinned hint, then run the check slots.

@@ -92,6 +92,73 @@ fn run(d: usize, m: usize, n: usize, real: usize, checks: usize) {
     let _ = NU;
 }
 
+/// Whole 7-byte bodies from the short wire form: the high 32 bits of a mask row's body are zero.
+fn expand(short: &[u8], np: usize, real: usize, checks: usize) -> Vec<u8> {
+    assert_eq!(short.len(), np * (real * 3 + checks * 7));
+    let (a, b) = short.split_at(np * real * 3);
+    let mut out = Vec::with_capacity(np * (real + checks) * 7);
+    for f in 0..np {
+        for u in 0..real {
+            out.extend_from_slice(&a[(f * real + u) * 3..(f * real + u + 1) * 3]);
+            out.extend_from_slice(&[0u8; 4]);
+        }
+        out.extend_from_slice(&b[f * checks * 7..(f + 1) * checks * 7]);
+    }
+    out
+}
+
+fn run_short(d: usize, m: usize, n: usize, real: usize, checks: usize) {
+    let lay = Layout::new(d).unwrap();
+    let pb = Public::new("test-model-fingerprint", lay);
+    let mat = matrix(m, n, lay, 77 + d as u64);
+    let np = lay.n_pad(n);
+    let (mut g, key) = Group::keygen(&pb, &[9u8; 32]);
+    let (pend, short) = g.request_short(&pb, "0.qkv", n, real, checks).unwrap();
+    assert_eq!(g.request(&pb, "0.qkv", n, real, checks).err(), Some(NdmError::Reuse));
+    let bodies = expand(&short, np, real, checks);
+    // the mask rows are minus the high bits of pads the provider never sees: not all equal
+    assert!(pend.r.iter().any(|&v| v != pend.r[0]));
+    let (reply, hint) = provider_side(&pb, &mat, "0.qkv", &bodies, real + checks, &key);
+    let (r, wr) = g.finish(&pb, pend, m, &hint, &reply).unwrap();
+    assert_eq!(wr, direct(&mat, np, &r, real));
+
+    // the same group key, whole bodies for another matrix: the two forms mix freely
+    let (pend, bodies) = g.request(&pb, "0.o", n, real, checks).unwrap();
+    let (reply, hint) = provider_side(&pb, &mat, "0.o", &bodies, real + checks, &key);
+    let (r, wr) = g.finish(&pb, pend, m, &hint, &reply).unwrap();
+    assert_eq!(wr, direct(&mat, np, &r, real));
+
+    // an exact shift is refused by the check slots, as with whole bodies
+    let (pend, short) = g.request_short(&pb, "1.o", n, real, checks).unwrap();
+    let (mut reply, hint) = provider_side(&pb, &mat, "1.o", &expand(&short, np, real, checks), real + checks, &key);
+    reply[0] = reply[0].wrapping_add(16);
+    assert_eq!(g.finish(&pb, pend, m, &hint, &reply).err(), Some(NdmError::Check));
+
+    // a provider that fills the missing high bits with anything but zero: the mask rows it gets are not the
+    // client's, and the check slots refuse them
+    let (pend, short) = g.request_short(&pb, "2.o", n, real, checks).unwrap();
+    let mut bodies = expand(&short, np, real, checks);
+    bodies[3] = 1; // high bits of feature 0, slot 0
+    let (reply, hint) = provider_side(&pb, &mat, "2.o", &bodies, real + checks, &key);
+    assert_eq!(g.finish(&pb, pend, m, &hint, &reply).err(), Some(NdmError::Check));
+
+    // other weights, consistently: noise against the pinned hint
+    let (pend, short) = g.request_short(&pb, "1.qkv", n, real, checks).unwrap();
+    let bodies = expand(&short, np, real, checks);
+    let (_, pinned) = provider_side(&pb, &mat, "1.qkv", &bodies, real + checks, &key);
+    let mut other = Mat { m, n, w: mat.w.clone() };
+    other.w[3] = other.w[3].wrapping_add(1);
+    let (reply, _) = provider_side(&pb, &other, "1.qkv", &bodies, real + checks, &key);
+    assert_eq!(g.finish(&pb, pend, m, &pinned, &reply).err(), Some(NdmError::Check));
+}
+
+#[test]
+fn short_bodies_are_exact_and_checked() {
+    run_short(64, 256, 192, 5, 14);
+    run_short(16, 300, 500, 2, 14);
+    run_short(32, 200, 130, 9, 14);
+}
+
 #[test]
 fn exact_at_64_slots() {
     run(64, 256, 192, 5, 14);

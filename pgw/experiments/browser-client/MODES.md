@@ -33,6 +33,11 @@ The LM head is not a call: it is linear `4L` on the compute channel `/c/stream`,
 
 ## What the page does
 
+With `?hints=demand` (off by default, real source only; `NDM.md` section 12) the page is ready after the
+tokenizer and the small tables: the hint files are not downloaded ahead; the parts a message needs, the check
+values and the masks are fetched when the first message is sent. The rest of this section describes the
+default.
+
 * **Sign-up.** The choice appears only when `/c/config` has `"ndm": true` and the manifest has
   `modes.thin`, `head` and every hint file the mode lists. "Download the model" stays selected. The text of
   "No model download" gives the download size computed from the manifest (the listed small blobs plus the

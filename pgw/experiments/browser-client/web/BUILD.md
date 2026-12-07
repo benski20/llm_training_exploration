@@ -20,9 +20,9 @@ version: compare hashes only between builds made with the same toolchain.
 
 | what | SHA-256 |
 |---|---|
-| `pgw_web_core.wasm` (218488 bytes) | `b41372796c725feae96e93f3dd4ca325cd37c605f6351bfe3f5361bdacb8a395` |
-| page bundle (the value the page shows under "About this preview") | `eb592b719dea8acb446a32133809fe198f53ada74d2ba69432886a6fa23ab165` |
-| page bundle on a server that offers "No model download" (the same list with `ndm.js`) | `9b254ca3447fdeef533525d3ba6467a1bc95922ff3be848092ca6201c44dfb00` |
+| `pgw_web_core.wasm` (225328 bytes) | `c04931d5d7750f7d7c7aa5b4375b5085b36ad46588516e572f07804f14fd1771` |
+| page bundle (the value the page shows under "About this preview") | `87207b8625abc58edb38fa404a1e5039aabd673cfc8f71118bc8cce2bf52172b` |
+| page bundle on a server that offers "No model download" (the same list with `ndm.js`) | `62f42e6d5557948d56c5fdd2345856726edf3dbb779e3c87c311231cb99f837b` |
 
 The bundle value is the SHA-256 of the `sha256sum` lines of the page's files in name order:
 

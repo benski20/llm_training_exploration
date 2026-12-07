@@ -160,7 +160,7 @@ export class Client {
     return buf;
   }
 
-  async load({ config, assetsBase, wasmUrl, maxPos, torchVec, stream, workers, localWorkers, local, rows, draft, onProgress, mode, base, token, onMasks }) {
+  async load({ config, assetsBase, wasmUrl, maxPos, torchVec, stream, workers, localWorkers, local, rows, draft, onProgress, mode, base, token, onMasks, ondemand, ahead, warm }) {
     const S = this.stats;
     const t0 = now();
     const progress = onProgress || (() => {});
@@ -217,7 +217,7 @@ export class Client {
     if (this.mode === 'thin') {
       this.stream = false;
       S.mode = 'thin';
-      await this.loadThin({ config, assetsBase, wasmUrl, base, token, progress, onMasks, t0 });
+      await this.loadThin({ config, assetsBase, wasmUrl, base, token, progress, onMasks, t0, ondemand, ahead, warm });
       return;
     }
     // Rows per decode pass (public, fixed for the session): the pending token plus rows - 1 drafted tokens.
@@ -416,7 +416,16 @@ export class Client {
   // the embedding rows, each verified inside the source before it is handed over. The online path is the one
   // of the full mode: the same masking, the same two checks on every reply before it is used.
 
-  async loadThin({ config, assetsBase, wasmUrl, base, token, progress, onMasks, t0 }) {
+  //
+  // On demand (`ondemand`, research note section 12; UNREVIEWED like the mode itself): the page is ready as
+  // soon as the tokenizer and the small tables are here. Nothing that is derived from the model's weights is
+  // fetched before the visitor sends a message. Then, and only as far as that message needs it: each matrix's
+  // part of the public hint files (an HTTP Range request, checked against the manifest's SHA-256 for that
+  // matrix before use; kept in the Cache API when the browser has one, never required), the session's check
+  // values, and mask groups that carry the rows the turn needs (not a fixed 50 of every matrix). Mask rows are
+  // uploaded with short bodies. Every check of the mode is unchanged and runs before use.
+
+  async loadThin({ config, assetsBase, wasmUrl, base, token, progress, onMasks, t0, ondemand, ahead, warm }) {
     const S = this.stats, meta = this.meta, ex = this.ex, mem = this.mem;
     const a = meta.arch, B = meta.blobs, ix = meta.index, L = a.layers;
     const unavailable = () => new ClientError('config', 'The mode without a model download is not available on this server. Start again and choose the full download.');
@@ -426,7 +435,8 @@ export class Client {
     if (!m || !meta.head || !(config.ndm === true || double) || need.some((f) => typeof ex[f] !== 'function')) throw unavailable();
     const hints = meta.hints || {};
     if (!double && m.hints.some((h) => !hints[h])) throw unavailable();
-    const hintBytes = m.hints.reduce((x, h) => x + (hints[h] ? hints[h].bytes : 0), 0);
+    const lean = !!ondemand && !double && !!(meta.ndm && meta.ndm.matrices);
+    const hintBytes = lean ? 0 : m.hints.reduce((x, h) => x + (hints[h] ? hints[h].bytes : 0), 0);
     const total = m.blobs.reduce((x, k) => x + B[k].bytes, 0) + hintBytes;
     let done = 0;
     const tick = (n) => { done += n; progress({ phase: 'files', done, total, network: S.download_bytes }); };
@@ -498,17 +508,52 @@ export class Client {
         return hintCache.get(name);
       },
     };
+    if (lean) {
+      // hints on demand: one matrix's part of its hint file, verified before it is handed to the source
+      S.hint_bytes = 0; S.hint_cached_bytes = 0; S.hint_parts = 0;
+      const lanes = { free: 4, waiting: [] };
+      ctx.part = (mid, e) => this.hintPart(hints, assetsBase, backend, lanes, mid, e);
+      ctx.short = true;
+    }
     try { this.source = await mod.open(ctx); } catch (e) { throw this.sourceError(e, 'open'); }
     S.source = mod.kind || 'ndm';
     S.t.source_open_ms = now() - t;
     this.onMasks = onMasks || (() => {});
     this.maskWaiters = [];
     this.mrows = { fetched: 0, head_fetched: 0, used: 0, head_used: 0, groups: 0, wait_ms: 0, fetch_ms: 0, dropped: 0, errors: 0 };
+    this.ondemand = lean && typeof this.source.masksFor === 'function';
+    S.rows = 1;
+    S.draft = 'off';
+    S.total_bytes = total;
+    if (this.ondemand) {
+      // ready now: check values and masks are asked for when the first message needs them
+      this.ahead = Math.max(0, Math.min(ahead === undefined || ahead === null ? 8 : Math.floor(ahead), this.group));
+      this.turn = null;
+      this.nowNeed = null;
+      this.checksP = null;
+      S.ondemand = true;
+      S.t.check_values_ms = 0;
+      S.t.load_ms = now() - t0;
+      S.wasm_memory_bytes = mem.buffer.byteLength;
+      if (warm) this.ensureChecks().catch(() => {});     // optional: start while the visitor types
+      return;
+    }
     // masks first (they take the longest), then the check values; nothing can be sent before both are here
     this.fillMasks();
     if (this.source.prepare) Promise.resolve().then(() => this.source.prepare({ embed: this.group })).catch(() => {});
     t = now();
     progress({ phase: 'checks', done: 0, total: 1 });
+    await this.importChecks();
+    S.t.check_values_ms = now() - t;
+    S.t.load_ms = now() - t0;
+    S.wasm_memory_bytes = mem.buffer.byteLength;
+    S.hint_bytes = hintBytes;
+  }
+
+  // The session's check values (u, u^T W8) of every linear and the head, from the source, into the module.
+  async importChecks() {
+    const { ex, meta, nl } = this;
+    const a = meta.arch;
     const all = Array.from({ length: nl + 1 }, (_, i) => i);
     let cv;
     try { cv = await this.source.checks(all); } catch (e) { throw this.sourceError(e, 'checks'); }
@@ -524,13 +569,99 @@ export class Client {
       c.u.fill(0); c.uw.fill(0);
       if (rc !== 0) throw new ClientError('internal', 'The page could not prepare the checks.');
     }
-    S.t.check_values_ms = now() - t;
-    S.rows = 1;
-    S.draft = 'off';
-    S.t.load_ms = now() - t0;
-    S.wasm_memory_bytes = mem.buffer.byteLength;
-    S.total_bytes = total;
-    S.hint_bytes = hintBytes;
+  }
+
+  // On demand: the check values, once, when the first message needs them. A failed attempt may be repeated
+  // (an integrity failure may not: the source refuses everything after it).
+  ensureChecks() {
+    if (!this.checksP) {
+      const t = now();
+      this.checksP = this.importChecks().then(() => { this.stats.t.check_values_ms = now() - t; this.stats.wasm_memory_bytes = this.mem.buffer.byteLength; },
+        (e) => { this.checksP = null; throw e; });
+    }
+    return this.checksP;
+  }
+
+  // On demand: bytes [e.off, e.off + e.bytes) of hint file `e.hint` (the part of matrix `mid`), by HTTP Range
+  // requests on the file's pieces, at most 4 at a time. Returned only if its SHA-256 is the manifest's value for
+  // this matrix (the source's module checks the same pin again before it keeps the bytes). A verified part is
+  // kept in the Cache API when there is one; a stored part is verified again when it is read.
+  async hintPart(hints, assetsBase, backend, lanes, mid, e) {
+    const S = this.stats;
+    const file = hints[e && e.hint];
+    if (!file || !Array.isArray(file.pieces) || !(e.bytes > 0) || !/^[0-9a-f]{64}$/.test(e.sha256)) {
+      throw new ClientError('config', 'The model manifest lists no hint for "' + mid + '".');
+    }
+    const key = { file: 'ndm-part-' + e.sha256, bytes: e.bytes, sha256: e.sha256 };
+    const url = assetsBase + key.file;                       // a name for the browser's store only: never fetched
+    if (backend) {
+      const buf = await backend.get(key, url).catch(() => null);
+      if (buf) {
+        if (buf.length === e.bytes && (await sha256Hex(buf)) === e.sha256) { S.cached_bytes += buf.length; S.hint_cached_bytes += buf.length; return buf; }
+        await backend.drop(key, url).catch(() => {});
+      }
+    }
+    if (lanes.free > 0) lanes.free--; else await new Promise((r) => lanes.waiting.push(r));
+    try {
+      const out = new Uint8Array(e.bytes);
+      let pieceOff = 0;
+      for (const piece of file.pieces) {
+        const a = Math.max(e.off, pieceOff), b = Math.min(e.off + e.bytes, pieceOff + piece.bytes);
+        if (a < b) {
+          let res = null;
+          for (let attempt = 0; attempt < 3 && !(res && res.ok); attempt++) {
+            if (attempt) await new Promise((r) => setTimeout(r, 1500 * attempt));
+            res = await fetch(assetsBase + piece.file, { cache: 'no-store', headers: { Range: `bytes=${a - pieceOff}-${b - pieceOff - 1}` } }).catch(() => null);
+          }
+          if (!res || !res.ok) throw new ClientError('download', `A hint file could not be fetched${res ? ' (HTTP ' + res.status + ')' : ''}. Send your message again.`);
+          let got = new Uint8Array(await res.arrayBuffer());
+          S.download_bytes += got.length; S.hint_bytes += got.length;
+          if (res.status === 200 && got.length === piece.bytes) got = got.subarray(a - pieceOff, b - pieceOff);   // a server without ranges
+          if (got.length !== b - a) throw new ClientError('asset_mismatch', 'A hint file has the wrong length. It was discarded and nothing of it was used.');
+          out.set(got, a - e.off);
+        }
+        pieceOff += piece.bytes;
+      }
+      if ((await sha256Hex(out)) !== e.sha256) {
+        throw new ClientError('asset_mismatch', 'A part of a hint file does not match its published SHA-256 checksum. It was discarded and nothing of it was used.');
+      }
+      S.hint_parts++;
+      if (backend) await backend.put(key, url, out);          // only verified bytes are stored
+      return out;
+    } finally {
+      const next = lanes.waiting.shift();
+      if (next) next(); else lanes.free++;
+    }
+  }
+
+  // On demand: what the next group should carry, or null. `nowNeed`: the rows the waiting pass needs (it
+  // blocks); `turn`: the rows the running turn may still use (it bounds what is asked for ahead). Blocking: up
+  // to the pass's rows plus `ahead`; while a turn generates and fewer than `ahead` rows are left: a whole group
+  // (so that its key and check slots are spread over as many rows as possible). Nothing while no turn runs.
+  planDemand() {
+    const { ex, nl } = this;
+    const G = this.group, A = this.ahead;
+    let left = Infinity;
+    for (let li = 0; li < nl; li++) left = Math.min(left, ex.pgw_masks_left_of(li) >>> 0);
+    const headLeft = ex.pgw_masks_left_of(nl) >>> 0;
+    const need = this.nowNeed || { rows: 0, head: 0 };
+    const T = this.turn || { rows: 0, head: 0 };
+    let decTarget = 0, headTarget = 0;
+    if (left < need.rows || headLeft < need.head) {
+      decTarget = Math.min(G, Math.max(need.rows, Math.min(T.rows, need.rows + A)));
+      headTarget = Math.min(G, Math.max(need.head, Math.min(T.head, need.head + A)));
+    } else if (left < Math.min(A, T.rows) || headLeft < Math.min(A, T.head)) {
+      decTarget = Math.min(G, T.rows);
+      headTarget = Math.min(G, T.head);
+    } else {
+      return null;
+    }
+    const dec = Math.max(0, decTarget - left), head = Math.max(0, headTarget - headLeft);
+    const list = [];
+    if (dec > 0) for (let li = 0; li < nl; li++) if ((ex.pgw_mask_room_of(li) >>> 0) >= dec) list.push({ li, rows: dec });
+    if (head > 0 && this.maskCap - headLeft - 1 >= head) list.push({ li: nl, rows: head });
+    const embed = Math.max(0, Math.min(G, decTarget - this.source.lookupLeft()));
+    return list.length || embed ? { list, embed } : null;
   }
 
   // Copy a Uint32Array into the module; wipe() clears and frees the copy.
@@ -580,16 +711,25 @@ export class Client {
       for (;;) {
         if (this.sourceDead || this.closed) break;
         const lins = [];
-        for (let li = 0; li < nl; li++) if ((ex.pgw_masks_left_of(li) >>> 0) < G && (ex.pgw_mask_room_of(li) >>> 0) >= G) lins.push(li);
-        const headLeft = ex.pgw_masks_left_of(nl) >>> 0;
-        const headRoom = this.maskCap - headLeft - 1 >= G;      // one row may be awaiting its reply
-        if (headRoom && (headLeft < 8 || (lins.length && headLeft < G / 2))) lins.push(nl);
-        if (!lins.length) break;
+        let rowsOf = null;              // on demand: rows per entry of `lins`
+        let plan = null;
+        if (this.ondemand) {
+          plan = this.planDemand();
+          if (!plan) break;
+          rowsOf = plan.list.map((x) => x.rows);
+          for (const x of plan.list) lins.push(x.li);
+        } else {
+          for (let li = 0; li < nl; li++) if ((ex.pgw_masks_left_of(li) >>> 0) < G && (ex.pgw_mask_room_of(li) >>> 0) >= G) lins.push(li);
+          const headLeft = ex.pgw_masks_left_of(nl) >>> 0;
+          const headRoom = this.maskCap - headLeft - 1 >= G;      // one row may be awaiting its reply
+          if (headRoom && (headLeft < 8 || (lins.length && headLeft < G / 2))) lins.push(nl);
+          if (!lins.length) break;
+        }
         const t = now();
         this.maskState({ requesting: true });
         let got;
         try {
-          got = await this.source.masks(lins, G);
+          got = plan ? await this.source.masksFor(plan.list, plan.embed) : await this.source.masks(lins, G);
         } catch (e) {
           const err = this.sourceError(e, 'masks');
           this.mrows.errors++;
@@ -607,15 +747,16 @@ export class Client {
         for (let i = 0; i < lins.length; i++) {
           const li = lins[i], g = got[i];
           const l = li < nl ? this.meta.linears[li] : { m: this.meta.arch.vocab, n: this.meta.arch.hidden };
+          const n = rowsOf ? rowsOf[i] : G;
           let took = 0;
-          if (g && g.r.length === G * l.n && g.wr.length === G * l.m) {
+          if (g && g.r.length === n * l.n && g.wr.length === n * l.m) {
             const rp = this.putU32(g.r), wp = this.putU32(g.wr);
-            took = ex.pgw_import_masks(li, G, rp.ptr, wp.ptr);
+            took = ex.pgw_import_masks(li, n, rp.ptr, wp.ptr);
             rp.wipe(); wp.wipe();
           }
           if (g) { g.r.fill(0); g.wr.fill(0); }                // every copy outside the ring is wiped
-          if (took !== G) this.mrows.dropped += G;
-          else if (li === nl) this.mrows.head_fetched += G; else if (li === 0) this.mrows.fetched += G;
+          if (took !== n) this.mrows.dropped += n;
+          else if (li === nl) this.mrows.head_fetched += n; else if (li === 0) this.mrows.fetched += n;
         }
         this.mrows.groups++;
         this.mrows.fetch_ms += now() - t;
@@ -640,17 +781,39 @@ export class Client {
       for (let li = 0; li < nl; li++) left = Math.min(left, ex.pgw_masks_left_of(li) >>> 0);
       return left < rows || (ex.pgw_masks_left_of(nl) >>> 0) < headRows;
     };
-    if (!short()) { this.fillMasks(); return; }
-    const t = now();
-    while (short()) {
-      if (this.sourceDead) throw this.sourceDead;
-      if (this.stopFlag) throw new ClientError('stopped', 'Stopped.');
-      this.fillMasks();
-      this.maskState({ waiting: true, wanted: rows, failed: this.maskError ? this.maskError.message : undefined });
-      await new Promise((r) => this.maskWaiters.push(r));
+    if (this.ondemand) {
+      if (!this.checksDone) {
+        // the first message of the session: the hint parts and the check values are fetched now
+        const t = now();
+        this.maskState({ waiting: true, preparing: true, wanted: rows });
+        await this.ensureChecks();
+        this.checksDone = true;
+        this.mrows.wait_ms += now() - t;
+      }
+      this.nowNeed = { rows, head: headRows };
     }
+    if (!short()) { this.nowNeed = null; this.fillMasks(); await this.reopen(); return; }
+    const t = now();
+    try {
+      while (short()) {
+        if (this.sourceDead) throw this.sourceDead;
+        if (this.stopFlag) throw new ClientError('stopped', 'Stopped.');
+        this.fillMasks();
+        this.maskState({ waiting: true, wanted: rows, failed: this.maskError ? this.maskError.message : undefined });
+        await new Promise((r) => this.maskWaiters.push(r));
+      }
+    } finally { this.nowNeed = null; }
     this.mrows.wait_ms += now() - t;
     this.maskState({});
+    await this.reopen();
+  }
+
+  // On demand, the first message waits for hint parts, check values and masks, which can be longer than the
+  // compute channel may stay idle: if the server closed it for that reason, open it again before the pass.
+  async reopen() {
+    if (!this.ondemand || this.connected() || !this.wsUrl) return;
+    if (this.serverError && this.serverError.limit !== 'idle_timeout') return;
+    await this.connect(this.wsUrl, this.wsToken);
   }
 
   // One request and its reply on the compute channel.
@@ -881,6 +1044,7 @@ export class Client {
   async connect(wsUrl, token) {
     const t = now();
     if (this.ws) { try { this.ws.close(); } catch (e) { /* closed */ } }
+    this.wsUrl = wsUrl; this.wsToken = token;
     const ws = (this.ws = new WebSocket(wsUrl, 'pgw.v1'));
     ws.binaryType = 'arraybuffer';
     this.serverError = null;
@@ -940,6 +1104,7 @@ export class Client {
     const tStart = now();
     if (thin) {
       await this.needMasks(ids.length, wantLogits ? 1 : 0);
+      if (this.turn) { this.turn.rows -= ids.length; if (wantLogits) this.turn.head -= 1; }   // what the turn may still use
       // the embedding rows of these tokens, from the remote weight source (the ids never leave the page in the clear)
       let e;
       try { e = await this.source.embed(Uint32Array.from(ids)); } catch (err) { throw this.sourceError(err, 'embedding'); }
@@ -1040,6 +1205,18 @@ export class Client {
     if (this.stream) this.pumpMasks();
     if (thin) this.fillMasks();
     return tok;
+  }
+
+  // Bytes moved since the page was opened: files (tokenizer, small tables, hint parts), the remote weight
+  // source's requests (keys, masks, check values, lookups) and the compute channel.
+  netTotals() {
+    const S = this.stats;
+    const src = this.source && this.source.stats ? this.source.stats() : null;
+    let up = 0, down = 0;
+    for (const p of S.passes) { up += p.up || 0; down += p.down || 0; }
+    return { files_down: S.download_bytes, hints_down: S.hint_bytes || 0, hints_from_cache: S.hint_cached_bytes || 0,
+      source_up: src ? src.up : 0, source_down: src ? src.down : 0, source_requests: src ? src.requests : 0, groups: src ? src.groups : 0,
+      stream_up: up, stream_down: down };
   }
 
   logits() {
@@ -1196,10 +1373,13 @@ export class Client {
     let passes = 0, failed = false;      // decode passes of this turn that ran to their end
     const mark = this.stats.passes.length;
     const rows0 = this.mrows ? { used: this.mrows.used, head_used: this.mrows.head_used, wait_ms: this.mrows.wait_ms } : null;
+    // without the weights: the rows this turn may still use bound what is asked for ahead (planDemand)
+    if (this.mode === 'thin') this.turn = { rows: feed.length + budget - 1, head: budget };
+    let netFirst = null;
     const emit = (tk) => {
       out.push(tk);
       tLast = now();
-      if (out.length === 1) tFirst = tLast;
+      if (out.length === 1) { tFirst = tLast; netFirst = this.netTotals(); }
       if (onToken) onToken({ text: this.tok.decode(out), tokens: out.length, elapsed_ms: tLast - tFirst, ttft_ms: tFirst - t0 });
       if (eos.has(tk)) { finish = 'stop'; return false; }
       return out.length < budget;
@@ -1255,6 +1435,7 @@ export class Client {
       }
       this.busy = false;
       this.stopFlag = false;
+      this.turn = null;
       this.stats.wasm_memory_bytes = this.mem.buffer.byteLength;
     }
     // One decode pass per generated token: what is left of that runs as dummy passes (drain), also after a stop.
@@ -1267,6 +1448,8 @@ export class Client {
       prompt_ids: newIds, feed_rows: feed.length, tokens: out, text: this.tok.decode(out), finish,
       first_logits: firstLogits, ttft_ms: tFirst ? tFirst - t0 : null, total_ms: now() - t0,
       rows: R, draft: this.stats.draft, dummy_passes_owed: this.owed,
+      // bytes this page has moved since it was opened, when the first token of this turn appeared and now
+      net_first_token: netFirst, net_end: this.netTotals(),
       // without the weights: mask rows this turn consumed (one of every layer linear per token position, one of
       // the head per pass that ended with the head) and the time it waited for masks
       mask_rows: rows0 ? { layers: this.mrows.used - rows0.used, head: this.mrows.head_used - rows0.head_used,
